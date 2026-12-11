@@ -1,4 +1,4 @@
-//! Embeddings of the owner's notes (second-brain v2, contract A2).
+//! Embeddings of the owner's notes.
 //!
 //! Best-effort and asynchronous: creating or editing a note never waits for an embedding and never
 //! fails because of one. A periodic pass (`run_loop`) fills the notes that have no vector, whose
@@ -6,7 +6,7 @@
 //!
 //! The vectors come from the embedder installed for knowledge (`embed::installed()`) and use its
 //! `encode`/`decode`/`cosine`; `embed.rs` is not touched. Nothing here logs a note's text or a
-//! vector: ids and counts only. SQL on `owner_notes` is allowed in this module (§5 boundary).
+//! vector: ids and counts only. SQL on `owner_notes` is allowed in this module.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -253,7 +253,13 @@ pub async fn backfill(
         // One batched request per chunk; if it fails, the notes go one by one so the bad one is
         // found and the rest still embed.
         let texts: Vec<String> = chunk.iter().map(|(_, text, _)| text.clone()).collect();
-        let mut batched = embedder.embed_many(&texts).await.ok().map(Vec::into_iter);
+        let mut batched = match embedder.embed_many(&texts).await {
+            Ok(vectors) => Some(vectors.into_iter()),
+            // An interactive call took the model: not a note's fault, so the pass ends with no
+            // fallback and no failure record; the next pass picks the notes up.
+            Err(error) if crate::models::local_gate::is_preempted(&error) => break 'pass,
+            Err(_) => None,
+        };
         for (id, text, hash) in chunk {
             let id = *id;
             let embedded = match batched.as_mut().and_then(Iterator::next) {
@@ -263,6 +269,7 @@ pub async fn backfill(
             let outcome = match embedded {
                 Ok(vector) if !vector.is_empty() => Ok(vector),
                 Ok(_) => Err("empty vector".to_string()),
+                Err(error) if crate::models::local_gate::is_preempted(&error) => break 'pass,
                 Err(error) => Err(error_kind(&error)),
             };
             match outcome {

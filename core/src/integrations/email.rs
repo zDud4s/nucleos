@@ -1,15 +1,13 @@
 //! §spec email-pillar
 //!
-//! The email pillar's domain core (spec §4): ingestion, the noise gate, and the cursor.
+//! The email pillar's domain core: ingestion, the noise gate, and the cursor.
 //!
-//! This module owns every statement that touches `emails` and `email_cursor` — `storage.rs` stays
-//! table-agnostic. Everything here is reachable without a mailbox, a CLI or the sidecar, which is
-//! why the rules that decide what happens to a message are pure functions with the I/O around them.
+//! Owns every statement that touches `emails` and `email_cursor`; `storage.rs` stays
+//! table-agnostic. The rules that decide what happens to a message are pure functions.
 //!
-//! The one invariant worth stating up front: a message body is untrusted third-party content, and
-//! the system holds it for exactly as long as triage needs it (§7.2).
+//! A message body is untrusted third-party content, held only as long as triage needs it.
 
-/// One message as the sidecar delivers it (spec §4.3). Headers arrive lowercased by the sidecar.
+/// One message as the sidecar delivers it. Headers arrive lowercased by the sidecar.
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct IncomingMessage {
     /// Absent for the rare message with no `Message-ID`; ingestion synthesises one.
@@ -35,8 +33,7 @@ pub struct IncomingMessage {
 
 /// What a message carries besides its text, described rather than delivered.
 ///
-/// No bytes: the sidecar reports a name, a type and a size — enough for a person to decide whether
-/// something is worth opening — and the content is fetched from the mailbox only when asked.
+/// No bytes: the sidecar reports a name, a type and a size; content is fetched only when asked.
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct IncomingAttachment {
     /// Which attachment, from zero, in the order the message carries them.
@@ -48,9 +45,8 @@ pub struct IncomingAttachment {
     pub size_bytes: i64,
 }
 
-/// A message the sidecar looked at but could not deliver (spec §3.3/§4.3). It carries the uid so
-/// the cursor can move past it, and the reason so the user learns mail was skipped instead of
-/// silently losing it.
+/// A message the sidecar looked at but could not deliver. The uid lets the cursor move past it; the
+/// reason lets the user learn mail was skipped.
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct SkippedMessage {
     pub uid: i64,
@@ -90,20 +86,15 @@ impl NoiseReason {
     }
 }
 
-/// Local parts that identify an unattended sender. Matched WHOLE, never as a prefix: `noreply` is
-/// unambiguous, `noreply-team-2026` is somebody's real alias somewhere, and the cost asymmetry of
-/// this gate is not symmetric — letting noise through costs tokens, filing a real message as noise
-/// costs trust in the pillar (§4.2).
+/// Local parts that identify an unattended sender. Matched WHOLE, never as a prefix: filing a real
+/// alias like `noreply-team-2026` as noise costs more than letting noise through.
 const NO_REPLY_LOCAL_PARTS: &[&str] = &["noreply", "no-reply", "donotreply", "mailer-daemon"];
 
-/// PURE (spec §4.2): does this message announce itself as automated?
+/// PURE: does this message announce itself as automated?
 ///
-/// Deliberately conservative — it only catches what declares its own nature in a header a human
-/// never sends. It lives in the núcleo rather than the sidecar so the rules are testable in Rust
-/// next to the domain, and changing them never means recompiling Go.
-///
-/// Header lookup is case-insensitive even though the sidecar lowercases keys: a casing bug on the
-/// Go side should not be able to switch this gate off silently.
+/// Deliberately conservative: it only catches what declares its own nature in a header a human
+/// never sends. Header lookup is case-insensitive so a sidecar casing bug cannot silently switch
+/// the gate off.
 pub fn classify_noise(
     headers: &std::collections::HashMap<String, String>,
     from_addr: &str,
@@ -143,23 +134,20 @@ pub fn classify_noise(
     None
 }
 
-/// The `runs.mode` a triage run carries. It is what `create_run_inner` reads to launch the CLI
-/// with no tools (§5.5, barrier 1) and what `hooks.rs` reads to deny every tool call (barrier 2),
-/// so the two barriers are keyed on the same fact rather than on two independent conditions.
+/// The `runs.mode` a triage run carries. `create_run_inner` launches the CLI with no tools on it and
+/// `hooks.rs` denies every tool call on it, so both barriers key on the same fact.
 pub const TRIAGE_MODE: &str = "email_triage";
 
-/// Bodies are capped before storage: a triage prompt does not get better with a megabyte of
-/// quoted thread, and the cap bounds how much untrusted content sits at rest.
+/// Bodies are capped before storage, bounding the untrusted content at rest.
 pub const MAX_BODY_BYTES: usize = 32 * 1024;
 
 /// What an attachment is called when the sender gave it no usable name.
 pub const FALLBACK_FILENAME: &str = "attachment.bin";
 
-/// Filesystems stop around here, and a name this long is not a name anyone chose.
+/// Longest filename kept; filesystems stop around here.
 const MAX_FILENAME_BYTES: usize = 120;
 
-/// Windows refuses these as filenames whatever the extension, and a program that tries anyway gets
-/// an error at a moment it is not expecting one.
+/// Windows refuses these as filenames whatever the extension.
 const RESERVED_WINDOWS_NAMES: &[&str] = &[
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
@@ -167,14 +155,10 @@ const RESERVED_WINDOWS_NAMES: &[&str] = &[
 
 /// PURE: reduces a sender-chosen filename to something safe to put in a header or on a filesystem.
 ///
-/// This string is the least trustworthy value in the whole pillar. It is written by whoever sent
-/// the mail, and it ends up in an HTTP header and, later, in a path — two places where the wrong
-/// characters stop being text and start being syntax. A carriage return ends a header and starts
-/// one of the sender's choosing; `../` walks out of the directory it was meant to stay in.
-///
-/// So it is rebuilt rather than checked: take the last path segment, drop what a filesystem or a
-/// header cannot carry, and if nothing survives, name it ourselves. A name that cannot be made safe
-/// is not worth preserving — the file it labels is unchanged either way.
+/// The sender writes this string and it ends up in an HTTP header and a path: a carriage return
+/// injects a header, `../` escapes the directory. So it is rebuilt rather than checked: take the
+/// last path segment, drop what a filesystem or header cannot carry, and name it ourselves if
+/// nothing survives.
 pub fn safe_filename(raw: &str) -> String {
     // Both separators, always: a name arriving from a Unix sender is still going onto this disk.
     let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
@@ -182,16 +166,14 @@ pub fn safe_filename(raw: &str) -> String {
     let cleaned: String = base
         .chars()
         .filter(|c| !c.is_control())
-        // `<>:"|?*` are illegal on Windows; the rest are the characters that turn a filename into
-        // an argument, a redirect or a second command when something later forgets to quote it.
+        // `<>:"|?*` are illegal on Windows; the rest turn a filename into shell syntax if unquoted.
         .map(|c| match c {
             '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\0' => '_',
             other => other,
         })
         .collect();
 
-    // Trailing dots and spaces are silently dropped by Windows, so a name ending in one resolves to
-    // a DIFFERENT file than the one written — the classic way a guard is stepped around.
+    // Windows silently drops trailing dots and spaces, so such a name resolves to a DIFFERENT file.
     let trimmed = cleaned.trim().trim_end_matches(['.', ' ']).trim();
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         return FALLBACK_FILENAME.to_string();
@@ -205,9 +187,8 @@ pub fn safe_filename(raw: &str) -> String {
     truncate_utf8(trimmed, MAX_FILENAME_BYTES).to_string()
 }
 
-/// A cursor older than this means a pile of already-read mail is about to arrive, which is the
-/// only situation the backfill cutoff exists for. Seven days is what separates it from the laptop
-/// that was off for the weekend (§4.4).
+/// A cursor older than this means a pile of already-read mail is about to arrive. Seven days
+/// separates that from a laptop that was off for the weekend.
 pub const CURSOR_STALE_DAYS: i64 = 7;
 
 /// Mail older than this, in a batch where the cutoff is armed, is filed rather than triaged.
@@ -224,18 +205,14 @@ pub struct IngestOutcome {
     pub cursor: i64,
 }
 
-/// PURE (spec §4.4): is the backfill cutoff armed for this batch?
+/// PURE: is the backfill cutoff armed for this batch?
 ///
-/// Armed only when there is a pile of read mail to recover — no cursor at all, a cursor invalidated
+/// Armed only when there is a pile of read mail to recover: no cursor at all, a cursor invalidated
 /// by a `UIDVALIDITY` change, or a cursor that has not moved in `CURSOR_STALE_DAYS`.
 ///
-/// This rule cost three wrong versions, each of which destroyed mail, so the shape matters more
-/// than the brevity. Evaluating it on batch SELECTION turned any pause longer than a day (kill
-/// switch, budget, daily cap) into "backfill". Evaluating it on EVERY ingestion looked like the fix
-/// until you remember the daemon starts on `LogonTrigger`: a laptop closed for the weekend
-/// resyncs on Monday with its cursor intact, and every Saturday message arrives older than 24h —
-/// silently discarded, unrecoverably, because retention drops the body in the same transaction.
-/// Tying it to the cursor catches exactly the case that justifies it and no other.
+/// It must be tied to the cursor, not to batch selection or to every ingestion: a pause (kill
+/// switch, budget) or a laptop closed for the weekend resyncs with an intact cursor, and its mail
+/// would be filed and its body dropped unrecoverably.
 pub fn backfill_armed(
     cursor: Option<&Cursor>,
     incoming_uidvalidity: i64,
@@ -248,8 +225,7 @@ pub fn backfill_armed(
         return true;
     }
     match chrono::DateTime::parse_from_rfc3339(&cursor.updated_at) {
-        // A cursor whose timestamp cannot be read is a cursor whose age is unknown. Treating that
-        // as "recent" would be a guess in the direction that floods the queue.
+        // An unreadable cursor timestamp means unknown age, not "recent".
         Err(_) => true,
         Ok(updated_at) => {
             now.signed_duration_since(updated_at.with_timezone(&chrono::Utc))
@@ -259,8 +235,7 @@ pub fn backfill_armed(
 }
 
 /// PURE: within an armed batch, is this particular message old enough to file instead of triage?
-/// A `received_at` that will not parse is treated as recent — the direction that keeps the message
-/// in the queue, since the alternative silently files mail on a formatting error.
+/// A `received_at` that will not parse is treated as recent, so a formatting error never files mail.
 pub fn is_backfill_message(received_at: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
     match chrono::DateTime::parse_from_rfc3339(received_at) {
         Err(_) => false,
@@ -274,9 +249,8 @@ pub fn is_backfill_message(received_at: &str, now: chrono::DateTime<chrono::Utc>
 /// PURE: what gets recorded as a message's `Message-ID`. A message with no `Message-ID` is legal,
 /// so it gets a synthetic one rather than a NULL.
 ///
-/// Not the dedupe key, despite the name — that is `(mailbox, uidvalidity, uid)` since migration
-/// 0024, because a header the sender writes is a claim and not an identity. This value is kept for
-/// the record and for threading; nothing decides whether a message already exists by reading it.
+/// Not the dedupe key: that is `(mailbox, uidvalidity, uid)`, because a sender-written header is a
+/// claim, not an identity. This value is kept for the record and threading only.
 pub fn message_key(message_id: Option<&str>, uidvalidity: i64, uid: i64) -> String {
     match message_id.map(str::trim).filter(|id| !id.is_empty()) {
         Some(id) => id.to_string(),
@@ -291,8 +265,7 @@ pub fn truncate_body(body: &str) -> &str {
 
 /// PURE: cut a string to a byte budget without splitting a character in half.
 ///
-/// Shared by the body cap and the filename cap. Two copies of a rule this easy to get subtly wrong
-/// is how one of them ends up panicking on the first message with an accent in the wrong place.
+/// Shared by the body cap and the filename cap.
 fn truncate_utf8(value: &str, max_bytes: usize) -> &str {
     if value.len() <= max_bytes {
         return value;
@@ -319,27 +292,19 @@ impl EntryClass {
     }
 }
 
-/// Ingests one delivered batch (spec §4.3), atomically.
+/// Ingests one delivered batch, atomically: either every message lands and the cursor advances, or
+/// nothing happens and the sidecar redelivers (a cursor past unstored mail is mail lost).
 ///
-/// Either every message lands and the cursor advances, or nothing happens and the sidecar
-/// redelivers. There is deliberately no intermediate state: a cursor that moved past mail that was
-/// not stored is mail lost with no way to notice.
-///
-/// `now` is a parameter rather than read inside, so the cutoff rules can be tested at any point in
-/// time without waiting for one.
-///
-/// Wide rather than taking a struct, deliberately: every parameter is a distinct field of the
-/// sidecar's wire envelope, and bundling them would let a caller inherit a default for one of them
-/// — including `retain_bodies_days`, which decides whether a body survives.
+/// `now` is a parameter so the cutoff rules are testable. The parameters are not bundled in a
+/// struct so no caller inherits a default for `retain_bodies_days`, which decides whether a body
+/// survives.
 /// PURE: whether this message was written by the account whose mailbox is being read.
 ///
-/// Compared through `contacts::normalize_address` so both sides are reduced the same way a stored
-/// correspondent is — `Helena <H@Example.COM>` and `h@example.com` are one person, and a comparison
-/// that said otherwise would withhold the owner's own sent mail rather than a stranger's.
+/// Compared through `contacts::normalize_address` so `Helena <H@Example.COM>` and `h@example.com`
+/// are one person.
 ///
-/// An empty `owner` answers `false`, not `true`. With no address to compare against there is no
-/// evidence the owner wrote anything, and this guards a brake: every brake in this tree fails
-/// closed, `calendar.rs` being the one documented exception and for the opposite reason.
+/// An empty `owner` answers `false`: with no address there is no evidence, and this guards a brake,
+/// which fails closed.
 fn written_by_owner(owner: &str, from_addr: &str) -> bool {
     let owner = crate::integrations::contacts::normalize_address(owner);
     !owner.is_empty() && owner == crate::integrations::contacts::normalize_address(from_addr)
@@ -387,9 +352,8 @@ pub async fn ingest_batch(
         highest_delivered = highest_delivered.max(message.uid);
         let key = message_key(message.message_id.as_deref(), uidvalidity, message.uid);
 
-        // The class is decided BEFORE the insert rather than patched in afterwards. A second
-        // UPDATE keyed on the same row would also reach a redelivered message that an in-flight
-        // batch had already claimed, and race that run's verdict (§4.2).
+        // The class is decided BEFORE the insert: a later UPDATE would also reach a redelivered row
+        // an in-flight batch already claimed, racing that run's verdict.
         let entry = if let Some(reason) = classify_noise(&message.headers, &message.from_addr) {
             EntryClass {
                 triage_class: Some("noise"),
@@ -404,11 +368,9 @@ pub async fn ingest_batch(
             EntryClass::pending()
         };
 
-        // A row classified here never enters the queue, so in the steady state it never needs its
-        // body. But that is only true at `retain_bodies_days == 0`: the default keeps bodies so the
-        // calibration week (§9) has a real corpus to judge the classifier against, and dropping
-        // them at classification would make that week one-way — a wrong call could never be
-        // reviewed. With retention on, periodic pruning is what clears them (§7.2).
+        // A row classified here never needs its body, but only `retain_bodies_days == 0` drops it
+        // now: with retention on, bodies stay so a wrong classification can be reviewed, and
+        // periodic pruning clears them.
         let body = match direction {
             crate::integrations::contacts::MessageDirection::Outbound => None,
             crate::integrations::contacts::MessageDirection::Inbound => match entry.triage_class {
@@ -419,7 +381,7 @@ pub async fn ingest_batch(
         let to_addrs = match direction {
             crate::integrations::contacts::MessageDirection::Inbound => None,
             crate::integrations::contacts::MessageDirection::Outbound => {
-                // As in classify_noise, a casing bug on the Go side must not switch this off silently.
+                // As in classify_noise, case-insensitive so a sidecar casing bug cannot switch it off.
                 message
                     .headers
                     .iter()
@@ -427,10 +389,8 @@ pub async fn ingest_batch(
                     .map(|(_, value)| value.as_str())
             }
         };
-        // The names of files the user sent are what they wrote, not who they wrote to, and nothing
-        // reads them. SentMessage omits them, but refusing both the flag and attachment rows here
-        // keeps that guarantee if a future client sends them anyway. The flag must describe what is
-        // stored; claiming attachments while recording none would be a worse lie than either answer.
+        // Nothing reads the user's own sent attachment names. Refuse both the flag and the rows here
+        // even if a client sends them, so the flag always describes what is stored.
         let has_attachments = match direction {
             crate::integrations::contacts::MessageDirection::Inbound => message.has_attachments,
             crate::integrations::contacts::MessageDirection::Outbound => false,
@@ -463,18 +423,8 @@ pub async fn ingest_batch(
         .execute(tx.as_mut())
         .await?;
 
-        // Taken from THIS statement's result, before anything else writes.
-        //
-        // It used to be a `SELECT last_insert_rowid()` further down, after `record_inbound` had run
-        // — and `record_inbound` inserts a row of its own the first time an address is seen. So for
-        // a message from a NEW sender that carried an attachment, the id read back was the contact's
-        // and not the mail's, and the attachment insert below aimed at an `emails.id` that did not
-        // exist. SQLite answered `FOREIGN KEY constraint failed`, the whole batch rolled back, the
-        // cursor stayed put, and the mailbox stopped at that message for as long as it took somebody
-        // to notice. It took eight days and 19 unread messages, because nothing logged the 500.
-        //
-        // A known sender never triggered it: `record_inbound` only UPDATEs then, and an UPDATE does
-        // not move `last_insert_rowid`. That is what made it look intermittent rather than certain.
+        // Taken from THIS statement's result, before anything else writes: `record_inbound` inserts a
+        // contact row for a new sender, so a later `last_insert_rowid()` would be the contact's id.
         let email_id = result.last_insert_rowid();
 
         if result.rows_affected() == 1 {
@@ -489,16 +439,11 @@ pub async fn ingest_batch(
                     .await?;
                 }
                 crate::integrations::contacts::MessageDirection::Outbound => {
-                    // Only this account's OWN sent mail is evidence that this account has written
-                    // to somebody. `sent_mailbox` is owner configuration and nothing validates what
-                    // it points at (THREAT_MODEL, known gap 6): aimed at a shared or archive
-                    // folder, every message in it would latch `outbound_ever` for recipients this
-                    // account never wrote to.
-                    //
-                    // That is not a cosmetic error in a contact list. `priority.rs`'s
-                    // `first-contact` rule reads exactly this field to decide whether an `urgent`
-                    // from a stranger may keep its class, so a wrongly latched row retires a brake
-                    // — silently, and for precisely the senders the brake exists to hold back.
+                    // Only this account's OWN sent mail is evidence it wrote to somebody.
+                    // `sent_mailbox` is unvalidated owner config (THREAT_MODEL, known gap 6): aimed
+                    // at a shared folder it would latch `outbound_ever` for strangers, and
+                    // `priority.rs`'s `first-contact` rule reads that field, so a wrong latch
+                    // silently retires a brake.
                     if written_by_owner(owner_address, &message.from_addr) {
                         let recipients = to_addrs
                             .into_iter()
@@ -512,17 +457,13 @@ pub async fn ingest_batch(
                         )
                         .await?;
                     } else {
-                        // The message itself is still stored — it IS in the mailbox being read, and
-                        // dropping it would lose mail. What is withheld is the CLAIM about who
-                        // corresponds with whom.
+                        // The message is still stored; only the claim about who corresponds is withheld.
                         foreign_in_sent += 1;
                     }
                 }
             }
             ingested += 1;
-            // Only for a row this batch actually created. A duplicate already has its attachments,
-            // and re-inserting them would either collide on the UNIQUE or silently double a list
-            // the user reads as "what came with this message".
+            // Only for a row this batch created: a duplicate already has its attachments.
             if matches!(
                 direction,
                 crate::integrations::contacts::MessageDirection::Inbound
@@ -547,9 +488,8 @@ pub async fn ingest_batch(
         }
     }
 
-    // Mail the sidecar could not read still has to be visible, or it disappears leaving nothing but
-    // a line in the sidecar's log. Inside the transaction, because the cursor is about to move past
-    // it (§4.3).
+    // Mail the sidecar could not read must stay visible; inside the transaction because the cursor
+    // is about to move past it.
     for skip in skipped {
         crate::feed::append_on(
             tx.as_mut(),
@@ -567,12 +507,8 @@ pub async fn ingest_batch(
         .await?;
     }
 
-    // A `sent_mailbox` pointing somewhere it should not is the one email misconfiguration that
-    // cannot be seen from its effects: the mail still arrives, the queue still fills, and the only
-    // symptom is a brake in `priority.rs` that stops engaging. So it is reported the same way an
-    // unreadable message is — a feed row, in the same transaction as the cursor that moved past it.
-    // Once per batch rather than once per message: a first sync of a shared folder is one mistake,
-    // not four hundred.
+    // A misaimed `sent_mailbox` has no visible effect except a brake in `priority.rs` not engaging,
+    // so it is reported as a feed row in the cursor's transaction, once per batch, not per message.
     if foreign_in_sent > 0 {
         crate::feed::append_on(
             tx.as_mut(),
@@ -591,13 +527,11 @@ pub async fn ingest_batch(
         .await?;
     }
 
-    // The cursor advances over what was EXAMINED, not only over what was delivered — that is what
-    // unblocks a message the sidecar cannot parse (§4.3). A batch with no messages and a higher
-    // `max_uid_examined` is therefore a legitimate, meaningful call.
+    // The cursor advances over what was EXAMINED, not only delivered, which unblocks an unparseable
+    // message; a batch with no messages and a higher `max_uid_examined` is legitimate.
     let advanced = max_uid_examined.max(highest_delivered);
     let next_uid = match &cursor {
-        // A UIDVALIDITY change means the server's uid space was rebuilt: the old position is not a
-        // position any more, so it is replaced rather than advanced.
+        // A UIDVALIDITY change means the uid space was rebuilt, so the position is replaced.
         Some(cursor) if cursor.uidvalidity == uidvalidity => cursor.last_uid.max(advanced),
         _ => advanced,
     };
@@ -626,14 +560,10 @@ pub async fn ingest_batch(
 }
 
 /// A run is terminal when it can no longer write anything: everything except `running` and
-/// `awaiting_approval`. Written as a SQL fragment because both the requeue guard and the triage
-/// loop's single-flight check ask the same question, and two spellings of it would drift.
-/// (A triage run never reaches `awaiting_approval` — it has no tools to trigger an approval.)
+/// `awaiting_approval`. A SQL fragment shared by the requeue guard and the triage loop's
+/// single-flight check. (A triage run never reaches `awaiting_approval`; it has no tools.)
 ///
-/// Built from [`crate::execution::runs::TERMINAL_RUN_STATUSES`] rather than spelled out here, because a
-/// hand-written third copy of that list is precisely how `superseded` went missing from the
-/// worktree GC: this fragment had it, `worktree::GC_CANDIDATES_SQL` did not, and nothing compared
-/// the two. One list, quoted for SQL in one place.
+/// Built from [`crate::execution::runs::TERMINAL_RUN_STATUSES`] so there is one list of statuses.
 pub static RUN_IS_TERMINAL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let statuses = crate::execution::runs::TERMINAL_RUN_STATUSES
         .iter()
@@ -647,20 +577,18 @@ pub static RUN_IS_TERMINAL: std::sync::LazyLock<String> = std::sync::LazyLock::n
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequeueError {
     UnknownEmail,
-    /// The body was already dropped, so there is nothing left to re-triage (§7.2).
+    /// The body was already dropped, so there is nothing left to re-triage.
     BodyPurged,
-    /// A batch currently holds this row (§5.1).
+    /// A batch currently holds this row.
     ClaimedByRun(i64),
 }
 
-/// Returns a classified message to the pending queue (spec §4.3).
+/// Returns a classified message to the pending queue.
 ///
-/// Eligibility is `body_text IS NOT NULL` rather than `class = 'failed'`, because that predicate is
-/// literally the condition for a re-triage to be possible — and it covers the row the classifier
-/// merely got wrong just as well as the one that failed.
+/// Eligibility is `body_text IS NOT NULL`, not `class = 'failed'`: that is the condition for a
+/// re-triage to be possible and also covers a row the classifier merely got wrong.
 ///
-/// `ingested_at` is deliberately untouched: the message did not re-arrive, and that column governs
-/// queue order and pruning.
+/// `ingested_at` is untouched: it governs queue order and pruning.
 pub async fn requeue(pool: &sqlx::SqlitePool, id: i64) -> Result<(), RequeueError> {
     let row: Option<(Option<String>, Option<i64>)> =
         sqlx::query_as("SELECT body_text, triage_run_id FROM emails WHERE id = ?")
@@ -673,14 +601,11 @@ pub async fn requeue(pool: &sqlx::SqlitePool, id: i64) -> Result<(), RequeueErro
         return Err(RequeueError::BodyPurged);
     }
 
-    // Without this guard a requeue mid-batch clears the claim, the next tick launches a second run
-    // over the same message, and both write a verdict — §5.1's mutual exclusion reopened from
-    // behind.
+    // Without this guard a mid-batch requeue clears the claim and a second run starts over the same
+    // message, both writing a verdict.
     if let Some(run_id) = claim {
-        // `AssertSqlSafe` because sqlx only accepts `&'static str` otherwise. The interpolated
-        // fragment is built in this file from a fixed list of status literals, and the run id stays
-        // a bound parameter, so nothing caller-supplied reaches the SQL text (same justification as
-        // `shadow.rs`).
+        // `AssertSqlSafe` because sqlx wants `&'static str`; the fragment is built from fixed status
+        // literals and the run id stays a bound parameter, so nothing caller-supplied reaches the SQL.
         let terminal: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT 1 FROM runs WHERE id = ? AND {}",
             RUN_IS_TERMINAL.as_str()
@@ -707,8 +632,8 @@ pub async fn requeue(pool: &sqlx::SqlitePool, id: i64) -> Result<(), RequeueErro
     Ok(())
 }
 
-/// Reads the cursor for one mailbox. `None` means this mailbox was never synchronised, which is
-/// also one of the three conditions that arm the backfill cutoff (§4.4).
+/// Reads the cursor for one mailbox. `None` means never synchronised, which also arms the backfill
+/// cutoff.
 pub async fn get_cursor(pool: &sqlx::SqlitePool, mailbox: &str) -> sqlx::Result<Option<Cursor>> {
     let row: Option<(i64, i64, String)> = sqlx::query_as(
         "SELECT uidvalidity, last_uid, updated_at FROM email_cursor WHERE mailbox = ?",
@@ -737,31 +662,21 @@ pub struct QueuedEmail {
     pub has_attachments: i64,
     /// The standing human decision about this sender — `pin`, `mute`, or none.
     ///
-    /// Carried on the row rather than fetched per sender, because it is what the button in the list
-    /// has to be drawn from: without it every row would have to ask separately, and a list of forty
-    /// messages would open forty requests to render forty small pieces of state.
+    /// Carried on the row so the list needs no per-sender request.
     pub sender_verdict: Option<String>,
 }
 
 /// The inbound mail list, newest arrival first, optionally narrowed by a search.
 ///
-/// `search` is the already-trimmed, non-empty text of `?q=`; the FTS expression is derived from it
-/// here. Searching narrows this list rather than being a list of its own, so the ordering, the limit
-/// and the `inbound` filter are stated once and hold either way. 0058 indexes only what survives
-/// triage — sender, subject, and the locally-written summary — so a search for a word that was only
-/// ever in a body finds nothing, which is the correct answer once the body is gone.
+/// `search` is the already-trimmed, non-empty text of `?q=`; the FTS expression is derived here.
+/// The index covers only what survives triage (sender, subject, summary), so a word only ever in a
+/// body finds nothing.
 ///
-/// Newest arrival first — the order a mailbox is read in. Deliberately NOT by triage time: a
-/// verdict landing now would otherwise drag a week-old message to the top, and a list that
-/// reorders itself while you read it is one you lose your place in.
+/// Newest arrival first, deliberately NOT by triage time, so a late verdict does not reorder the
+/// list. Only inbound mail is listed (sent mail would also eat `limit` slots).
 ///
-/// This list is the mail that came in; the user's own sent mail is held for what it says about a
-/// correspondent, and filtering it also stops sent mail consuming `limit` slots.
-///
-/// Sorting `received_at` as text is a chronological sort because the sidecar normalises the
-/// server's INTERNALDATE to UTC (`...Z`), so every value shares one offset. `id` breaks ties
-/// within a second, which a bulk delivery produces routinely. `failed` sorts with the rest rather
-/// than being hidden: it is the class most likely to be requeued, so it must stay findable.
+/// `received_at` sorts as text because the sidecar normalises INTERNALDATE to UTC (`...Z`); `id`
+/// breaks ties within a second. `failed` rows stay listed so they remain findable for requeue.
 pub async fn queue_search(
     pool: &sqlx::SqlitePool,
     limit: i64,
@@ -801,14 +716,11 @@ pub async fn queue_search(
         .fetch_all(pool)
         .await?;
 
-    // Filled in afterwards rather than joined in SQL, because matching `emails.from_addr` to a
-    // contact means applying `contacts::normalize_address` — which strips a display name's angle
-    // brackets as well as lowercasing. Writing that as `LOWER(TRIM(...))` in the query would be a
-    // second, subtly different definition of the same rule, and it would disagree exactly for the
-    // senders whose header carries a name. One definition, applied here.
+    // Filled in afterwards, not joined in SQL: matching `from_addr` to a contact needs
+    // `contacts::normalize_address` (it also strips display-name brackets), and a SQL
+    // `LOWER(TRIM(...))` would be a second, differing definition.
     //
-    // The set is every address whose contact carries a standing verdict — only what a human pinned
-    // or muted, so it is small regardless of how much mail there is.
+    // The set is only addresses whose contact has a standing verdict, so it stays small.
     let overrides: Vec<(String, String)> = sqlx::query_as(
         "SELECT addresses.address, overrides.verdict
            FROM contact_overrides AS overrides
@@ -836,11 +748,9 @@ pub async fn queue(pool: &sqlx::SqlitePool, limit: i64) -> sqlx::Result<Vec<Queu
 
 #[cfg(test)]
 mod tests {
-    /// The account whose mailbox these tests read: the address every fixture message is from, so a `Sent` folder holding them is this account's own.
-    ///
-    /// `ingest_batch` compares it against each sent message's `From`, so a value that did not
-    /// match would stop the outbound fixtures recording anything and quietly hollow out every
-    /// assertion about `outbound_ever` below.
+    /// The account whose mailbox these tests read: the `From` of every fixture message, so a `Sent`
+    /// folder holding them is this account's own. A mismatch would hollow out the `outbound_ever`
+    /// assertions.
     const OWNER: &str = "ana@company.com";
 
     use super::*;
@@ -848,16 +758,11 @@ mod tests {
 
     /// A pool that enforces what production enforces.
     ///
-    /// `foreign_keys` is OFF by default in SQLite and `storage.rs` turns it on, so a pool built
-    /// with the bare connect string is a laxer database than the one the daemon runs — and this
-    /// suite was written against the laxer one. That is not a detail: the attachment insert below
-    /// aimed at a non-existent `emails.id` for over a week, and no test could fail on it because no
-    /// test had the constraint switched on. Matching production here is what lets the regression
-    /// test underneath actually regress.
+    /// `foreign_keys` is OFF by default in SQLite and `storage.rs` turns it on; without it a test
+    /// cannot catch an insert aimed at a non-existent `emails.id`.
     pub async fn test_pool() -> sqlx::SqlitePool {
-        // Shared, not `fresh_pool`: a private in-memory database belongs to one connection, and a
-        // pool of several would send the next query to an empty one — `no such table:
-        // email_cursor`, from a pool that looked identical. Foreign keys are on there too.
+        // Shared, not `fresh_pool`: a private in-memory database belongs to one connection, so a
+        // pool of several would hit an empty one. Foreign keys are on there too.
         crate::testdb::fresh_shared_pool().await
     }
 
@@ -870,10 +775,7 @@ mod tests {
         .fetch_all(&pool)
         .await
         .unwrap();
-        // The four `emails_fts_*` entries are FTS5's own storage for the index 0058 declares, not
-        // tables anything here writes to. They are listed rather than filtered out because this
-        // assertion is a schema pin: the next person to add or drop an email table should have to
-        // say so here, and that includes the day somebody decides the index is not worth its space.
+        // The four `emails_fts_*` entries are FTS5's own storage, listed because this is a schema pin.
         assert_eq!(
             tables,
             vec![
@@ -889,8 +791,7 @@ mod tests {
         );
     }
 
-    /// The partial index is what makes the pending queue cheap to read every tick; without the
-    /// WHERE clause it would be an ordinary index over the whole table.
+    /// The partial index keeps the pending queue cheap to read every tick.
     #[tokio::test]
     async fn the_pending_index_is_partial() {
         let pool = test_pool().await;
@@ -955,8 +856,7 @@ mod tests {
         assert_eq!(row.get::<i64, _>("infra_failures"), 1);
     }
 
-    /// Defaults matter here: a freshly ingested row must be *pending*, not accidentally counted as
-    /// having already failed or been attempted.
+    /// A freshly ingested row must default to *pending*, not failed or attempted.
     #[tokio::test]
     async fn a_minimal_row_defaults_to_pending() {
         let pool = test_pool().await;
@@ -1001,10 +901,8 @@ mod tests {
         .await
     }
 
-    /// `Message-ID` is a header the sender composes, so it was an identity anyone could claim. Two
-    /// messages carrying the same one used to collapse into one row, and the one that lost was
-    /// whichever the mailbox delivered second — a way to suppress someone else's mail that costs a
-    /// forged header. Mailing-list resends and forwards do it without meaning to.
+    /// `Message-ID` is sender-composed, so two messages sharing one must stay two rows; otherwise a
+    /// forged header could suppress someone else's mail.
     #[tokio::test]
     async fn two_messages_claiming_the_same_message_id_are_both_stored() {
         let pool = test_pool().await;
@@ -1018,8 +916,7 @@ mod tests {
         assert_eq!(stored, 2);
     }
 
-    /// What the dedupe is actually for: the same message arriving twice, which is what a redelivery
-    /// after a dropped connection looks like. The server's own UID is the thing that says so.
+    /// The dedupe is for redelivery: the server's own UID says it is the same message.
     #[tokio::test]
     async fn the_same_message_on_the_server_can_only_be_stored_once() {
         let pool = test_pool().await;
@@ -1028,8 +925,7 @@ mod tests {
         assert!(insert_email(&pool, "<b@x>", "INBOX", 1, 2).await.is_err());
     }
 
-    /// The other two thirds of the key. A UID means nothing on its own: mailboxes number
-    /// independently, and `uidvalidity` changing is the server saying the numbering restarted.
+    /// A UID means nothing alone: mailboxes number independently and `uidvalidity` changes on restart.
     #[tokio::test]
     async fn a_uid_only_identifies_a_message_within_its_mailbox_and_uidvalidity() {
         let pool = test_pool().await;
@@ -1042,10 +938,9 @@ mod tests {
             .expect("a uidvalidity reset renumbers from scratch");
     }
 
-    /// Migration 0024 rebuilds two tables to drop a UNIQUE, which SQLite cannot do in place. A fresh
-    /// database never exercises that — `migrate!()` runs it against empty tables — so the data path
-    /// is tested here, against the schema as it stood at 0023 and with foreign keys ON, which is
-    /// what makes `DROP TABLE emails` dangerous: the implicit DELETE fires the attachments' cascade.
+    /// Migration 0024 rebuilds two tables to drop a UNIQUE. A fresh database runs it on empty
+    /// tables, so the data path is tested here against the 0023 schema with foreign keys ON (the
+    /// implicit DELETE of `DROP TABLE emails` fires the attachments' cascade).
     #[tokio::test]
     async fn the_rebuild_keeps_the_mail_and_its_attachments() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -1068,8 +963,7 @@ mod tests {
             .await
             .unwrap();
 
-        // Two rows the OLD key allowed and the new one does not: one message stored twice under two
-        // Message-IDs. The earlier row wins, and its attachment has to come through with it.
+        // Two rows the old key allowed and the new one does not; the earlier wins with its attachment.
         insert_email(&pool, "<first@x>", "INBOX", 1, 7)
             .await
             .unwrap();
@@ -1106,8 +1000,7 @@ mod tests {
             "the earlier of the two rows sharing a server identity is the one kept"
         );
 
-        // The cascade must not have taken these with it, and the orphan of the dropped row must not
-        // have survived either.
+        // The cascade must not take these, and the dropped row's orphan must not survive.
         let attachments: Vec<i64> =
             sqlx::query_scalar("SELECT email_id FROM email_attachments ORDER BY email_id")
                 .fetch_all(&pool)
@@ -1115,7 +1008,7 @@ mod tests {
                 .unwrap();
         assert_eq!(attachments, vec![1, 3]);
 
-        // And the constraint that was the point of the rebuild.
+        // And the new constraint holds.
         assert!(
             insert_email(&pool, "<third@x>", "INBOX", 1, 8)
                 .await
@@ -1125,7 +1018,7 @@ mod tests {
             .await
             .expect("a repeated Message-ID is no longer a collision");
 
-        // The foreign key survived the rename, rather than being left pointing at `emails_new`.
+        // The foreign key survived the rename instead of pointing at `emails_new`.
         assert!(
             sqlx::query(
                 "INSERT INTO email_attachments (email_id, position, size_bytes)
@@ -1190,7 +1083,7 @@ mod tests {
         }
     }
 
-    /// The whole point of the gate is that it never touches mail a person actually sent.
+    /// The gate never touches mail a person actually sent.
     #[test]
     fn a_personal_email_is_not_noise() {
         let hdrs = headers(&[
@@ -1218,8 +1111,7 @@ mod tests {
         );
     }
 
-    /// Whole-local-part matching, not prefix: a real alias that merely starts the same way is a
-    /// person's mail, and filing it as noise is the expensive direction of this gate's error.
+    /// Whole-local-part matching, not prefix: a real alias that merely starts the same way is a person's.
     #[test]
     fn a_sender_that_merely_starts_like_no_reply_is_not_noise() {
         assert_eq!(
@@ -1232,7 +1124,7 @@ mod tests {
         );
     }
 
-    /// The sidecar promises lowercase keys; a casing bug there must not silently disable the gate.
+    /// A sidecar casing bug must not silently disable the gate.
     #[test]
     fn header_lookup_survives_unexpected_casing() {
         assert_eq!(
@@ -1241,8 +1133,7 @@ mod tests {
         );
     }
 
-    /// An unusual precedence value is not one of the three the spec names, and inventing a fourth
-    /// would widen the gate past what a message actually declared.
+    /// An unusual precedence value is not one of the three recognised; the gate must not widen.
     #[test]
     fn an_unknown_precedence_value_is_not_noise() {
         assert_eq!(
@@ -1289,8 +1180,7 @@ mod tests {
         }
     }
 
-    /// The sender writes this string. It ends up in an HTTP header and, later, in a path — two
-    /// places where the wrong character stops being text and becomes syntax.
+    /// The sender writes this string; it ends up in an HTTP header and a path.
     #[test]
     fn a_filename_is_rebuilt_rather_than_trusted() {
         // A carriage return ends a header and starts one the sender chose.
@@ -1307,13 +1197,12 @@ mod tests {
             safe_filename(r"..\..\Windows\System32\evil.dll"),
             "evil.dll"
         );
-        // Nothing usable left is named by us rather than guessed at.
+        // Nothing usable left is named by us.
         assert_eq!(safe_filename(""), FALLBACK_FILENAME);
         assert_eq!(safe_filename("   "), FALLBACK_FILENAME);
         assert_eq!(safe_filename(".."), FALLBACK_FILENAME);
         assert_eq!(safe_filename("../"), FALLBACK_FILENAME);
-        // Windows drops trailing dots and spaces silently, so `x.docx.` resolves to a DIFFERENT
-        // file than the one written — the classic way past a check on the extension.
+        // Windows drops trailing dots and spaces, so `x.docx.` resolves to a DIFFERENT file.
         assert_eq!(safe_filename("relatorio.docx. "), "relatorio.docx");
         // Reserved device names fail at open() rather than at write().
         assert_eq!(safe_filename("CON.txt"), "_CON.txt");
@@ -1325,8 +1214,7 @@ mod tests {
         );
     }
 
-    /// Cutting at a byte budget must not split a character, or the name is invalid UTF-8 and the
-    /// first accented attachment takes the process down.
+    /// Cutting at a byte budget must not split a character (invalid UTF-8 would panic).
     #[test]
     fn a_long_filename_is_cut_on_a_character_boundary() {
         let long = format!("{}.docx", "é".repeat(200));
@@ -1350,8 +1238,7 @@ mod tests {
         assert_eq!(row, (0, "cotacao.pdf".to_string(), 4096));
     }
 
-    /// A redelivered message must not grow a second copy of its own attachment list — the list is
-    /// read as "what came with this message", and a duplicate would read as two files.
+    /// A redelivered message must not grow a second copy of its attachment list.
     #[tokio::test]
     async fn a_redelivered_message_does_not_duplicate_its_attachments() {
         let pool = test_pool().await;
@@ -1636,14 +1523,9 @@ mod tests {
 
     /// A `sent_mailbox` aimed somewhere it should not be must not invent correspondents.
     ///
-    /// THREAT_MODEL known gap 6: nothing validates what `sent_mailbox` points at, and pointed at a
-    /// shared or archive folder every message in it would latch `outbound_ever` for people this
-    /// account never wrote to. That is not a cosmetic error — `priority.rs`'s `first-contact` rule
-    /// reads that field to decide whether an `urgent` from a stranger keeps its class, so the
-    /// misconfiguration retires a brake for exactly the senders the brake exists to hold back.
-    ///
-    /// The message is still STORED: it is in the mailbox being read, and dropping it would lose
-    /// mail. What is withheld is the claim about who corresponds with whom.
+    /// THREAT_MODEL known gap 6: a shared folder as `sent_mailbox` would latch `outbound_ever` for
+    /// strangers and retire `priority.rs`'s `first-contact` brake. The message is still STORED; only
+    /// the claim about who corresponds is withheld.
     #[tokio::test]
     async fn a_message_from_another_person_in_the_sent_folder_invents_no_correspondents() {
         let pool = test_pool().await;
@@ -1685,8 +1567,7 @@ mod tests {
             "a message this account did not write must not record that it wrote to the recipient"
         );
 
-        // And it must not be silent, which is the whole complaint in known gap 6: the mail arrives,
-        // the queue fills, and the only symptom is a brake that stops engaging.
+        // And it must not be silent: it is reported as a feed row.
         let told: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM feed WHERE kind = 'email_sent_mailbox_foreign'",
         )
@@ -1696,12 +1577,8 @@ mod tests {
         assert_eq!(told, 1, "a misconfigured sent_mailbox has to be visible");
     }
 
-    /// The other half, without which the test above passes by breaking the feature.
-    ///
-    /// A guard comparing raw strings would refuse the owner's own mail the moment the header
-    /// carried a display name or different casing — and every `outbound_ever` assertion in this
-    /// module would still pass, because they would all be asserting on a code path that no longer
-    /// runs. Both sides go through `normalize_address` for that reason.
+    /// The owner's own mail is still recorded: both sides go through `normalize_address`, so a
+    /// display name or different casing does not trip the guard.
     #[tokio::test]
     async fn the_own_send_counts_even_with_a_different_name_and_capitalisation() {
         let pool = test_pool().await;
@@ -1744,9 +1621,7 @@ mod tests {
         assert_eq!(told, 0, "nothing is wrong here, so nothing is reported");
     }
 
-    // The noise gate above looks headers up case-insensitively because a casing bug on the Go side
-    // should not be able to switch that gate off silently. Recipients need the same protection,
-    // especially because a hand-written demo fixture leaves casing to a human.
+    // Recipients are matched case-insensitively too, like the noise gate's headers.
     #[tokio::test]
     async fn a_to_header_with_other_capitalisation_still_counts() {
         let pool = test_pool().await;
@@ -1854,8 +1729,7 @@ mod tests {
         assert_eq!(body.len(), MAX_BODY_BYTES);
     }
 
-    /// A gated row never enters the queue, so it never needs the body — and dropping it here is
-    /// what makes the gate the pillar's main reducer of untrusted content at rest.
+    /// A gated row never enters the queue, so its body is dropped (less untrusted content at rest).
     #[tokio::test]
     async fn a_noise_row_is_stored_classified_without_a_run() {
         let pool = test_pool().await;
@@ -1874,15 +1748,13 @@ mod tests {
         );
         assert!(
             row.get::<Option<String>, _>("body_text").is_some(),
-            "with retention on, classification keeps the body for the calibration week (§7.2)"
+            "with retention on, classification keeps the body for the calibration week"
         );
         assert!(row.get::<Option<i64>, _>("triage_run_id").is_none());
         assert!(row.get::<Option<String>, _>("triaged_at").is_some());
     }
 
-    /// The steady state (`retain_bodies_days: 0`): a row that never enters the queue never needs
-    /// its body, and dropping it here is what makes the gate the pillar's main reducer of untrusted
-    /// content at rest.
+    /// The steady state (`retain_bodies_days: 0`): a row that never enters the queue drops its body.
     #[tokio::test]
     async fn with_retention_off_a_classified_row_keeps_no_body() {
         let pool = test_pool().await;
@@ -1919,8 +1791,7 @@ mod tests {
         }
     }
 
-    /// Spec §4.2's race: a redelivery must not re-run the gate over a row an in-flight batch has
-    /// already claimed, because that write competes with the run's verdict.
+    /// A redelivery must not re-run the gate over a row an in-flight batch has claimed.
     #[tokio::test]
     async fn a_redelivery_never_touches_an_already_claimed_row() {
         let pool = test_pool().await;
@@ -1957,8 +1828,7 @@ mod tests {
     #[tokio::test]
     async fn a_failure_mid_batch_leaves_no_rows_and_no_cursor() {
         let pool = test_pool().await;
-        // `received_at` is NOT NULL, so a message carrying a NULL for it fails the insert. The
-        // batch has a good message before it, which must not survive the rollback.
+        // `received_at` is NOT NULL, so the insert fails; the good message before it must roll back.
         let mut poisoned = message(21);
         poisoned.received_at = String::new();
         sqlx::query(
@@ -1992,8 +1862,7 @@ mod tests {
         assert_eq!(get_cursor(&pool, "INBOX").await.unwrap(), None);
     }
 
-    /// "I looked at a message, could not read it, move on" — the case that unblocks a corrupted
-    /// message instead of retrying it forever.
+    /// An examined-but-unreadable message advances the cursor instead of being retried forever.
     #[tokio::test]
     async fn an_empty_batch_still_advances_the_cursor() {
         let pool = test_pool().await;
@@ -2062,26 +1931,15 @@ mod tests {
 
     /// A message from a sender never seen before, carrying an attachment.
     ///
-    /// The exact combination that stopped a real mailbox for eight days. `record_inbound` inserts a
-    /// contact row the first time it sees an address, and the email id used to be read with a
-    /// `SELECT last_insert_rowid()` placed AFTER that call — so the attachment was filed against the
-    /// contact's id instead of the mail's. With foreign keys on, SQLite rejects the whole batch;
-    /// with them off, as this suite used to run, it stored an attachment pointing at nothing.
-    ///
-    /// A known sender takes the UPDATE branch, which does not move `last_insert_rowid`, so the same
-    /// code path worked all day for everyone already in the contacts table. That is what made this
-    /// look intermittent and what kept it alive: the first message from each new correspondent was
-    /// the one that jammed the queue behind it.
+    /// `record_inbound` inserts a contact row for a new address, so the attachment must be filed
+    /// against the mail's id (taken from its own insert), not the contact's. A known sender takes
+    /// the UPDATE branch, which does not move `last_insert_rowid`.
     #[tokio::test]
     async fn a_first_message_from_a_new_sender_files_its_attachment_against_the_mail() {
         let pool = test_pool().await;
 
-        // Three from a sender already known, FIRST, and this is the whole difficulty of the test.
-        //
-        // On an empty database the mail and the contact are both row 1, so the wrong id and the
-        // right one are the same number and the bug hides behind the coincidence — a version of
-        // this test without these three messages passes against the broken code. Ingesting them
-        // pushes `emails.id` to 4 while `contacts` is still on row 1, so the substitution shows.
+        // Three from a known sender, FIRST: on an empty database the mail and the contact are both
+        // row 1 and the wrong id would pass. This pushes `emails.id` to 4 while `contacts` is on 1.
         for uid in [10, 11, 12] {
             ingest(&pool, std::slice::from_ref(&message(uid)), uid).await;
         }
@@ -2121,12 +1979,11 @@ mod tests {
             "the attachment must hang off the mail, not off the contact created beside it"
         );
 
-        // And the cursor moved, which is the part the mailbox actually felt: a rolled-back batch
-        // left it where it was, so the same 19 messages were re-read every five minutes forever.
+        // And the cursor moved: a rolled-back batch would be re-read forever.
         assert_eq!(outcome.cursor, 41);
     }
 
-    // ---- §4.4, the four cases that separate the wrong versions of the cutoff from the right one.
+    // ---- the four backfill-cutoff cases.
 
     #[tokio::test]
     async fn without_a_cursor_old_mail_is_filed_as_backfill() {
@@ -2149,8 +2006,8 @@ mod tests {
         );
     }
 
-    /// The weekend-offline case an earlier version destroyed: the daemon starts on LogonTrigger, so
-    /// Monday's first sync carries Saturday's mail with an intact cursor. It must stay triageable.
+    /// Weekend offline: Monday's first sync carries Saturday's mail with an intact cursor and must
+    /// stay triageable.
     #[tokio::test]
     async fn a_recent_cursor_keeps_old_mail_in_the_queue() {
         let pool = test_pool().await;
@@ -2161,8 +2018,7 @@ mod tests {
         assert_eq!(class_of(&pool, "<m31@x>").await, None);
     }
 
-    /// The month-long absence: the cursor is intact but thousands of messages are about to arrive,
-    /// and triaging them would drain the budget and notify three-week-old urgencies.
+    /// Month-long absence: triaging the pile would drain the budget and notify stale urgencies.
     #[tokio::test]
     async fn a_stale_cursor_arms_the_cutoff_again() {
         let pool = test_pool().await;
@@ -2173,8 +2029,7 @@ mod tests {
         assert_eq!(class_of(&pool, "<m32@x>").await.as_deref(), Some("info"));
     }
 
-    /// The cutoff is decided at ingestion and never re-evaluated, so a message that waits in the
-    /// queue does not become backfill just by ageing there.
+    /// The cutoff is decided at ingestion only; ageing in the queue never makes a row backfill.
     #[tokio::test]
     async fn a_message_ingested_recently_never_becomes_backfill_later() {
         let pool = test_pool().await;
@@ -2211,8 +2066,7 @@ mod tests {
         assert!(backfill_armed(Some(&cursor), 1, now()));
     }
 
-    /// The opposite direction on the message side: an unreadable `received_at` keeps the message in
-    /// the queue rather than filing it on a formatting error.
+    /// An unreadable `received_at` keeps the message in the queue.
     #[test]
     fn an_unreadable_received_at_is_not_backfill() {
         assert!(!is_backfill_message("not a date", now()));
@@ -2283,8 +2137,7 @@ mod tests {
         );
     }
 
-    /// Eligibility is the body, not the class: the misclassified `info` row is exactly as worth
-    /// re-triaging as the one that failed.
+    /// Eligibility is the body, not the class: a misclassified `info` row is requeueable too.
     #[tokio::test]
     async fn a_misclassified_row_is_as_requeueable_as_a_failed_one() {
         let pool = test_pool().await;
@@ -2310,8 +2163,7 @@ mod tests {
         assert_eq!(requeue(&pool, 4242).await, Err(RequeueError::UnknownEmail));
     }
 
-    /// The guard that carries this route: clearing a live claim would let the next tick launch a
-    /// second run over the same message, and both would write a verdict.
+    /// Clearing a live claim would let a second run start over the same message.
     #[tokio::test]
     async fn a_row_claimed_by_a_live_run_is_refused() {
         let pool = test_pool().await;
@@ -2345,8 +2197,7 @@ mod tests {
         }
     }
 
-    /// An `awaiting_approval` run is not terminal. A triage run never gets there, but the predicate
-    /// is shared with the triage loop's single-flight check, so it has to be right for both.
+    /// An `awaiting_approval` run is not terminal; the predicate is shared with the single-flight check.
     #[tokio::test]
     async fn a_row_claimed_by_a_paused_run_is_refused() {
         let pool = test_pool().await;
@@ -2358,7 +2209,7 @@ mod tests {
         );
     }
 
-    /// Spec §4.3: a feed entry is a notification, and notifying someone of their own click is noise.
+    /// A feed entry is a notification, and notifying someone of their own click is noise.
     #[tokio::test]
     async fn requeue_writes_no_feed_row() {
         let pool = test_pool().await;

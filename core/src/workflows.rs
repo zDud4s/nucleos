@@ -2,52 +2,35 @@
 //!
 //! The workflow library, the pin a project keeps, and how far the two have drifted apart.
 //!
-//! A workflow is not a file. §6.1 of the design counts five pieces — the graph, the node bodies,
-//! the contracts, the scripts and the model assignments — and this repository's former `.ai/`
-//! harness had all five, spread across a dozen files that never said they were one thing. So a
-//! **bundle** is a directory, and the library is a directory of them:
+//! A workflow is a **bundle** (graph, node bodies, contracts, scripts, model assignments) kept as
+//! a directory; the library is a directory of them:
 //!
 //! ```text
 //! ~/.nucleos/workflows/<name>/<version>/
 //! ```
 //!
-//! **`~/.nucleos` and not the app's data directory, deliberately.** Everything else this daemon
-//! keeps for itself goes through `directories::ProjectDirs` — a path on Windows nobody types by
-//! accident, which is right for a database. A workflow bundle is the opposite kind of thing: it is
-//! meant to be opened, read, edited and copied between machines by a person, and §6.3's second exit
-//! (`edit it in the library`) is worthless if the library is somewhere only the app can find. The
-//! design named the path; this follows it rather than improving on it.
+//! **`~/.nucleos` and not the app's data directory, deliberately.** A bundle is meant to be
+//! opened, read, edited and copied between machines by a person, so it must live somewhere a
+//! person can find, unlike the database under `directories::ProjectDirs`.
 //!
-//! # The hash is over bytes, and that is what keeps this slice honest
+//! # The hash is over bytes
 //!
-//! The plan's open decision C says the graph's serialisation format belongs to the second spec, and
-//! that *"if slice 7 needs to fix it first, the boundary between the specs is in the wrong place"*.
-//! It does not need to. Everything here — list, install, eject, drift — is answered by hashing the
-//! bundle's files and comparing hashes. The only file this module ever opens and *parses* is
-//! [`MANIFEST`], which carries a name, a version, an origin and the files the workflow authors in a
-//! project. What a node is, what an edge is, how a condition is written: none of it is read here.
-//!
-//! That is not an evasion, it is the property that makes the boundary real. A canvas can arrive
-//! later and invent whatever format it likes without a single change to installation or drift.
+//! Everything here (list, install, eject, drift) is answered by hashing the bundle's files and
+//! comparing hashes. The only file this module opens and *parses* is [`MANIFEST`] (name, version,
+//! origin, the files the workflow authors in a project). What a node or edge is, how a condition
+//! is written: none of it is read here, so the graph format can change without touching
+//! installation or drift.
 //!
 //! # The pin carries origin and hash, not a version number
 //!
-//! §6.1's first named weakness: a new machine has to be able to materialise the bundle that is
-//! missing, instead of ending up with no workflow at all. The repository has already been bitten by
-//! exactly this — `CLAUDE.md` records that `.githooks/` does not travel with the repo and that a
-//! fresh clone must recreate it "or the guard is inert".
-//!
-//! So [`Pin`] records where the bundle came from and what it hashed to. This slice does not *fetch*
-//! — there is no publication format yet, and §14 says there will not be one until the second spec —
-//! but recording a coordinate nothing reads would be the `.githooks` mistake told a second time.
-//! Both fields are read here, on every listing: the hash is what separates `referenced` from
-//! `drifted`, and the origin is what a person is shown when the library has nothing under that name
-//! and the answer has to be *this is what you are missing* rather than *no workflow*.
+//! A new machine has to be able to materialise the bundle that is missing, so [`Pin`] records where
+//! the bundle came from and what it hashed to. There is no fetching yet. Both fields are read on
+//! every listing: the hash separates `referenced` from `drifted`, and the origin is what a person
+//! is shown when the library has nothing under that name (*this is what you are missing*).
 //!
 //! # Four standings, and none of them collapses into another
 //!
-//! §12 requires `referenced` ≠ `ejected` ≠ `drifted`. There is a fourth, and it is the one a new
-//! machine sees:
+//! `referenced`, `ejected` and `drifted` are distinct, and a fourth is what a new machine sees:
 //!
 //! - **`referenced`** — the library has the pinned bundle and it hashes to what was pinned.
 //! - **`drifted`** — the library has it, and it does not. Somebody edited the bundle in place under
@@ -62,6 +45,7 @@
 
 pub mod condition;
 pub mod consent;
+pub mod editor;
 pub mod effective;
 pub mod facts;
 pub mod graph;
@@ -81,15 +65,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Where an ejected bundle's copy lands, per §6.1. One directory per workflow name.
+/// Where an ejected bundle's copy lands. One directory per workflow name.
 ///
-/// Relative to the PROJECT root, and it stays there. The pins file moved out of the project into
-/// `~/.nucleos/projects/<id>/workflows.yaml` (see `project/state.rs`), because a pin is this app's
-/// record of what a project uses. An ejected copy is the opposite kind of thing: the project's own
-/// files, which is what ejecting means, and they belong under the project's version control.
-///
-/// Every function below that reads or writes pins therefore takes the pins FILE as its own
-/// argument, and only the ones that also touch a copy take the project root beside it.
+/// Relative to the PROJECT root: an ejected copy is the project's own files and belongs under its
+/// version control. The pins file lives elsewhere (`~/.nucleos/projects/<id>/workflows.yaml`, see
+/// `project/state.rs`), so every function below that reads or writes pins takes the pins FILE as
+/// its own argument, and only the ones that also touch a copy take the project root beside it.
 pub const EJECTED_DIR: &str = ".nucleos/workflows";
 
 /// The one file in a bundle this module parses. Everything else is bytes to be hashed.
@@ -97,17 +78,15 @@ pub const MANIFEST: &str = "bundle.yaml";
 
 /// How deep a bundle is walked, how many files are read, and how many bytes.
 ///
-/// The same floor `commands.rs` puts under its own walk, for the same reason: a bundle is a handful
-/// of markdown files and a script or two, and a walk with no ceiling is a walk that somebody's
-/// stray `node_modules` inside the library turns into a stall on a page that polls.
+/// The same floor `commands.rs` puts under its own walk: a walk with no ceiling is one a stray
+/// `node_modules` inside the library turns into a stall on a page that polls.
 const MAX_DEPTH: usize = 8;
 const MAX_FILES: usize = 4_000;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The library on this machine, or `None` when there is no home directory to hang it off.
 ///
-/// Under [`crate::machine_config::root`], the same `~/.nucleos` every other file this app keeps for
-/// a person lives in, so there is one answer to "where is it" and not two spellings of it.
+/// Under [`crate::machine_config::root`], the same `~/.nucleos` as every other per-person file.
 pub fn library_root() -> Option<PathBuf> {
     crate::machine_config::root().map(|root| root.join("workflows"))
 }
@@ -116,11 +95,10 @@ pub fn library_root() -> Option<PathBuf> {
 
 /// Whether `name` may be used as a directory under the library or under `.nucleos/workflows/`.
 ///
-/// Deliberately stricter than the filesystem. This name is joined onto a path **and** used to
-/// address a route, and it is the argument to the one operation in this module that deletes a
-/// directory tree. A dot-only name, a separator, a drive letter or a leading dash each turn one of
-/// those three into something other than what it reads as, so the set is closed rather than
-/// filtered: letters, digits, dash, underscore and dot, never starting with a dot.
+/// Deliberately stricter than the filesystem. This name is joined onto a path, used to address a
+/// route, and is the argument to the one operation here that deletes a directory tree. A dot-only
+/// name, a separator, a drive letter or a leading dash would each subvert one of those, so the set
+/// is closed: letters, digits, dash, underscore and dot, never starting with a dot.
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -144,19 +122,17 @@ fn hex(bytes: &[u8]) -> String {
 
 /// One file's hash, as [`file_hashes`] records it.
 ///
-/// Public so that something holding a bundle's bytes without a directory to walk — the seeded
-/// autopilot, which lives inside the binary — can build the same map and be compared through
-/// [`digest_of`] against a real one. Two spellings of this would be two answers to *has this bundle
-/// changed*, and the whole of drift rests on there being one.
+/// Public so that something holding a bundle's bytes without a directory to walk (the seeded
+/// autopilot, inside the binary) can build the same map and be compared through [`digest_of`]
+/// against a real one. Drift rests on there being exactly one answer to *has this bundle changed*.
 pub fn hash_of(contents: &[u8]) -> String {
     hex(&Sha256::digest(contents))
 }
 
 /// Every file under `dir`, by relative forward-slash path, each mapped to the hash of its contents.
 ///
-/// Sorted by construction — a `BTreeMap` — because the bundle hash below folds this in order and a
-/// hash that depended on the order a directory happened to be read in would report drift on a
-/// machine that had merely defragmented.
+/// Sorted by construction (`BTreeMap`): the bundle hash below folds this in order, and a hash that
+/// depended on directory read order would report false drift.
 pub fn file_hashes(dir: &Path) -> std::io::Result<BTreeMap<String, String>> {
     let mut found = BTreeMap::new();
     let mut budget = MAX_BYTES;
@@ -166,10 +142,9 @@ pub fn file_hashes(dir: &Path) -> std::io::Result<BTreeMap<String, String>> {
 
 /// Whether `name` is an interpreter's cache rather than something an author wrote.
 ///
-/// The workflow runs a bundle's scripts where the library keeps them, and Python leaves
-/// `__pycache__/` beside every module it imports. Neither the hash nor a packaged copy may see it:
-/// counted, it made a version read as drifted once any session had run it, and copied, it made the
-/// hash depend on which Python ran there last.
+/// A bundle's scripts run where the library keeps them, and Python leaves `__pycache__/` beside
+/// every module it imports. Neither the hash nor a packaged copy may see it: counted, a version
+/// would read as drifted once any session ran it, and the hash would depend on which Python ran.
 pub fn is_cache(name: &std::ffi::OsStr) -> bool {
     name == "__pycache__" || Path::new(name).extension().is_some_and(|ext| ext == "pyc")
 }
@@ -184,8 +159,7 @@ fn walk(
     if depth > MAX_DEPTH || found.len() >= MAX_FILES {
         return Ok(());
     }
-    // Sorted so the walk is deterministic even before the map is: with a ceiling on files, WHICH
-    // files get read has to be a decision rather than an accident of the directory order.
+    // Sorted: with a ceiling on files, WHICH files get read must not depend on directory order.
     let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(|entry| entry.file_name());
 
@@ -199,9 +173,8 @@ fn walk(
         } else {
             format!("{prefix}/{name}")
         };
-        // `file_type` and not `metadata`: a symlink into somewhere enormous is followed by the
-        // second and reported as itself by the first. A bundle that linked out of the library would
-        // otherwise be hashed against a tree nobody meant to publish.
+        // `file_type` and not `metadata`: `metadata` follows a symlink, so a bundle linking out of
+        // the library would be hashed against a tree nobody meant to publish.
         let kind = entry.file_type()?;
         if kind.is_symlink() || is_cache(&entry.file_name()) {
             continue;
@@ -223,10 +196,8 @@ fn walk(
 
 /// One hash for a whole bundle, `sha256:…`.
 ///
-/// Folds the per-file hashes with their paths, each length-prefixed. Without the lengths, a file
-/// called `ab` beside a file called `c` would hash the same as a file called `a` beside one called
-/// `bc` — a collision cheap enough to hit by accident and exactly the kind of thing a "your bundle
-/// has not changed" claim must not be able to get wrong.
+/// Folds the per-file hashes with their paths, each length-prefixed. Without the lengths, files
+/// `ab`+`c` would hash the same as `a`+`bc`.
 pub fn digest_of(files: &BTreeMap<String, String>) -> String {
     let mut hasher = Sha256::new();
     for (path, hash) in files {
@@ -244,8 +215,7 @@ pub fn digest_of(files: &BTreeMap<String, String>) -> String {
 struct ManifestFile {
     description: Option<String>,
     /// Where this bundle came from, for a machine that does not have it. Free text on purpose:
-    /// there is no publication format yet (§14), and inventing a URL scheme this slice cannot
-    /// resolve would be worse than recording what the author wrote.
+    /// there is no publication format yet.
     origin: Option<String>,
     /// Files in a project this workflow is the author of. See [`crate::ownership`].
     #[serde(default)]
@@ -298,9 +268,8 @@ pub struct Bundle {
 
 /// Read one bundle directory. `None` when it has no manifest — which is not an error.
 ///
-/// A directory under the library with no `bundle.yaml` is somebody's scratch folder, a half-finished
-/// checkout, a `.DS_Store` sitting where a version should be. Refusing the whole listing over one
-/// would make the library unusable for the ordinary reason that a person put something in it.
+/// A directory with no `bundle.yaml` is a scratch folder or a stray `.DS_Store`; refusing the whole
+/// listing over one would make the library unusable.
 pub fn read_bundle(dir: &Path, name: &str, version: &str) -> std::io::Result<Option<Bundle>> {
     let manifest_path = dir.join(MANIFEST);
     if !manifest_path.is_file() {
@@ -311,10 +280,8 @@ pub fn read_bundle(dir: &Path, name: &str, version: &str) -> std::io::Result<Opt
     let files = file_hashes(dir)?;
 
     Ok(Some(Bundle {
-        // The directory names win over the manifest's own fields, which is why they are not even
-        // read: a bundle whose manifest says it is `plan@2.0` while living at `gate/1.0` is
-        // addressed by where it is, because that is what a pin resolves against — and the
-        // alternative is a coordinate that cannot be found.
+        // The directory names win over the manifest's own fields (which are not even read): a pin
+        // resolves against where the bundle lives, not what its manifest claims.
         name: name.to_string(),
         version: version.to_string(),
         description: manifest.description,
@@ -371,10 +338,9 @@ pub fn library(root: &Path) -> std::io::Result<Vec<Bundle>> {
 
 /// Order two version strings, newest last.
 ///
-/// Numeric segments compare as numbers, so `1.10` is above `1.9` — the mistake a plain string sort
-/// makes, and one that would offer somebody a downgrade and call it an update. A named segment sorts
-/// below a numbered one at the same position, which is enough to keep `1.0-rc1` under `1.0` without
-/// this module pretending to implement semver.
+/// Numeric segments compare as numbers, so `1.10` is above `1.9` (a string sort would offer a
+/// downgrade as an update). A named segment sorts below a numbered one at the same position, which
+/// keeps `1.0-rc1` under `1.0` without implementing semver.
 pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     /// `None` is a segment that is not a number — `rc1`, `beta`, `x`.
     fn key(value: &str) -> Vec<(Option<u64>, String)> {
@@ -391,8 +357,8 @@ pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
         let r = right.get(index).unwrap_or(&zero);
         let ordering = match (l.0, r.0) {
             (Some(l), Some(r)) => l.cmp(&r),
-            // A pre-release name sits under the release it precedes: `1.0-rc1` before `1.0`, which
-            // padding with a numeric zero on the right-hand side gets exactly backwards.
+            // A pre-release name sits under the release it precedes (`1.0-rc1` before `1.0`);
+            // padding with a numeric zero on the right-hand side gets that backwards.
             (None, Some(_)) => std::cmp::Ordering::Less,
             (Some(_), None) => std::cmp::Ordering::Greater,
             (None, None) => l.1.cmp(&r.1),
@@ -408,15 +374,13 @@ pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
 
 /// What this project overrides on one node of the origin's graph.
 ///
-/// **Rows, not a second graph.** §6.2 says the overlay is painted rather than hidden: the canvas
-/// draws the origin's graph and stamps these on top, so a node this project disabled stays in the
-/// picture, dotted. Fields are all optional because absent means *inherited*, which is a third
-/// answer that a `bool` and a default would have collapsed into "off".
+/// **Rows, not a second graph.** The overlay is painted rather than hidden: the canvas draws the
+/// origin's graph and stamps these on top. Fields are all optional because absent means
+/// *inherited*, a third answer a `bool` and a default would collapse into "off".
 ///
-/// This slice does not open the graph, so it never checks that a key here names a node that exists.
-/// That is the canvas's question and it is the right place for it: an overlay row for a node a
-/// newer bundle removed is information — it is how somebody learns their override stopped applying
-/// — and refusing to load the pin over it would take the whole workflow away instead.
+/// This code never checks that a key here names an existing node: an overlay row for a node a newer
+/// bundle removed is how somebody learns their override stopped applying, and refusing to load the
+/// pin over it would take the whole workflow away.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct NodeOverlay {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -440,18 +404,15 @@ pub struct Pin {
     pub origin: String,
     /// What the bundle hashed to when it was pinned. The whole of `drifted` rests on this field.
     pub hash: String,
-    /// When this project took its own copy — and so, when it stopped receiving updates. §6.1's
-    /// second named weakness is that an ejected bundle freezes in silence; this is the field that
-    /// lets the page say how long the silence has lasted.
+    /// When this project took its own copy, and so when it stopped receiving updates; lets the page
+    /// say how long an ejected bundle has been frozen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ejected_at: Option<String>,
     /// Where this project's own copy is, when it is not where an eject would have put it.
     ///
-    /// **This is what lets the app recognise a workflow that was already here.** §9's second step
-    /// says the app must not ask somebody to recreate the harness they already have — this
-    /// repository's `.ai/` built NucleOS — so adopting it points the pin at the folder that is
-    /// there and touches nothing inside it. `None` is the ordinary case: an ejected copy lives at
-    /// `.nucleos/workflows/<name>/` and does not need saying.
+    /// **This is what lets the app recognise a workflow that was already here:** adopting it points
+    /// the pin at the existing folder and touches nothing inside it. `None` is the ordinary case: an
+    /// ejected copy lives at `.nucleos/workflows/<name>/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -467,7 +428,7 @@ pub struct Pins {
 /// A blank file, a file of nothing but comments, and a file that says `workflows: []` are one fact:
 /// this project pins nothing. A parse error is a different fact and stays one.
 ///
-/// Importer only (`settings/import.rs`, and the fixtures of tests): removed with chunk 6's last task.
+/// Importer only (`settings/import.rs`, and the fixtures of tests).
 pub fn parse_pins(contents: &str) -> Result<Pins, String> {
     let pins: Pins = match serde_yaml::from_str::<Option<Pins>>(contents) {
         Ok(Some(pins)) => pins,
@@ -481,9 +442,8 @@ pub fn parse_pins(contents: &str) -> Result<Pins, String> {
 
 /// Serialise the pins back, with a line saying who writes the file.
 ///
-/// **Re-serialising destroys comments, and here that is correct.** Unlike the `autopilot` settings
-/// document, which a person edits, this is the app's own bookkeeping: every field in it is written
-/// by an install, an eject or an update. The header says so, so that somebody who types a comment into it learns where it went.
+/// **Re-serialising destroys comments, and here that is correct.** This is the app's own
+/// bookkeeping, not a person-edited document; the header says so.
 pub fn render_pins(pins: &Pins) -> String {
     let body = serde_yaml::to_string(pins).unwrap_or_else(|_| "workflows: []\n".to_string());
     format!(
@@ -507,9 +467,8 @@ pub enum Standing {
 /// Which of the four, from the three facts that decide it.
 ///
 /// **`ejected` wins over everything.** A project holding its own copy is not missing a workflow,
-/// whatever the library does or does not have; the state of the origin is reported beside this
-/// rather than folded into it, because "you have your own copy and the origin has moved on" is the
-/// case §6.1 exists to make visible and a `missing` here would hide it.
+/// whatever the library has; the state of the origin is reported beside this rather than folded
+/// into it, because "you have your own copy and the origin has moved on" must stay visible.
 pub fn standing(pin: &Pin, origin: Option<&Bundle>, ejected: bool) -> Standing {
     if ejected {
         return Standing::Ejected;
@@ -556,9 +515,8 @@ pub fn ejected_path(project_root: &Path, name: &str) -> Option<PathBuf> {
 
 /// Where THIS pin's own copy is: the folder it names, or the default one.
 ///
-/// Through `safe_join` either way, so a `path` somebody wrote by hand into the pins file cannot
-/// name anything outside the project. The pins file is one the app declares itself the author of
-/// and a person can still edit it, which makes it caller-supplied input like any other.
+/// Through `safe_join` either way: a `path` hand-written into the pins file is caller-supplied
+/// input and must not name anything outside the project.
 pub fn copy_path(project_root: &Path, pin: &Pin) -> Option<PathBuf> {
     match pin.path.as_deref() {
         Some(rel) => crate::inspect::safe_join(project_root, rel).ok(),
@@ -584,18 +542,17 @@ pub fn installed(
             .iter()
             .find(|bundle| bundle.name == pin.name && bundle.version == pin.version);
 
-        // Ejected is decided by what is on disk, not only by the field. A pin stamped `ejected_at`
-        // whose folder somebody deleted is not still ejected — it is a project with no copy, and
-        // saying otherwise would offer a diff against a directory that is not there.
+        // Ejected is decided by what is on disk, not only by the field: a pin stamped `ejected_at`
+        // whose folder was deleted has no copy, and claiming otherwise would offer a diff against
+        // a missing directory.
         let local_dir = copy_path(project_root, &pin).filter(|path| path.is_dir());
         let local = local_dir
             .as_ref()
             .and_then(|path| file_hashes(path).ok())
             .map(|files| digest_of(&files));
-        // The manifest of the copy the project actually has, which for an ejected workflow is the
-        // one that decides what it authors here. Read separately from the hash above so that a copy
-        // whose `bundle.yaml` somebody deleted still counts as ejected: the folder is there, and
-        // the standing is about the folder.
+        // The manifest of the copy the project actually has; it decides what an ejected workflow
+        // authors here. Read separately from the hash above so a copy whose `bundle.yaml` was
+        // deleted still counts as ejected: the standing is about the folder.
         let local_owns = local_dir
             .as_ref()
             .and_then(|path| read_bundle(path, &pin.name, &pin.version).ok().flatten())
@@ -654,10 +611,7 @@ pub struct FileChange {
 
 /// What this project's copy has that the origin does not, and the other way round.
 ///
-/// File-level, not line-level, and the words on the page say so. §6.1 asks for the drift to be
-/// first-class information rather than silence; which files diverged is that, and a line-by-line
-/// diff of five markdown files is a second problem with a second answer — the editor, one click
-/// away, which §7 already made the exit for everything the app does not author.
+/// File-level, not line-level; a line-by-line diff is the editor's job.
 ///
 /// `added` and `removed` are said from the project's side: a file the project has and the origin
 /// does not is `added`, because the reader is looking at their own copy.
@@ -711,7 +665,7 @@ pub enum Refused {
     NoGraph,
     /// It has one and it does not parse, in [`crate::workflows::graph`]'s own words.
     InvalidGraph(String),
-    /// `<name>/<version>` is already in the library. Versions are immutable (§7.1), so there is no
+    /// `<name>/<version>` is already in the library. Versions are immutable, so there is no
     /// way to publish over one — not even with the same bytes.
     AlreadyPublished,
     /// The project pins that workflow but holds no copy of its own, so there is nothing of the
@@ -754,10 +708,8 @@ const PINS_WRITER: &str = "daemon:workflows";
 
 /// Pin a bundle, replacing any pin of the same name.
 ///
-/// **The overlay survives a re-pin.** Installing a different version of a workflow somebody has
-/// already configured is the ordinary upgrade, and dropping their node overrides on the floor for
-/// it would be a silent loss with nowhere to look it up. A node the new version does not have keeps
-/// its row and stops applying, which the canvas can say out loud.
+/// **The overlay survives a re-pin.** Dropping node overrides on an ordinary upgrade would be a
+/// silent loss. A node the new version does not have keeps its row and stops applying.
 pub async fn install(
     pool: &sqlx::SqlitePool,
     project_id: &str,
@@ -794,9 +746,9 @@ pub fn apply_install(pins: &mut Pins, bundle: &Bundle) -> Result<(), Refused> {
         origin: bundle.origin.clone(),
         hash: bundle.hash.clone(),
         // Cleared, because installing from the library is the opposite of holding your own copy.
-        // The folder under `.nucleos/workflows/` is left alone — deleting a project's files is not
-        // something an install may do quietly — and `installed` reads the disk, so it will keep
-        // reporting `ejected` until somebody removes it. That is the truth of the situation.
+        // The folder under `.nucleos/workflows/` is left alone (an install may not delete a
+        // project's files), and `installed` reads the disk, so it keeps reporting `ejected` until
+        // somebody removes it.
         ejected_at: None,
         // Cleared for the same reason and one more: installing from the library is saying this
         // project follows a published bundle, and an adopted folder is the opposite claim.
@@ -813,9 +765,8 @@ pub fn apply_install(pins: &mut Pins, bundle: &Bundle) -> Result<(), Refused> {
 
 /// Stop using a workflow. Removes the pin; never removes an ejected copy.
 ///
-/// Deleting `.nucleos/workflows/<name>/` here would be this app deleting somebody's files as a side
-/// effect of a list operation. The copy is theirs — that is what ejecting means — and it is under
-/// version control where they put it.
+/// Deleting `.nucleos/workflows/<name>/` here would delete the project's own files as a side effect
+/// of a list operation.
 pub async fn uninstall(
     pool: &sqlx::SqlitePool,
     project_id: &str,
@@ -839,9 +790,8 @@ pub(crate) fn apply_uninstall(pins: &mut Pins, name: &str) -> Result<(), Refused
 
 /// Copy the library's bundle into the project and record when it stopped receiving updates.
 ///
-/// Refuses when a copy is already there. Overwriting would throw away the edits that are the entire
-/// reason somebody ejected — and §6.3 makes eject a deliberate choice precisely so that it is never
-/// the thing that happens by accident.
+/// Refuses when a copy is already there: overwriting would throw away the edits that are the whole
+/// reason somebody ejected.
 pub async fn eject(
     pool: &sqlx::SqlitePool,
     project_root: &Path,
@@ -853,9 +803,8 @@ pub async fn eject(
     if target.exists() {
         return Err(Refused::AlreadyEjected);
     }
-    // The pin is looked up before anything is copied. A project that does not use this workflow
-    // must not end up with its files in `.nucleos/workflows/` and nothing recording why they are
-    // there.
+    // The pin is looked up before anything is copied: a project that does not use this workflow
+    // must not end up with its files in `.nucleos/workflows/`.
     let (mut checked, _) = crate::project::rules::pins_versioned(project_id)
         .map_err(|error| Refused::Io(error.to_string()))?;
     // The pure step runs on a scratch copy first, so the refusals still come before any file is copied.
@@ -886,9 +835,8 @@ pub(crate) fn apply_eject(
     else {
         return Err(Refused::NotInstalled);
     };
-    // An adopted workflow is already the project's own folder. Ejecting on top of it would copy a
-    // library bundle into `.nucleos/workflows/` while the pin went on naming somewhere else — two
-    // copies, one of them unreferenced, and a page that could not say which was running.
+    // An adopted workflow is already the project's own folder. Ejecting on top of it would leave
+    // two copies, one unreferenced, with the pin naming somewhere else.
     if pin.path.is_some() {
         return Err(Refused::Adopted);
     }
@@ -901,17 +849,12 @@ pub(crate) fn apply_eject(
 
 /// Record a folder this project already has as its workflow, copying nothing.
 ///
-/// **§9's second step, and the reason it exists.** A project that already develops a certain way
-/// has that way written down somewhere — this repository's former `.ai/` harness was the case in
-/// point, and it built NucleOS. Asking somebody to recreate it in a graph editor before the app
-/// will admit it exists is how a tool becomes hostile to what is already working. So this writes
-/// one pin and touches nothing inside the folder: no manifest, no rewrite, no copy.
+/// A project that already has its workflow written down should not have to recreate it. This
+/// writes one pin and touches nothing inside the folder: no manifest, no rewrite, no copy.
 ///
-/// It is recorded as **ejected from birth**, which is the honest description: it has no origin in
-/// any library, so it receives nothing and never will until somebody publishes it. The origin
-/// records where it was adopted from rather than a coordinate, because there is no coordinate — and
-/// a field left blank would have been the `.githooks` mistake again, a pin that cannot say what it
-/// is a pin to.
+/// It is recorded as **ejected from birth**: it has no origin in any library, so it receives
+/// nothing until somebody publishes it. The origin records where it was adopted from, because a
+/// blank field would be a pin that cannot say what it is a pin to.
 pub async fn adopt(
     pool: &sqlx::SqlitePool,
     project_root: &Path,
@@ -952,8 +895,7 @@ pub(crate) fn apply_adopt(
     }
     let pin = Pin {
         name: name.to_string(),
-        // Versionless is not a version this app invents. `0` says plainly that nothing has ever
-        // published this, which is exactly what an adopted folder is.
+        // Versionless: `0` says nothing has ever published this.
         version: "0".to_string(),
         origin: format!("adopted:{rel}"),
         hash,
@@ -971,10 +913,8 @@ pub(crate) fn apply_adopt(
 
 /// Take the origin's current bytes: re-stamp the pin, and for an ejected workflow, re-copy.
 ///
-/// **For an ejected workflow this replaces the project's copy**, which is what update means and why
-/// the page puts the diff in front of the button. `ejected_at` restarts, because the bundle has
-/// just received an update and the field's whole job is to say how long it has been since the last
-/// one.
+/// **For an ejected workflow this replaces the project's copy**, which is why the page puts the diff
+/// in front of the button. `ejected_at` restarts: it measures time since the last update.
 pub async fn update(
     pool: &sqlx::SqlitePool,
     project_root: &Path,
@@ -1042,18 +982,16 @@ pub(crate) fn apply_update(
 
 /// Add `source` to the library as `<name>/<version>`, which from then on never changes.
 ///
-/// **§7.1: refused when the pair exists, with no flag to force it.** `drifted` only means something
-/// if `<name>/<version>/` is an address that does not move, and a force switch would make every
-/// pin's hash a statement about the last time somebody felt like overwriting it. Whoever wants to
-/// change a bundle publishes a new version or ejects.
+/// **Refused when the pair exists, with no flag to force it.** `drifted` only means something if
+/// `<name>/<version>/` is an address that does not move. Whoever wants to change a bundle publishes
+/// a new version or ejects.
 ///
 /// **Not refused for its shape.** The version only has to be a usable directory name
-/// ([`valid_name`]); [`compare_versions`] already orders whatever comes, pre-releases included
-/// (§7.2), so this adds no rule of its own.
+/// ([`valid_name`]); [`compare_versions`] orders whatever comes, pre-releases included.
 ///
 /// The copy is staged next to its destination and renamed into place, so a crash half way leaves a
-/// dot-directory [`library`] does not list rather than a version that exists but is missing files —
-/// which would have a permanent hash nobody could ever correct.
+/// dot-directory [`library`] does not list rather than a version with missing files and a
+/// permanent wrong hash.
 pub fn publish(
     library_root: &Path,
     source: &Path,
@@ -1063,9 +1001,8 @@ pub fn publish(
     if !valid_name(name) || !valid_name(version) {
         return Err(Refused::BadName);
     }
-    // The source is read as a bundle first: no manifest means somebody's scratch folder, and it is
-    // not published. This also applies the same size and depth bounds every other read of a bundle
-    // has, before a byte is copied.
+    // The source is read as a bundle first: no manifest means a scratch folder, which is not
+    // published. This also applies the usual size and depth bounds before a byte is copied.
     if read_bundle(source, name, version)
         .map_err(|error| Refused::Io(error.to_string()))?
         .is_none()
@@ -1110,10 +1047,9 @@ pub fn publish(
 
 /// Publish this project's own copy of `name` — ejected, or adopted — as a new library version.
 ///
-/// §7.3's "this turned out good, make it everyone's". The copy is looked up through the pin, by
-/// [`copy_path`], so it is the folder the project actually runs rather than a guess at where one
-/// might be. The pin itself is left alone: the project keeps its copy, and whether it then follows
-/// the library again is a separate, deliberate `install`.
+/// The copy is looked up through the pin, by [`copy_path`], so it is the folder the project
+/// actually runs. The pin itself is left alone: following the library again is a separate,
+/// deliberate `install`.
 pub fn publish_from_project(
     project_root: &Path,
     project_id: &str,
@@ -1137,21 +1073,17 @@ pub fn publish_from_project(
 
 /// Longest a node id may be in an overlay row.
 ///
-/// The overlay is written before the graph is ever read — a project can override a node of a bundle
-/// this machine does not have — so nothing here can check that the id names anything. A bound is
-/// what stops a file from becoming a place to store something else.
+/// The overlay is written before the graph is ever read (a project can override a node of a bundle
+/// this machine does not have), so the id cannot be checked; a bound stops it storing arbitrary data.
 pub const MAX_NODE_ID: usize = 120;
 
 /// Set, change or clear what this project overrides on one node.
 ///
-/// **This is the half of §6.2 that means a project does not have to eject.** Which model runs a
-/// node, which tool, which command, and whether it runs here at all are the project's to decide
-/// without taking a copy of anything — that is what an overlay IS. Ejecting is for changing the
-/// bundle's own content, and §6.3's guard belongs there rather than here.
+/// A project overrides model, tool, command or enablement of a node without ejecting; ejecting is
+/// for changing the bundle's own content.
 ///
-/// `None` removes the row, which is how a node goes back to inheriting. A row of all-absent fields
-/// would be a third state meaning the same thing, so it is normalised away: an override that
-/// overrides nothing is not an override.
+/// `None` removes the row (the node goes back to inheriting). A row of all-absent fields means the
+/// same thing, so it is normalised away.
 pub async fn set_overlay(
     pool: &sqlx::SqlitePool,
     project_id: &str,
@@ -1225,9 +1157,8 @@ pub async fn mutate_pins(
 
 /// Copy a directory tree, files and directories only.
 ///
-/// Symlinks are skipped rather than followed, the same decision [`walk`] makes and for a stronger
-/// reason here: following one would copy whatever it points at into the project's own folder, which
-/// is how a bundle in the library reaches out and writes somewhere it was never given.
+/// Symlinks are skipped rather than followed, as in [`walk`], and more strictly here: following one
+/// would copy whatever it points at into the project's own folder.
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
@@ -1311,7 +1242,7 @@ mod tests {
             .unwrap()
     }
 
-    /* ------------------------------------------- pure pin mutators (chunk 4) -- */
+    /* ------------------------------------------------- pure pin mutators -- */
 
     fn mem_pin(name: &str, version: &str) -> Pin {
         Pin {
@@ -1517,7 +1448,7 @@ mod tests {
         );
     }
 
-    /* ----------------------------------------- mutate_pins store bridge (4.1) -- */
+    /* -------------------------------------------- mutate_pins store bridge -- */
 
     /// Both tests below write the process snapshot, so they take the exclusive hold FIRST
     /// (`Home::new()`) and only then open the test database.
@@ -1642,9 +1573,7 @@ mod tests {
         assert_eq!(version, 2);
     }
 
-    /* --------------------- public async mutators on the store (4.2, RED) -- */
-    // These call the NEW signatures `install(pool, project_id, bundle)` and `uninstall(pool, project_id, name)`.
-    // The old file-based `install(&Path, &Bundle)` still exists until the GREEN step, so they fail to compile.
+    /* ------------------------------- public async mutators on the store -- */
 
     #[tokio::test]
     async fn install_writes_the_pins_document_and_a_history_row() {
@@ -1705,8 +1634,8 @@ mod tests {
         );
     }
 
-    /// Spec 11: an internal write is a write like any other, so the history carries it, attributed
-    /// to the daemon's workflows module and not marked as a deletion.
+    /// An internal write is a write like any other, so the history carries it, attributed to the
+    /// daemon's workflows module and not marked as a deletion.
     #[tokio::test]
     async fn an_internal_write_bumps_the_version_and_appears_in_history() {
         let _home = crate::project::rules::testing::Home::new();
@@ -1808,7 +1737,7 @@ mod tests {
     /// The workflow runs its scripts from the library (`python "<bundle_dir>/scripts/x.py"`), and
     /// Python leaves `__pycache__/` beside any module it imports. Packaging never copies that cache,
     /// so hashing it made every version a session had run read as drifted, and the daemon refused
-    /// to materialize it anywhere — measured 2026-10-20 on `nucleos-dev@2.0.4`.
+    /// to materialize it anywhere.
     #[test]
     fn an_interpreter_cache_beside_a_bundles_scripts_is_not_drift() {
         let temp = tempfile::tempdir().unwrap();
@@ -2267,10 +2196,8 @@ mod tests {
         );
     }
 
-    /// §9's second step: the app recognises the workflow that is already here and copies nothing.
-    ///
-    /// The folder is left byte for byte as it was — no manifest written into it, no rewrite — which
-    /// is what "recognise it, do not ask for it to be recreated" has to mean.
+    /// Adoption recognises the workflow that is already here and copies nothing: the folder is left
+    /// byte for byte as it was, with no manifest written into it.
     #[tokio::test]
     async fn adopting_the_harness_a_project_already_has_copies_nothing_into_it() {
         let (_home, pool) = store().await;
@@ -2302,10 +2229,7 @@ mod tests {
             std::fs::read_to_string(project.join(".ai/workflow.md")).unwrap(),
             "the pipeline"
         );
-        // Two entries before, two after: `workflow.md` and `scripts/`. The pins file used to be
-        // written here as `.ai/workflows.yaml`, which made it three; it is outside the project now,
-        // so the count is unchanged — asserted against the count taken before, not against a
-        // literal that would have hidden exactly that.
+        // Asserted against the count taken before, not a literal: nothing may be added to the folder.
         assert_eq!(
             std::fs::read_dir(project.join(".ai")).unwrap().count(),
             before
@@ -2313,8 +2237,8 @@ mod tests {
         assert!(crate::project::rules::is_stored(PID, "workflow_pins"));
     }
 
-    /// An adopted folder is not something this app replaces. The branch that would have deleted it
-    /// is the one that removes an ejected copy before re-copying — and here that folder is `.ai/`.
+    /// An adopted folder is not something this app replaces; the update branch that removes an
+    /// ejected copy before re-copying must not delete it.
     #[tokio::test]
     async fn nothing_replaces_a_folder_the_project_already_had() {
         let (_home, pool) = store().await;
@@ -2459,7 +2383,7 @@ mod tests {
         assert_eq!(versions, ["1.1", "1.0"]);
     }
 
-    /// §7.1: no flag forces it, and identical bytes are not an exception.
+    /// No flag forces it, and identical bytes are not an exception.
     #[test]
     fn publishing_over_an_existing_version_is_refused_and_changes_nothing() {
         let temp = tempfile::tempdir().unwrap();

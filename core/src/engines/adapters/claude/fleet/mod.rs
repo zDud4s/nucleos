@@ -1,5 +1,4 @@
 //! Claude Code as a fleet source: sessions registry + transcripts + subagents + daemon-run roots.
-//! Spec `<state_dir>/specs/2026-10-20-fleet-arvore-viva-design.md` §3-§4.
 
 #[cfg(test)]
 mod fixture;
@@ -63,7 +62,7 @@ fn safe_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// Counters the tests read to prove discovery is incremental (spec §4).
+/// Counters the tests read to prove discovery is incremental.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
 struct Stats {
@@ -71,7 +70,7 @@ struct Stats {
     meta_parses: u32,
     subagent_listings: u32,
     tail_reads: u32,
-    /// Fallback searches of every project directory for a transcript (Task 10, negative cache).
+    /// Fallback searches of every project directory for a transcript (negative cache).
     project_scans: u32,
 }
 
@@ -237,7 +236,7 @@ impl Inner {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// One log line per cause for the life of the process (spec §4 "Tolerância").
+    /// One log line per cause for the life of the process.
     fn warn_once(&self, cause: &str) {
         let mut seen = self.warned.lock().unwrap_or_else(|e| e.into_inner());
         if seen.insert(cause.to_owned()) {
@@ -492,7 +491,7 @@ impl Inner {
                 continue;
             };
             let alive = matches!(state, NodeState::Busy | NodeState::Idle);
-            // Spec §4: nothing without activity in the retention window, unless it is alive.
+            // Nothing without activity in the retention window, unless it is alive.
             if !alive && root_activity(root).is_some_and(|at| at < since) {
                 expired.push(id);
                 continue;
@@ -549,7 +548,7 @@ impl Inner {
         })
     }
 
-    /// Spec §4 "Descoberta incremental": the `subagents/` directory is relisted only when ITS mtime
+    /// Incremental discovery: the `subagents/` directory is relisted only when ITS mtime
     /// moved; a known child is never re-read from scratch. An unfinished child is re-stat-ed each
     /// pass, because `finished` is written in place and does not touch the directory mtime.
     fn refresh_children(&self, root: &mut RootCache, stats: &mut Stats) {
@@ -609,7 +608,7 @@ fn child_sightings(id: &str, root: &RootCache, root_state: NodeState, out: &mut 
         } else if matches!(root_state, NodeState::Busy | NodeState::Idle) {
             NodeState::Busy
         } else {
-            // Spec §3: unfinished and the root is gone.
+            // Unfinished and the root is gone.
             NodeState::Lost
         };
         // The native parent edge: a known parent agent, else the root. An unknown or self
@@ -652,7 +651,7 @@ fn child_sightings(id: &str, root: &RootCache, root_state: NodeState, out: &mut 
     }
 }
 
-/// Spec §3. Order: a live registry entry decides; else the daemon run's status decides; else the
+/// Order: a live registry entry decides; else the daemon run's status decides; else the
 /// transcript's last conversation record (closed turn = Done, anything else = Lost).
 fn root_state(root: &RootCache) -> Option<NodeState> {
     // A root known only from a daemon run needs its transcript on disk: without one there is
@@ -781,8 +780,7 @@ impl ClaudeCode {
     }
 
     /// The runs that name a Claude session and are live or inside the retention window. Runs are
-    /// the only way to find a root launched in print mode, which has no `sessions/*.json` entry
-    /// (spec §4).
+    /// the only way to find a root launched in print mode, which has no `sessions/*.json` entry.
     async fn runs_by_session(&self, since: Timestamp) -> HashMap<String, RunRow> {
         type Row = (
             i64,

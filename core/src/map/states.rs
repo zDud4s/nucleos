@@ -5,26 +5,8 @@
 //! module reads those statements out of any scanned text file and groups them per (table, column),
 //! so the lifecycle is extracted from the code and never drawn by hand.
 //!
-//! **Two sentinels.** A transition whose guard names no literal state comes from `"*"` (any
-//! state); one whose new value is bound at runtime goes to `"?"` (computed). Neither is listed in
-//! a machine's `states`.
-//!
-//! **Language-agnostic on purpose.** The rule is a text rule: Rust, Go raw strings and `.sql`
-//! files all read the same way, and the enclosing function is whichever `fn`, `def`, `function` or
-//! `func` came last before the statement. No parser, no per-repository configuration.
-//!
-//! **Enum machines.** A Rust enum named `*State` whose variants' docs say "Arrives from `A`" or
-//! "Leaves for `B`" draws its declared edges too ([`enum_machines`]), listed under the enum's name
-//! with the column `enum`. Those edges are the docs' words and not executed code, and they carry
-//! no function; the SQL machines stay the ones read off statements.
-//!
-//! **What is not read.** A Rust `#[cfg(test)]` module tail, test files, and lines that start as a
-//! comment.
-//!
-//! **Accepted approximations**, documented rather than hidden: a doc comment's continuation line
-//! that starts with the statement keyword can read as a transition, and a subquery on another
-//! table that uses an unqualified status column can contribute a spurious "from". Guards inside
-//! `EXISTS (...)`, negated guards and columns qualified by another table are never a "from".
+//! Sentinels: a transition whose guard names no literal state comes from `"*"` (any state); one
+//! whose new value is bound at runtime goes to `"?"`. Test files and comment lines are not read.
 
 use regex::Regex;
 use serde::Serialize;
@@ -412,11 +394,8 @@ fn enum_variants(text: &str, head_line: usize) -> Vec<EnumVariant> {
 /// edge A -> this variant, "Leaves for `B`, `C`" the edges this variant -> B and C. Each is
 /// (enum name, every variant in declaration order, edges); an edge is anchored at the variant
 /// whose doc says it and carries no function. A name in backticks that is not a variant of the
-/// same enum is not a state, and an enum that declares no edge is not a machine.
-///
-/// **Accepted approximation:** a clause runs to the next `;` or sentence end, so a prose detour
-/// ("Leaves for `Running` and from there back to `Merging`") reads every variant it names as a
-/// target of this one. These are the docs' own words, and the edge's anchor is where to check.
+/// same enum is not a state, and an enum that declares no edge is not a machine. A clause runs to
+/// the next `;` or sentence end, so a prose detour can over-read targets.
 pub fn enum_machines(path: &str, source: &str) -> Vec<(String, Vec<String>, Vec<Transition>)> {
     if !path.ends_with(".rs") {
         return Vec::new();

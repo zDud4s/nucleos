@@ -44,8 +44,6 @@ pub fn valid_session_id(id: &str) -> bool {
 }
 
 /// The port a NucleOS daemon binds when nothing says otherwise.
-///
-/// It lived as a literal in nine places, which was honest while a machine ran exactly one daemon.
 pub const DEFAULT_PORT: u16 = 8791;
 
 /// The environment variable that moves a daemon off `DEFAULT_PORT`.
@@ -245,18 +243,24 @@ impl DaemonClient {
     }
 
     pub async fn create_run(&self, project_id: &str, prompt: &str) -> Result<i64, String> {
-        self.create_run_in_session(project_id, prompt, None).await
+        self.create_run_in_session(project_id, prompt, None, RunExtras::default())
+            .await
     }
 
-    /// `create_run` that also names the Claude Code session launching it, when there is one.
+    /// `create_run` that also names the Claude Code session launching it, when there is one, and
+    /// the phase, engine and parent run the caller asked for (`extras`).
     pub async fn create_run_in_session(
         &self,
         project_id: &str,
         prompt: &str,
         session_id: Option<&str>,
+        extras: RunExtras,
     ) -> Result<i64, String> {
         let projects = self.list_projects().await?;
-        let body = resolve_run_request(&projects, project_id, prompt)?;
+        let mut body = resolve_run_request(&projects, project_id, prompt)?;
+        body.phase = extras.phase;
+        body.engine = extras.engine;
+        body.parent_run_id = extras.parent_run_id;
         let mut request = self.request(reqwest::Method::POST, "/runs");
         if let Some(session) = session_id.filter(|s| valid_session_id(s)) {
             request = request.header(LAUNCH_SESSION_HEADER, session);
@@ -399,6 +403,29 @@ impl DaemonClient {
             .await
             .map_err(|e| e.to_string())?;
         json_or_refusal(response, "listing jobs").await
+    }
+
+    /// The runs, newest first, as `GET /runs` indexes them (no stdout, stderr or full prompt).
+    /// `limit` is passed through as given; the tool clamps it before it gets here.
+    pub async fn list_runs(
+        &self,
+        project_id: Option<&str>,
+        live: bool,
+        limit: i64,
+    ) -> Result<Value, String> {
+        let mut params = vec![format!("limit={limit}")];
+        if live {
+            params.push("live=true".to_owned());
+        }
+        if let Some(project_id) = project_id {
+            params.push(format!("project_id={}", urlencoding_encode(project_id)));
+        }
+        let response = self
+            .request(reqwest::Method::GET, &format!("/runs?{}", params.join("&")))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        json_or_refusal(response, "listing runs").await
     }
 
     /// Stops a job. The item in flight finishes; nothing else starts.
@@ -661,7 +688,7 @@ impl DaemonClient {
 
     /// Search the web, and what this machine has already read, for one query.
     ///
-    /// Returns titles, URLs and snippets — never page content. The trust decision (spec §5) is made
+    /// Returns titles, URLs and snippets — never page content. The trust decision is made
     /// over a URL before anything is fetched, and a search that returned content would make that
     /// decision arrive too late to mean anything.
     pub async fn web_search(&self, query: &str, limit: Option<i64>) -> Result<Value, String> {
@@ -1128,12 +1155,10 @@ async fn json_or_refusal(response: reqwest::Response, context: &str) -> Result<V
 ///
 /// Both of those refuse the same way `get_project_ls`/`get_project_grep` do in `http.rs`: a bare
 /// `StatusCode` with an EMPTY body (`Result<String, StatusCode>`, same as the `Value` routes'
-/// `Result<Json<_>, StatusCode>`). The `Value` routes are safe from this by accident — `.json()` on
-/// an empty body fails to parse and surfaces an `Err` on its own — but `.text()` has no such
-/// accident to lean on: it happily turns an empty, refused body into `Ok(String::new())`, which
-/// reads as "the file is empty" rather than "that path was refused". Checking status before ever
-/// calling `.text()` on the success path, the same way `json_or_refusal` does, is what keeps a
-/// refusal an `Err` instead of a false-empty answer.
+/// `Result<Json<_>, StatusCode>`). `.json()` on an empty body fails to parse and so surfaces an
+/// `Err` on its own, but `.text()` turns an empty, refused body into `Ok(String::new())`, which
+/// reads as "the file is empty" rather than "that path was refused". Check status before calling
+/// `.text()`, as `json_or_refusal` does, so a refusal stays an `Err`.
 async fn text_or_refusal(response: reqwest::Response, context: &str) -> Result<String, String> {
     let status = response.status();
     if !status.is_success() {
@@ -1207,6 +1232,21 @@ pub struct CreateRunBody {
     pub project_id: String,
     pub cwd: String,
     pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<crate::engines::choice::EngineSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_run_id: Option<i64>,
+}
+
+/// What `POST /runs` takes beyond the project and the prompt: the phase the run plays, the engine it
+/// is pinned to and the run that asked for it. All absent is a plain run.
+#[derive(Debug, Clone, Default)]
+pub struct RunExtras {
+    pub phase: Option<String>,
+    pub engine: Option<crate::engines::choice::EngineSpec>,
+    pub parent_run_id: Option<i64>,
 }
 
 pub fn resolve_run_request(
@@ -1233,6 +1273,9 @@ pub fn resolve_run_request(
         project_id: project_id.into(),
         cwd,
         mode: mode.into(),
+        phase: None,
+        engine: None,
+        parent_run_id: None,
     })
 }
 
@@ -1251,10 +1294,9 @@ mod instance_tests {
 
     /// The port a second daemon binds, and what happens to a value that is not a port.
     ///
-    /// A machine runs ONE NucleOS, so the port was a literal in nine places and that was honest
-    /// while it was true. It stopped being true the moment somebody needed to exercise a change
-    /// end to end without stopping the daemon that is already serving — the alternative being to
-    /// run the new build against the live database, which is the one experiment nobody can undo.
+    /// A second daemon exists so a change can be exercised end to end without stopping the one
+    /// already serving — the alternative being the new build against the live database, which is
+    /// the one experiment nobody can undo.
     ///
     /// Unparseable falls back to the default rather than refusing to start. This value arrives
     /// from a shell, it is only ever set on purpose, and a daemon that will not come up because
@@ -1873,13 +1915,10 @@ mod tests {
         );
     }
 
-    /// The bug `text_or_refusal` exists to close: `get_project_cat` in `http.rs` refuses a path
-    /// like this with a bare `StatusCode` — an EMPTY body — and a plain `.text()` read does not
-    /// care about status codes at all, so it turned that refusal into `Ok(String::new())`:
-    /// indistinguishable from "the file is empty" when it is really "that path was refused". Reuses
-    /// `refusing_daemon`, the fixture the two `json_or_refusal` tests above already use for a
-    /// canned non-2xx answer, rather than touching the frozen `recording_daemon` (which only ever
-    /// answers 200).
+    /// `get_project_cat` in `http.rs` refuses a path like this with a bare `StatusCode` — an EMPTY
+    /// body — and a plain `.text()` read ignores status, so the refusal must not become
+    /// `Ok(String::new())` ("the file is empty"). Uses `refusing_daemon` rather than the frozen
+    /// `recording_daemon`, which only ever answers 200.
     #[tokio::test]
     async fn a_project_cat_refusal_does_not_arrive_as_an_empty_file() {
         let url = refusing_daemon(axum::http::StatusCode::BAD_REQUEST, "").await;
@@ -1896,8 +1935,8 @@ mod tests {
         );
     }
 
-    /// Same bug, same fix, on `project_diff`'s side: an empty-bodied refusal must not read as an
-    /// empty (i.e. "nothing uncommitted") diff.
+    /// An empty-bodied refusal on `project_diff` must not read as an empty ("nothing uncommitted")
+    /// diff.
     #[tokio::test]
     async fn a_project_diff_refusal_does_not_arrive_as_an_empty_diff() {
         let url = refusing_daemon(axum::http::StatusCode::NOT_FOUND, "").await;
@@ -1914,8 +1953,8 @@ mod tests {
         );
     }
 
-    /// A browser route the daemon refuses with a bare status (an EMPTY body) used to surface as a
-    /// JSON decoding error, which says nothing about what happened. It must name the status.
+    /// A browser route the daemon refuses with a bare status (an EMPTY body) must name the status
+    /// rather than surface as a JSON decoding error, which says nothing about what happened.
     #[tokio::test]
     async fn a_browser_call_refused_with_an_empty_body_names_the_status() {
         let url = refusing_daemon(axum::http::StatusCode::FORBIDDEN, "").await;

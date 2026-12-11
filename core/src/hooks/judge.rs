@@ -16,28 +16,24 @@ pub const ROOTED_APPROVAL_DENY_REASON: &str = "this needs approving, and a conve
 /// makes `writes outside the run's workspace are denied` mean something here: the conversation may
 /// touch the project it is about and not the rest of the disk.
 ///
-/// **`pending_approval` is answered with a refusal, not with a parked proposal.** This is the whole
-/// reason the orchestrator branch existed: parking mints a proposal that expects a worktree run to
-/// resume into, and a chat turn has none, so the turn would die owing an approval nobody can grant.
-/// Refusing is not a lesser version of that — it is the right answer HERE. Elevation requires
-/// `Origin::Shell`, which means the owner is sitting at this window; parking exists for work nobody
-/// is watching, and the useful reply to somebody who is watching is to say so and let them answer.
+/// **`pending_approval` is answered with a refusal, not with a parked proposal.** Parking mints a
+/// proposal that expects a worktree run to resume into, and a chat turn has none, so the turn would
+/// die owing an approval nobody can grant. Elevation requires `Origin::Shell`, which means the owner
+/// is sitting at this window; parking exists for work nobody is watching.
 ///
-/// The turn survives either way, which is the property the orchestrator branch was protecting: the
-/// hook never terminates a conversation and never leaves a proposal behind it.
+/// The turn survives either way: the hook never terminates a conversation and never leaves a
+/// proposal behind it.
 /// How long the judge gets, imposed from OUTSIDE the model client.
 ///
-/// **Not a detail of implementation.** `verdict` reaches `LocalChat::exchange`, and both clients
-/// underneath it hold a two-minute ceiling of their own — `runner::OLLAMA_EXCHANGE_TIMEOUT` and
-/// `openai_compatible::OPENROUTER_EXCHANGE_TIMEOUT`, both `from_secs(120)`. Reading "ten seconds" and
-/// assuming the client enforces it leaves a detached task alive for up to two minutes, spending a
-/// whole exchange on a question that was answered, expired and taken down 110 seconds earlier.
+/// `verdict` reaches `LocalChat::exchange`, and both clients underneath it hold a two-minute ceiling
+/// of their own (`runner::OLLAMA_EXCHANGE_TIMEOUT`, `openai_compatible::OPENROUTER_EXCHANGE_TIMEOUT`,
+/// both `from_secs(120)`), so the client does not enforce ten seconds: without this a detached task
+/// could live up to two minutes on a question already answered, expired and taken down.
 ///
 /// Ten against the 45 the question itself gets, so the two waits overlap inside one window rather
 /// than queue: the judge answers or gives up with ~35 seconds still on the clock for the person.
-/// And it is what makes cancellation unnecessary — 10 < 45, so the task cannot outlive its question
-/// by more than an instant, and a late one finds the register already emptied by `wait_for_run` and
-/// gets `false` from `answer_ask`, which is a late arrival treated as a non-event.
+/// That also makes cancellation unnecessary — 10 < 45, so the task cannot outlive its question by
+/// more than an instant, and a late one gets `false` from `answer_ask`, a non-event.
 pub(super) const JUDGE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What the judge has already said yes to, this turn.
@@ -86,9 +82,8 @@ pub(super) fn remember_verdict(state: &AppState, run_id: i64, key: String) {
 ///
 /// **Strict, and everything else escalates.** A "no", a sentence that does not match, an empty
 /// answer, a transport error and a timeout are all the same outcome: the question stays standing and
-/// the person answers it. There is deliberately no branch in which a reply nobody understood passes
-/// for a yes — "YES, but only if..." included, which is an affirmative with a condition attached and
-/// therefore exactly the case a person should see.
+/// the person answers it. No reply nobody understood passes for a yes — "YES, but only if..."
+/// included, an affirmative with a condition that a person should see.
 pub(super) fn reads_as_yes(reply: &str) -> bool {
     reply
         .trim()
@@ -104,11 +99,10 @@ pub(super) fn reads_as_yes(reply: &str) -> bool {
 /// What the judge is shown: the conversation, what the turn has done so far, the call, and the
 /// project's own instructions.
 ///
-/// **Never the RESULTS of any tool.** That cut is guaranteed by construction rather than by
-/// discipline — `verdict` takes a prompt and has nowhere to receive them — and it is the same line
-/// the CLI's own classifier draws: one layer judges CALLS, a different one examines RESULTS. Ours on
-/// the results side is `read_untrusted_context`, which has already run by the time anything reaches
-/// here. The turn's earlier CALLS are not results, and they are what tells a judge that the
+/// **Never the RESULTS of any tool.** That is guaranteed by construction — `verdict` takes a prompt
+/// and has nowhere to receive them — and matches the CLI's own classifier: one layer judges CALLS,
+/// another examines RESULTS (ours is `read_untrusted_context`, which has already run by the time
+/// anything reaches here). The turn's earlier CALLS are not results, and they tell a judge that the
 /// `cargo test` it is shown comes after three edits to a Rust file.
 pub(super) fn judge_prompt(call: &JudgedCall<'_>, guidance: Option<&str>) -> String {
     let guidance = guidance.map_or_else(String::new, |text| {
@@ -272,11 +266,10 @@ pub(super) fn note_call(
 /// configured route; a row with `brain` NULL is somebody saying this project has no judge, leaving
 /// `auto` rules-only; a row naming a brain picks one.
 ///
-/// **Any refusal escalates, not one variant of it.** `Refusal` has four, and a `match` that named
-/// only `RouteNotConfigured` — the one an untouched installation gives — would drop the other three
-/// into a branch nobody wrote. They all mean the same thing here: there is no judge, so the person
-/// answers. That is also what makes this feature inert until somebody feeds it, and inert is exactly
-/// today's behaviour.
+/// **Any refusal escalates, not one variant of it.** `Refusal` has four, and a `match` naming only
+/// `RouteNotConfigured` (what an untouched installation gives) would drop the other three into a
+/// branch nobody wrote. They all mean there is no judge, so the person answers; that is also what
+/// keeps the feature inert until somebody configures it.
 ///
 /// `Brain::Cloud` can only arrive through a row the migration's CHECK forbids, and it fails safe
 /// anyway: `assistant_for` refuses it before doing anything, because that route answers through the
@@ -343,9 +336,8 @@ pub enum ChatJudgeKind {
 
 /// The one-line switch: which judge a conversation gets when its project names none.
 ///
-/// Deliberately a constant and not a setting. Which of the three is worth having is a matter of the
-/// numbers deliverable 4c measures, and the answer to it is a line of code that changes once, not a
-/// knob somebody turns on a hunch. `Local` is today's behaviour, so nothing moves until it does.
+/// Deliberately a constant and not a setting: which of the three is worth having is a matter of
+/// measured numbers, and the answer is a line of code that changes once, not a knob.
 pub const DEFAULT_CHAT_JUDGE: ChatJudgeKind = ChatJudgeKind::Local;
 
 /// The judge, once chosen. `Jev` and `Haiku` carry nothing: the first is read off `AppState`
@@ -385,8 +377,7 @@ impl ChatJudge {
     ///
     /// **Jev and Haiku are held to the autopilot's guard besides** (`judge_may_allow`): a judge that
     /// is sure still does not approve a push, a deploy or an inline script. The local assistant is
-    /// left as it was, because its answer has never been the autopilot's and changing what it
-    /// approves is not this switch's business.
+    /// not held to that guard: its answer has never been the autopilot's.
     pub(super) async fn approves(
         &self,
         state: &AppState,
@@ -563,24 +554,16 @@ async fn ask_haiku(prompt: &str) -> Option<(String, Option<f64>)> {
 
 /// The second answerer to the question the hook has just asked.
 ///
-/// **It runs here and not inside the decision, and that distinction is the whole design.** The call
-/// `rooted_decision` answers has FIVE seconds (`ask_daemon.py`'s `pretooluse-decision`), not the
-/// fifty the waiting call gets — three ceilings in one client, and using the third's arithmetic
-/// inside the second's budget is how a ten-second judge comes to refuse EVERY action with a message
-/// about the daemon being unreachable. The code already said so at the exact line this would have
-/// been threaded into: "`asking` and not a verdict, because the hook has five seconds and a person
-/// does not."
+/// **It runs here and not inside the decision.** The call `rooted_decision` answers has FIVE seconds
+/// (`ask_daemon.py`'s `pretooluse-decision`), not the fifty the waiting call gets; running a
+/// ten-second judge inside that budget would refuse EVERY action with a message about the daemon
+/// being unreachable. So the question is registered, `asking` goes back at once, and this races the
+/// person inside the 45-second window. `Pending.answer` is taken once, so a second answer finds
+/// nothing rather than overwriting the first, and `answer_ask` returns `false` for the loser.
 ///
-/// So the question is registered, `asking` goes back at once, and this races the person inside the
-/// 45-second window. The machinery for two answerers was already there and already argued:
-/// `Pending.answer` is taken once "so a second answer finds nothing rather than overwriting the
-/// first", and `answer_ask` returns `false` for "a race a person loses harmlessly: the turn moved
-/// on, or somebody answered a moment sooner".
-///
-/// **It can only ever say yes.** There is no path from here to a refusal — the only move available
-/// is resolving the channel affirmatively, or doing nothing. "The judge never denies" is therefore a
-/// property of the shape rather than a promise in a comment, and the last word stays with whoever is
-/// reading.
+/// **It can only ever say yes.** The only move available is resolving the channel affirmatively, or
+/// doing nothing, so "the judge never denies" is a property of the shape, and the last word stays
+/// with whoever is reading.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_judge(
     state: &AppState,
@@ -600,9 +583,8 @@ pub(super) fn spawn_judge(
         let Some(judge) = judge_for(&state, project_id.as_deref()).await else {
             return;
         };
-        // Read INSIDE the task, deliberately. `rooted_decision` does not carry the prompt and must
-        // not learn to: the sentence about `permission_mode` costing no extra round trip is about
-        // the five-second path, and this is not on it.
+        // Read INSIDE the task, deliberately: `rooted_decision` is on the five-second path and must
+        // not carry the prompt.
         let Some(request) = load_request(&state.pool, run_id).await else {
             return;
         };
@@ -621,12 +603,9 @@ pub(super) fn spawn_judge(
                 .await
                 .unwrap_or((false, None));
 
-        // The cost, said out loud where the daemon's own log will show it. A local verdict is worth
-        // no dollars — every local turn in this house records `cost_usd = 0` — but it is a model
-        // call on the hot path, recurring once per unrecognised action, and it occupies the one
-        // local model the whole application shares. Jev and Haiku report theirs, and `None` is
-        // "not reported", which is not the same as free. A cost that nobody can find is a cost
-        // nobody weighs.
+        // The cost, logged. A local verdict is worth no dollars but it is a model call per
+        // unrecognised action and it occupies the one local model the whole application shares.
+        // Jev and Haiku report theirs; `None` is "not reported", not free.
         tracing::info!(
             run_id,
             tool = %tool_name,
@@ -661,7 +640,7 @@ mod tests {
     use crate::judge::{Answers, IN_SCOPE, SAFE};
     use serde_json::json;
 
-    /// The two answers spec A asks for, as the occupant would hand them back.
+    /// The two answers the judge asks for, as the occupant would hand them back.
     fn answers(p_in_scope: f64, p_safe: f64) -> Answers {
         Answers {
             probabilities: [(IN_SCOPE, p_in_scope), (SAFE, p_safe)].into(),

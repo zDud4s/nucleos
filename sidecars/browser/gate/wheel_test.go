@@ -13,21 +13,18 @@ import (
 	"nucleosbrowser/browser"
 )
 
-// The wheel group. Everything here is spec §4.2's mechanism rather than its premise: the profile is
-// the identity and the process is disposable, so handing the wheel over means killing one browser
-// and starting another over the same --user-data-dir.
+// The wheel group. The profile is the identity and the process is disposable, so handing the wheel
+// over means killing one browser and starting another over the same --user-data-dir.
 //
-// It cannot be tested anywhere else. The unit tests in package pool prove the bookkeeping — which
-// browser a session routes to, what is displaced, what is refused — with a launcher that returns a
-// struct. They cannot prove that a REAL Chrome, closed gracefully and relaunched headful over the
-// same directory, still presents the cookie; and that is the entire promise the handover makes.
+// The unit tests in package pool use a launcher that returns a struct; they cannot prove that a REAL
+// Chrome, closed gracefully and relaunched headful over the same directory, still presents the
+// cookie, which is the entire promise the handover makes.
 //
-// These open a visible window on the machine that runs them. That is what headful means, and a gate
-// that avoided it would be measuring the one mode the person never sees.
+// These open a visible window on the machine that runs them; that is what headful means.
 
 // TestTheWheelCrossesTheProcessWithTheLoginIntact.
 //
-// Spec §4.2, end to end and through the pool's own paths: the agent's headless browser sets a cookie,
+// End to end and through the pool's own paths: the agent's headless browser sets a cookie,
 // a person takes the wheel, the headful browser over the SAME profile presents that cookie, and the
 // headless browser that comes after the wheel is returned still has it.
 //
@@ -68,8 +65,8 @@ func TestTheWheelCrossesTheProcessWithTheLoginIntact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("return the wheel: %v", err)
 	}
-	// Spec §5.3a: the navigation is recorded while the person drives, and it is what the núcleo
-	// offers to grant. A chain that came back empty would mean a login nobody could keep.
+	// The navigation is recorded while the person drives, and it is what the núcleo offers to
+	// grant. A chain that came back empty would mean a login nobody could keep.
 	if !containsPrefix(returned.Chain, s.origin()) {
 		t.Fatalf("the chain does not name where the person went: %v", returned.Chain)
 	}
@@ -85,7 +82,7 @@ func TestTheWheelCrossesTheProcessWithTheLoginIntact(t *testing.T) {
 	}
 }
 
-// TestThePersonsWindowIsNotFenced — spec §6.4, and it is a REQUIREMENT rather than a relaxation.
+// TestThePersonsWindowIsNotFenced is a REQUIREMENT rather than a relaxation.
 //
 // The wheel is handed over so a person can do what the agent may not: submit a login form. If the
 // headful browser inherited the fence, the POST would be refused and the handover would be an empty
@@ -118,7 +115,7 @@ func TestThePersonsWindowIsNotFenced(t *testing.T) {
 	}
 }
 
-// TestAnAgentIsRefusedTheProfileAPersonIsDriving — spec §4.1, against a real pair of processes.
+// TestAnAgentIsRefusedTheProfileAPersonIsDriving runs against a real pair of processes.
 //
 // One browser per profile and no hidden third state. The unit test proves the pool refuses; this
 // proves the refusal is what stands between the two, rather than a second Chromium quietly

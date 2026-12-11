@@ -1,4 +1,4 @@
-//! Media bytes, transcription and turn input (flow B). The two routes at the top only decode,
+//! Media bytes, transcription and turn input. The two routes at the top only decode,
 //! authorise and answer; `store` and `open` are the logic.
 
 use std::path::PathBuf;
@@ -20,10 +20,10 @@ use crate::channels::contract::{ErrorResponse, InPart, MediaCreated};
 use crate::channels::registry;
 use crate::state::AppState;
 
-/// Routes of D.9, literal paths (no `nest`) so `map::seam` can read them.
+/// The media routes, literal paths (no `nest`) so `map::seam` can read them.
 pub fn routes() -> Router<AppState> {
     // The layer lifts axum's 2 MB default to the largest manifest limit. The handler reads the body
-    // by hand and enforces the channel's OWN limit, so the 413 carries the JSON body of T9 (R14)
+    // by hand and enforces the channel's OWN limit, so the 413 carries the JSON error body
     // instead of the layer's bare one.
     let ceiling = registry::all()
         .iter()
@@ -38,7 +38,7 @@ pub fn routes() -> Router<AppState> {
         .route("/channels/{channel}/media/{media_id}", get(get_media))
 }
 
-/// One half of a mime type, `^[a-z0-9][a-z0-9.+-]*$` (T7).
+/// One half of a mime type, `^[a-z0-9][a-z0-9.+-]*$`.
 fn mime_half(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty()
@@ -72,7 +72,7 @@ fn too_large(limit: usize) -> Response {
     )
 }
 
-/// `POST /channels/{channel}/media` (section 5.2): raw bytes, `Content-Type` is the mime.
+/// `POST /channels/{channel}/media`: raw bytes, `Content-Type` is the mime.
 async fn post_media(
     State(state): State<AppState>,
     Extension(scope): Extension<Scope>,
@@ -327,7 +327,7 @@ pub async fn open(
     })
 }
 
-// For `outbox` degradation; it moved down into `nucleos-core` with it, and stays nameable here.
+// For `outbox` degradation; it lives in `nucleos-core` and stays nameable here.
 pub use super::display_name;
 
 /// Housekeeping hook called hourly by `run_housekeeping`. TTL of `channel_media` is 7 days; the
@@ -374,7 +374,7 @@ fn remove_media_file(root: &std::path::Path, relative: &str) {
     }
 }
 
-/// What a message becomes for the turn (§7.1 `media.rs`).
+/// What a message becomes for the turn.
 #[derive(Debug, Default)]
 pub struct TurnInput {
     /// Text parts, captions, transcripts and "file at <path>" lines, in order.
@@ -594,6 +594,25 @@ mod tests {
             assert_eq!(input.images.len(), crate::assistant::MAX_IMAGES);
             let relative = open(&state, "fake", &last).await.unwrap().relative;
             assert_eq!(input.text, format!("file at {relative}"));
+        }
+
+        #[tokio::test]
+        async fn an_oversize_image_goes_as_a_file() {
+            let (state, _dir) = state_with_root().await;
+            // Just over the limit once base64-encoded; "fake" cannot store that many bytes.
+            let bytes = vec![0u8; crate::assistant::MAX_IMAGE_CHARS / 4 * 3 + 3];
+            let media = store(&state, "telegram", "image/png", &bytes, Utc::now())
+                .await
+                .unwrap();
+            let relative = open(&state, "telegram", &media).await.unwrap().relative;
+            let parts = [InPart::Image {
+                media,
+                caption: None,
+            }];
+            let input = to_turn_input(&state, "telegram", &parts).await;
+            assert!(input.images.is_empty());
+            assert_eq!(input.text, format!("file at {relative}"));
+            assert!(input.non_text && input.refused.is_empty());
         }
 
         #[tokio::test]
@@ -849,7 +868,7 @@ mod tests {
         assert_eq!(prune(&state.pool, root.as_deref(), now).await.unwrap(), 1);
     }
 
-    // ---- the routes (RA) ------------------------------------------------------------------
+    // ---- the routes ------------------------------------------------------------------
 
     async fn route_key(state: &AppState, channel: &'static str) -> String {
         crate::auth::mint_service_token(&state.pool, crate::auth::Service::Channel(channel))
@@ -952,6 +971,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows, 0);
+    }
+
+    #[tokio::test]
+    async fn route_media_above_axums_2_mb_default_is_accepted_under_the_manifest_limit() {
+        let (state, _dir) = state_with_root().await;
+        let key = route_key(&state, "telegram").await;
+        let size = 3 * 1024 * 1024;
+        assert!(size < registry::by_id("telegram").unwrap().max_media_bytes);
+        let (status, _, body) = call(
+            &state,
+            &key,
+            "POST",
+            "/channels/telegram/media",
+            Some("application/pdf"),
+            vec![0; size],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(answer["media_id"].as_str().unwrap().starts_with("m_"));
     }
 
     #[tokio::test]

@@ -35,6 +35,8 @@ export interface SettingDoc {
   /** 0 when never written. A write must carry the version it was read at. */
   version: number;
   schema: SchemaNode;
+  /** `automations` only: enabled rules whose trigger cannot fire. Absent means none. */
+  inert?: { rule: string; reason: string }[];
 }
 
 export interface SettingVersion {

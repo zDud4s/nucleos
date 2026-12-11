@@ -124,7 +124,7 @@ pub struct Progress {
 
 /// PURE: the whole round machine, in one function.
 ///
-/// Every transition of the design's §3 table that a director node can cause is here, and the two
+/// Every transition of the state table that a director node can cause is here, and the two
 /// call sites — the tick and the reconciliation — share it rather than each implementing the half
 /// it needs. `plan: None` means the node produced nothing readable.
 ///

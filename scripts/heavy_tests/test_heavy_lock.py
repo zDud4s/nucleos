@@ -88,7 +88,8 @@ sys.exit(int(os.environ.get("HOLDER_EXIT", "0")))
 '''
 
 
-def wait_for(pred, timeout: float = 30.0, step: float = 0.1) -> bool:
+def wait_for(pred, timeout: float = 120.0, step: float = 0.1) -> bool:
+    # Backstop only: success returns at once, so a long default costs nothing when green.
     deadline = time.time() + timeout
     while time.time() < deadline:
         if pred():
@@ -237,8 +238,8 @@ class LockTests(unittest.TestCase):
             wait_for(lambda: len(self.waiter_files()) >= n), f"waiters never reached {n}"
         )
 
-    def finish(self, p: subprocess.Popen) -> tuple[int, str, str]:
-        out, err = p.communicate(timeout=40)
+    def finish(self, p: subprocess.Popen, timeout: float = 120) -> tuple[int, str, str]:
+        out, err = p.communicate(timeout=timeout)
         return p.returncode, out, err
 
     # 29
@@ -319,16 +320,17 @@ class LockTests(unittest.TestCase):
         # B (prio 1) spends the whole machine budget (cargo test = weight 2).
         blocker = self.broker("blocker", self.repo_b, sub="test", capacity=cap)
         self.assert_started("blocker")
-        # S (prio 2) takes the lock of worktree A, then waits in the machine queue for a token.
-        s = self.broker("s", self.repo_a, sub="test", prio=2, capacity=cap)
+        # A queued request holds no lock, so the holder here is a hold-worktree session on A
+        # (a lock and no token) and S (prio 2) is a step inside it, queued for a token.
+        hw = self.hold("hw", self.repo_a, capacity=cap)
+        self.assert_started("hw")
+        s = self.broker("s", self.repo_a, sub="test", prio=2, capacity=cap,
+                        NUCLEOS_HEAVY_HELD=str(hw.pid))
         self.assertTrue(wait_for(lambda: len(self.queue_files()) == 1), "S never queued")
-        self.assertTrue(wait_for(lambda: any(
-            json.loads(f.read_text())["pid"] == s.pid for f in self.lock_files())),
-            "S does not hold the lock while it queues")
         # Q (prio 1, worktree C) queues behind S in arrival order but ahead of it by priority.
         q = self.broker("q", self.repo_c, sub="test", prio=1, capacity=cap)
         self.assertTrue(wait_for(lambda: len(self.queue_files()) == 2), "Q never queued")
-        # G (prio 0, worktree A) waits for S's lock: S inherits prio 0 and outranks Q.
+        # G (prio 0, worktree A) waits for the session's lock: S inherits prio 0 and outranks Q.
         g = self.broker("g", self.repo_a, sub="test", prio=0, capacity=cap)
         self.waiters(1)
         time.sleep(0.5)               # let an admission cycle see the waiter
@@ -336,10 +338,14 @@ class LockTests(unittest.TestCase):
         self.stop("blocker")
         self.assertEqual(self.finish(blocker)[0], 0)
         self.assert_started("s")
-        self.assertFalse(self.started("q"), "Q went ahead of a lock holder lifted to prio 0")
+        self.assertFalse(self.started("q"), "Q went ahead of a step lifted to prio 0")
+        # The session ends: G leaves the lock waiters and joins the token queue next to Q.
+        self.stop("hw")
+        self.assertEqual(self.finish(hw)[0], 0)
+        self.assertTrue(wait_for(lambda: len(self.queue_files()) == 2), "G never queued")
         self.stop("s")
         self.assertEqual(self.finish(s)[0], 0)
-        # G now owns the lock and its own prio 0 still beats Q.
+        # G's own prio 0 beats Q, and it takes the lock at admission.
         self.assert_started("g")
         self.assertFalse(self.started("q"))
         self.stop("g")
@@ -430,13 +436,16 @@ class LockTests(unittest.TestCase):
         hw = self.hold("hw", self.repo_a)
         self.assert_started("hw")
         t0 = time.time()
-        ag = self.broker("ag", self.repo_a, agent="main", wait_max="30")
-        rc, _, err = self.finish(ag)
+        # The wait cap is far above the time bound, so a broker that waited it out cannot pass.
+        # The bound is only a load-proof backstop; the stderr checks name the early exit.
+        ag = self.broker("ag", self.repo_a, agent="main", wait_max="300")
+        rc, _, err = self.finish(ag, timeout=120)
         self.assertEqual(rc, 75, err)
-        self.assertLess(time.time() - t0, 10, "the agent waited behind the gate")
+        self.assertLess(time.time() - t0, 60, "the agent waited behind the gate")
         self.assertFalse(self.started("ag"))
         self.assertIn(f"pid {hw.pid}", err)
-        self.assertIn("gate", err)
+        self.assertIn("held by a gate run", err)
+        self.assertNotIn("QUEUE TIMEOUT", err)
         self.assertNotIn("try again", err)
 
         # Without an agent (a person, the daemon) the old behaviour stays: it waits its turn.
@@ -457,21 +466,26 @@ class LockTests(unittest.TestCase):
                 f.write(json.dumps({"v": 1, "argv": argv, "run_s": run_s, "exit": 0}) + "\n")
 
     def test_an_agent_behind_a_long_holder_fails_fast_with_an_estimate(self) -> None:
-        # The log says this command takes ten minutes; an agent that can wait 30 s behind it
-        # is told at once (and told how long is left) rather than idling to a timeout.
+        # The log says this command takes ten minutes; an agent that can wait five behind it
+        # is told at once (and told how long is left) rather than idling to a timeout. The
+        # estimate (600 s less the holder's age) must stay above the 300 s wait cap.
         self.seed_log([str(self.cargo), "check", "h"])
         h = self.broker("h", self.repo_a, agent="other")
         self.assert_started("h")
         t0 = time.time()
-        ag = self.broker("ag", self.repo_a, agent="main", wait_max="30")
-        rc, _, err = self.finish(ag)
+        ag = self.broker("ag", self.repo_a, agent="main", wait_max="300")
+        rc, _, err = self.finish(ag, timeout=120)
         self.assertEqual(rc, 75, err)
-        self.assertLess(time.time() - t0, 10, "the agent waited behind a long holder")
+        # A load-proof backstop, far below the 300 s a broker that waited would take.
+        self.assertLess(time.time() - t0, 60, "the agent waited behind a long holder")
         self.assertFalse(self.started("ag"))
         self.assertIn(f"pid {h.pid}", err)
         self.assertIn("agent other", err)
         self.assertIn("check h", err)
         self.assertIn("estimated", err)
+        # A lock timeout also names the holder and its estimate: only these tell the two apart.
+        self.assertIn("will not be free", err)
+        self.assertNotIn("QUEUE TIMEOUT", err)
 
         # Without an agent (a person, the daemon) the old behaviour stays: it waits its turn.
         out = self.broker("out", self.repo_a)

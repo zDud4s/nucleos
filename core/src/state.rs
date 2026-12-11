@@ -39,6 +39,14 @@ impl LateSlot {
     }
 }
 
+/// `(pool, router, session_id, decision_id)`: report to the router what devtime's attempt marks
+/// verified for a run that ended. Returns at once.
+pub type DevtimeRunEnd = fn(SqlitePool, Arc<crate::models::route_advice::Router>, String, String);
+
+/// The run-end path's way into devtime, which lives in `nucleos-app`. The daemon registers it at
+/// startup; empty (as in every library test) means nothing is reported.
+pub static DEVTIME_RUN_END: std::sync::OnceLock<DevtimeRunEnd> = std::sync::OnceLock::new();
+
 /// Production default for how long a single run may take before it's marked `"timed_out"` and its
 /// process killed. Tests override `AppState.run_timeout` to something much shorter.
 ///
@@ -54,30 +62,18 @@ pub const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(600);
 /// below the length of an ordinary task, a backstop stops being a backstop and becomes the usual
 /// way runs end.
 ///
-/// **Measured, 2026-07-30.** Three `worktree` runs of one real task were killed at the 600-second
-/// wall clock with 400+ streamed events each and sub-tasks still open, while the same task in
-/// `real` mode finished in 20 turns. The failure was the deadline, not the runs: nothing about
-/// them was stuck, and each one spent money the daemon then had to write off. A worktree run does
-/// setup, edits, a build and a gate; 10 minutes does not buy that.
+/// Measured: three `worktree` runs of one real task were killed at the 600-second base wall clock
+/// with 400+ streamed events each and nothing stuck; a worktree run does setup, edits, a build and
+/// a gate, and 10 minutes does not buy that. An overnight autonomous run was then killed at exactly
+/// 30 minutes (this deadline, not the progress one) mid-task, minutes after committing finished work.
 ///
-/// **Measured, 2026-08-27 — which is the measurement the sentence that stood here said nobody had
-/// taken.** An overnight run implementing one design document started at 17:42:09 and was killed at
-/// 18:12:09: thirty minutes to the second, so this deadline and not the progress one. It was not
-/// stuck. It had committed a finished piece of work minutes earlier, its context was still filling,
-/// and it died mid-task. That is exactly the failure the paragraph above names — a backstop set
-/// below the length of an ordinary task stops being a backstop — arriving at the multiplier this
-/// time instead of at the base timeout.
+/// So 12, which is two hours, and a bound rather than a removal: an autonomous run must not be able
+/// to run all day.
 ///
-/// So 12, which is two hours, and it is a second bound rather than a removal. One data point says
-/// thirty minutes is too short; it does not say what is enough, and answering "no ceiling" to a
-/// deadline that fired once would give away the property that matters: an autonomous run must not
-/// be able to run all day.
-///
-/// **What still catches a run that has genuinely hung is [`DEFAULT_PROGRESS_TIMEOUT`], and that is
-/// why raising this costs less than it looks.** The two deadlines were split so this one could
-/// afford to be generous: five minutes of silence kills a wedged run whatever this says. A higher
-/// ceiling exposes only the run that keeps streaming events and never finishes, and that one is
-/// bounded by money rather than by hanging — about $3 an hour on the run measured above.
+/// What catches a run that has genuinely hung is [`DEFAULT_PROGRESS_TIMEOUT`]: five minutes of
+/// silence kills a wedged run whatever this says, so this one can be generous. A higher ceiling
+/// exposes only a run that keeps streaming and never finishes, which is bounded by money (about
+/// $3 an hour).
 pub const AUTONOMOUS_RUN_TIMEOUT_MULTIPLIER: u32 = 12;
 
 /// Production default for how long a run may stay silent between streamed events.
@@ -93,37 +89,17 @@ pub const DEFAULT_PROGRESS_TIMEOUT: Duration = Duration::from_secs(300);
 /// that has stopped getting anywhere. Set below the length of a single legitimate step, it stops
 /// catching stuck runs and starts catching busy ones.
 ///
-/// **Measured, 2026-08-28.** `cargo check --manifest-path core/Cargo.toml --tests` on this
-/// workspace takes 2m42s from a warm target directory, and a full `cargo test` link is longer
-/// still. One such call is ONE tool call, which streams nothing while it runs — so a worktree run
-/// that compiles, the ordinary thing a worktree run does, is silent for longer than the 300-second
-/// deadline allows and is killed for working. Two autonomous attempts died this way overnight,
-/// and the prompt written to work around it ("commit before compiling, always") is a workaround
-/// for this number rather than advice about git.
+/// Measured: `cargo check --tests` on this workspace takes 2m42s warm, and the full gate
+/// (`scripts/gates.sh core`) is longer — the test binary alone ran 10m43s, plus compile and link.
+/// Each is ONE tool call that streams nothing, so a worktree run proving its work green is silent
+/// for very nearly a 15-minute allowance (more on a loaded machine) and would be killed for working.
 ///
-/// **Measured again, 2026-08-30, and the number above was the wrong operation.** `cargo check
-/// --tests` is what a run does while it is writing code; what it does before it can say it is done
-/// is `scripts/gates.sh core`, and the test binary alone reported `finished in 643.57s` on this
-/// workspace — 10m43s of execution, with the compile and link on top of it. That is ONE tool call,
-/// streaming nothing, against a 15-minute deadline. "A little over five times the measured compile"
-/// was true of the compile and never true of the suite, and the margin it describes does not exist:
-/// the run that has to prove its work green is silent for very nearly the whole allowance, and on a
-/// loaded machine for more than it.
+/// So 6, which is 30 minutes: comfortably past one full green gate and still finite. It is a bound,
+/// not a measurement. An interactive run keeps the short one; somebody is watching it.
 ///
-/// Run 900393 is the observed shape rather than the proof: killed at 32 minutes having written
-/// nothing, its last 16 minutes silent. That one was reading a 3000-line file, not compiling, and
-/// an honest reading is that the deadline may well have been right about it. The argument for
-/// raising it is the gate measurement above and not that run — but the two together say the same
-/// thing, which is that 15 minutes is inside the length of one legitimate step in this repository.
-///
-/// So 6, which is 30 minutes: comfortably past one full green gate and still finite. It is a bound
-/// and not a measurement, the same as 15 was — what changed is which operation it has to clear. An
-/// interactive run keeps the short one; somebody is watching it, and five minutes of silence in
-/// front of a person is already too long.
-///
-/// **What this does NOT weaken.** The wall clock is untouched, so an autonomous run still cannot
-/// exceed two hours, and money still bounds a run that streams forever. What is given up is
-/// catching a wedged run in 15 minutes instead of 30 — half an hour of one slot, against a night.
+/// The wall clock is untouched, so an autonomous run still cannot exceed two hours, and money
+/// still bounds a run that streams forever. What is given up is catching a wedged run in 15
+/// minutes instead of 30.
 ///
 /// Derived as a multiplier rather than given its own `Duration` for `run_timeout_for_mode`'s
 /// reason: a test that shortens the deadline must still get a short one.
@@ -135,8 +111,7 @@ pub const AUTONOMOUS_PROGRESS_TIMEOUT_MULTIPLIER: u32 = 6;
 pub const ROOTED_CHAT_PROGRESS_TIMEOUT_MULTIPLIER: u32 = 2;
 
 /// The total ceiling of a chat turn bound to a project root, as a multiple of `run_timeout`:
-/// 24 x 600 s = 4 h. A backstop only; silence is what catches a hung turn (spec
-/// `<state_dir>/specs/2026-10-04-chats-como-ambiente-de-desenvolvimento.md`, P1).
+/// 24 x 600 s = 4 h. A backstop only; silence is what catches a hung turn.
 pub const ROOTED_CHAT_RUN_TIMEOUT_MULTIPLIER: u32 = 24;
 
 /// Production default for how long a repository verification gate may run.
@@ -144,23 +119,18 @@ pub const ROOTED_CHAT_RUN_TIMEOUT_MULTIPLIER: u32 = 24;
 /// A gate is a subprocess over a repository the daemon does not control, so its deadline answers a
 /// different question from how long the agent itself may run and must remain independently chosen.
 ///
-/// **Measured 2026-08-30: 900 seconds was shorter than this repository's own gate.**
-/// `scripts/gates.sh core` — the `gate_command` this project has configured — took **1015 seconds**
-/// end to end on a WARM incremental build in the main checkout: fmt, clippy over all targets, then
-/// 3224 tests. A job runs it in a worktree of its own, where cargo has nothing to reuse, so that
-/// number is a floor and not an estimate.
+/// Measured: `scripts/gates.sh core` (this project's `gate_command`) took 1015 seconds on a WARM
+/// incremental build — fmt, clippy over all targets, then 3224 tests. A job runs it in a worktree
+/// of its own, where cargo has nothing to reuse, so that is a floor.
 ///
-/// What made this worth finding rather than merely slow: a gate that outruns this deadline comes
-/// back `Errored`, and `job::item_state_from` puts `gate_errored` deliberately outside the retry
-/// arithmetic — "a gate that would not run measured nothing, so there is nothing to attempt again".
-/// So the item is over, with no second chance, and so is every other item of that job for the same
-/// reason. A repository whose suite is longer than this constant cannot finish an autonomous job at
-/// all, and the symptom is a night of `gate_errored` that reads like broken code.
+/// A gate that outruns this deadline comes back `Errored`, and `job::item_state_from` puts
+/// `gate_errored` deliberately outside the retry arithmetic — "a gate that would not run measured
+/// nothing, so there is nothing to attempt again". So the item is over, as is every other item of
+/// that job; the symptom is a night of `gate_errored` that reads like broken code.
 ///
-/// 2700 seconds is 45 minutes: comfortably past the measured 1015 with room for a cold worktree,
-/// and still finite. It is bounded on the other side by `job::MAX_JOB_LIFETIME` (4 hours), which is
-/// the real reason not to go higher — a job that spends three quarters of its night inside one gate
-/// has not been saved by a longer deadline.
+/// 2700 seconds is 45 minutes: comfortably past 1015 with room for a cold worktree, and still
+/// finite. It is bounded on the other side by `job::MAX_JOB_LIFETIME` (4 hours), which is the real
+/// reason not to go higher.
 pub const DEFAULT_GATE_TIMEOUT: Duration = Duration::from_secs(2700);
 
 /// In-flight runs' abort handles, keyed by `runs.id`.
@@ -176,22 +146,21 @@ pub type RunMessages = Arc<
 
 /// In-flight runs' transcripts as they fill, keyed by `runs.id`.
 ///
-/// The third map of this shape, and the one whose absence means the most. `run_events` is written
-/// ONCE, when a run ends (`runs::append_run_events` has two callers and both are terminal), so
-/// nothing durable can be read while a run is working — the buffer behind this handle is the only
-/// place its output exists in the meantime. The timeout branch already relies on that, which is why
-/// it is the one path that salvages anything from a run the clock killed.
+/// `run_events` is written ONCE, when a run ends (`runs::append_run_events` has two callers and both
+/// are terminal), so nothing durable can be read while a run is working — the buffer behind this
+/// handle is the only place its output exists in the meantime. The timeout branch relies on that to
+/// salvage anything from a run the clock killed.
 ///
 /// **Deliberately ephemeral.** A restarted daemon has no entry here for a run it did not start, and
-/// a finished run is removed. Neither means the run produced nothing — it means the durable copy
-/// (`runs.stdout`, `run_events`) is now the only one. A reader that shows an absent tail as an empty
-/// transcript is lying about a run that may have written thousands of lines.
+/// a finished run is removed. Neither means the run produced nothing — the durable copy
+/// (`runs.stdout`, `run_events`) is then the only one. A reader must not show an absent tail as an
+/// empty transcript.
 pub type RunTails = Arc<Mutex<HashMap<i64, Arc<Mutex<String>>>>>;
 
 /// The email pillar's process-wide settings, resolved once at startup.
 ///
 /// Grouped into one struct rather than spread across `AppState` because they are read together and
-/// change together: spec §3.4 makes this config startup-time on purpose, so editing `~/.nucleos/email.yaml`
+/// change together: this config is startup-time on purpose, so editing `~/.nucleos/email.yaml`
 /// means restarting the daemon, never recompiling it.
 /// `Debug` is written by hand rather than derived, and the test at the bottom of this file is what
 /// keeps it that way — see `sidecar_token` below.
@@ -205,10 +174,8 @@ pub struct EmailRuntime {
     pub retain_bodies_days: u8,
     /// The mailbox the sidecar collects from.
     ///
-    /// Kept here so something can be ASKED which one it is. The shell reads the collection cursor
-    /// per mailbox and had no route that reported the configured name, so it hard-coded `INBOX` —
-    /// which reads empty, not wrong, for anyone collecting from anywhere else. That is the worst
-    /// shape a wrong answer can take: it looks like nothing has arrived.
+    /// Kept here so something can be ASKED which one it is: the shell reads the collection cursor
+    /// per mailbox, and guessing `INBOX` reads empty (not wrong) for anyone collecting elsewhere.
     pub mailbox: String,
     /// The mailbox the user's own sent mail is read from, when one is configured.
     pub sent_mailbox: Option<String>,
@@ -224,7 +191,7 @@ pub struct EmailRuntime {
     pub smtp_host: String,
     pub username: String,
     pub poll_interval_secs: u64,
-    /// The directory a triage run works in, so it never inherits the daemon's (spec §5.5).
+    /// The directory a triage run works in, so it never inherits the daemon's.
     pub sandbox: std::path::PathBuf,
     /// Set once the hook barrier has been PROVEN at startup, and read by the triage loop before
     /// every batch.
@@ -350,22 +317,18 @@ pub struct AppState {
     /// The factory that builds the model answering a chat turn — the local one, the hosted one on
     /// OpenRouter, or a refusal — resolved per turn instead of two singletons baked at startup.
     ///
-    /// Replaces what used to be two separate fields, `local_assistant` and `hosted_assistant`, each
-    /// an `Option<Arc<LocalAssistant>>` built once at startup with a model string baked in. The
-    /// ship-dark default they carried is preserved, but "no route configured" is now expressed the
-    /// way this factory already expresses it — `Err(assistants::Refusal::RouteNotConfigured)` — and
-    /// is deliberately NOT wrapped in a second `Option`: an `Option` around a type that can already
-    /// say "not configured" would be two ways to say the same thing, which is two ways for a reader
-    /// to get it wrong. An untouched install gets `assistants::NoAssistants` in production wiring's
-    /// test doubles, or a `ConfiguredAssistants` whose routes are all unconfigured in production —
-    /// either way, every route refuses rather than falling through to the cloud CLI.
+    /// "No route configured" is expressed as `Err(assistants::Refusal::RouteNotConfigured)` and is
+    /// deliberately NOT wrapped in a second `Option`: that would be two ways to say the same thing.
+    /// An untouched install gets `assistants::NoAssistants` (test doubles) or a
+    /// `ConfiguredAssistants` whose routes are all unconfigured (production) — either way, every
+    /// route refuses rather than falling through to the cloud CLI.
     ///
-    /// The local route falls back to `runner` above when this refuses (`None` was always the
-    /// ship-dark default: every turn goes to `runner`, exactly as before). Unlike `triage_runner`, a
-    /// failed probe here needs no separate "disabled" field and falls back instead of stopping — the
-    /// two protect different things. Local triage exists so mail bodies do not leave, and falling
-    /// back would defeat it. A local chat turn reads only the daemon's own state, so answering it in
-    /// the cloud is what already happens today rather than a leak the operator asked to prevent.
+    /// The local route falls back to `runner` above when this refuses (every turn goes to `runner`
+    /// by default). Unlike `triage_runner`, a failed probe here needs no separate "disabled" field
+    /// and falls back instead of stopping — the two protect different things. Local triage exists
+    /// so mail bodies do not leave, and falling back would defeat it. A local chat turn reads only
+    /// the daemon's own state, so answering it in the cloud is not a leak the operator asked to
+    /// prevent.
     ///
     /// The hosted route does NOT get that same fallback: every route that reads this field and gets
     /// a refusal for `Brain::OpenRouter` must refuse outright rather than fall through to the cloud
@@ -375,14 +338,13 @@ pub struct AppState {
     /// The folder a person arranges their files in, canonicalised once at startup so every
     /// containment check compares against a path the filesystem has already resolved.
     ///
-    /// It lived in `EmailRuntime` for its history — it began as the folder mail was filed into —
-    /// and it stopped being the mail pillar's alone twice over: the Files tab writes here with the
+    /// It belongs to the daemon rather than to the mail pillar: the Files tab writes here with the
     /// pillar off, and a team's workspace is a folder under this root that its own loop creates and
-    /// collects. Three readers is where a field belongs to the daemon rather than to one pillar.
+    /// collects.
     ///
     /// `None` means startup could not make the directory, and every route beneath it answers 503
-    /// (`http::files_root`). An `Option` rather than the empty path it used to be: "no folder" and
-    /// "the folder at the empty path" are different facts, and only one of them can be a bug.
+    /// (`http::files_root`). An `Option` rather than the empty path: "no folder" and "the folder at
+    /// the empty path" are different facts.
     pub files_root: Option<std::path::PathBuf>,
     /// Where a delete under `files_root` puts what it removed: a sibling of the root, never inside
     /// it, so no route over the root can reach it (`files::trash_for`). Canonicalised once at
@@ -394,33 +356,29 @@ pub struct AppState {
     pub files_trash: Option<std::path::PathBuf>,
     /// Where this machine keeps its workflow bundles, resolved once at startup.
     ///
-    /// The same shape `files_root` above has, and for the same two reasons. One: it is a path that
-    /// depends on the machine rather than on any request, so resolving it per request would be one
-    /// answer per caller to a question with one answer. Two: `None` is a real state — a machine
-    /// with no home directory has nowhere for a library — and every route beneath it answers 503
-    /// rather than showing an empty shelf, which would read as "you have installed nothing".
+    /// The same shape as `files_root` above: a machine-wide path resolved once, not per request, and
+    /// `None` is a real state — a machine with no home directory has nowhere for a library — where
+    /// every route beneath it answers 503 rather than showing an empty shelf, which would read as
+    /// "you have installed nothing".
     ///
-    /// A field and not `workflows::library_root()` called inline, because that is what makes the
-    /// library a thing a test can point somewhere else. The alternative was an environment
-    /// variable, which is process-global: two tests setting it would race, and `set_var` is
-    /// `unsafe` in this edition for exactly that reason.
+    /// A field and not `workflows::library_root()` called inline, so a test can point the library
+    /// somewhere else. An environment variable is process-global: two tests setting it would race,
+    /// and `set_var` is `unsafe` in this edition for exactly that reason.
     pub workflow_library: Option<std::path::PathBuf>,
     /// The directory every row in [`crate::machine_config`] is relative to — `~/.nucleos/`, from
     /// [`crate::machine_config::root`], resolved once at startup and the same one `main.rs` loaded
     /// every settings file from.
     ///
-    /// A FIELD rather than `machine_config::root()` called inline, for exactly the reason given for
-    /// `workflow_library` above — it is what makes this root a thing a test can point somewhere
-    /// else, where the alternative would be a process-global environment variable two tests would
-    /// race on, or a test writing into a real home directory.
+    /// A FIELD rather than `machine_config::root()` called inline, for the reason given for
+    /// `workflow_library` above: a test must be able to point it elsewhere instead of racing on an
+    /// environment variable or writing into a real home directory.
     ///
     /// `None` means this machine has no home directory: a route that needs a project's state
     /// directory refuses (`no_machine_root`) rather than guessing at a root. It is also what the
     /// test state carries, so the hundreds of tests that never touch these routes need no directory
     /// to exist.
     pub machine_config_root: Option<std::path::PathBuf>,
-    /// Kept so struct literals elsewhere keep compiling; removed with the remote branch's next touch
-    /// of this file.
+    /// Kept so struct literals elsewhere keep compiling.
     pub startup_config: (),
     /// Where this machine's credentials live.
     ///
@@ -445,15 +403,14 @@ pub struct AppState {
     /// The quota pillar: the client for the sidecar that reads how much of each assistant's usage
     /// limit is gone.
     ///
-    /// No token of any provider is here, and that absence is design D2 rather than an oversight.
-    /// The sidecar reads Claude Code's own credential file at the point of use and hands back a
-    /// fraction, so the one secret on this path is the daemon's bearer for its own sidecar. That
-    /// bearer is a smaller secret than the ones `EmailRuntime` and `CouncilRuntime` hold and it is
-    /// still a secret, so `QuotaClient` carries a `Debug` guard of the same kind — see
-    /// `quota/client.rs`. What D2 buys is that a leak here opens the sidecar, never the vendor.
+    /// No token of any provider is here, by design. The sidecar reads Claude Code's own credential
+    /// file at the point of use and hands back a fraction, so the one secret on this path is the
+    /// daemon's bearer for its own sidecar. It is still a secret, so `QuotaClient` carries a `Debug`
+    /// guard of the same kind — see `quota/client.rs`. A leak here opens the sidecar, never the
+    /// vendor.
     pub quota: Arc<crate::quota::QuotaRuntime>,
-    /// Spec A: the autopilot's judge, its occupant and its four permits (D10/D11). Built once at
-    /// startup; `runs.judge` decides per run whether it is asked at all.
+    /// The autopilot's judge, its occupant and its four permits. Built once at startup;
+    /// `runs.judge` decides per run whether it is asked at all.
     pub judge: Arc<crate::judge::JudgeRuntime>,
     /// The browser pillar: whether it is on, and the client for the process that drives Chromium.
     ///
@@ -496,7 +453,7 @@ pub struct AppState {
     /// handle when a run's task spawns, removed beside it when the task ends — the three maps are
     /// populated and drained together so none of them can outlive the run it describes.
     pub run_tails: RunTails,
-    /// The live fleet tree's hub (spec 2026-10-20): built on first use, stopped when the last
+    /// The live fleet tree's hub: built on first use, stopped when the last
     /// client leaves. `Default` is inert, which is what every test that ignores it gets.
     pub fleet: Arc<LateSlot>,
     /// How the lib starts an assistant turn (voice, the browser panel): the assistant lives in
@@ -514,13 +471,11 @@ mod tests {
 
     /// A credential this struct holds must not be published by the act of describing the struct.
     ///
-    /// `EmailRuntime` is reached from `AppState`, and `AppState` is what every handler is handed —
-    /// so a single `tracing::debug!(?state.email, ...)` written years from now, by someone printing
-    /// configuration rather than a secret, would put the sidecar's key in a rotating log file on
-    /// disk. The IMAP password is kept out of this struct entirely for exactly that reason (see the
-    /// `host` field's comment); the sidecar's own token cannot be, because the send route needs it
-    /// at request time. So it is stored under a `Debug` that refuses to print it, and this test is
-    /// what stops a later `#[derive(Debug)]` from quietly undoing that.
+    /// `EmailRuntime` is reached from `AppState`, which every handler is handed — so a
+    /// `tracing::debug!(?state.email, ...)` would put the sidecar's key in a log file. The IMAP
+    /// password is kept out of this struct entirely (see the `host` field's comment); the sidecar's
+    /// own token cannot be, because the send route needs it at request time. So it sits under a
+    /// `Debug` that refuses to print it, and this test stops a later `#[derive(Debug)]` undoing that.
     #[test]
     fn the_debug_of_the_email_runtime_does_not_carry_the_sidecar_token() {
         const TOKEN: &str = "super-secret-token-xyz";

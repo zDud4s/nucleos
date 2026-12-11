@@ -16,14 +16,11 @@ import (
 
 // The verbs that are not a click.
 //
-// The snapshot has always handed out refs for `combobox`, `listbox`, `switch` and `slider`, and the
-// driver has always had three verbs, none of which operates any of them. Showing an agent a control
-// it cannot work is worse than hiding it: it will try, and read whatever the page does next as the
-// thing it asked for. These are the verbs that close that gap, plus the one that gets a page back
-// after a wrong turn.
+// The snapshot hands out refs for `combobox`, `listbox`, `switch` and `slider`; showing an agent a
+// control it cannot work is worse than hiding it (it reads whatever the page does next as the thing
+// it asked for). These verbs operate them, plus the one that gets a page back after a wrong turn.
 //
-// All of them are still consequence-free in the sense of spec §6.2 — every one is something a person
-// does with a mouse and a keyboard, and none of them, on its own, sends anything anywhere. The fence
+// All are consequence-free on their own (what a person does with a mouse and keyboard); the fence
 // still answers for what the page does about it.
 
 // keystroke is one key as CDP wants it spelled.
@@ -38,10 +35,9 @@ type keystroke struct {
 
 // pressable is the closed set of keys, and it carries NO modifiers.
 //
-// Deliberately: Ctrl+S is a download and Ctrl+P is a dialog, and neither survives the "nothing an
-// act does can leave this machine" rule that the whole tool classification rests on. What is left is
-// the vocabulary a form needs — submit, move, correct, dismiss — which is what the gap was actually
-// about.
+// Deliberately: Ctrl+S is a download and Ctrl+P a dialog, and neither survives the "nothing an act
+// does can leave this machine" rule. What is left is what a form needs: submit, move, correct,
+// dismiss.
 var pressable = map[string]keystroke{
 	"enter":      {key: "Enter", code: "Enter", vk: 13, text: "\r"},
 	"tab":        {key: "Tab", code: "Tab", vk: 9, text: "\t"},
@@ -119,10 +115,8 @@ func (d *Driver) press(ctx context.Context, entry *session, on cdp.SessionID, ob
 
 // chooseScript picks an option by what a person would call it, and tells the caller what happened.
 //
-// It reports the options it found when it cannot match, because "no such option" alone leaves the
-// agent to guess a second time from the same information that produced the first guess. It matches
-// on the label, the trimmed text and the value, since a snapshot shows one of those and the page
-// decides which.
+// It reports the options it found when it cannot match, so the agent need not guess again blind. It
+// matches on the label, the trimmed text and the value, since a snapshot shows one of them.
 const chooseScript = `function(want) {
 	if (this.tagName !== 'SELECT') { return 'not-a-select:' + this.tagName.toLowerCase(); }
 	const options = Array.from(this.options);
@@ -139,11 +133,9 @@ const chooseScript = `function(want) {
 
 // choose sets a dropdown to one of its options.
 //
-// It sets the value and fires input and change rather than clicking the control open, because a
-// native dropdown's list is drawn by the operating system and there is nothing in a headless page to
-// click. An ARIA dropdown built out of divs is not a SELECT and is refused as such — clicking those
-// open and picking from the list they reveal is what the ordinary click verb is for, and pretending
-// otherwise here would silently do nothing on half the pages that have one.
+// It sets the value and fires input and change rather than clicking the control open: a native
+// dropdown's list is drawn by the OS and there is nothing in a headless page to click. An ARIA
+// dropdown built out of divs is not a SELECT and is refused as such; the click verb handles those.
 func (d *Driver) choose(ctx context.Context, on cdp.SessionID, objectID, want string) (*browser.Refusal, error) {
 	outcome, err := d.callOnValue(ctx, on, objectID, chooseScript, want)
 	if err != nil {
@@ -171,9 +163,8 @@ func (d *Driver) choose(ctx context.Context, on cdp.SessionID, objectID, want st
 
 // scrollPage moves the whole page, for the content that is not there until it is scrolled to.
 //
-// Distinct from scrolling an element into view, which needs a ref and therefore needs the thing to
-// already be in a snapshot. This is how an agent reaches a list that loads as it goes, which by
-// definition is not in one yet.
+// Distinct from scrolling an element into view, which needs a ref already in a snapshot; this
+// reaches lists that load as they go.
 func (d *Driver) scrollPage(ctx context.Context, on cdp.SessionID, direction string) (*browser.Refusal, error) {
 	var expression string
 	switch strings.ToLower(strings.TrimSpace(direction)) {
@@ -200,10 +191,8 @@ func (d *Driver) scrollPage(ctx context.Context, on cdp.SessionID, direction str
 
 // goBack returns to the previous page in this session's history.
 //
-// The navigation goes through the fence like any other, so this grants nothing: every entry in the
-// history is a document the fence already admitted for this profile. What it buys is that a wrong
-// link is recoverable at all — the alternative was re-opening a url the agent may not have kept, on
-// a profile that may no longer admit it.
+// The navigation goes through the fence like any other, so this grants nothing: every history entry
+// is a document the fence already admitted for this profile.
 func (d *Driver) goBack(ctx context.Context, entry *session) (*browser.Refusal, error) {
 	d.mu.Lock()
 	on := entry.cdp
@@ -259,20 +248,13 @@ func (d *Driver) callOnValue(ctx context.Context, on cdp.SessionID, objectID, fu
 
 // goTo follows a url in the session that is already open.
 //
-// # The scheme check is load-bearing and is not tidiness
+// The scheme check is load-bearing: this verb takes an address from the agent, whose context is
+// full of text a page put there. The fence answers for http and https, but `file:` reads the disk
+// and `data:` is a document out of thin air, and NEITHER goes through the interception. They are
+// refused here, before the navigation.
 //
-// Every other verb acts on something a snapshot showed, so the only urls that could be reached were
-// ones the page itself offered. This one takes an address from the agent, and an agent's context is
-// full of text a page put there. The fence answers for http and https — the interception sees those
-// requests and the allowlist decides — but `file:` reads the disk and `data:` is a document out of
-// thin air, and NEITHER goes through the interception. So they are refused here, before the
-// navigation, rather than trusted to a layer that never sees them.
-//
-// # Relative urls resolve against the page
-//
-// Because that is how they appear in the text an agent is reading: "see /docs/setup". Resolving
-// them keeps the agent from having to reassemble an origin by hand, which is the operation most
-// likely to be got wrong in the direction of somebody else's host.
+// Relative urls resolve against the page, as they appear in text the agent reads ("see
+// /docs/setup"); reassembling an origin by hand is easily got wrong toward somebody else's host.
 func (d *Driver) goTo(ctx context.Context, entry *session, raw string) (*browser.Refusal, error) {
 	wanted := strings.TrimSpace(raw)
 	if wanted == "" {
@@ -326,8 +308,8 @@ func (d *Driver) goTo(ctx context.Context, entry *session, raw string) (*browser
 	}
 	if outcome.ErrorText != "" {
 		if d.refusalFor(ctx, id, before) != nil {
-			// The fence stopped it, and Act reports that in the fence's own vocabulary. Saying
-			// nothing here is what lets the one answer through rather than two.
+			// The fence stopped it, and Act reports that in the fence's own vocabulary; saying
+			// nothing here lets the one answer through.
 			return nil, nil
 		}
 		return &browser.Refusal{

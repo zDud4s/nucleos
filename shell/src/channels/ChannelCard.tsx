@@ -10,6 +10,7 @@ import { IdentitiesPanel } from "./IdentitiesPanel";
 import { PairingDialog } from "./PairingDialog";
 import { PrimaryChannelControl } from "./PrimaryChannelControl";
 import { RestartSidecar } from "./RestartSidecar";
+import { TopicsPanel } from "./TopicsPanel";
 import "./card.css";
 
 /** The word shown in the Status tile; the sentence below opens from its tip. */
@@ -131,6 +132,7 @@ export function ChannelCard({ channel, primary }: { channel: Channel; primary: s
           <ChannelCards>
             <IdentitiesPanel channel={channel} primary={channel.id === primary} />
             <CapabilityList capabilities={channel.capabilities} />
+            <TopicsPanel channel={channel} />
           </ChannelCards>
           <PairingDialog channel={channel} open={pairing} onOpenChange={setPairing} />
         </>

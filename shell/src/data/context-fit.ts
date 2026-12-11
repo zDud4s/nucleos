@@ -4,8 +4,7 @@ import type { AnalyticsDays } from "./analytics";
 import { keys } from "./keys";
 
 /**
- * Context fit per tree node (spec `2026-11-12-encaixe-de-contexto-por-no` §2, §4): whether a node got
- * the right amount of context. Shape of `GET /analytics/context-fit?days=N`, written by hand like
+ * Context fit per tree node: whether a node got the right amount of context. Shape of `GET /analytics/context-fit?days=N`, written by hand like
  * `analytics.ts`. Global only: the route takes no project.
  */
 

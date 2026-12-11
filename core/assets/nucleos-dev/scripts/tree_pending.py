@@ -6,6 +6,7 @@ Entries live in <tree dir>/pending/<seq>-<tool>.json and are replayed later. One
 from __future__ import annotations
 
 import json
+import urllib.error
 
 import tree_state as ts
 
@@ -77,6 +78,78 @@ def run_add(args) -> dict:
     return {"added": True, "seq": seq, "pending": len(entries) + 1}
 
 
+def deliver(tree_id: str, node: str, transition: str, tool: str, payload, call, sleep=None) -> dict:
+    """Try `call(tool, payload)` once plus three retries with backoff (1, 2, 4 s). When every
+    attempt raises (daemon down, network error), queue the payload in pending/ and say so.
+    `call` and `sleep` are injected; the real ones are `daemon_call` and `time.sleep`."""
+    import time
+    sleep = sleep or time.sleep
+    delays = backoff_delays()
+    last = None
+    for attempt in range(len(delays) + 1):
+        try:
+            return {"sent": True, "attempts": attempt + 1, "answer": call(tool, payload)}
+        except OSError as error:  # URLError and timeouts are OSErrors
+            last = error
+            if attempt < len(delays):
+                sleep(delays[attempt])
+    queued = run_add(argparse_ns(tree=tree_id, node=node, transition=transition, tool=tool, payload=payload))
+    return {"sent": False, "attempts": len(delays) + 1, "error": str(last), "queued": queued["added"],
+            "pending": queued["pending"]}
+
+
+def argparse_ns(**kw):
+    import argparse
+    return argparse.Namespace(**kw)
+
+
+_ROUTES = {"node_close": ("POST", "/nodes/{id}/close"), "node_update": ("PATCH", "/nodes/{id}"),
+           "node_open": ("POST", "/nodes")}
+
+
+def daemon_call(tool: str, payload):
+    """One real request to the daemon for a node_* payload (`id` in the payload names the node)."""
+    import os
+    import urllib.request
+    import tree_doctor
+    if tool not in _ROUTES:
+        raise ts.TreeError(f"cannot send {tool}: only {', '.join(_ROUTES)}")
+    method, route = _ROUTES[tool]
+    body = {k: v for k, v in dict(payload).items() if k != "id"}
+    url = (os.environ.get("NUCLEOS_DAEMON_URL") or tree_doctor.DEFAULT_DAEMON_URL).rstrip("/")
+    url += route.format(id=dict(payload).get("id", ""))
+    headers = {"Content-Type": "application/json"}
+    token = tree_doctor._real_token()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8") or "null")
+    except urllib.error.HTTPError as error:  # the daemon answered: a refusal is not a network failure
+        raise ts.TreeError(f"{tool} refused ({error.code}): {error.read().decode('utf-8', 'replace')[:200]}")
+
+
+def run_send(args) -> dict:
+    tree_id = ts.resolve_tree_id(args)
+    payload = json.loads(args.payload)
+    return {"verb": "pending", **deliver(tree_id, args.node, args.transition, args.tool, payload, daemon_call)}
+
+
+def run_replay(args) -> dict:
+    """Send every queued entry once, oldest first; a delivered entry is removed, a failure stops."""
+    tree_id = ts.resolve_tree_id(args)
+    sent = 0
+    for data, path in _entries(tree_id):
+        try:
+            daemon_call(data["tool"], data["payload"])
+        except OSError as error:
+            return {"verb": "pending", "replayed": sent, "stopped": str(error), "pending": len(_entries(tree_id))}
+        path.unlink(missing_ok=True)
+        sent += 1
+    return {"verb": "pending", "replayed": sent, "pending": 0}
+
+
 def run_list(args) -> dict:
     return {"pending": [d for d, _ in _entries(ts.resolve_tree_id(args))]}
 
@@ -106,6 +179,14 @@ def configure(parser) -> None:
     add.add_argument("--payload", required=True, help="JSON payload to replay")
     lst = sub.add_parser("list", help="list queued entries in seq order")
     ts.add_tree_arg(lst)
+    snd = sub.add_parser("send", help="call the daemon with 3 retries and backoff; queue the payload if it stays down")
+    ts.add_tree_arg(snd)
+    snd.add_argument("--node", required=True)
+    snd.add_argument("--transition", required=True)
+    snd.add_argument("--tool", required=True, choices=sorted(_ROUTES))
+    snd.add_argument("--payload", required=True, help="the node_* args as JSON (with `id`)")
+    rep = sub.add_parser("replay", help="send the queued entries once, oldest first")
+    ts.add_tree_arg(rep)
     clr = sub.add_parser("clear", help="drop one entry by key, or all")
     ts.add_tree_arg(clr)
     clr.add_argument("--node")
@@ -119,6 +200,10 @@ def run(args) -> dict:
         return run_add(args)
     if action == "list":
         return run_list(args)
+    if action == "send":
+        return run_send(args)
+    if action == "replay":
+        return run_replay(args)
     return run_clear(args)
 
 

@@ -26,22 +26,18 @@ import { chordMatches, focusedField, insertIntoField, pageChord } from "../lib/d
 /**
  * The dictation and memo capture, held by the shell rather than by the Voice page.
  *
- * The two chords are global at the operating system: the host answers them from any window, in any
- * application, with `voice://start` and `voice://stop`. Until 2026-09-21 the only listener was the
- * Voice page, so pressed anywhere else the host moved to `recording` with no microphone open, and the
- * second press left it in `transcribing` for good — only `voice_paste` or `voice_abandon` bring it
- * back, and nothing was there to send either. A dictation is pasted into whatever application has
- * focus, so the answer is not the conversation chord's (`ConversationChord.tsx` takes the person to
- * the Voice page): moving this window to another page is no part of dictating into a text editor. So
- * the microphone, the POST and the paste live here, mounted on every page, and the Voice page draws
- * this state and presses the same controls.
+ * The two chords are global at the operating system: the host answers them from any window with
+ * `voice://start` and `voice://stop`. With a listener only on the Voice page, a press elsewhere
+ * left the host in `recording` or `transcribing` for good (only `voice_paste` or `voice_abandon`
+ * bring it back). A dictation is pasted into whatever application has focus, so unlike the
+ * conversation chord (`ConversationChord.tsx`) it must not navigate this window. So the microphone,
+ * the POST and the paste live here, mounted on every page; the Voice page draws this state and
+ * presses the same controls.
  *
- * **The split held throughout**: the WEBVIEW owns the microphone and the POST — using
- * `lib/capture.ts` — and the HOST owns the tray icon and the paste, which is why a finished
- * dictation's text crosses back out through `invoke("voice_paste", …)` rather than being typed by the
- * webview itself. Audio bytes cannot cross that boundary the other direction either: Tauri IPC
- * serialises arguments as JSON, so recording happens here and only the already-encoded bytes ever
- * leave via `fetch`.
+ * **The split**: the WEBVIEW owns the microphone and the POST (`lib/capture.ts`); the HOST owns the
+ * tray icon and the paste, so a finished dictation's text crosses out through
+ * `invoke("voice_paste", …)`. Tauri IPC serialises arguments as JSON, so recording happens here and
+ * only the already-encoded bytes leave via `fetch`.
  *
  * `invoke("voice_hotkey", { memo })` is the page's capture buttons standing in for that same chord
  * while the window IS focused; its resolved phase decides whether to start recording or to stop and

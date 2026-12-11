@@ -11,6 +11,7 @@ import { isApiRefusal } from "../data/client";
 import {
   GRANTABLE_ACTIONS,
   GRANT_MODES,
+  effectiveGrantMode,
   teamRunIsAlive,
   useCreateTeam,
   useDeleteTeam,
@@ -35,20 +36,16 @@ import { daemonProse } from "./prose";
  * them would wipe the other half every time it saved. There is no `id` field —
  * the daemon slugs one from the name, and renaming never changes it.
  *
- * Five sections rather than eleven boxes in a column, because the eleven are not
- * one list: identity, leadership, staff, powers and limits are five different
- * questions, and the limits split again into the two kinds §2.2 of the design
- * separates: what the whole team does at once, and what each single task may
- * use. The one ceiling something occupies right now carries its live reading.
+ * Five sections (identity, leadership, staff, powers, limits); the limits split again into what
+ * the whole team does at once and what each single task may use. The one ceiling something
+ * occupies right now carries its live reading.
  *
  * ## The guard
  *
  * A department can grow its own roster while this form is open: approving a
  * recruitment on the Decisions tab inserts straight into `team_members`
- * (`core/src/team.rs:1749`). Seeded at 09:41, hired at 09:52, saved at 09:58 —
- * and the save re-sends the four members it was seeded with, `replace_roster`
- * deletes five and re-inserts four, and the new hire is gone with nothing on
- * screen having gone wrong.
+ * (`core/src/team.rs:1749`). A save then re-sends only the members the form was seeded with,
+ * `replace_roster` deletes the new hire, and nothing on screen went wrong.
  *
  * So the form re-reads the department at submit and compares it with what it was
  * seeded with, raising only fields that changed underneath something nobody was
@@ -539,8 +536,6 @@ function TeamForm({
           ) : (
             <ul className="teams-check-list">
               {members.map((agent) => {
-                // Said in the row it is about. A second row of chips under the list repeated
-                // every ticked name only to hang this one fact on it.
                 const elsewhere = shared.filter(
                   (other) => other.members.includes(agent.id) || other.director_agent_id === agent.id,
                 );
@@ -583,7 +578,7 @@ function TeamForm({
       <Section
         flat={dialog !== undefined}
         title="Powers"
-        note="What this team may do without asking you. Does it: acts on its own. Asks first: drafts it and waits for your OK. Asks you: cannot act, you do it."
+        note="What this team may do without asking you. Does it: acts on its own. Asks first: drafts it and waits for your OK. Asks you: cannot act, you do it. Calendar always asks first: it never acts on its own."
       >
         <Grants grants={form.grants} onChange={(grants) => edit("grants", { grants })} />
       </Section>
@@ -820,9 +815,7 @@ function Section({
 
 /**
  * One group of ceilings, drawn as the Powers rows are: a bordered row per setting, its name on the
- * left and its control on the right. The limits used to be a grid of bare boxes under uppercase
- * eyebrows, and read as a spreadsheet nobody had explained; a list of sentences with a control
- * each reads as the settings they are.
+ * left and its control on the right.
  */
 function LimitGroup({ title, children }: { title: string; children: React.ReactNode }) {
   const titleId = useId();
@@ -943,8 +936,7 @@ function StepperRow({
 
 /**
  * The live reading under "Tasks running at the same time": the ceiling a person is setting, with
- * what is occupying it right now. It sat in the limits grid as a cell of its own, between two
- * inputs, where it read as a third setting.
+ * what is occupying it right now.
  */
 function LiveNow({ value, ceiling }: { value: number; ceiling: number | null }) {
   return (
@@ -957,8 +949,8 @@ function LiveNow({ value, ceiling }: { value: number; ceiling: number | null }) 
 
 /**
  * The spending ceiling: an amount, or none at all. "None" is a box to tick rather than a blank
- * to leave, because a blank box reads as something not yet filled in. What is saved is the same
- * as before: no ceiling is a blank, sent as `null` and never as `0`, which is a real ceiling.
+ * to leave, because a blank box reads as something not yet filled in. No ceiling is a blank,
+ * sent as `null` and never as `0`, which is a real ceiling.
  */
 function CeilingRow({ value, onChange }: { value: string; onChange: (value: string) => void }) {
   const inputId = useId();
@@ -1063,12 +1055,19 @@ export const POWER_LABEL: Record<(typeof GRANTABLE_ACTIONS)[number], string> = {
  * it", and nothing at all is "asks you", the same three words the console's
  * table uses, which is why the empty option is spelled out rather than being a
  * blank line at the top of the list.
+ *
+ * Calendar has no "does it": the daemon always asks first for it, so a stored
+ * `allow` is shown as "asks first". Showing it rewrites nothing — only picking
+ * an option does.
  */
 function Grants({ grants, onChange }: { grants: TeamGrant[]; onChange: (grants: TeamGrant[]) => void }) {
   return (
     <ul className="teams-grants" aria-label="Grants">
       {GRANTABLE_ACTIONS.map((kind) => {
-        const current = grants.find((grant) => grant.kind === kind)?.mode ?? "";
+        const grant = grants.find((held) => held.kind === kind);
+        const current = grant === undefined ? "" : effectiveGrantMode(grant);
+        // A mode the daemon would read as another one is not a choice to offer.
+        const offered = GRANT_MODES.filter((mode) => effectiveGrantMode({ kind, mode }) === mode);
         return (
           <li className="teams-grant" key={kind}>
             <span className="teams-grant-label" title={kind}>
@@ -1084,7 +1083,7 @@ function Grants({ grants, onChange }: { grants: TeamGrant[]; onChange: (grants: 
               }}
             >
               <option value="">Asks you</option>
-              {GRANT_MODES.map((mode) => (
+              {offered.map((mode) => (
                 <option key={mode} value={mode}>
                   {mode === "propose" ? "Asks first" : "Does it"}
                 </option>

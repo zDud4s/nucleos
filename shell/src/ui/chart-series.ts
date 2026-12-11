@@ -1,8 +1,8 @@
 /**
  * The vocabulary every day-by-day chart shares: a day, its parts, and the keys that name them.
  *
- * Lifted out of the old stacked `BarChart` so `AreaChart` and `ShareBar` speak the same types
- * and, above all, pick the same colour for the same key. `seriesClass` is the one place that
+ * `AreaChart` and `ShareBar` speak the same types and, above all, pick the same colour for the
+ * same key. `seriesClass` is the one place that
  * decides it: a chart's tooltip swatch and the share bar under it agree because they call this
  * with the same keys.
  */

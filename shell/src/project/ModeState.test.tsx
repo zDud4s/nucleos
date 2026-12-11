@@ -65,9 +65,9 @@ const css = () =>
 
 describe("the mode switch says which mode is set", () => {
   /**
-   * The pressed segment used to paint `--surface-raised` inside an `Inset` that is also Raised, so
-   * the setting differed from its neighbours by text colour alone while the green offer beside it
-   * read as selected. jsdom applies no stylesheet, so the sheet is where this is asserted.
+   * The pressed segment must not paint `--surface-raised` inside an `Inset` that is also Raised, or
+   * the setting differs from its neighbours by text colour alone while the green offer beside it
+   * reads as selected. jsdom applies no stylesheet, so the sheet is where this is asserted.
    */
   it("marks the setting with a shape, and steps down a rung inside an inset", () => {
     const sheet = css();
@@ -107,8 +107,7 @@ describe("the mode switch says which mode is set", () => {
     expect(document.activeElement).toBe(off);
   });
 
-  // Changed from "a locked offer stays reachable ... inert": the owner's rule is that activating is
-  // never blocked, so the offer is live and the standing sentence says what is missing.
+  // Activating is never blocked, so the offer is live and the standing sentence says what is missing.
   it("an offer without enough shadow proof is live and is described by what is missing", async () => {
     await openState(
       settingsState({ promotable: false, classes_ready: 2, classes_total: 5 }),
@@ -285,8 +284,8 @@ describe("letting a project act without enough shadow proof (warn, never block)"
     expect(await screen.findByText(/Could not reach the .*: this project.s setting is unchanged/)).toBeTruthy();
   });
 
-  // Passes already in RED: with no roster there is no switch, and it must stay that way (a read
-  // that failed is never drawn as proof). Guards the GREEN from "fixing" the loading state.
+  // With no roster there is no switch, and it must stay that way (a read that failed is never drawn
+  // as proof).
   it("a roster that never answered offers nothing to press, so nothing can be sent as proven", async () => {
     await openState(settingsState(SHORT), new Set(["/projects"]), AUTHORITY);
 
@@ -438,7 +437,7 @@ describe("the readings", () => {
     ).toBeTruthy();
 
     // Read once and not polled, so it says when.
-    expect(within(readingsSection).getByText(/^Last 30 days, read at \d\d:\d\d\.$/)).toBeTruthy();
+    expect(within(readingsSection).getByTitle(/^Last 30 days, read at \d\d:\d\d\.$/)).toBeTruthy();
   });
 
   it("puts the reading time and the trends link on the Readings title line", async () => {
@@ -450,7 +449,7 @@ describe("the readings", () => {
     expect(head).not.toBeNull();
     expect(within(head as HTMLElement).getByRole("link", { name: "See trends" })).toBeTruthy();
     expect(
-      await within(head as HTMLElement).findByText(/^Last 30 days, read at \d\d:\d\d\.$/),
+      await within(head as HTMLElement).findByTitle(/^Last 30 days, read at \d\d:\d\d\.$/),
     ).toBeTruthy();
   });
 
@@ -532,8 +531,8 @@ describe("branches", () => {
   });
 
   /**
-   * A poll that fails after a good one keeps the branches and dates them. Before, the whole panel
-   * turned into "its folder may have moved", which is the wrong sentence for a missed poll.
+   * A poll that fails after a good one keeps the branches and dates them, rather than turning the
+   * whole panel into "its folder may have moved", the wrong sentence for a missed poll.
    */
   it("keeps the last good branches and says how old they are", async () => {
     const failing = new Set<string>();

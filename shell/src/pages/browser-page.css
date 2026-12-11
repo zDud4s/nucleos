@@ -171,12 +171,6 @@
   outline-offset: 2px;
 }
 
-.browser-agent-notice {
-  margin: 0;
-  color: var(--text-faint);
-  font-size: var(--text-sm);
-}
-
 .browser-content {
   position: relative;
   flex: 1;

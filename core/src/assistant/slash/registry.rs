@@ -16,7 +16,7 @@ struct Builtin {
     aliases: &'static [&'static str],
 }
 
-/// Every built-in. A phase that adds a command adds one entry here and a branch in its runner.
+/// Every built-in. A new command adds one entry here and a branch in its runner.
 const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "help",

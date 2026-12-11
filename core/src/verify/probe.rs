@@ -1,4 +1,4 @@
-//! Proofs on the master head (task-claims spec 2026-10-22, section 3 Verify, cases 2 and 3).
+//! Proofs on the master head.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -459,6 +459,7 @@ pub(super) async fn prove(
             cover: false,
             task_id: None,
             groups: step.groups.clone(),
+            force: false,
         };
         match verify::submit(executor, Caller::Probe, &request).await {
             Ok(id) => ticket_ids.push(id),
@@ -505,7 +506,7 @@ pub(super) async fn prove(
                         .files
                         .extend(unit.failed_files.iter().cloned());
                 }
-                verify_runs::STATUS_ERRORED | "unknown" => {
+                verify_runs::STATUS_ERRORED | verify_runs::STATUS_INFRA | "unknown" => {
                     return Err(format!("a proof unit ended {}", unit.status));
                 }
                 _ => {}
@@ -608,7 +609,7 @@ async fn run_probe(
     };
     // `None` deletes the probing row (passed, or aborted: either way nothing is proven red).
     // The ticket is passed so a stale probe can never settle another ticket's live probe
-    // (chunk 1, Task 8: a foreign probe comes back untouched, still `probing`).
+    // (a foreign probe comes back untouched, still `probing`).
     let settled = store::finish_probe(
         &executor.pool,
         task_id,

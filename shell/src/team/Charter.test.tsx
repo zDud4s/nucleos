@@ -182,6 +182,29 @@ describe("Charter - saving", () => {
   });
 });
 
+describe("Charter - powers", () => {
+  const offered = (select: HTMLSelectElement) => [...select.options].map((option) => option.textContent);
+
+  it("never offers Does it for Calendar, and still does for the others", async () => {
+    await renderCharter(teamView());
+
+    const calendar = (await screen.findByLabelText("Calendar grant")) as HTMLSelectElement;
+    expect(offered(calendar)).toEqual(["Asks you", "Asks first"]);
+    for (const label of ["Documents grant", "Email grant"]) {
+      const other = screen.getByLabelText(label) as HTMLSelectElement;
+      expect(offered(other)).toEqual(["Asks you", "Asks first", "Does it"]);
+    }
+  });
+
+  it("shows a stored calendar `allow` as Asks first without counting it as a change", async () => {
+    await renderCharter(teamView({ grants: [{ kind: "calendar_event", mode: "allow" }] }));
+
+    const calendar = (await screen.findByLabelText("Calendar grant")) as HTMLSelectElement;
+    expect(calendar.value).toBe("propose");
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+  });
+});
+
 describe("Charter - the form's own checks", () => {
   it("marks an out-of-range ceiling, says the range, and refuses to save it", async () => {
     await renderCharter(teamView());
@@ -337,7 +360,7 @@ describe("Charter - staff", () => {
 
 describe("Charter - the drift guard", () => {
   it("asks when the re-read differs from the seed in a field nobody was editing", async () => {
-    // 09:41 seeded with two; 09:52 a recruit is hired on the Decisions tab.
+    // Seeded with two; a recruit is then hired on the Decisions tab.
     const after = teamView({ members: ["controller", "auditor", "tax-analyst"] });
     await renderCharter(teamView(), { later: after });
 
@@ -400,7 +423,7 @@ describe("Charter - the drift guard", () => {
     const after = teamView({ members: ["controller", "auditor", "tax-analyst"] });
     await renderCharter(teamView(), { later: after });
 
-    // Staff is a list of checkboxes now: untick everybody but the controller.
+    // Untick everybody but the controller.
     fireEvent.click(await screen.findByRole("checkbox", { name: /auditor/ }));
 
     fireEvent.click(await screen.findByRole("button", { name: "Save" }));

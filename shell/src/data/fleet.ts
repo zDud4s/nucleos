@@ -11,8 +11,7 @@ import type { Proposal } from "./system";
  * the exclusions. Read by the Workspace, Occupancy, ModeCode, Roster and Autopilot
  * (the exclusions panel included); the Fleet page itself reads its tree from
  * `fleet/` over a stream. The shapes below were read off
- * `core/src/http.rs` and the modules it delegates to rather than inferred from
- * a name — field for field, including the ones the old shell never declared.
+ * `core/src/http.rs` and the modules it delegates to, field for field.
  */
 
 /**
@@ -182,10 +181,6 @@ export interface JobItem {
    * `pending` | `running` | `implemented` | `passed` | `failed` | `skipped` |
    * `cancelled` | `gate_*`, and — only in a job a team directs — `merging` |
    * `conflicted` | `reverted` | `orphaned`.
-   *
-   * Those last four had been left out of this list while `itemReading` already
-   * rendered them, which is the wrong way round: the type is what a reader
-   * checks before writing the switch.
    */
   status: string;
   /**
@@ -214,8 +209,7 @@ export interface JobItem {
    * said it would touch.
    *
    * Both empty for a job without a team. Together they are the whole answer to
-   * *why are these two items running and not those two* — until they were on
-   * the wire, the queue was a list of statuses with the reasoning removed.
+   * *why are these two items running and not those two*.
    */
   depends_on: number[];
   files: string[];
@@ -277,6 +271,10 @@ export interface RunSearchResult {
   launched_by_chat_id?: string | null;
   /** That conversation's title, when it has one. */
   launched_by_chat_title?: string | null;
+  /** The job this run belongs to (`runs.job_id`); null outside any job. */
+  job_id?: number | null;
+  /** The tree job whose work node launched this run; null otherwise. */
+  tree_job_id?: string | null;
   /** Only on a folded row: how many turns the conversation has. */
   turns?: number | null;
   /** Only on a folded row: how many of those turns are running now. */
@@ -483,11 +481,9 @@ export function useCreateJob() {
  * **`apiText`, never `apiFetch`.** The two routes answer success differently and
  * neither answers with a document: `cancel_job` returns `204 No Content`, while
  * `cancel_run` returns a bare `StatusCode::OK` — a **200 with an empty body**.
- * `apiFetch` exempts only 204/205 from parsing, so the run half turned every
- * successful cancel into "the daemon answered with a body that is not JSON" and
- * the card reported a failure for work that really had stopped. `apiText` reads
- * both as the empty string, which is what they are. Same idiom, same reason, as
- * `useCancelRun` in `data/runs.ts`.
+ * `apiFetch` exempts only 204/205 from parsing, so a 200 with an empty body would
+ * read as "not JSON" and report a failure for work that really stopped. `apiText`
+ * reads both as the empty string. Same idiom as `useCancelRun` in `data/runs.ts`.
  */
 export function useCancelSlotOwner() {
   const queryClient = useQueryClient();

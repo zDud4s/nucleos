@@ -989,4 +989,67 @@ mod tests {
                 .all(|s| s.confidence == "exact")
         );
     }
+
+    /// `wait_background` outranks `idle`, so a background wait longer than the idle
+    /// threshold is one `wait_background` span, never split.
+    #[test]
+    fn a_background_wait_longer_than_the_idle_threshold_is_not_split() {
+        let mut launch = background(
+            att("a1", "main", "m1", "tool", 2, Some(3)),
+            Some(2000),
+            Some("b1"),
+        );
+        launch.tool_use_id = "toolu_bg".into();
+        let rows = SessionRows {
+            turns: vec![turn(1, 0)],
+            messages: vec![
+                msg("main", "m1", 1, 2, true),
+                msg("main", "m2", 4, 5, false),
+                msg("main", "m3", 2001, 2005, false),
+            ],
+            attempts: vec![launch],
+            markers: vec![marker("main", "bg_notification", "toolu_bg", 2000)],
+        };
+        let spans = build_spans(&rows, IDLE);
+        assert_partition(&spans, "main", 0, 2005);
+        assert_eq!(
+            shape(&spans, "main"),
+            expect(&[
+                ("model", 0, 2),
+                ("tool", 2, 3),
+                ("model", 3, 5),
+                ("wait_background", 5, 2000),
+                ("model", 2000, 2005),
+            ])
+        );
+    }
+
+    /// `wait_machine` exists only when the heavy log adapter does; the lane builder has
+    /// no such input, so no scenario it is given ever yields one.
+    #[test]
+    fn the_lane_builder_never_emits_wait_machine() {
+        let mut launch = background(
+            att("a1", "main", "m1", "tool", 2, Some(3)),
+            Some(1500),
+            Some("b1"),
+        );
+        launch.tool_use_id = "toolu_bg".into();
+        let rows = SessionRows {
+            turns: vec![turn(1, 0), turn(2, 3000)],
+            messages: vec![
+                msg("main", "m1", 1, 2, true),
+                msg("main", "m2", 4, 5, true),
+                msg("main", "m3", 3001, 3005, false),
+            ],
+            attempts: vec![
+                launch,
+                att("a2", "main", "m2", "tool", 5, Some(900)),
+                att("a3", "main", "m2", "agent", 5, Some(60)),
+            ],
+            markers: vec![marker("main", "bg_notification", "toolu_bg", 1500)],
+        };
+        let spans = build_spans(&rows, IDLE);
+        assert!(!spans.is_empty());
+        assert!(spans.iter().all(|s| s.kind != "wait_machine"), "{spans:?}");
+    }
 }

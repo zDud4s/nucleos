@@ -1,0 +1,10 @@
+/* Forum topics in a channel's detail. Tokens only. */
+.topics-rows { list-style: none; margin: var(--space-2) 0 0; padding: 0; }
+.topics-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+  padding-block: var(--space-1);
+}
+.topics-action { margin-left: auto; }

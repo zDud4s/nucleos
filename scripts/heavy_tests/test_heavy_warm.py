@@ -3,8 +3,8 @@
 detached pre-build of a worktree (default `cargo test -p nucleos-core -p nucleos-app -p nucleos-daemon --no-run`, kind cargo,
 weight 2) that is queued at priority 3, so it never delays any real request (prio <= 2),
 runs at below-normal CPU priority, is deduped per worktree, is skipped when the worktree is
-already warm (fingerprint registry hit), inherits priority from a real run waiting on its
-worktree lock, does nothing under NUCLEOS_HEAVY=0, and is marked `"warm": true` in log.jsonl.
+already warm (fingerprint registry hit), holds no worktree lock while queued, does nothing
+under NUCLEOS_HEAVY=0, and is marked `"warm": true` in log.jsonl.
 
 `warm` does not exist yet, so every test here fails for that reason (argparse-style failure,
 or the build is never admitted). Hermetic: temp NUCLEOS_HEAVY_DIR, throwaway git repos as
@@ -396,13 +396,12 @@ class WarmTests(unittest.TestCase):
         self.assertTrue(wait_for(lambda: (p := self.d / "no-run.pclass").exists() and p.read_text().strip() != ""))
         pclass = int((self.d / "no-run.pclass").read_text())
         self.assertIn(pclass, (BELOW_NORMAL, IDLE), f"priority class {pclass:#x}")
-        # A normal request is NOT lowered: it runs at whatever class this test runs at. Compared
-        # with our own class rather than "not below normal", because a CI runner may start the
-        # whole job below normal already, and every child of it inherits that.
+        # A normal request is below normal too (the pressure guard starts every brokered child
+        # there, 2026-11-29), but never lower than a warm: not idle.
         real = self.broker("real", self.repo_b, prio=1)
         self.assert_started("real")
         self.assertTrue(wait_for(lambda: (p := self.d / "real.pclass").exists() and p.read_text().strip() != ""))
-        self.assertEqual(int((self.d / "real.pclass").read_text()), own_priority_class())
+        self.assertEqual(int((self.d / "real.pclass").read_text()), BELOW_NORMAL)
         self.stop("real")
         self.assertEqual(real.wait(timeout=20), 0)
 
@@ -470,7 +469,8 @@ class WarmTests(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("already warm", out)
         self.assertNotIn("already warming", out)
-        self.assertLess(elapsed, 4.0)
+        # Load-proof backstop only; the order, queue and log checks below prove nothing ran.
+        self.assertLess(elapsed, 30.0)
         time.sleep(1.5)
         self.assertEqual(self.order(), ["no-run"], "a warm worktree must not run the build again")
         self.assertEqual(self.queue_names(), [])
@@ -494,40 +494,38 @@ class WarmTests(unittest.TestCase):
                         "the edited worktree should have been warmed")
 
     # 7
-    def test_a_prio2_waiter_on_the_worktree_lock_lifts_the_warm(self) -> None:
+    def test_a_queued_warm_holds_no_lock_a_same_worktree_run_does_not_wait_on_it(self) -> None:
         self.fill_capacity()
-        # The lifted warm is admitted and then, by design (test 10), preempted for the very
-        # waiter that lifted it: the yield watcher asks every 2 polls. Under load the fake
-        # needs more than the default 0.2 s to write its marker, and a warm killed before
-        # that looks as if it was never admitted ("no-run never started"). Only the warm's
-        # own broker gets the slow poll, so its first yield check comes 3 s after it starts
-        # and the marker is long written; the other brokers keep polling fast.
-        rc, out, _ = self.warm(self.repo_a, capacity=2, NUCLEOS_HEAVY_POLL_S="1.5")
+        rc, out, _ = self.warm(self.repo_a, capacity=2)
         self.assertEqual(rc, 0, out)
         self.assert_queued_prio(3)
-        # A prio-2 request for ANOTHER worktree, queued after the warm: without inheritance
-        # it would beat the prio-3 warm.
         self.broker("other", self.repo_c, prio=2, capacity=2)
         self.assert_queued_prio(2)
-        # A prio-2 run of the SAME worktree waits on the worktree lock the warm holds: the
-        # warm is the compile it needs, so the warm's effective priority becomes 2 and, being
-        # older, it goes before the other prio-2 request.
+        # A run of the SAME worktree as the queued warm: the warm holds no lock yet, so this
+        # run goes straight to the token queue and there is nothing for the warm to inherit.
         self.broker("same", self.repo_a, prio=2, capacity=2)
-        self.assertTrue(wait_for(lambda: len(self.waiter_files()) >= 1),
-                        "the same-worktree run never queued on the lock")
+        self.assert_queued_prio(2, n=2)
         time.sleep(0.6)
+        self.assertEqual(self.waiter_files(), [], "nobody holds the lock, so nobody waits on it")
+        self.assertEqual([r for r in self.lock_records()
+                          if same_path(r.get("worktree", ""), self.repo_a)], [],
+                         "a queued warm must not hold its worktree lock")
         self.stop("blk")
+        self.assert_started("other")
+        self.stop("other")
+        self.assert_started("same")
+        self.assertFalse(self.started("no-run"), "the warm ran ahead of a real request")
+        self.stop("same")
         self.assert_started("no-run")
-        self.assertEqual(self.order()[:2], ["blk", "no-run"],
-                         "the lifted warm should be admitted before the other prio-2 request")
-        self.assertFalse(self.started("other"))
+        self.assert_order(["blk", "other", "same", "no-run"])
 
     # 8
     def test_warm_does_nothing_when_the_broker_is_off(self) -> None:
         rc, out, elapsed = self.warm(self.repo_a, NUCLEOS_HEAVY="0")
         self.assertEqual(rc, 0, out)
         self.assertNotIn("already", out)
-        self.assertLess(elapsed, 4.0)
+        # Load-proof backstop only; the order, queue and log checks below prove nothing ran.
+        self.assertLess(elapsed, 30.0)
         time.sleep(1.5)
         self.assertEqual(self.order(), [], "NUCLEOS_HEAVY=0 must not build anything")
         self.assertEqual(self.queue_names(), [])

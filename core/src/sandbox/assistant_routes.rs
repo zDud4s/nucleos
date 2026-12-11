@@ -24,6 +24,7 @@ pub const ASSISTANT_ROUTES: &[(Method, &str)] = &[
     (Method::GET, "/teams"),
     (Method::GET, "/jobs"),
     (Method::GET, "/jobs/{id}"),
+    (Method::GET, "/runs"),
     (Method::GET, "/runs/{id}"),
     (Method::GET, "/projects/{id}/ls"),
     (Method::GET, "/projects/{id}/cat"),

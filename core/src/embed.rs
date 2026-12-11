@@ -1,4 +1,4 @@
-//! Local (Ollama) embeddings of knowledge rows (spec 5.4, D6).
+//! Local (Ollama) embeddings of knowledge rows.
 //!
 //! Embeddings are always local: no text of a project goes to a hosted service for this. Nothing in
 //! this module logs a title, a body, a query or a vector.
@@ -15,9 +15,8 @@ use sqlx::{Row, SqliteConnection, SqlitePool};
 /// The deadline a briefing gives an embedding: past it the briefing goes without similarity.
 pub const EMBED_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Texts per batched embed request in a backfill. Measured 2026-11 on qwen3-embedding:0.6b with
-/// ~350-char texts: 20 per request was the fastest (1.8x over singles, 0.28 s a request); 50 gave
-/// no further gain and a 0.7 MB response.
+/// Texts per batched embed request in a backfill. Measured on qwen3-embedding:0.6b with ~350-char
+/// texts: 20 per request was the fastest; 50 gave no further gain and a 0.7 MB response.
 pub const EMBED_BATCH: usize = 20;
 
 /// The client's own timeout, long enough for a cold model load on a write or a backfill.
@@ -67,13 +66,13 @@ pub fn query_input(model: &str, query: &str) -> String {
 /// each use site takes the profile of the model its vectors were made with.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Thresholds {
-    /// A new learning is the same as a stored one (spec 5.3).
+    /// A new learning is the same as a stored one.
     pub sim_same: f32,
-    /// A new learning resembles a stored one (spec 5.3).
+    /// A new learning resembles a stored one.
     pub sim_near: f32,
     /// Lessons cluster into a generalisation group (also the note floor).
     pub generalise_cluster: f32,
-    /// Rows cluster into a theme (spec 6.2).
+    /// Rows cluster into a theme.
     pub themes_cluster: f32,
     /// A note-to-note cosine counts as a relation.
     pub related_floor: f64,
@@ -81,7 +80,7 @@ pub struct Thresholds {
 
 impl Thresholds {
     /// The profile of `model`: the nomic-tuned values unless it is `qwen3-embedding*`, whose values
-    /// come from a 2026-11 synthetic PT/EN calibration.
+    /// come from a synthetic PT/EN calibration.
     pub fn for_model(model: &str) -> Self {
         if is_qwen3(model) {
             Self {
@@ -170,22 +169,25 @@ impl OllamaEmbedder {
     /// The one HTTP call to `/api/embed`: `input` is a string or an array of strings. Returns the
     /// parsed response body.
     async fn request(&self, input: serde_json::Value) -> std::io::Result<serde_json::Value> {
-        let response = self
-            .client
-            .post(format!("{}/api/embed", self.base_url))
-            .json(&serde_json::json!({"model": self.model, "input": input}))
-            .send()
-            .await
-            .map_err(classify)?;
-        let status = response.status();
-        if !status.is_success() {
-            let detail = response.text().await.unwrap_or_default();
-            return Err(std::io::Error::other(format!(
-                "Ollama returned {status}: {}",
-                detail.trim()
-            )));
-        }
-        response.json::<serde_json::Value>().await.map_err(classify)
+        crate::models::local_gate::run(async {
+            let response = self
+                .client
+                .post(format!("{}/api/embed", self.base_url))
+                .json(&serde_json::json!({"model": self.model, "input": input}))
+                .send()
+                .await
+                .map_err(classify)?;
+            let status = response.status();
+            if !status.is_success() {
+                let detail = response.text().await.unwrap_or_default();
+                return Err(std::io::Error::other(format!(
+                    "Ollama returned {status}: {}",
+                    detail.trim()
+                )));
+            }
+            response.json::<serde_json::Value>().await.map_err(classify)
+        })
+        .await
     }
 }
 
@@ -444,19 +446,28 @@ pub async fn backfill(
         // One batched request per chunk; if it fails, the rows go one by one so the bad one is
         // found and the rest still embed.
         let texts: Vec<String> = chunk.iter().map(|(_, text)| text.clone()).collect();
-        let mut batched = embedder.embed_many(&texts).await.ok().map(Vec::into_iter);
+        let mut batched = match embedder.embed_many(&texts).await {
+            Ok(vectors) => Some(vectors.into_iter()),
+            // An interactive call took the model: end the pass, no fallback and no blame.
+            Err(error) if crate::models::local_gate::is_preempted(&error) => break 'pass,
+            Err(_) => None,
+        };
         for (id, text) in chunk {
             let id = *id;
             let vector = match batched.as_mut().and_then(Iterator::next) {
                 Some(vector) => Ok(vector),
                 None => embedder.embed(text).await,
             };
-            let Ok(vector) = vector else {
-                failing.push(id);
-                if failing.len() >= DOWN_AFTER {
-                    break 'pass;
+            let vector = match vector {
+                Ok(vector) => vector,
+                Err(error) if crate::models::local_gate::is_preempted(&error) => break 'pass,
+                Err(_) => {
+                    failing.push(id);
+                    if failing.len() >= DOWN_AFTER {
+                        break 'pass;
+                    }
+                    continue;
                 }
-                continue;
             };
             let mut conn = pool.acquire().await?;
             for failed in failing.drain(..) {
@@ -1112,6 +1123,46 @@ mod tests {
             }
             Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
         }
+    }
+
+    /// An embedder whose every call is preempted by an interactive call.
+    struct Preempted {
+        singles: Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Embedder for Preempted {
+        fn model(&self) -> &str {
+            "m"
+        }
+
+        async fn embed(&self, _text: &str) -> std::io::Result<Vec<f32>> {
+            *self.singles.lock().unwrap() += 1;
+            Err(crate::models::local_gate::preempted_error())
+        }
+
+        async fn embed_many(&self, _texts: &[String]) -> std::io::Result<Vec<Vec<f32>>> {
+            Err(crate::models::local_gate::preempted_error())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_preempted_batch_ends_the_pass_without_singles_or_failure_records() {
+        let pool = test_pool().await;
+        seed(&pool, "alpha", "active", "one").await;
+        seed(&pool, "alpha", "active", "two").await;
+        let embedder = Preempted {
+            singles: Mutex::default(),
+        };
+
+        assert_eq!(backfill(&pool, &embedder, 10).await.unwrap(), 0);
+
+        assert_eq!(*embedder.singles.lock().unwrap(), 0);
+        let failures: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_embed_failures")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(failures, 0);
     }
 
     #[tokio::test]

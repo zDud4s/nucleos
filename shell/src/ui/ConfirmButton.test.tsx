@@ -189,9 +189,8 @@ describe("ConfirmButton", () => {
 
     // And the prefix is load-bearing: the announcement is not a second exact copy of the
     // label, so `getByText` on the label still finds one node. That node is the label's own
-    // span rather than the button since the width was reserved — both labels live in the
-    // stack now — so what is asserted is that it is the span inside THIS button, and that
-    // the region did not become a second copy of the words on it.
+    // span, not the button (both labels live in the stack), so assert it is the span inside THIS
+    // button and that the region did not become a second copy of the words on it.
     const drawn = screen.getByText("Really delete");
     expect(drawn.tagName).toBe("SPAN");
     expect(drawn.closest("button")).toBe(screen.getByRole("button", { name: "Really delete" }));
@@ -249,8 +248,7 @@ describe("ConfirmButton", () => {
     const button = screen.getByRole("button", { name: "Let it act" });
     expect(button.getAttribute("aria-describedby")).toBe("consequence-1");
     // A description is not a name: the button is still found by the words on it. `textContent`
-    // is no longer that question — it reads both labels now, because the hidden one is what
-    // holds the width — so ask what is SHOWING.
+    // reads both labels (the hidden one holds the width), so ask what is SHOWING.
     const showing = button.querySelectorAll(".ui-confirm-stack > :not([aria-hidden])");
     expect(showing).toHaveLength(1);
     expect(showing[0].textContent).toBe("Let it act");
@@ -269,8 +267,8 @@ describe("ConfirmButton", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Let it act" }));
 
-    // The eye gets the label; the ear used to get the same two words. What somebody needs
-    // before pressing again is what it MEANS, and that is the sentence the caller prints.
+    // The eye gets the label; the ear gets what it MEANS, the sentence the caller prints,
+    // not a repeat of the label.
     const said = screen.getByText(/^armed: alpha acts on its own/);
     expect(said.getAttribute("role")).toBe("status");
     expect(said.textContent).toBe(
@@ -299,8 +297,8 @@ describe("ConfirmButton", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Release kill switch" }));
 
-    // A fragment cannot be interpolated, so this used to say "armed — press again to confirm"
-    // and name nothing at all — on the control that restarts every autonomous thing there is.
+    // A fragment cannot be interpolated, so the announcement must name the action
+    // rather than only say "armed — press again to confirm".
     const said = screen.getByText(/^armed: Really release/);
     expect(said.getAttribute("role")).toBe("status");
     expect(screen.queryByText("armed: press again to confirm")).toBeNull();
@@ -397,10 +395,9 @@ describe("ConfirmButton", () => {
     );
 
     // The new sentence gets its own window rather than the remainder of the old one's. The
-    // arithmetic matters: the FIRST announcement is fourteen words, so its own window ran to
-    // 5600 ms and the 5000 ms this used to assert at was still inside it — it proved the
-    // first window was long, not that a second one had opened. At 6000 ms the first window is
-    // over and this control is still armed, which only the restart can explain.
+    // arithmetic matters: the FIRST announcement is fourteen words, so its window ran to 5600 ms.
+    // At 6000 ms the first window is over and this control is still armed, which only the
+    // restart can explain.
     act(() => {
       vi.advanceTimersByTime(3000);
     });
@@ -444,10 +441,9 @@ describe("ConfirmButton", () => {
   /**
    * The width is spent before it is needed.
    *
-   * The armed label is longer than the rest label at 48 of the 53 sites, so arming used to
-   * grow the button under the finger that had just pressed it — at the row this was measured
-   * on, into most of the box that said "Reject" a moment earlier. Both labels are in the cell
-   * from the first paint now, so the box is the wider of the two and arming moves nothing.
+   * The armed label is usually longer than the rest label, so arming would grow the button
+   * under the finger. Both labels are in the cell from the first paint, so the box is the wider
+   * of the two and arming moves nothing.
    */
   it("both labels are in the button, and only one of them is showing", () => {
     setup();

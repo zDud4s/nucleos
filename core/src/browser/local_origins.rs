@@ -142,10 +142,10 @@ pub fn forbidden_ports() -> Vec<u16> {
 
 /// The project's allowed origins; empty with no project or when the document cannot be read (the fence
 /// stays shut rather than guessing).
-pub fn origins_of(project_id: &str) -> Vec<String> {
-    if project_id.is_empty() {
+pub fn origins_of(project_id: Option<&str>) -> Vec<String> {
+    let Some(project_id) = project_id else {
         return Vec::new();
-    }
+    };
     crate::project::rules::browser_project(project_id)
         .map(|doc| doc.local_origins)
         .unwrap_or_default()
@@ -153,7 +153,7 @@ pub fn origins_of(project_id: &str) -> Vec<String> {
 
 /// `placement` with what the sidecar needs to judge loopback: the project's list and the forbidden
 /// ports. For an agent profile, in every place the núcleo builds one.
-pub fn decorate(placement: Placement, project_id: &str) -> Placement {
+pub fn decorate(placement: Placement, project_id: Option<&str>) -> Placement {
     placement
         .with_local_origins(origins_of(project_id))
         .with_forbidden_ports(forbidden_ports())
@@ -173,8 +173,7 @@ fn decision_id(project_id: &str, origin: &str) -> String {
 /// on the list, or for a forbidden port: those are not the owner's to allow. Returns whether a decision
 /// is now open (a repeat of an open one counts).
 pub async fn ask_for_origin(pool: &SqlitePool, project_id: Option<&str>, url: &str) -> bool {
-    let Some(project_id) = project_id.filter(|id| !id.is_empty() && *id != super::NO_PROJECT)
-    else {
+    let Some(project_id) = project_id else {
         return false;
     };
     let Some(origin) = origin_of_url(url) else {
@@ -183,7 +182,7 @@ pub async fn ask_for_origin(pool: &SqlitePool, project_id: Option<&str>, url: &s
     if port_of(&origin).is_none_or(|port| forbidden_ports().contains(&port)) {
         return false;
     }
-    if origins_of(project_id).contains(&origin) {
+    if origins_of(Some(project_id)).contains(&origin) {
         return false;
     }
     let question =
@@ -344,7 +343,7 @@ mod tests {
         let _installed = testing::install(Settings::from_snapshot(
             crate::settings::Snapshot::default().with_document(&Scope::project("alpha"), doc),
         ));
-        let placement = decorate(Placement::project("alpha", Vec::new()), "alpha");
+        let placement = decorate(Placement::project("alpha", Vec::new()), Some("alpha"));
         assert_eq!(
             placement.local_origins,
             vec!["http://localhost:5173".to_owned()]
@@ -399,7 +398,6 @@ mod tests {
         let pool = crate::testdb::fresh_pool().await;
 
         assert!(!ask_for_origin(&pool, None, "http://localhost:5173").await);
-        assert!(!ask_for_origin(&pool, Some(""), "http://localhost:5173").await);
         assert!(!ask_for_origin(&pool, Some("alpha"), "http://localhost:5173").await);
         assert!(!ask_for_origin(&pool, Some("alpha"), "http://localhost:8795").await);
         let daemon = format!("http://127.0.0.1:{}", crate::daemon_client::port());
@@ -426,7 +424,7 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            origins_of("alpha").is_empty(),
+            origins_of(Some("alpha")).is_empty(),
             "a refusal must change nothing"
         );
 
@@ -439,14 +437,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            origins_of("alpha"),
+            origins_of(Some("alpha")),
             vec!["http://localhost:5173".to_owned()]
         );
 
         // The same approval arriving again (a second decision row for the origin) adds nothing.
         on_answered(&pool, "loopback:alpha:http://localhost:5173", "Allow").await;
         assert_eq!(
-            origins_of("alpha"),
+            origins_of(Some("alpha")),
             vec!["http://localhost:5173".to_owned()]
         );
     }
@@ -459,6 +457,6 @@ mod tests {
         on_answered(&pool, "loopback:alpha:http://localhost:8795", "Allow").await;
         on_answered(&pool, "loopback:alpha:http://example.com:80", "Allow").await;
 
-        assert!(origins_of("alpha").is_empty());
+        assert!(origins_of(Some("alpha")).is_empty());
     }
 }

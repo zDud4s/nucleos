@@ -47,7 +47,7 @@ import {
   Button,
   Callout,
   ConfirmButton,
-  Disclosure,
+  SheetButton,
   Count,
   ErrorNote,
   Inset,
@@ -64,19 +64,20 @@ import {
   Skeleton,
   StaleNote,
   StateBadge,
+  StateView,
   Table,
   Td,
   Th,
   Tip,
   readState,
   usd,
+  useDelayedLoading,
   usePaletteGroup,
 } from "../ui";
 import { apiFetch } from "../data/client";
 import { keys } from "../data/keys";
 import { newIdempotencyKey } from "../lib/idempotency";
 import { registerPrefetcher } from "../lib/prefetch";
-import { whereWaiting } from "../data/roster";
 import {
   EASE,
   caption,
@@ -134,26 +135,18 @@ const PERIOD_NOUN: Record<string, string> = {
 /**
  * Autopilot — the governance cockpit.
  *
- * The page answers one question, in the order a person asks it: *is anything
- * allowed to act right now, and on whose authority?* So the brakes come first
- * (global kill, budget hold, per-scope kills), then the per-project setting that
- * decides whether a project may act at all, then the evidence that setting is
- * earned (the shadow review and the scoreboard), and only then the work itself.
+ * Reads in the order a person asks "is anything allowed to act right now, and on whose
+ * authority?": the brakes first (global kill, budget hold, per-scope kills), then the per-project
+ * setting, then the evidence for it (shadow review, scoreboard), then the work itself.
  *
- * **Deciding proposals does not live here.** The cockpit governs; the queue
- * decides. A second approve button on this page would be a second place to
- * answer the same question, and the two would disagree the first time somebody
- * used the wrong one. What is here is a *count* and a way to `/waiting`.
+ * **Deciding proposals does not live here.** The queue decides; a second approve button would be a
+ * second place to answer the same question. Here is a *count* and a way to `/waiting`.
  *
- * **The kill switch is a banner, not a control.** The switch itself is in the
- * frame, on every page. Repeating the control would be a second thing to keep
- * in step; repeating the *fact* is the point of a governance page, because
- * everything below it is suspended while it is engaged.
+ * **The kill switch is a banner, not a control.** The switch is in the frame on every page;
+ * repeating the *fact* matters because everything below is suspended while it is engaged.
  *
- * **The last two panels before the feed are records, not controls**: what a job put down
- * overnight and what the injection barrier refused. Nothing in them is waiting on a
- * decision, so they live here with the rest of what governance reads back, and not in the
- * Waiting queue.
+ * **The last two panels before the feed are records, not controls** (what a job put down overnight,
+ * what the injection barrier refused); nothing in them waits on a decision.
  */
 export function Autopilot() {
   const projects = useProjects();
@@ -170,10 +163,9 @@ export function Autopilot() {
   /**
    * The order the carousel draws, most urgent first: ranked once, then held.
    *
-   * Re-ranking on every poll would move the card somebody just changed out from under their
-   * hand, so the held order is written only when a project arrives or leaves — `holdOrder` keeps
-   * every held id where it is — and never during render. Until the effect below has run, a render
-   * draws what `holdOrder` answers over whatever is held, which is the list about to be held.
+   * Re-ranking on every poll would move the card somebody just changed, so the held order is
+   * written only when a project arrives or leaves (`holdOrder` keeps held ids in place), never
+   * during render. Until the effect below has run, a render draws what `holdOrder` answers.
    */
   const [held, setHeld] = useState<readonly string[]>([]);
   const order = useMemo(() => holdOrder(held, rows, refused), [held, rows, refused]);
@@ -183,11 +175,8 @@ export function Autopilot() {
   /**
    * The project the carousel is on, and so the one the shadow panels are about.
    *
-   * Falls back to the first of the held order — the most urgent project — rather than to
-   * nothing: a cockpit that shows an empty review panel until somebody picks a project teaches
-   * that there is nothing to review. And not to the roster's first row either, which is simply
-   * whatever the núcleo listed first. Held as *state plus a fallback* rather than written during
-   * render, so the component stays a pure function of what it was given.
+   * Falls back to the first of the held order (the most urgent project), not to nothing and not to
+   * the roster's first row. Held as *state plus a fallback* so render stays pure.
    */
   const selected = chosen !== null && order.includes(chosen) ? chosen : (order[0] ?? null);
   const focused = rows.find((row) => row.project_id === selected);
@@ -262,16 +251,15 @@ export function Autopilot() {
           {selected !== null && <ShadowReviewPanel projectId={selected} project={focused} />}
           {selected !== null && <ScoreboardPanel projectId={selected} project={focused} />}
           {selected !== null && (
-            // Open from the first view: which judge rules this project is a decision only the
-            // owner makes, so it is folded only by somebody who has seen it.
-            <Disclosure label="Advanced: judge and resolve" defaultOpen>
+            // Judge and resolve open in a side sheet: secondary content never unfolds into the page.
+            <SheetButton label="Judge and resolve" title="Judge and resolve">
               <div className="ap-panel-pair">
                 <JudgePanel projectId={selected} project={focused} />
                 <ResolvePanel projectId={selected} project={focused} />
                 <ExclusionsPanel />
               </div>
               <JudgeReviewPanel projectId={selected} />
-            </Disclosure>
+            </SheetButton>
           )}
         </div>
         <div id="ap-jobs" className="ap-block">
@@ -281,11 +269,11 @@ export function Autopilot() {
             page, which now holds only what asks for a decision. Records, not controls: shut until
             somebody wants to read back. */}
         <div id="ap-records" className="ap-block">
-          <Disclosure label="Records and feed">
+          <SheetButton label="Records and feed" title="Records and feed">
             <SkippedItemsPanel />
             <RefusedActionsPanel />
             <FeedEmbed />
-          </Disclosure>
+          </SheetButton>
         </div>
       </div>
     </>
@@ -297,9 +285,12 @@ export function Autopilot() {
 function RosterError({ error }: { error: unknown }) {
   if (isApiRefusal(error)) return <RefusalNote refusal={error} />;
   return (
-    <ErrorNote>
-      Could not reach the {DAEMON_NAME}: nothing is known about the roster.
-    </ErrorNote>
+    <StateView
+      kind="error"
+      size="inline"
+      title={`Could not reach the ${DAEMON_NAME}`}
+      detail="Nothing is known about the roster"
+    />
   );
 }
 
@@ -330,10 +321,8 @@ function BudgetPausedBanner({ budget }: { budget: BudgetView }) {
 /* ---------------------------------------------------------------- the ledger -- */
 
 /**
- * What the four stat cards used to say that nothing else on the page says: the open proposals and
- * the window's spend. The acting/shadow/off counts are the headline's, and the roster's size is the
- * carousel's own count, so those cards repeated them. Two facts do not earn a card each, nor the top
- * of the page above the roster — one quiet line under the carousel.
+ * The open proposals and the window's spend, as one quiet line under the carousel (the other
+ * counts are the headline's and the carousel's own).
  */
 function Ledger({
   projects,
@@ -466,6 +455,7 @@ function ProjectCarousel({
   onRefusals: Dispatch<SetStateAction<ReadonlyMap<string, Refused>>>;
 }) {
   const setMode = useSetProjectMode();
+  const showRosterSkeleton = useDelayedLoading(!answered);
   /** What the live region says: a change that went through, or a project the stage moved to. */
   const [said, setSaid] = useState("");
   const [cfg, setCfg] = useState<FanConfig>(() => fanConfig(900));
@@ -770,14 +760,12 @@ function ProjectCarousel({
     // the setting is the control, so the control is never pushed below the picture.
     <section className="ap-fan" aria-label="Projects">
       {answered && rows.length === 0 && (
-        <Quiet says="No project is under autopilot">
-          <p className="ap-note">
-            A project appears here once the {DAEMON_NAME} has been told where it lives.
-          </p>
-        </Quiet>
+        <div title={`A project appears here once the ${DAEMON_NAME} has been told where it lives.`}>
+          <p className="ap-note">No project is under autopilot</p>
+        </div>
       )}
       {/* The fan stage's own height (card + its room), so the cards drop in without a jump. */}
-      {!answered && <RosterSkeleton />}
+      {!answered && showRosterSkeleton && <RosterSkeleton />}
       {focused !== undefined && (
         <>
           {/* The setting leads, in the document and on the screen: project, mode, switch. The fan
@@ -903,7 +891,7 @@ function FanCard({
 /**
  * The reading, in a sunken well. In shadow and off it is the evidence: classes clearing the bar,
  * one segment per class in the mode's tone. Once a project acts the evidence is history, and what
- * matters is how full its review queue is — proposals and shadow decisions together, which is
+ * matters is how full its review queue is — the pending proposals, which is
  * what `open_review_items` counts and what the ceiling holds.
  */
 function FanVisor({ project }: { project: ProjectSummary }) {
@@ -962,10 +950,6 @@ function FanVisor({ project }: { project: ProjectSummary }) {
 
 /** The two facts under the well: what is waiting for a verdict, and how full the queue is. */
 function FanFacts({ project }: { project: ProjectSummary }) {
-  // Which queue, not just how many: a person reading the bare number went to the proposals list
-  // and found it empty, because on that project all of it was shadow decisions. `null` when the
-  // daemon sent no split, and then the line says only what the total is.
-  const waitingWhere = whereWaiting(project);
   if (project.mode === "active") {
     return (
       <dl className="ap-fan-facts">
@@ -994,8 +978,8 @@ function FanFacts({ project }: { project: ProjectSummary }) {
           {project.wip_limit === null
             ? project.open_review_items
             : `${project.open_review_items} of ${project.wip_limit}`}
-          <span className="ap-fan-fact-sub" title={waitingWhere ?? undefined}>
-            {waitingWhere ?? (project.wip_limit === null ? "no ceiling" : "waiting for review")}
+          <span className="ap-fan-fact-sub">
+            {project.wip_limit === null ? "no ceiling" : "waiting for review"}
           </span>
         </dd>
       </div>
@@ -1012,11 +996,9 @@ function FanFacts({ project }: { project: ProjectSummary }) {
  * the reader is no longer looking at.
  *
  * The gate is a line every project has, always rendered and at least two lines tall, so the switch
- * under it never moves as the fan turns: an acting project says how to stop it, an earned one says
- * so, any other says why not in the núcleo's terms. While the third segment is armed the same line
- * says what confirming would do — and that segment is described by it from the first render, because
- * a description attached at the moment of arming lands on a button that already has focus and is
- * not re-announced.
+ * under it never moves as the fan turns. While the third segment is armed the same line says what
+ * confirming would do; that segment is described by it from the first render, because a description
+ * attached at the moment of arming lands on an already-focused button and is not re-announced.
  */
 function FocusSetting({
   project,
@@ -1050,12 +1032,9 @@ function FocusSetting({
   /**
    * A bare 422 is the *only* other refusal that opens the root input.
    *
-   * `activation_status` maps three different causes onto one bare 422 with an
-   * empty body — no root given, no PreToolUse hook pointing at `ask_daemon.py`,
-   * or a root that is not a git repository — and the daemon sends nothing that
-   * distinguishes them. So the page names the set, says it does not know which,
-   * and offers the one of them it can do something about. Guessing a single
-   * cause here would be wrong two times out of three.
+   * `activation_status` maps three causes onto one bare 422 with an empty body (no root given, no
+   * PreToolUse hook pointing at `ask_daemon.py`, a root that is not a git repository). So the page
+   * names the set, says it does not know which, and offers the one it can act on.
    */
   const needsRoot = refused !== undefined && refused.refusal.status === 422 && !notOnboarded;
 
@@ -1201,15 +1180,22 @@ function ShadowReviewPanel({
   const verdict = useSetShadowVerdict();
   const rows = decisions.data ?? [];
   const opinions = useJudgeOpinionsForDecisions(rows.map((decision) => decision.id));
+  const showSkeleton = useDelayedLoading(projectId !== null && decisions.data === undefined && !decisions.isError);
   const opinionOf = (id: number) => opinions.data?.find((opinion) => opinion.shadow_decision_id === id);
 
   if (projectId !== null && decisions.data !== undefined && rows.length === 0) {
     return (
-      <Section label="Shadow decisions">
-        <Quiet says="Nothing waiting">
-          <p className="ap-note">What the classifier decided while enforcing nothing. Answering these is the only thing that moves a project toward acting on its own: agreeing says the classifier read the action the way you would, disagreeing says it did not, and both are evidence.</p>
-        </Quiet>
-      </Section>
+      <Panel
+        title="Shadow decisions"
+        tip={
+          <Tip
+            name="About shadow decisions"
+            tip="What the classifier decided while enforcing nothing. Answering these is the only thing that moves a project toward acting on its own: agreeing says the classifier read the action the way you would, disagreeing says it did not, and both are evidence."
+          />
+        }
+      >
+        <p className="ap-note">Nothing waiting</p>
+      </Panel>
     );
   }
 
@@ -1224,7 +1210,7 @@ function ShadowReviewPanel({
         </>
       }
     >
-      {projectId === null && <Quiet says="Choose a project above." />}
+      {projectId === null && <p className="ap-note">Choose a project above.</p>}
       {projectId !== null &&
         decisions.isError &&
         decisions.data === undefined && (
@@ -1232,7 +1218,7 @@ function ShadowReviewPanel({
         )}
       {projectId !== null &&
         !decisions.isError &&
-        decisions.data === undefined && (
+        showSkeleton && (
           <Skeleton
             label="Reading the shadow decisions"
             variant="cards"
@@ -1273,7 +1259,7 @@ function ShadowReviewPanel({
                 </div>
               </dl>
               {decision.reason === null || decision.reason.trim() === "" ? (
-                <Quiet says="The classifier recorded no reason." />
+                <Quiet compact says="The classifier recorded no reason." />
               ) : (
                 <p className="ap-reason">{decision.reason}</p>
               )}
@@ -1335,11 +1321,9 @@ function VerdictError({ error }: { error: unknown }) {
 /**
  * A shadow decision's arguments, verbatim.
  *
- * Verbatim and **not** flattened into fields the way the approval queue does it,
- * and the difference is the point: an approval is a decision about whether an
- * action may happen, so readability wins. This is a decision about whether the
- * *classifier read the action correctly*, and the thing being judged is exactly
- * the text the classifier saw. Prettifying it would judge a different input.
+ * Not flattened into fields as the approval queue does: here the judged thing is whether the
+ * *classifier read the action correctly*, i.e. exactly the text it saw. Prettifying would judge a
+ * different input.
  */
 function RawInput({ raw }: { raw: string | null }) {
   if (raw === null || raw.trim() === "") return null;
@@ -1360,17 +1344,24 @@ function ScoreboardPanel({
   project: ProjectSummary | undefined;
 }) {
   const scoreboard = useScoreboard(projectId);
+  const showSkeleton = useDelayedLoading(projectId !== null && scoreboard.data === undefined && !scoreboard.isError);
   const rows = scoreboard.data ?? [];
   const evidence = rows.filter((row) => row.mode === SHADOW_EVIDENCE_MODE);
   const history = rows.filter((row) => row.mode !== SHADOW_EVIDENCE_MODE);
 
   if (projectId !== null && scoreboard.data !== undefined && rows.length === 0) {
     return (
-      <Section label="Scoreboard">
-        <Quiet says="No decisions yet">
-          <p className="ap-note">Read-only. The bar is {READINESS_MIN_REVIEWED} reviews at {READINESS_MIN_AGREE_PERCENT}% agreement per action class; the ready/total figure is the {DAEMON_NAME}&apos;s own and gates the promote control.</p>
-        </Quiet>
-      </Section>
+      <Panel
+        title="Scoreboard"
+        tip={
+          <Tip
+            name="About the scoreboard"
+            tip={`Read-only. The bar is ${READINESS_MIN_REVIEWED} reviews at ${READINESS_MIN_AGREE_PERCENT}% agreement per action class; the ready/total figure is the ${DAEMON_NAME}'s own and gates the promote control.`}
+          />
+        }
+      >
+        <p className="ap-note">No decisions yet</p>
+      </Panel>
     );
   }
 
@@ -1400,7 +1391,7 @@ function ScoreboardPanel({
         )
       }
     >
-      {projectId === null && <Quiet says="Choose a project above." />}
+      {projectId === null && <p className="ap-note">Choose a project above.</p>}
       {projectId !== null &&
         scoreboard.isError &&
         scoreboard.data === undefined && (
@@ -1408,7 +1399,7 @@ function ScoreboardPanel({
         )}
       {projectId !== null &&
         !scoreboard.isError &&
-        scoreboard.data === undefined && (
+        showSkeleton && (
           <Skeleton label="Reading the scoreboard" variant="table" count={4} columns={8} />
         )}
       {evidence.length > 0 && (
@@ -1581,18 +1572,12 @@ function Agreement({ row }: { row: ClassTally }) {
 /**
  * The trigger scopes, and whether the núcleo reads them.
  *
- * `reads` is not decoration and is not a guess: each `true` below is a
- * `scoped_kill_engaged(pool, "trigger", …)` call site in `core/src/`, named in
- * the comment beside it. All four scopes are read now, `team` last —
- * `core/src/team/trigger.rs:461` calls `scoped_kill_engaged(&state.pool,
- * "trigger", "team")` before any rule is considered, and its test
- * `the_scoped_kill_stops_the_rules_and_not_the_work` is what pins that.
+ * `reads` is not a guess: each `true` below is a `scoped_kill_engaged(pool, "trigger", …)` call
+ * site in `core/src/`, named in the comment beside it (the `team` one is pinned by
+ * `the_scoped_kill_stops_the_rules_and_not_the_work`).
  *
- * The `reads` field and both branches of the ternary below stay even though
- * every scope now reads `true` — the mechanism is what keeps this panel from
- * ever promising a brake that does not brake, a fifth scope is a matter of
- * time, and deleting the check here would mean the next one arrives with
- * nothing to catch it before it does.
+ * Keep the `reads` field and both ternary branches even though every scope reads `true`: they stop
+ * this panel from promising a brake that does not brake when a fifth scope arrives.
  */
 const TRIGGER_SCOPES: {
   id: string;
@@ -1720,6 +1705,7 @@ function JobsPanel({
   selected: string | null;
 }) {
   const jobs = useLiveJobs();
+  const showSkeleton = useDelayedLoading(jobs.data === undefined && !jobs.isError);
   const create = useCreateJob();
   const [prompt, setPrompt] = useState("");
   // One key per intent (#19): minted on the first click, reused by a retry after a failure, so a
@@ -1728,19 +1714,18 @@ function JobsPanel({
   const live = jobs.data ?? [];
 
   const target = rows.find((row) => row.project_id === selected);
-  // Which queue is holding it, not just how many items: a person reading the bare number went to
-  // the proposals list and found it empty, because all of it was shadow decisions.
-  const targetWaitingWhere = target === undefined ? null : whereWaiting(target);
   const blocked = target === undefined || target.queue_full || target.mode === "off";
 
   return (
     <Panel title="Jobs in flight" aside={<Count n={jobs.data?.length} />}>
       {jobs.isError && jobs.data === undefined && <ListError error={jobs.error} what="the jobs" />}
-      {!jobs.isError && jobs.data === undefined && (
+      {!jobs.isError && showSkeleton && (
         // The shape of a job row: id and state on one line, the round under it, the actions last.
         <Skeleton label="Reading the jobs" variant="cards" count={1} gridClassName="ap-list" height="5.75rem" />
       )}
-      {jobs.data !== undefined && live.length === 0 && <Quiet says="Nothing is running." />}
+      {jobs.data !== undefined && live.length === 0 && (
+        <p className="ap-note">Nothing is running.</p>
+      )}
       {live.length > 0 && (
         <ul className="ap-list" aria-label="Jobs in flight">
           {live.map((job) => (
@@ -1774,8 +1759,7 @@ function JobsPanel({
         )}
         {target !== undefined && target.queue_full && (
           <p className="ap-hedge">
-            {target.open_review_items} of {target.wip_limit ?? "no ceiling"} waiting
-            {targetWaitingWhere === null ? "" : ` (${targetWaitingWhere})`}.{" "}
+            {target.open_review_items} of {target.wip_limit ?? "no ceiling"} waiting.{" "}
             <Link className="ap-link" to="/waiting">
               Review {plural(target.open_review_items, "item")}
             </Link>
@@ -1827,15 +1811,18 @@ const JOB_RETRY_LIMIT = "10";
  */
 function JobRetries() {
   const retries = useFeed({ kind: "job_item_retry", limit: JOB_RETRY_LIMIT });
+  const showSkeleton = useDelayedLoading(retries.data === undefined && !retries.isError);
   const rows = (retries.data ?? []).filter((entry) => entry.kind === "job_item_retry");
   return (
     <div className="ap-retries">
       <h3 className="ap-field-label">Recent item retries</h3>
       {retries.isError && retries.data === undefined && <ListError error={retries.error} what="the retries" />}
-      {!retries.isError && retries.data === undefined && (
+      {!retries.isError && showSkeleton && (
         <Skeleton label="Reading the retries" variant="block" height="2.5rem" />
       )}
-      {retries.data !== undefined && rows.length === 0 && <Quiet compact says="No job item has been retried lately." />}
+      {retries.data !== undefined && rows.length === 0 && (
+        <p className="ap-note">No job item has been retried lately.</p>
+      )}
       {rows.length > 0 && (
         <ul className="ap-list" aria-label="Job item retries">
           {rows.map((entry) => {
@@ -1864,26 +1851,29 @@ function JobRow({ job }: { job: Job }) {
   // A job is stopped through its own route (`POST /jobs/{id}/cancel`), never as a run: the job id
   // and a run id are different numbers, and the wrong one would stop somebody else's work.
   const cancel = useCancelSlotOwner();
+  const jobRound =
+    `round ${job.round + 1} of ${job.max_rounds}` +
+    (job.rule_name === null ? "" : `, ${job.rule_name}`) +
+    (job.team_id !== null
+      ? ` (${job.team_name ?? job.team_id}, up to ${job.team_max_parallel ?? 1} at once)`
+      : "");
   return (
     <Inset as="li" className="ap-job">
-      <div className="ap-card-head">
+      <div className="ap-card-head ap-job-head">
         <span className="ap-card-id">job {job.id}</span>
         <StateBadge domain="job" state={job.status} />
         {job.wait_reason !== null && (
           <StateBadge domain="wait_reason" state={job.wait_reason} />
         )}
         <span className="ap-meta">{job.project_id}</span>
+        {/* One line with the rest: the full text rides in the title when the ellipsis cuts it.
+            A directed job looks nothing like a sequential one from the inside, so the team and
+            its ceiling are said here too. */}
+        <span className="ap-meta ap-job-round" title={jobRound}>
+          {jobRound}
+        </span>
         <RelativeTime at={job.created_at} />
       </div>
-      <p className="ap-meta">
-        round {job.round + 1} of {job.max_rounds}
-        {job.rule_name === null ? "" : `, ${job.rule_name}`}
-        {/* A directed job looks nothing like a sequential one from the inside
-            and looked exactly like it from here. Said with the ceiling, because
-            the team's name alone does not say what having one buys. */}
-        {job.team_id !== null &&
-          ` (${job.team_name ?? job.team_id}, up to ${job.team_max_parallel ?? 1} at once)`}
-      </p>
       <div className="ap-actions">
         <ConfirmButton
           label="Stop job"
@@ -1938,8 +1928,11 @@ function ListError({ error, what }: { error: unknown; what: string }) {
   if (isApiRefusal(error))
     return <RefusalNote refusal={error} sentences={daemonProse(error)} />;
   return (
-    <ErrorNote>
-      Could not reach the {DAEMON_NAME}: nothing is known about {what}.
-    </ErrorNote>
+    <StateView
+      kind="error"
+      size="inline"
+      title={`Could not reach the ${DAEMON_NAME}`}
+      detail={`Nothing is known about ${what}`}
+    />
   );
 }

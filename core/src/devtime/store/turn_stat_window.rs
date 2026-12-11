@@ -1,4 +1,4 @@
-//! Metric 9's read (spec 2026-10-17-analytics-devtime §3 and §5.1): the stored per-turn stats whose
+//! Metric 9's read: the stored per-turn stats whose
 //! start falls in a window, for `analytics/devtime/turn_efficiency.rs` to fold into the per-class
 //! table and the slow turns no rule explains. Read-only.
 //!
@@ -182,7 +182,7 @@ mod tests {
             .collect()
     }
 
-    /// Spec §9 (performance): the global form takes its rows from migration 0256's index; the
+    /// Performance: the global form takes its rows from migration 0256's index; the
     /// project form may use either index. Neither scans the table.
     #[tokio::test]
     async fn the_turn_stat_reads_take_rows_from_the_day_index() {

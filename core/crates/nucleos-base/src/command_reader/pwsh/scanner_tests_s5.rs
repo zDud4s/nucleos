@@ -1,4 +1,4 @@
-//! S5 RED: fail-closed table, no-panic sweep, size limit, oracle-fixed odd inputs.
+//! Fail-closed table, no-panic sweep, size limit, oracle-fixed odd inputs.
 
 use super::scanner::command_names;
 use super::scanner_tests_common::{err, ok};

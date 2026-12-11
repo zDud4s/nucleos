@@ -2,56 +2,22 @@
 
 use super::*;
 
-/// What every planning node has to be told about who owns the history.
-///
-/// Measured, not guessed. Job 12 on 2026-08-08 asked for eight modules and said "I want to review
-/// each one on its own" — a sentence about how to SPLIT the work. The plan node read it as a
-/// sentence about git and wrote "commit X and Y as two separate commits" into all four items. Every
-/// implement node then reached for `git commit`, which is a write and must ask, and under the
-/// zero-approval policy the night runs on, all four items were skipped. Nothing was built.
-///
-/// The prompt is the right place for the fix rather than the classifier, because the command was not
-/// misjudged: `git commit` genuinely writes and genuinely must ask. What was wrong is that the item
-/// asked for it at all. `worktree::checkpoint` already commits the whole tree after every green
-/// gate — an item that commits by hand is redoing the job's own work through the one door that
-/// stops.
-///
-/// Stated as what happens rather than as a prohibition, deliberately. A node told only "do not
-/// commit" invents a way around it; a node told the commit already happens has no reason to.
-/// What the nodes that only LOOK have to be told about how to look.
-///
-/// Measured across four jobs on 2026-08-08, and always the same shape: a node whose whole task is to
-/// inspect the tree reaches for a shell loop or a pipeline to do it — `for f in …; do cat "$f"; done`
-/// three times, `git reflog`, `ls -la && … && find … | sort`. The classifier reads a LINE, not a
-/// program, so none of those is recognised, and each one stopped its node dead.
-///
-/// It has `Read`, `Grep` and `Glob`, all of which run without asking and do the job better. Nothing
-/// was missing except being told. Said as the consequence rather than as a rule, because the
-/// consequence is what makes the choice obvious: this node is what the job spends to get an answer,
-/// and giving it up is not free.
+/// What the nodes that only LOOK are told about how to look: `Read`, `Grep` and `Glob` run without
+/// asking, where a shell loop or pipeline is not recognised by the classifier and stops the node.
 pub(super) const LOOK_WITH_THE_READING_TOOLS: &str = "You are running unattended, so anything that needs a person is not answered — it ends this \
      node. Look with Read, Grep and Glob rather than with shell loops or pipelines: they need \
      nobody, and they are what this node has.";
 
+/// What every planning node is told about who owns the history. Stated as what happens, not as a
+/// prohibition: an item that commits by hand stalls on an approval nobody will give, and the job's own
+/// checkpoint already commits after each green gate.
 pub(super) const HISTORY_IS_THE_JOBS: &str = "The job commits the tree itself once an item's gate agrees, so no \
      item should ask anyone to commit, stage or branch — that work is already done for you, and an \
      item that asks for it is skipped rather than done.";
 
-/// The prompt the spec node is given.
-///
-/// The node exists because of what the plan node produces. A plan is a QUEUE — descriptions handed
-/// to implement nodes one at a time, each in its own context window — so anything the planner
-/// misread about a vague request is not recoverable afterwards: every item inherits it, and the
-/// gate then measures the wrong work correctly. Writing the reading down first makes it a document
-/// somebody can disagree with while disagreeing is still cheap.
-///
-/// `Not this` is the section that earns the node. A request grows in the gap between what was asked
-/// and what a reader assumes, and that gap is invisible until somebody writes down which side of it
-/// they landed on.
-///
-/// It is told to keep a precise request short, deliberately. A node that must fill five headings
-/// will fill them, and a spec that restates a clear sentence at length is a document the planner
-/// then has to read past.
+/// The prompt the spec node is given. The node exists because a plan is a QUEUE handed out one item
+/// at a time, so a misreading of a vague request is inherited by every item. It is told to keep a
+/// precise request short.
 pub fn spec_prompt(task: &str, artifacts: &str) -> String {
     format!(
         "You are the SPEC node of an autonomous job. Nothing has been planned yet and no work has \
@@ -78,15 +44,9 @@ pub fn spec_prompt(task: &str, artifacts: &str) -> String {
     )
 }
 
-/// The prompt the plan node is given.
-///
-/// It says the file is the only thing read, because it is: §5.2 of the design takes the queue from
-/// `plan.json` and never from stdout, so that a stream truncated mid-write cannot be parsed into a
-/// plausible short queue that reads as "there was less work than expected".
-///
-/// `spec` is a boolean and not a path, and it is a boolean rather than "the prompt always names the
-/// file" on purpose: a sentence telling the planner to read a document that is not there is worse
-/// than saying nothing, because a node sent to a missing file spends a turn finding that out.
+/// The prompt the plan node is given. The file is the only thing read, never stdout, so a stream
+/// truncated mid-write cannot parse into a plausible short queue. The spec is named only when it
+/// exists: a node sent to a missing file spends a turn finding out.
 pub fn plan_prompt(
     task: &str,
     max_items: usize,
@@ -158,24 +118,8 @@ pub fn plan_prompt(
 
 /// The prompt the replan node is given at the end of a round.
 ///
-/// The node's whole job is to answer one question — is there more to do? — and the two answers go to
-/// the same file for the same reason the plan node's queue does: a stream truncated mid-write must
-/// not be readable as a plausible short answer.
-///
-/// It is given the archives and told what they are, because without them the pattern this feature
-/// rests on cannot work. A replan that cannot see what round 1 tried reproposes round 1, no round
-/// ever comes back empty, and the "until it dries up" brake never fires — leaving `max_rounds` as
-/// the only thing between the job and its budget.
-///
-/// Told to prefer `done` explicitly, and that is not politeness. The failure this feature has to
-/// avoid is a job that will not admit it is finished: ending #4 (out of rounds) costs a full round of
-/// runs to discover, where ending #1 costs one node.
-/// An item the last round did not finish, and what is known about why.
-///
-/// Read by `replan_prompt` and by nothing else. Both shapes of not-finishing are here and are kept
-/// apart, because they call for different next moves: a gate that spoke gives the node something
-/// concrete to answer, and a node that died before any gate looked leaves the item unmeasured —
-/// which is worth saying plainly rather than dressing up as a verdict nobody reached.
+/// It is given the archives of earlier rounds, without which it reproposes round 1 and the "dried up"
+/// brake never fires. It is told to prefer `done`: running out of rounds costs a full round to discover.
 pub struct Unfinished {
     pub ordinal: usize,
     pub description: String,
@@ -191,12 +135,9 @@ pub fn replan_prompt(
     graph: Option<&Graph>,
     unfinished: &[Unfinished],
 ) -> String {
-    // **"Do not repropose any of it" is qualified when something broke, and the qualification is
-    // the point.** Unqualified it is right about work that LANDED — reproposing a green item wastes
+    // "Do not repropose any of it" is qualified when something broke. Unqualified it is right about work that LANDED — reproposing a green item wastes
     // a round redoing it. Aimed at an item the gate rejected it is exactly backwards: that item is
     // the one thing the round did not achieve, and the sentence tells the node to leave it alone.
-    // Measured 2026-08-30 on job 23, whose first item went red and whose next round would have read
-    // this and gone looking for something else to do.
     let leave_alone = if unfinished.is_empty() {
         " Do not repropose any of it."
     } else {
@@ -216,24 +157,15 @@ pub fn replan_prompt(
         )
     };
     // Named, with the gate's own words where a gate spoke. `implement_prompt` already carries the
-    // gate output into a RETRY of the same item, for the reason §5.4 makes structural: no node ever
-    // sees another's session, so a node that cannot see what it broke spends a whole run
-    // rediscovering what the gate already printed. A replan is the same node in the same position,
-    // one round later, and it was the one place that argument had not reached.
-    //
-    // The tree is NOT the answer to this. A red item was reverted to its footing before the queue
-    // moved on, so what the gate objected to is not there to read — the branch shows the work as
-    // never having been done, which is true and is not why.
+    // gate output into a RETRY of the same item, because no node ever sees another's
+    // session, so a node that cannot see what it broke spends a whole run rediscovering what the gate
+    // already printed. The tree is no answer: a red item was reverted, so the branch shows the work as
+    // never done.
     let broke = if unfinished.is_empty() {
         String::new()
     } else {
-        // Which items get to spend [`REPLAN_GATE_BUDGET`], decided before anything is written.
-        //
-        // Spent NEWEST-FIRST and rendered oldest-first, which is the whole of the design. `ordinal`
-        // is job-wide and increasing, so the list arrives chronological and the freshest failure —
-        // the one this round is actually answering — is at the END. A budget spent in list order
-        // would hand every byte to the oldest failures on the job and leave the current one
-        // wordless, which is the opposite of useful and would look like it was working.
+        // Which items get to spend [`REPLAN_GATE_BUDGET`], decided before anything is written. Spent
+        // NEWEST-FIRST (the freshest failure is the one this round answers) and rendered oldest-first.
         let mut budget = REPLAN_GATE_BUDGET;
         let mut shown = vec![false; unfinished.len()];
         for (index, item) in unfinished.iter().enumerate().rev() {
@@ -243,12 +175,7 @@ pub fn replan_prompt(
             // All or nothing per item: half a gate's tail is half a stack trace, and the half that
             // survives a budget cut is the earlier half — the summary line a node needs is the part
             // that would be dropped. An item that does not fit keeps its place in the list and
-            // says what it is missing.
-            //
-            // The walk CONTINUES past an item that does not fit rather than stopping, so a short
-            // older failure can still use room a long newer one could not. That is deliberate: the
-            // guarantee worth having is that recency decides PRIORITY, and stopping at the first
-            // miss would throw away room already paid for to buy a tidier rule.
+            // says what it is missing; the walk continues past it so a shorter older failure can still fit.
             if output.len() <= budget {
                 budget -= output.len();
                 shown[index] = true;
@@ -296,8 +223,7 @@ pub fn replan_prompt(
     // The graph rules are repeated here word for word rather than referred to, and the reason is
     // that the node reading them is not the node that read them before. A replan writes items into
     // the SAME queue, numbered from wherever that queue left off, so a `depends_on` written to mean
-    // "the first item I just listed" names a finished item of round 1 — the plan is refused, and
-    // two dry rounds later the job reports `completed` having done only its first round.
+    // "the first item I just listed" names a finished item of round 1 and the plan is refused.
     let (shape, rules) = match graph {
         Some(graph) => (
             ", \"files\": [\"path\"], \"depends_on\": [], \"agent_id\": \"...\"",
@@ -335,29 +261,11 @@ pub fn replan_prompt(
     )
 }
 
-/// The prompt one implement node is given.
+/// The prompt one implement node is given: the item and the queue, never how an earlier node reasoned.
 ///
-/// It gets the item and the queue, and no account of how the previous node reasoned — §5.4 of the
-/// design makes each node's independence structural rather than requested, by never keeping a
-/// session another node could resume.
-///
-/// `files` is the plan node's guess, appended only when it made one: a node with no hint is given
-/// the brief it has always been given, word for word, rather than a paragraph about a mechanism it
-/// has nothing to put in.
-///
-/// `gate_output` is appended on the same terms and for the same reason: the tail of what the gate
-/// printed when it rejected a PREVIOUS attempt at this item, or `None` on a first attempt — which is
-/// every attempt of every job that never retries anything, and which therefore has to produce the
-/// prompt this function has always produced, word for word. It is what makes a retry a retry rather
-/// than a second independent guess at the same item, because §5.4 keeps the second node from ever
-/// seeing the first one's session: without the output travelling in the prompt, a whole run is spent
-/// rediscovering what the gate already printed.
-///
-/// `persona` is who the director gave the item to, and it is `None` for every item of every job
-/// without a team — which is what keeps the brief below byte-for-byte what it has always been. It is
-/// PREPENDED rather than mixed in, for the reason `speciality` exists at all: the agent's own prompt
-/// is a standing instruction about how this one works, and the item is a piece of work. Interleaving
-/// them would make each read like a qualification of the other.
+/// `files`, `gate_output` (the tail of what the gate printed for a PREVIOUS attempt) and `persona` are
+/// appended or prepended only when present, so a job without them gets the same prompt as ever.
+/// `gate_output` is what makes a retry a retry, since no node sees another's session.
 pub fn implement_prompt(
     description: &str,
     ordinal: usize,
@@ -417,35 +325,10 @@ pub fn implement_prompt(
     prompt
 }
 
-/// The prompt the review node is given.
-///
-/// Advisory by design: §5.5 gives ship/no-ship to the deterministic gate, and this opinion travels
-/// with the proposal as information.
-///
-/// `council_file` says whether a council deliberated first and left [`COUNCIL_FILE`] beside the
-/// queue. It is a parameter and not a sentence written unconditionally, because a prompt that names
-/// a file which is not there is an instruction that fails by omission: the node reads nothing, gets
-/// an error it was not warned about, and either spends turns hunting for the file or quietly
-/// decides the whole paragraph was wrong. The consumer is off by default and a council can fail, so
-/// "absent" is the common case rather than the edge one.
-///
-/// And it is named as ADVICE, in the same breath as the sentence telling the node to judge the diff
-/// rather than the intent. A synthesis carries no authority here — the deterministic gate already
-/// holds ship/no-ship — so a node told to read it must not read it as a verdict it should agree
-/// with. The council never saw this tree; it deliberated on the task.
-///
-/// `task` is the job's own prompt, carried here for the reason `plan_prompt` carries it beside the
-/// spec: so the node can see what was actually asked. Without it the queue was the only yardstick
-/// the review had, and a flaw that comes from the queue itself can never be found by checking the
-/// diff against the queue. Measured on job 27, 2026-09-14: the task said, in so many words, that
-/// widening a test's timing margin until it stops failing "loses that property and is not a fix";
-/// the spec restated it under `Done means` and `Not this`; the plan's item told the implementer to
-/// widen `a_finished_request_returns_its_outcome_without_waiting`'s bound from 25ms to 1s anyway,
-/// and the review read the diff against that item and answered "nothing wrong, nothing missing".
-///
-/// `spec` is a boolean for the reason it is one on `plan_prompt`: the node is sent to
-/// [`SPEC_FILE`] only when the file is there, because a sentence naming a missing file costs the
-/// node a turn to find out.
+/// The prompt the review node is given. Its opinion is advisory: the deterministic gate holds
+/// ship/no-ship. `council_file` says whether a council synthesis exists, because a prompt naming a missing
+/// file fails by omission; it is named as ADVICE, never a verdict. `task` lets the review check the diff
+/// against what was asked, not only against the queue. `spec` is a bool for the same reason as in `plan_prompt`.
 pub fn review_prompt(
     task: &str,
     base: Option<&str>,

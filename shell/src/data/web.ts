@@ -10,7 +10,7 @@ import { POLL } from "./poll";
  * provider.
  *
  * **The quarantine is not a `{summary, facts, quotes}` structure** — that is
- * design §6.16's mistake. `content_md` under `trust: "quarantined"` is the
+ * wrong. `content_md` under `trust: "quarantined"` is the
  * local model's own rendered prose: a literal banner line, a blank line, the
  * summary, then optional `- `-prefixed fact bullets, all as ONE string
  * (`core/src/integrations/web.rs:353-450,616-620`). There is no `quotes` field anywhere.

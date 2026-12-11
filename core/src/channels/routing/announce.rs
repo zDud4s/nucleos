@@ -1,15 +1,19 @@
-//! Feed announcements to the primary channel (Anexo D D.12). A port of the feed half of
+//! Feed announcements to the primary channel. A port of the feed half of
 //! `sidecars/telegram/pipe` (`feedDestination`, `formatFeed`), moved into the daemon: the cursor
 //! is a column, the policy is the channel's own, and the send is an outbox row.
+
+use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
 use nucleos_base::notify_policy::Policy;
 use sqlx::SqlitePool;
-use std::collections::BTreeMap;
 
+use super::category::category_of;
 use super::policy::{passes, resolved_policy};
+use super::{dedup, digest, render};
 use crate::channels::outbox::{self, Class, NewAction, Subject};
 use crate::channels::strings::{self, Text};
+use crate::channels::topics::TopicMap;
 use crate::channels::{access, contract, registry, tokens};
 use crate::state::AppState;
 
@@ -18,17 +22,31 @@ const BATCH: i64 = 200;
 
 type FeedRow = (i64, Option<String>, String, String, Option<String>);
 
-/// The text of a feed line. The capture request is a question: the raw kind prefix would only
-/// stand in front of it, so it goes out as its summary alone.
-fn feed_text(kind: &str, summary: &str) -> String {
+/// The text of a feed line, after the project prefix. A capture request is a question the owner
+/// answers, so it goes out as its summary alone; every other kind is rendered (see [`render`]).
+fn feed_text(kind: &str, summary: &str, node: Option<&str>, prefix: &str) -> String {
     if kind == crate::capture::FEED_KIND || kind == crate::capture::digest::FEED_KIND {
-        summary.to_owned()
+        format!("{prefix}{summary}")
     } else {
-        strings::render(&Text::Feed {
-            kind: kind.to_owned(),
-            summary: summary.to_owned(),
-        })
+        render::line(kind, summary, node, prefix)
     }
+}
+
+/// The title of the node a `node_*` line is about, read in place of the line's generic summary.
+/// A failed read leaves the node unnamed rather than holding the line back.
+async fn node_title(conn: &mut sqlx::SqliteConnection, row: &FeedRow) -> Option<String> {
+    if !row.2.starts_with("node_") {
+        return None;
+    }
+    let id = row.4.as_deref()?.strip_prefix("node:")?;
+    sqlx::query_scalar("SELECT title FROM work_nodes WHERE id = ?")
+        .bind(id)
+        .fetch_optional(conn)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, node = id, "node title unreadable");
+            None
+        })
 }
 
 /// `job:7` on a capture request names the job whose answer the owner is being asked for.
@@ -45,20 +63,27 @@ fn capture_subject(kind: &str, subject: Option<&str>) -> Option<Subject> {
     Some(Subject::Capture(id))
 }
 
-/// Where one feed line goes: a mapped project thread when the channel has threads, otherwise the
-/// home conversation, with the project named in front. Returns the conversation and the text.
-fn destination(row: &FeedRow, home: &str, projects: &BTreeMap<String, String>) -> (String, String) {
-    let text = feed_text(&row.2, &row.3);
-    let Some(project) = row.1.as_deref().filter(|p| !p.is_empty()) else {
-        return (home.to_owned(), text);
-    };
-    if let Some(thread) = projects.get(project) {
-        return (thread.clone(), text);
-    }
-    let prefix = strings::render(&Text::ProjectPrefix {
-        project: project.to_owned(),
-    });
-    (home.to_owned(), format!("{prefix}{text}"))
+/// Where one feed line goes: the topic of its category (see [`TopicMap::destination`]), the home
+/// conversation for Geral or with no topic. The project is named in front wherever it lands.
+/// Returns the conversation and the text.
+fn destination(
+    row: &FeedRow,
+    node: Option<&str>,
+    home: &str,
+    topics: &TopicMap,
+) -> (String, String) {
+    let conversation = topics.destination(category_of(&row.2), home).to_owned();
+    let prefix = row
+        .1
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .map(|project| {
+            strings::render(&Text::ProjectPrefix {
+                project: project.to_owned(),
+            })
+        })
+        .unwrap_or_default();
+    (conversation, feed_text(&row.2, &row.3, node, &prefix))
 }
 
 /// Advances the feed cursor of `channel` to at least `to`.
@@ -110,17 +135,9 @@ pub(super) async fn announce_feed(
         return Ok(0);
     };
     let threads = registry::capabilities(state, primary).await.threads;
-    let projects = if threads {
-        state
-            .channels
-            .config(primary)
-            .map(|config| config.projects)
-            .unwrap_or_default()
-    } else {
-        BTreeMap::new()
-    };
 
     let mut policy: Option<Policy> = None;
+    let mut topics: Option<TopicMap> = None;
     let mut announced = 0u32;
     loop {
         let cursor: i64 =
@@ -156,11 +173,38 @@ pub(super) async fn announce_feed(
             );
         }
         let policy = policy.as_ref().expect("policy was just loaded");
+        // Topics need a channel with threads; the map is loaded once per pass, like the policy.
+        if topics.is_none() {
+            let loaded = if threads {
+                let configured = state
+                    .channels
+                    .config(primary)
+                    .map(|config| config.topics)
+                    .unwrap_or_default();
+                // Fail open, as the policy does: without topics every line still reaches home.
+                TopicMap::load(pool, primary, &configured)
+                    .await
+                    .unwrap_or_else(|e| {
+                        tracing::warn!(error = %e, primary, "topics unreadable, using home");
+                        TopicMap::default()
+                    })
+            } else {
+                TopicMap::default()
+            };
+            topics = Some(loaded);
+        }
+        let topics = topics.as_ref().expect("topics were just loaded");
 
         let mut tx = pool.begin().await?;
-        let mut batch = 0u32;
+        let mut batch = HashSet::new();
         for row in rows.iter().filter(|row| passes(policy, &row.2)) {
-            let (conversation, text) = destination(row, &home, &projects);
+            let node = node_title(&mut tx, row).await;
+            let (conversation, text) = destination(row, node.as_deref(), &home, topics);
+            // A repeat is consumed unsent: the cursor passes it with the rest of the batch.
+            let key = dedup::key(&row.2, row.4.as_deref(), &text);
+            if state.channels.recent.contains(primary, &key, now) || !batch.insert(key) {
+                continue;
+            }
             outbox::enqueue(
                 &mut tx,
                 &contract::ConversationKey::new(primary, conversation),
@@ -175,14 +219,14 @@ pub(super) async fn announce_feed(
                 now,
             )
             .await?;
-            batch += 1;
         }
         advance_feed_cursor(&mut tx, primary, last).await?;
         tx.commit().await?;
-        if batch > 0 {
+        if !batch.is_empty() {
             outbox::wake(state, primary);
         }
-        announced += batch;
+        announced += batch.len() as u32;
+        state.channels.recent.record(primary, batch, now);
         if (rows.len() as i64) < BATCH {
             break;
         }
@@ -193,27 +237,23 @@ pub(super) async fn announce_feed(
 const APPROVE_LABEL: &str = "\u{2705} Approve";
 const REJECT_LABEL: &str = "\u{274C} Reject";
 
-/// Pending proposals past `proposal_cursor`, oldest first, each with whether it carries buttons:
-/// an approval is decided from the chat, a barrier refusal is only news. `hi` bounds the read so
-/// the cursor can move to it without skipping a row that landed after the lists were read.
+/// Pending approvals past `proposal_cursor`, oldest first. `hi` bounds the read so the cursor can
+/// move to it without skipping a row that landed after the list was read.
 async fn new_proposals(
     pool: &SqlitePool,
     cursor: i64,
     hi: i64,
-) -> sqlx::Result<Vec<(crate::proposals::Proposal, bool)>> {
-    let mut rows: Vec<(crate::proposals::Proposal, bool)> = Vec::new();
-    let approvals = crate::proposals::list_pending(pool).await?;
-    let refused = crate::proposals::list_refused_actions(pool).await?;
-    rows.extend(approvals.into_iter().map(|p| (p, true)));
-    rows.extend(refused.into_iter().map(|p| (p, false)));
-    rows.retain(|(p, _)| p.id > cursor && p.id <= hi);
-    rows.sort_by_key(|(p, _)| p.id);
+) -> sqlx::Result<Vec<crate::proposals::Proposal>> {
+    let mut rows = crate::proposals::list_pending(pool).await?;
+    rows.retain(|p| p.id > cursor && p.id <= hi);
+    rows.sort_by_key(|p| p.id);
     Ok(rows)
 }
 
-/// Announces pending proposals past the primary's cursor and moves the cursor, in one transaction:
-/// the tokens of the buttons are issued beside the `enqueue` that shows them. Without a
-/// destination the cursor still moves, so nothing bursts out once one resolves.
+/// Announces pending approvals past the primary's cursor, each with its buttons, and the barrier
+/// refusals as an hourly digest (see [`digest`]), moving the cursors in one transaction: the tokens
+/// of the buttons are issued beside the `enqueue` that shows them. Without a destination the
+/// cursors still move, so nothing bursts out once one resolves.
 pub(super) async fn announce_proposals(
     state: &AppState,
     now: DateTime<Utc>,
@@ -229,72 +269,66 @@ pub(super) async fn announce_proposals(
             .bind(primary)
             .fetch_one(pool)
             .await?;
-    if hi <= cursor {
-        return Ok(0);
-    }
+    // No early return with nothing past the cursor: a held digest can come due on any pass.
     let home = if destination_ok {
         access::home_conversation(pool, primary).await?
     } else {
         None
     };
-    let rows = match home {
-        Some(_) => new_proposals(pool, cursor, hi).await?,
-        None => Vec::new(),
+    let (rows, refused) = match home {
+        Some(_) => (
+            new_proposals(pool, cursor, hi).await?,
+            crate::proposals::list_refused_actions(pool).await?,
+        ),
+        None => (Vec::new(), Vec::new()),
     };
 
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     let mut announced = 0u32;
-    if let Some(home) = home {
-        let key = contract::ConversationKey::new(primary, home);
-        for (proposal, approvable) in &rows {
+    if let Some(home) = &home {
+        let key = contract::ConversationKey::new(primary, home.clone());
+        for proposal in &rows {
             let text = strings::render_proposals(std::slice::from_ref(proposal));
-            let (buttons, class, subject) = if *approvable {
-                let approve = tokens::issue(
-                    &mut tx,
-                    &key,
-                    tokens::TokenAction::Approve,
-                    proposal.id,
-                    now,
-                )
-                .await?;
-                let reject =
-                    tokens::issue(&mut tx, &key, tokens::TokenAction::Reject, proposal.id, now)
-                        .await?;
-                let row = vec![
-                    contract::Button {
-                        label: APPROVE_LABEL.to_owned(),
-                        token: approve,
-                    },
-                    contract::Button {
-                        label: REJECT_LABEL.to_owned(),
-                        token: reject,
-                    },
-                ];
-                (
-                    Some(vec![row]),
-                    Class::Approval,
-                    Some(Subject::Proposal(proposal.id)),
-                )
-            } else {
-                (None, Class::Notification, None)
-            };
+            let approve = tokens::issue(
+                &mut tx,
+                &key,
+                tokens::TokenAction::Approve,
+                proposal.id,
+                now,
+            )
+            .await?;
+            let reject =
+                tokens::issue(&mut tx, &key, tokens::TokenAction::Reject, proposal.id, now).await?;
+            let row = vec![
+                contract::Button {
+                    label: APPROVE_LABEL.to_owned(),
+                    token: approve,
+                },
+                contract::Button {
+                    label: REJECT_LABEL.to_owned(),
+                    token: reject,
+                },
+            ];
             outbox::enqueue(
                 &mut tx,
                 &key,
                 NewAction::Send {
                     reply_to: None,
                     parts: vec![contract::OutPart::Text { text }],
-                    buttons,
+                    buttons: Some(vec![row]),
                     silent: false,
                 },
-                class,
-                subject,
+                Class::Approval,
+                Some(Subject::Proposal(proposal.id)),
                 now,
             )
             .await?;
             announced += 1;
         }
     }
+    announced +=
+        digest::enqueue_digest(&mut tx, primary, home.as_deref(), &refused, cursor, hi, now)
+            .await?;
     sqlx::query(
         "UPDATE channel_routing_state SET proposal_cursor = MAX(proposal_cursor, ?) \
          WHERE channel = ?",
@@ -312,7 +346,7 @@ pub(super) async fn announce_proposals(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::sync::Arc;
 
     use chrono::{SecondsFormat, TimeZone};
@@ -330,7 +364,7 @@ mod tests {
     }
 
     /// A state whose primary is `telegram`, configured, with a home and a seeded routing row.
-    /// `projects` are the channel's thread map; `threads` the capability its hello declared.
+    /// `projects` is the channel's project map; `threads` the capability its hello declared.
     async fn ready(threads: bool, projects: &[(&str, &str)], with_home: bool) -> AppState {
         let mut state = testkit::state().await;
         let map: BTreeMap<String, String> = projects
@@ -344,6 +378,7 @@ mod tests {
                 doctrine: None,
                 projects: map,
                 stream_edits: None,
+                ..Default::default()
             },
         );
         state.channels = Arc::new(ChannelsRuntime::with_configs(configs));
@@ -589,7 +624,7 @@ mod tests {
         let rows = sent(&state).await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, HOME);
-        assert_eq!(rows[0].1, "job_done: built");
+        assert_eq!(rows[0].1, "\u{2705} Job done: built");
         assert_eq!(rows[0].2, "notification");
         assert_eq!(feed_cursor(&state).await, id);
 
@@ -601,36 +636,160 @@ mod tests {
         assert_eq!(sent(&state).await.len(), 1);
     }
 
-    #[tokio::test]
-    async fn route_feed_project_row_goes_to_mapped_thread_or_prefixed_home() {
-        // With threads: the mapped project goes to its thread, plain; an unmapped one is prefixed.
-        let state = ready(true, &[("alpha", "-100:5")], true).await;
-        line(&state, Some("alpha"), "job_done", "a", None).await;
-        line(&state, Some("beta"), "job_done", "b", None).await;
-        routing::route_once(&state, now(), feed_only())
+    const ALL_TOPICS: [(&str, &str); 5] = [
+        ("trabalho", "-100:1"),
+        ("verificacao", "-100:2"),
+        ("limpeza", "-100:3"),
+        ("falhas", "-100:4"),
+        ("outros", "-100:5"),
+    ];
+
+    /// Replaces the channel's configured topics, keeping the rest of its document.
+    fn set_topics(state: &AppState, topics: &[(&str, &str)]) {
+        let mut configs = state.channels.configs.write().unwrap();
+        configs.get_mut("telegram").unwrap().topics = topics
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+    }
+
+    /// Routes the feed once and returns `(conversation, text)` of every outbox row.
+    async fn routed(state: &AppState) -> Vec<(String, String)> {
+        routing::route_once(state, now(), feed_only())
             .await
             .unwrap();
-        let rows = sent(&state).await;
+        sent(state)
+            .await
+            .into_iter()
+            .map(|row| (row.0, row.1))
+            .collect()
+    }
+
+    fn pair(conversation: &str, text: &str) -> (String, String) {
+        (conversation.to_owned(), text.to_owned())
+    }
+
+    #[tokio::test]
+    async fn route_feed_geral_kinds_stay_home_with_every_topic_configured() {
+        let state = ready(true, &[], true).await;
+        set_topics(&state, &ALL_TOPICS);
+        for kind in [
+            "tree_needs_owner",
+            "account_needs_login",
+            "account_pinned_blocked",
+            "decision_triage_item",
+        ] {
+            line(&state, None, kind, "x", None).await;
+        }
+        let rows = routed(&state).await;
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|row| row.0 == HOME), "{rows:?}");
+    }
+
+    #[tokio::test]
+    async fn route_feed_goes_to_the_category_topic_with_the_project_prefix() {
+        let state = ready(true, &[], true).await;
+        set_topics(&state, &ALL_TOPICS);
+        line(&state, None, "worktree_removed", "a", None).await;
+        line(&state, None, "session_wake_failed", "b", None).await;
+        line(&state, None, "verify_wake_refused", "c", None).await;
+        line(&state, Some("alpha"), "node_done", "d", None).await;
+        line(&state, None, "never_heard_of_it", "e", None).await;
+        line(&state, None, crate::capture::digest::FEED_KIND, "f", None).await;
+        line(&state, Some("alpha"), "tree_needs_owner", "g", None).await;
+        let rows = routed(&state).await;
         assert_eq!(
-            (rows[0].0.as_str(), rows[0].1.as_str()),
-            ("-100:5", "job_done: a")
+            rows,
+            vec![
+                pair("-100:3", "\u{1F9F9} A"),
+                pair(
+                    "-100:4",
+                    "\u{26A0}\u{FE0F} Could not wake the session that launched a tree"
+                ),
+                pair("-100:2", "\u{1F50E} Verify wake refused: c"),
+                pair("-100:1", "\u{2705} [alpha] Node done"),
+                pair("-100:5", "\u{2139}\u{FE0F} Never heard of it: e"),
+                pair("-100:5", "f"),
+                pair(HOME, "\u{2753} [alpha] G"),
+            ]
         );
+    }
+
+    #[tokio::test]
+    async fn route_feed_without_a_category_topic_falls_back_to_outros_then_home() {
+        let state = ready(true, &[], true).await;
+        set_topics(&state, &[("outros", "-100:5")]);
+        line(&state, Some("alpha"), "node_done", "a", None).await;
         assert_eq!(
-            (rows[1].0.as_str(), rows[1].1.as_str()),
-            (HOME, "[beta] job_done: b")
+            routed(&state).await,
+            vec![pair("-100:5", "\u{2705} [alpha] Node done")]
         );
 
-        // Without threads the mapping is ignored: home, prefixed.
-        let state = ready(false, &[("alpha", "-100:5")], true).await;
+        let state = ready(true, &[], true).await;
+        line(&state, Some("alpha"), "node_done", "a", None).await;
+        assert_eq!(
+            routed(&state).await,
+            vec![pair(HOME, "\u{2705} [alpha] Node done")]
+        );
+    }
+
+    #[tokio::test]
+    async fn route_feed_ignores_topics_on_a_channel_without_threads() {
+        let state = ready(false, &[], true).await;
+        set_topics(&state, &ALL_TOPICS);
+        line(&state, Some("alpha"), "node_done", "a", None).await;
+        assert_eq!(
+            routed(&state).await,
+            vec![pair(HOME, "\u{2705} [alpha] Node done")]
+        );
+    }
+
+    #[tokio::test]
+    async fn route_feed_projects_map_no_longer_decides_the_destination() {
+        let state = ready(true, &[("alpha", "-100:9")], true).await;
         line(&state, Some("alpha"), "job_done", "a", None).await;
-        routing::route_once(&state, now(), feed_only())
+        assert_eq!(
+            routed(&state).await,
+            vec![pair(HOME, "\u{2705} [alpha] Job done: a")]
+        );
+    }
+
+    #[tokio::test]
+    async fn route_feed_muted_kind_reaches_no_topic_and_the_cursor_advances() {
+        let state = ready(true, &[], true).await;
+        set_topics(&state, &ALL_TOPICS);
+        let muted = Policy {
+            families: Vec::new(),
+            kinds: vec![Rule {
+                selector: "node_done".into(),
+                enabled: false,
+            }],
+        };
+        routing::put_channel_policy(&state.pool, "telegram", &muted, now())
             .await
             .unwrap();
+        let last = line(&state, Some("alpha"), "node_done", "quiet", None).await;
+        assert!(routed(&state).await.is_empty());
+        assert_eq!(feed_cursor(&state).await, last);
+    }
+
+    #[tokio::test]
+    async fn route_proposals_go_home_even_with_topics_configured() {
+        let state = ready(true, &[], true).await;
+        set_topics(&state, &ALL_TOPICS);
+        crate::proposals::create_action_approval(&state.pool, 1, None, None, "Bash", "why", None)
+            .await
+            .unwrap();
+        crate::proposals::create_refused_action(&state.pool, 1, None, "Bash", "no", None, None)
+            .await
+            .unwrap();
+        let report = routing::route_once(&state, now(), proposals_only())
+            .await
+            .unwrap();
+        assert_eq!(report.proposals, 2);
         let rows = sent(&state).await;
-        assert_eq!(
-            (rows[0].0.as_str(), rows[0].1.as_str()),
-            (HOME, "[alpha] job_done: a")
-        );
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.0 == HOME), "{rows:?}");
     }
 
     #[tokio::test]
@@ -694,7 +853,7 @@ mod tests {
         assert_eq!(report.feed, 1);
         let rows = sent(&state).await;
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].1, "job_failed: loud");
+        assert_eq!(rows[0].1, "\u{26A0}\u{FE0F} Job failed: loud");
         // The muted line still moved the cursor.
         assert_eq!(feed_cursor(&state).await, last);
     }
@@ -713,7 +872,7 @@ mod tests {
         assert_eq!(report.feed, 1);
         let rows = sent(&state).await;
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].1, "job_done: still sent");
+        assert_eq!(rows[0].1, "\u{2705} Job done: still sent");
     }
 
     #[tokio::test]
@@ -737,6 +896,76 @@ mod tests {
             .await
             .unwrap();
         assert!(sent(&state).await.is_empty());
+    }
+
+    /// One feed pass `minutes` after [`now`]; returns how many lines it enqueued.
+    async fn pass(state: &AppState, minutes: i64) -> u32 {
+        let at = now() + chrono::TimeDelta::minutes(minutes);
+        routing::route_once(state, at, feed_only())
+            .await
+            .unwrap()
+            .feed
+    }
+
+    #[tokio::test]
+    async fn a_repeat_within_ten_minutes_is_consumed_unsent() {
+        let state = ready(false, &[], true).await;
+        let job = nucleos_base::feed::Subject::Job(7);
+        line(&state, None, "job_done", "built", Some(&job)).await;
+        // The same kind and subject in the same batch, in other words.
+        line(&state, None, "job_done", "built again", Some(&job)).await;
+        assert_eq!(pass(&state, 0).await, 1);
+
+        let last = line(&state, None, "job_done", "built", Some(&job)).await;
+        assert_eq!(pass(&state, 9).await, 0);
+        assert_eq!(feed_cursor(&state).await, last);
+        assert_eq!(sent(&state).await.len(), 1);
+
+        // Past the window of the one that was sent.
+        line(&state, None, "job_done", "built", Some(&job)).await;
+        assert_eq!(pass(&state, 10).await, 1);
+        assert_eq!(sent(&state).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn another_subject_or_another_text_is_not_a_repeat() {
+        let state = ready(false, &[], true).await;
+        for job in [7, 8] {
+            let job = nucleos_base::feed::Subject::Job(job);
+            line(&state, None, "job_done", "built", Some(&job)).await;
+        }
+        assert_eq!(pass(&state, 0).await, 2);
+
+        // With no subject the rendered text decides, project included.
+        line(&state, None, "job_done", "built", None).await;
+        line(&state, None, "job_done", "shipped", None).await;
+        line(&state, Some("alpha"), "job_done", "built", None).await;
+        line(&state, None, "job_done", "built", None).await;
+        assert_eq!(pass(&state, 1).await, 3);
+    }
+
+    #[tokio::test]
+    async fn a_node_line_is_named_from_its_node() {
+        let state = ready(false, &[], true).await;
+        sqlx::query(
+            "INSERT INTO work_nodes (id, root_id, depth, kind, title, goal, status, created_at, \
+             updated_at) VALUES ('n1', 'n1', 0, 'root', 'fix-test-map', 'g', 'done', 't', 't')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO feed (project_id, kind, summary, subject, created_at) \
+             VALUES ('nucleos', 'node_done', 'Node done.', 'node:n1', 't')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(pass(&state, 0).await, 1);
+        assert_eq!(
+            sent(&state).await[0].1,
+            "\u{2705} [nucleos] Node \u{ab}fix-test-map\u{bb} done"
+        );
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-//! What the driver does when a green branch does not merge (autonomy-trees spec B4).
+//! What the driver does when a green branch does not merge.
 //!
 //! - A merge the queue refused for a passing cause (a lock, a fetch, the queue itself) is not a
 //!   verdict on the branch: the branch stays `green`, waits a backoff of minutes on the ladder
@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use super::driver::{Park, persist};
 use super::engine::apply_transition;
 use super::ladder::{self, Kind, Spent, Step};
-use super::relaunch::{RESOLVE_PREFIX, budget_refusal, relaunch_node};
+use super::relaunch::{BUDGET_UNREADABLE, BudgetGate, RESOLVE_PREFIX, budget_gate, relaunch_node};
 use super::retry::{is_load_reason, is_permanent_spawn_error};
 use super::store::TreeJob;
 use crate::state::AppState;
@@ -77,6 +77,7 @@ pub(super) fn clear(job: &mut TreeJob, name: &str) -> bool {
         return false;
     };
     let had = branch.extra.remove(MERGE_RETRIES).is_some();
+    branch.extra.remove(super::merge_gate::HOLD_PARKED);
     branch.extra.remove(MERGE_BACKOFF_UNTIL).is_some() || had
 }
 
@@ -148,14 +149,15 @@ pub(super) async fn on_not_merged(
 /// The prompt suffix of a resolve-conflict run.
 pub(super) fn resolve_suffix(integration: &str, reason: &str) -> String {
     format!(
-        "\n\nYour branch conflicts with `{integration}`, and no conflict resolver took it. This is a resolve-conflict run: in your worktree merge `{integration}` into your branch, resolve every conflict keeping the intent of both sides, make sure the code still builds, commit, and finish the node again so the branch is gated and merged. What the queue said:\n{}",
+        "\n\nYour branch conflicts with `{integration}`, and no conflict resolver took it. This is a resolve-conflict run: in your worktree merge `{integration}` into your branch, resolve every conflict keeping the intent of both sides, make sure the code still builds, commit, and finish the node again so the branch is gated and merged. Run `git merge` and `git commit` each as its own command, never chained with `&&`, `;` or a pipe: the queue guard refuses a merge inside a compound line and nothing on that line runs. What the queue said:\n{}",
         super::rescue::tail(reason, 1500)
     )
 }
 
 /// Starts the branch's node again as a resolve-conflict run, inside the tree. `Ok(true)` when it was
 /// started (the branch is `fixing` again); `Ok(false)` when the ladder's attempts are spent, the
-/// tree's budget refuses a paid run, or the node cannot be started: the caller asks the owner.
+/// tree's budget refuses a paid run, or the node cannot be started: the caller asks the owner. A
+/// budget that could not be read is `Err(BUDGET_UNREADABLE)`: nothing started, nothing to ask.
 pub(super) async fn resolve_in_tree(
     state: &AppState,
     job: &mut TreeJob,
@@ -185,8 +187,14 @@ pub(super) async fn resolve_in_tree(
             ..Spent::default()
         },
     );
-    if !matches!(step, Step::Retry { .. }) || budget_refusal(pool, node).await.is_some() {
+    if !matches!(step, Step::Retry { .. }) {
         return Ok(false);
+    }
+    match budget_gate(pool, node).await {
+        BudgetGate::Open => {}
+        BudgetGate::Refused(_) => return Ok(false),
+        // Neither started nor refused: the caller must not ask the owner; a later tick retries.
+        BudgetGate::Unreadable => return Err(BUDGET_UNREADABLE.to_owned()),
     }
     let dead_run: Option<Option<String>> =
         sqlx::query_scalar("SELECT run_id FROM work_nodes WHERE id = ?")
@@ -284,5 +292,14 @@ mod tests {
         assert!(suffix.contains("`feat/tree`"), "{suffix}");
         assert!(suffix.contains("CONFLICT in a.rs"), "{suffix}");
         assert!(suffix.contains("resolve-conflict"), "{suffix}");
+    }
+
+    #[test]
+    fn the_resolve_suffix_forbids_chaining_the_merge() {
+        let suffix = resolve_suffix("feat/tree", "CONFLICT in a.rs");
+        assert!(
+            suffix.contains("each as its own command, never chained"),
+            "{suffix}"
+        );
     }
 }

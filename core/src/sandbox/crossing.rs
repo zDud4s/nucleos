@@ -1,4 +1,4 @@
-//! The crossing (spec D12): the only way the owner's account reads or writes a path the sandbox
+//! The crossing: the only way the owner's account reads or writes a path the sandbox
 //! can also write.
 //!
 //! A sandboxed account can plant junctions (and, with Developer Mode, symlinks) and hard links
@@ -200,7 +200,7 @@ pub fn read_crossing(
     Ok(Untrusted(bytes))
 }
 
-/// How a write reaches a granted path. The seam for the contained writer (spec D12): when a
+/// How a write reaches a granted path. The seam for the contained writer: when a
 /// backend exists, `current_writer` returns one that runs the write as the unit's account.
 pub trait CrossingWriter {
     fn write(&self, path: &Path, grant: &[PathBuf], bytes: &[u8]) -> Result<(), CrossingError>;
@@ -237,10 +237,13 @@ impl CrossingWriter for InProcessWriter {
             name.to_string_lossy(),
             std::process::id()
         ));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        // Crossing files may hold secrets (the turn MCP config): user-only from creation, so the
+        // rename never exposes them under the default umask.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&temp)?;
         let written = file.write_all(bytes).and_then(|()| file.sync_all());
         drop(file);
         let renamed = written.and_then(|()| std::fs::rename(&temp, &target));

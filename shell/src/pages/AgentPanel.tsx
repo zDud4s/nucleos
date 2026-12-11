@@ -90,6 +90,9 @@ export function AgentPanel() {
   const sessionRows = useBrowserSessions().data?.map((row) => ({
     id: row.id,
     chat_id: (row as { chat_id?: string | null }).chat_id ?? null,
+    // Only an explicit `embedded: false` counts: a daemon that does not say is not guessed at.
+    // A visible session has a window of its own, so it is not headless either.
+    headless: row.embedded === false && !row.visible,
   }));
   const last = useLastBrowserChat(scope).data ?? null;
   const chats = useChats().data;
@@ -111,6 +114,8 @@ export function AgentPanel() {
     : ownerTab
       ? (ownerRow?.conversation_id ?? createdChat)
       : (createdChat ?? last?.chat_id ?? null);
+  const openedHeadless =
+    chatId !== null && (sessionRows?.some((row) => row.chat_id === chatId && row.headless) ?? false);
 
   const transcript = useChatTranscript(chatId).data;
   const send = useSendMessage(chatId ?? "");
@@ -388,6 +393,12 @@ export function AgentPanel() {
       <div className="agent-panel-body">
         {chatId !== null && <MessageList messages={listed(transcript?.turns)} />}
       </div>
+      {openedHeadless && (
+        <p className="agent-panel-note">This task opened its page headless: there is no tab to show it in.</p>
+      )}
+      {refusedReason !== null && (
+        <p className="agent-panel-note">{`Not delivered to the conversation: ${refusedReason}`}</p>
+      )}
       {error !== null && <ErrorNote>{error}</ErrorNote>}
       <div className="agent-panel-composer">
         <ComposerBox
