@@ -1,14 +1,16 @@
 //! The project-wide order of pending starts: when a start competes for a slot of a project-wide
 //! cap, the oldest one across every unfinished tree of the project goes first. An older record counts
-//! only while it could take the slot itself, so a stuck one never holds the others back. Also tells
-//! the owner, once per record, of a start that has waited for days.
+//! only while it could take the slot itself, and a start yields to older ones for a bounded time, so
+//! one that never starts does not hold the others back. Writes on each held record why it waits, and
+//! tells the owner, once per record, of a start that has waited for days.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sqlx::SqlitePool;
 
 use super::http::{DOCS_LAYER, global_cap, job_lock, project_live_branches};
 use super::pending_start::{
-    base_is_gone, base_still_unmerged, fifo_order, is_due, parent_is_closed, tree_admission,
+    ParentGate, base_is_gone, base_still_unmerged, fifo_order, is_due, parent_gate,
+    parent_is_closed, tree_admission,
 };
 use super::store::{self, TreeJob};
 use crate::work_nodes;
@@ -19,6 +21,17 @@ const STALE_AFTER_HOURS: i64 = 48;
 const STALE_FEED_KIND: &str = "work_tree_pending_stale";
 /// The record key saying the owner was already told.
 const STALE_MARKER: &str = "stale_noted";
+/// How long a start leaves a free slot to older starts that do not take it before it goes anyway.
+/// An older start that can run takes it within a driver sweep or two.
+const YIELD_LIMIT_SECS: i64 = 5 * 60;
+/// The record key saying since when the start has been yielding to older ones.
+const YIELDING_SINCE: &str = "yielding_since";
+/// The reason of a start that yields to older ones.
+const ORDER_REASON: &str = "cross-tree order: older pending starts of other trees go first";
+/// Starts the reason of a start there is no room for.
+const CAPACITY_PREFIX: &str = "capacity:";
+/// The most characters kept of what refused a start.
+const MAX_DETAIL_CHARS: usize = 400;
 
 /// The place of a record in the project-wide queue, see [`queue_key`].
 type QueueKey<'a> = (bool, &'a str, u64, &'a str, &'a str);
@@ -37,14 +50,16 @@ fn queue_key<'a>(vip: bool, tree: &'a str, name: &'a str, record: &'a Value) -> 
 
 /// Whether the start of `name` must yield: older starts of other trees of the same project that are
 /// eligible right now are at least as many as the free slots of the project-wide caps. A docs start
-/// takes no such slot and never yields. The caller holds the replay lock.
+/// takes no such slot and never yields, and neither does one that has yielded for
+/// [`YIELD_LIMIT_SECS`]: whatever looks eligible, it is not taking the slot. The caller holds the
+/// replay lock.
 pub(super) async fn older_takes_the_slot(
     pool: &SqlitePool,
     job: &TreeJob,
     name: &str,
     record: &Value,
 ) -> bool {
-    if record["layer"].as_str() == Some(DOCS_LAYER) {
+    if record["layer"].as_str() == Some(DOCS_LAYER) || yield_expired(record) {
         return false;
     }
     // A branch an earlier replay already opened holds whatever slot it takes.
@@ -90,9 +105,10 @@ pub(super) async fn older_takes_the_slot(
 }
 
 /// How many records of `job` that come before `mine` would take a project-wide slot if its driver
-/// swept now. It walks them as `retry_pending_starts` does: a record that waits (backoff, base) or
-/// settles without a start is passed over, and the first one the tree's own admission refuses ends
-/// the walk, as it ends the sweep.
+/// swept now. It walks them as `retry_pending_starts` does: a record that waits (backoff, parent,
+/// base) or settles without a start is passed over, and the first one the tree's own admission
+/// refuses ends the walk, as it ends the sweep. A branch already `queued` in the manifest is
+/// admitted like any other, since opening it asks the same.
 async fn eligible_older(pool: &SqlitePool, job: &TreeJob, mine: QueueKey<'_>) -> usize {
     let vip = super::slots::is_vip(&job.manifest);
     let manifest = &job.manifest;
@@ -115,25 +131,31 @@ async fn eligible_older(pool: &SqlitePool, job: &TreeJob, mine: QueueKey<'_>) ->
         let Ok(caller_node) = work_nodes::get(pool, caller).await else {
             continue;
         };
+        let branch = manifest.branches.get(name);
+        let unbound = branch.is_none_or(|branch| branch.node_id.is_none());
+        if let Some(parent) = record["parent"].as_str().filter(|_| unbound) {
+            let waited_alive = super::waits_for::waited_node_alive(pool, manifest, parent).await;
+            if parent_gate(manifest, parent, name, waited_alive) != ParentGate::Open {
+                continue;
+            }
+        }
         if let Some(base) = record["waits_for_base"].as_str()
             && (base_is_gone(manifest, base) || base_still_unmerged(manifest, base))
         {
             continue;
         }
-        let layer = record["layer"].as_str().unwrap_or("code");
-        if let Some(branch) = manifest.branches.get(name) {
+        if let Some(branch) = branch {
             let waits = branch
                 .base
                 .as_deref()
                 .is_some_and(|base| base_still_unmerged(manifest, base));
-            if branch.state == "queued" && !waits && layer != DOCS_LAYER {
-                count += 1;
+            if branch.state != "queued" || waits {
+                continue;
             }
+        } else if parent_is_closed(&caller_node.status, caller == job.root_node_id) {
             continue;
         }
-        if parent_is_closed(&caller_node.status, caller == job.root_node_id) {
-            continue;
-        }
+        let layer = record["layer"].as_str().unwrap_or("code");
         match tree_admission(manifest, layer).await {
             Ok(admission) if !admission.admit => break,
             Ok(_) if layer != DOCS_LAYER => count += 1,
@@ -141,6 +163,107 @@ async fn eligible_older(pool: &SqlitePool, job: &TreeJob, mine: QueueKey<'_>) ->
         }
     }
     count
+}
+
+/// PURE: whether `record` has been yielding for [`YIELD_LIMIT_SECS`].
+fn yield_expired(record: &Value) -> bool {
+    record[YIELDING_SINCE]
+        .as_str()
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .is_some_and(|at| at <= chrono::Utc::now() - chrono::Duration::seconds(YIELD_LIMIT_SECS))
+}
+
+/// Why a sweep held a pending start back.
+pub(super) enum Hold<'a> {
+    /// Older starts of other trees take the free slots.
+    Order,
+    /// No room: what refused it, a text or a list of texts.
+    Capacity(&'a Value),
+}
+
+/// PURE: writes `hold` on one record; false when it already said so. The detail of a capacity
+/// refusal carries counts that move between sweeps, so only a change of kind rewrites the reason.
+/// Waiting for room ends the yield: its clock starts again at the next one.
+fn mark_hold(record: &mut Map<String, Value>, hold: &Hold<'_>) -> bool {
+    let current = record.get("reason").and_then(Value::as_str);
+    match hold {
+        Hold::Order => {
+            let mut changed = current != Some(ORDER_REASON);
+            if changed {
+                record.insert("reason".to_owned(), json!(ORDER_REASON));
+            }
+            if !record.contains_key(YIELDING_SINCE) {
+                record.insert(YIELDING_SINCE.to_owned(), json!(super::driver::now()));
+                changed = true;
+            }
+            changed
+        }
+        Hold::Capacity(refusal) => {
+            let said = current.is_some_and(|reason| reason.starts_with(CAPACITY_PREFIX));
+            if !said {
+                let detail = match refusal {
+                    Value::String(text) => text.clone(),
+                    Value::Array(list) => list
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                    other => other.to_string(),
+                };
+                let detail: String = detail.chars().take(MAX_DETAIL_CHARS).collect();
+                record.insert(
+                    "reason".to_owned(),
+                    json!(format!("{CAPACITY_PREFIX} {detail}")),
+                );
+            }
+            record.remove(YIELDING_SINCE).is_some() || !said
+        }
+    }
+}
+
+/// Records why the sweep stopped at `name`, on it and on every record queued behind it. Writes only
+/// when something changes and leaves the job's `updated_at`: waiting is not progress. A failed
+/// write is logged and the sweep goes on.
+pub(super) async fn note_hold(pool: &SqlitePool, job_id: &str, name: &str, hold: Hold<'_>) {
+    if let Err(error) = write_hold(pool, job_id, name, &hold).await {
+        tracing::warn!(job = job_id, branch = name, %error, "could not record why a start waits");
+    }
+}
+
+async fn write_hold(
+    pool: &SqlitePool,
+    job_id: &str,
+    name: &str,
+    hold: &Hold<'_>,
+) -> Result<(), String> {
+    let lock = job_lock(job_id);
+    let _guard = lock.lock().await;
+    let Some(mut job) = store::load(pool, job_id).await.map_err(|e| e.to_string())? else {
+        return Ok(());
+    };
+    let Some(pending) = job
+        .manifest
+        .extra
+        .get_mut("pending_starts")
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    let held: Vec<String> = fifo_order(pending)
+        .into_iter()
+        .map(|(held, _)| held.clone())
+        .skip_while(|held| held != name)
+        .collect();
+    let mut changed = false;
+    for held in held {
+        if let Some(record) = pending.get_mut(&held).and_then(Value::as_object_mut) {
+            changed |= mark_hold(record, hold);
+        }
+    }
+    if !changed {
+        return Ok(());
+    }
+    store::update(pool, &job).await.map_err(|e| e.to_string())
 }
 
 /// PURE: whether `record` has waited past [`STALE_AFTER_HOURS`] and nobody was told. A record with
@@ -221,6 +344,7 @@ mod tests {
     use super::*;
     use crate::execution::git_exec::testkit::{initialize_repo, space_free_tempdir};
     use crate::state::AppState;
+    use crate::tree_job::model::Branch;
     use crate::tree_job::pending_start::retry_pending_starts;
 
     const OLD_TREE: &str = "order-old-tree";
@@ -374,6 +498,144 @@ mod tests {
         retry_pending_starts(&state, YOUNG_TREE).await.unwrap();
 
         assert!(started(&state, YOUNG_TREE, "second").await);
+    }
+
+    /// Queues "first" in the old tree ahead of "second" in the young one, with "first" already a
+    /// `queued` branch of its manifest, then lets `block` make the old tree unable to start it.
+    async fn two_queued_behind(block: impl FnOnce(&mut TreeJob)) -> (AppState, tempfile::TempDir) {
+        let (state, repo, old, young) = two_trees().await;
+        queue(&state, OLD_TREE, "first", &old, "2026-01-01T10:00:00+00:00").await;
+        queue(
+            &state,
+            YOUNG_TREE,
+            "second",
+            &young,
+            "2026-01-01T10:00:01+00:00",
+        )
+        .await;
+        let mut job = store::load(&state.pool, OLD_TREE).await.unwrap().unwrap();
+        let branch = Branch::new("first", &["first/**".to_owned()], "core", None);
+        job.manifest.branches.insert("first".to_owned(), branch);
+        block(&mut job);
+        store::update(&state.pool, &job).await.unwrap();
+        (state, repo)
+    }
+
+    #[tokio::test]
+    async fn an_older_start_behind_a_parked_parent_does_not_hold_a_younger_one_back() {
+        let (state, _repo) = two_queued_behind(|job| {
+            let mut parent = Branch::new("mid", &["mid/**".to_owned()], "core", None);
+            parent.state = "parked".to_owned();
+            job.manifest.branches.insert("mid".to_owned(), parent);
+            job.manifest.extra.get_mut("pending_starts").unwrap()["first"]["parent"] = json!("mid");
+        })
+        .await;
+
+        retry_pending_starts(&state, YOUNG_TREE).await.unwrap();
+
+        assert!(started(&state, YOUNG_TREE, "second").await);
+    }
+
+    #[tokio::test]
+    async fn an_older_queued_branch_its_tree_cannot_admit_does_not_hold_a_younger_one_back() {
+        let (state, _repo) = two_queued_behind(|job| {
+            job.manifest
+                .costs_gb
+                .insert("core".to_owned(), json!(1.0e9));
+        })
+        .await;
+
+        retry_pending_starts(&state, YOUNG_TREE).await.unwrap();
+
+        assert!(started(&state, YOUNG_TREE, "second").await);
+    }
+
+    async fn record_of(state: &AppState, tree: &str, name: &str) -> Value {
+        let job = store::load(&state.pool, tree).await.unwrap().unwrap();
+        job.manifest.extra["pending_starts"][name].clone()
+    }
+
+    #[tokio::test]
+    async fn a_yielding_start_says_why_and_the_next_sweep_writes_nothing() {
+        let (state, _repo, old, young) = two_trees().await;
+        queue(&state, OLD_TREE, "first", &old, "2026-01-01T10:00:00+00:00").await;
+        queue(
+            &state,
+            YOUNG_TREE,
+            "second",
+            &young,
+            "2026-01-01T10:00:01+00:00",
+        )
+        .await;
+        // Surfaced here, so the sweeps below write only what they hold back.
+        note_stale(&state.pool, YOUNG_TREE).await.unwrap();
+        let before = store::load(&state.pool, YOUNG_TREE).await.unwrap().unwrap();
+
+        retry_pending_starts(&state, YOUNG_TREE).await.unwrap();
+        let held = record_of(&state, YOUNG_TREE, "second").await;
+        retry_pending_starts(&state, YOUNG_TREE).await.unwrap();
+
+        assert_eq!(held["reason"], json!(ORDER_REASON));
+        assert!(held[YIELDING_SINCE].is_string());
+        assert_eq!(record_of(&state, YOUNG_TREE, "second").await, held);
+        let after = store::load(&state.pool, YOUNG_TREE).await.unwrap().unwrap();
+        assert_eq!(after.updated_at, before.updated_at);
+    }
+
+    #[tokio::test]
+    async fn an_older_start_that_never_runs_is_yielded_to_only_for_a_while() {
+        let (state, _repo, old, young) = two_trees().await;
+        // The old tree is never swept, yet its record keeps looking eligible.
+        queue(&state, OLD_TREE, "first", &old, "2026-01-01T10:00:00+00:00").await;
+        queue(
+            &state,
+            YOUNG_TREE,
+            "second",
+            &young,
+            "2026-01-01T10:00:01+00:00",
+        )
+        .await;
+        retry_pending_starts(&state, YOUNG_TREE).await.unwrap();
+        assert!(!started(&state, YOUNG_TREE, "second").await);
+        let mut job = store::load(&state.pool, YOUNG_TREE).await.unwrap().unwrap();
+        job.manifest.extra.get_mut("pending_starts").unwrap()["second"][YIELDING_SINCE] =
+            json!("2026-01-01T10:00:02+00:00");
+        store::update(&state.pool, &job).await.unwrap();
+
+        retry_pending_starts(&state, YOUNG_TREE).await.unwrap();
+
+        assert!(started(&state, YOUNG_TREE, "second").await);
+    }
+
+    #[tokio::test]
+    async fn a_start_with_no_room_says_so() {
+        let (state, _repo, old, _young) = two_trees().await;
+        queue(&state, OLD_TREE, "first", &old, "2026-01-01T10:00:00+00:00").await;
+        let mut job = store::load(&state.pool, OLD_TREE).await.unwrap().unwrap();
+        job.manifest
+            .costs_gb
+            .insert("core".to_owned(), json!(1.0e9));
+        store::update(&state.pool, &job).await.unwrap();
+
+        retry_pending_starts(&state, OLD_TREE).await.unwrap();
+
+        let held = record_of(&state, OLD_TREE, "first").await;
+        let reason = held["reason"].as_str().unwrap();
+        assert!(reason.starts_with(CAPACITY_PREFIX), "{reason}");
+    }
+
+    #[test]
+    fn waiting_for_room_restarts_the_yield_clock() {
+        let mut record = Map::new();
+        let refusal = json!(["no slot", "disk"]);
+
+        assert!(mark_hold(&mut record, &Hold::Order));
+        assert!(!mark_hold(&mut record, &Hold::Order));
+        assert!(mark_hold(&mut record, &Hold::Capacity(&refusal)));
+
+        assert_eq!(record["reason"], json!("capacity: no slot; disk"));
+        assert!(!record.contains_key(YIELDING_SINCE));
+        assert!(!mark_hold(&mut record, &Hold::Capacity(&json!("other"))));
     }
 
     #[tokio::test]

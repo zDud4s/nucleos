@@ -326,6 +326,12 @@ func executeOne(ctx context.Context, ad kit.Adapter, a contract.Action) error {
 			return errors.New("topics is declared but the adapter does not implement kit.TopicCreator")
 		}
 		_, err = creator.CreateTopic(ctx, ct.Conversation, ct.Name)
+	} else if rt, ok := a.(contract.RenameTopic); ok {
+		renamer, ok := ad.(kit.TopicRenamer)
+		if !ok {
+			return errors.New("topics is declared but the adapter does not implement kit.TopicRenamer")
+		}
+		err = renamer.RenameTopic(ctx, rt.Conversation, rt.ThreadID, rt.Name)
 	} else {
 		_, err = ad.Execute(ctx, a)
 	}
