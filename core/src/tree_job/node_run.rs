@@ -36,7 +36,7 @@ const NODE_PROMPT_HEADER: &str = HEADLESS_PREAMBLE;
 const DONE_RULES: &str = "Done = every deliverable of the goal is in your files and you re-read the diff against the goal. When node_close answers `recorded: true`, stop. Start your report Summary with `Decisions affecting siblings:` (or `Decisions affecting siblings: none`) within its first 500 characters.";
 
 /// What a leaf reads before adding a module, and what it does not need to read.
-const LEAF_READING_RULES: &str = "Before adding a module, Grep core/MODULE_MAP.md for the module or file you need and never read it whole (it is large); never open core/AGENTS.md. You do not need .nucleos/workflow/workflow.md or dispatch.md.";
+const LEAF_READING_RULES: &str = "For a map of core/ read only core/MODULE_MAP_SUMMARY.md (when the repo has it). Grep core/MODULE_MAP.md only for a specific row you must find or add, and never read it whole (it is large). Never open core/AGENTS.md, .nucleos/workflow/workflow.md or dispatch.md.";
 
 /// What an orchestrator, root included, reads.
 pub(super) const ORCHESTRATOR_READING_RULES: &str = "Before adding a module, Grep core/MODULE_MAP.md for the module or file you need and never read it whole (it is large); never open core/AGENTS.md. Of dispatch.md read only the \"One controller per node\" section; you do not need the rest of it.";
@@ -49,7 +49,7 @@ const RED_EXPECTED_RULE: &str = "If you write tests that the gate must see red (
 pub(super) const TICKET_RULES: &str = "Problems outside your owned paths are not yours to fix. Report them with mcp__nucleos__task_report (key, title, paths), do the part of your work that does not depend on the fix, and do not wait in-run (a headless run has nobody to wake it). A prerequisite on an unlanded sibling uses the `waits-for:` first line of `## Blocked reason` (see Autonomy); otherwise, if you cannot continue without the fix, close the node `blocked` and name the ticket key on a later line of `## Blocked reason`. If you truly need a path you do not own, ask your parent with node_update widen_paths; if a sibling owns it you are refused: report a ticket and it goes to that sibling. Shared files (core/AGENTS.md, ask_daemon.py, core/migrations/) you may edit. A repeated migration number or an unresolved conflict at land is a ticket, not yours to renumber or resolve twice. When a ticket is offered to you and it is independent of your work, claim it and start a branch (a leaf) for it with tree_branch_start, then carry on. The daemon launches a new tree for a ticket nobody claims; it never starts a leaf for one you hold.";
 
 /// What every node is told about cargo and formatting: the one leaf cargo rule, verbatim.
-pub(crate) const FORMAT_RULES: &str = "A leaf runs only `cargo fmt -p <crate>` and `python scripts/check_invariants.py` before closing, via `python scripts/heavy.py --agent leaf-<node id> ...`. It fails open only when the check cannot run (broker/spawn/timeout/infra error); when `check_invariants.py` runs and reports a MODULE_MAP.md row missing or misplaced, or a file past its size ceiling, fix it before `node_close` (missing rows: `python scripts/fix_module_map.py`; size overrun: split the file, never raise the baseline silently) and re-run until clean. Never `cargo check`, `test`, `build`, `clippy` or `--workspace`. The rest is the gate's. With `autonomy.leaf_self_check: true` it may add one `cargo check -p <crate> --tests`.";
+pub(crate) const FORMAT_RULES: &str = "A leaf runs only `cargo fmt -p <crate>` and `python scripts/check_invariants.py` before closing, via `python scripts/heavy.py --agent leaf-<node id> ...`. It fails open only when the check cannot run (broker/spawn/timeout/infra error); when `check_invariants.py` runs and reports a MODULE_MAP.md row missing or misplaced, or a file past its size ceiling, fix it before `node_close` (missing rows: `python scripts/fix_module_map.py`; size overrun: split the file, never raise the baseline silently) and re-run until clean. Never `cargo check`, `test`, `build`, `clippy` or `--workspace`. The rest is the gate's. With `autonomy.leaf_self_check: true` it may add one `cargo check -p <crate> --tests`. When you touched Go files, run `gofmt -l <dir>` and fix what it lists with Edit (the gate runs gofmt on sidecars; `gofmt -w` is refused by the classifier).";
 
 /// Built-in tools a leaf never calls, so its CLI starts without their schemas. Its prompt and
 /// `wf-leaf` allow only Bash, Read, Edit, Write, Glob, Grep and the node tools.
@@ -1972,10 +1972,22 @@ mod tests {
     #[test]
     fn a_leaf_prompt_carries_the_budget_rules_the_cargo_rule_and_red_expected() {
         let prompt = node_prompt("node-abc-123", "root-9", "job-1", "leaf", "Task.", None);
+        assert!(
+            prompt.contains("read only core/MODULE_MAP_SUMMARY.md"),
+            "{prompt}"
+        );
         assert!(prompt.contains("core/MODULE_MAP.md"), "{prompt}");
-        assert!(!prompt.contains("read core/AGENTS.md"), "{prompt}");
-        assert!(prompt.contains("do not need .nucleos/workflow/workflow.md or dispatch.md"));
+        assert!(
+            prompt.contains(
+                "Never open core/AGENTS.md, .nucleos/workflow/workflow.md or dispatch.md"
+            ),
+            "{prompt}"
+        );
         assert!(prompt.contains(FORMAT_RULES), "{prompt}");
+        assert!(
+            prompt.contains("When you touched Go files, run `gofmt -l <dir>`"),
+            "{prompt}"
+        );
         assert!(prompt.contains("red_expected: [<test names>]"), "{prompt}");
         assert!(prompt.contains("Done = every deliverable"), "{prompt}");
         assert!(prompt.contains("`recorded: true`, stop"), "{prompt}");
