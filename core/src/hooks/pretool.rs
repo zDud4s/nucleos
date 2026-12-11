@@ -3154,6 +3154,9 @@ mod tests {
         /// broker scripts identical in both checkouts. The guard keeps the directories alive.
         async fn leaf_in_worktree(flag: bool) -> (AppState, tempfile::TempDir, i64, String) {
             let (tmp, main, wt) = checkout_pair("tree/x");
+            // Git writes this in every linked worktree; the flag is read from the checkout it names.
+            let admin = main.join(".git").join("worktrees").join("wt");
+            std::fs::write(admin.join("commondir"), "../..\n").unwrap();
             for checkout in [&main, &wt] {
                 std::fs::create_dir_all(checkout.join("scripts")).unwrap();
                 std::fs::write(checkout.join("scripts").join("heavy.py"), "pass\n").unwrap();
