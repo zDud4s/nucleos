@@ -6,7 +6,7 @@
 //! that parses as a valid `done` report is recorded through `close::close_node`, the same path
 //! `node_close` takes (so the same validation), and the gate starts. Anything else is `Ok(false)`
 //! and the caller falls through to the rescue and the owner decision. A `split` file (status
-//! `done`) goes the same path: the close path records it for a top node whose branch has a child.
+//! `done`) goes the same path: the close path records it for a held top node.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -59,7 +59,7 @@ pub(super) async fn record_done_from_file(
     };
     let parsed = parse_report(&text);
     // A `split` file is the report of a top node that handed its work to children (ticket #787):
-    // the close path records it only while the branch has a child, and refuses it otherwise.
+    // the close path records it for a held top node, with or without a child (tickets #786, #777).
     if parsed.status != "done" || !matches!(parsed.outcome.as_str(), "done" | "split") {
         return Ok(false);
     }
@@ -277,8 +277,8 @@ mod tests {
             .replace("## Files touched\n- a.rs", "## Files touched\nnone")
     }
 
-    /// Ticket #787: a top node's `split` file is recorded while its branch has a child, so the
-    /// driver sees a report and does not rescue the node.
+    /// Ticket #787: a top node's `split` file is recorded, so the driver sees a report and does
+    /// not rescue the node.
     #[tokio::test]
     async fn a_split_file_of_a_top_node_with_a_child_is_recorded() {
         let f = fixture().await;
@@ -296,13 +296,17 @@ mod tests {
         assert_eq!(row.closed_at, None);
     }
 
-    /// With no child the close path refuses the split, so nothing is recorded.
+    /// Tickets #786, #777: the close path records a held top node's split with no child too (the
+    /// child may not exist yet), so the file is recorded the same way.
     #[tokio::test]
-    async fn a_split_file_of_a_top_node_with_no_child_records_nothing() {
+    async fn a_split_file_of_a_top_node_with_no_child_is_recorded() {
         let f = fixture().await;
         f.write(&split_report(&f.leaf));
-        assert!(!f.go().await);
-        assert!(f.recorded().await.is_empty());
+
+        assert!(f.go().await);
+        assert_eq!(f.recorded().await, [("7".to_owned(), "done".to_owned())]);
+        let row = work_nodes::get(&f.pool, &f.leaf.id).await.unwrap();
+        assert_eq!(row.closed_at, None);
     }
 
     #[tokio::test]

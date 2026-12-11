@@ -76,6 +76,17 @@ jobs:
           rustup toolchain install "$toolchain" --component clippy --component rustfmt
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Keep the cache of a red run (the compile is the cost), and let only master write it, so a
+          # pull request never evicts it.
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      # The core gate runs the suite with nextest when `cargo nextest` exists (measured about 2.4x
+      # faster than `cargo test`) and falls back to libtest when it does not.
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest
 
       - run: bash scripts/gates.sh core
 
@@ -147,6 +158,9 @@ jobs:
           go-version: '1.27.x'
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Install security tools
         run: |
