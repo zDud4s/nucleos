@@ -36,7 +36,7 @@ type EventRow = (
 );
 
 /// The events of one folder (those written with its id), newest first, at most `limit` (clamped to
-/// `1..=`[`MAX_EVENTS`]). A folder with no events, or no longer there, reads as empty.
+/// `1..=`[`MAX_EVENTS`]). A folder with no events, or one that does not exist, reads as empty.
 pub async fn list_events(
     pool: &SqlitePool,
     folder_id: i64,
