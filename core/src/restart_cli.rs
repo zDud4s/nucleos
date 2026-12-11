@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::shutdown::{DEFAULT_DRAIN_TIMEOUT, MAX_DRAIN_TIMEOUT};
 
 pub const USAGE: &str = "usage: nucleos-core --restart [--force] [--timeout-secs N]\n\
-  restarts the daemon once no run is working (a run parked on a question does not count).\n\
+  restarts the daemon once no run is working (a run parked on a question or an approval does not count).\n\
   --force           restart now, without waiting for running work\n\
   --timeout-secs N  how long to wait for running work (default 1800, at most 86400)\n\
   exit 0: the restart is under way   exit 4: the limit passed with work still running,\n\
