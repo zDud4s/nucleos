@@ -293,6 +293,12 @@ async fn wrap_node(
             relaunch_or_stop(state, &job.id, node_id, &run_id, &WATCHDOG, None).await
         }
         (false, None) => {
+            // A permanent spawn error parks the branch. `Ok(false)`: `Ok(true)` would clear the
+            // failure just recorded.
+            if let Some(error) = super::spawn_death::permanent_error(pool, &run_id).await? {
+                super::watchdog::record_failure(pool, &job.id, node_id, &error).await?;
+                return Ok(false);
+            }
             // A death on the ACCOUNT's limit is judged first: the account is marked out and another
             // tried at once; only when none has room does the node wait. Spends no allowance.
             match account_limit::judge(pool, &PoolState::global(), node_id, &run_id).await? {
