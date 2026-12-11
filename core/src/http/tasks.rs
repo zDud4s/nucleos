@@ -488,6 +488,8 @@ pub(super) async fn report_task(
         "task": outcome.task,
         "reports": outcome.reports,
         "similar": outcome.similar,
+        "attached": outcome.attached,
+        "covered_by": outcome.covered_by,
     }))
 }
 
