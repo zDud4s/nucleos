@@ -172,13 +172,34 @@ fn gate_steps(output: &str) -> Vec<String> {
     steps
 }
 
+/// Whether a line is the sccache client saying it lost its server (#811). Only sccache's own
+/// lines count: a bare `os error 10054` is a connection reset any test may report.
+fn is_sccache_reset(line: &str) -> bool {
+    let line = line.trim_start().to_ascii_lowercase();
+    line.starts_with("sccache:")
+        && [
+            "error reading compile response from server",
+            "failed to read response header",
+            "os error 10054",
+        ]
+        .iter()
+        .any(|marker| line.contains(marker))
+}
+
+/// Whether `text` shows a compiler that died without judging the code: cargo's own report of it,
+/// or the sccache reset, which may be all that gates.sh's few kept lines hold of it.
+fn shows_compiler_crash(text: &str) -> bool {
+    (text.contains("could not compile") && text.contains("process didn't exit successfully"))
+        || text.lines().any(is_sccache_reset)
+}
+
 /// Whether a failed unit's output is infrastructure, not the branch's: cargo says it could not
-/// compile and that a process did not exit successfully, but neither rustc nor a test runner said
-/// anything about the code (no `error[..]` or other `error:` line, no failed or panicked test).
-/// Answers the reason to give the gate, which `is_load_reason` reads as load.
+/// compile and that a process did not exit successfully, or sccache lost its server, but neither
+/// rustc nor a test runner said anything about the code (no `error[..]` or other `error:` line, no
+/// failed or panicked test). Answers the reason to give the gate, which `is_load_reason` reads as
+/// load.
 pub(crate) fn infrastructure_failure(output: &str) -> Option<String> {
-    if !output.contains("could not compile") || !output.contains("process didn't exit successfully")
-    {
+    if !shows_compiler_crash(output) {
         return None;
     }
     let diagnosed = output.lines().any(|line| {
@@ -198,16 +219,16 @@ pub(crate) fn infrastructure_failure(output: &str) -> Option<String> {
     }
     // Every step gates.sh lists as failed must itself show the crash; one that does not (a fmt diff,
     // a step with no output) is a real red sitting beside it.
-    let crashed = |evidence: &String| {
-        evidence.contains("could not compile")
-            && evidence.contains("process didn't exit successfully")
-    };
-    if !gate_steps(output).iter().all(crashed) {
+    if !gate_steps(output)
+        .iter()
+        .all(|evidence| shows_compiler_crash(evidence))
+    {
         return None;
     }
     Some(
         "infrastructure failure: a compiler process exited non-zero without any diagnostic \
-         (cargo could not compile, no rustc error), so nothing was measured"
+         (cargo could not compile or sccache lost its server, no rustc error), so nothing was \
+         measured"
             .to_owned(),
     )
 }
@@ -1174,6 +1195,52 @@ mod tests {
             assert!(infrastructure_failure(&out).is_none(), "{other}");
             assert!(!is_infra_findings(&out), "{other}");
         }
+    }
+
+    /// What gates.sh keeps of a lost sccache server: the tail, without cargo's own two lines.
+    const SCCACHE_EVIDENCE: &str = "         Compiling nucleos-core v0.1.0 (C:\\wt\\core)\n      sccache: error: failed to execute compile\n      sccache: caused by: error reading compile response from server\n      sccache: caused by: Failed to read response header\n      sccache: caused by: An existing connection was forcibly closed by the remote host. (os error 10054)";
+
+    #[test]
+    fn a_lost_sccache_server_is_infrastructure() {
+        let alone = gates_output(&[("core: clippy", SCCACHE_EVIDENCE)]);
+        assert!(infrastructure_failure(&alone).is_some_and(|reason| is_load_reason(&reason)));
+        assert!(is_infra_findings(&alone));
+        for line in [
+            "      sccache: error reading compile response from server",
+            "      sccache: caused by: Failed to read response header",
+            "      sccache: caused by: connection reset (os error 10054)",
+        ] {
+            let out = gates_output(&[("core: clippy", line)]);
+            assert!(is_infra_findings(&out), "{line}");
+        }
+        let beside_a_crash = gates_output(&[
+            ("core: clippy", SCCACHE_EVIDENCE),
+            ("shell/src-tauri: clippy", CRASH_EVIDENCE),
+        ]);
+        assert!(is_infra_findings(&beside_a_crash));
+    }
+
+    #[test]
+    fn a_real_failure_beside_a_lost_sccache_server_stays_red() {
+        let others = [
+            "      Diff in src/lib.rs:1:",
+            "      error[E0308]: mismatched types",
+            "      error: unused variable: `x`",
+            "      thread 'x' panicked at src/lib.rs:1",
+            "      test a::b ... FAILED",
+            "      Os { code: 10054, message: \"reset\" } (os error 10054)",
+        ];
+        for other in others {
+            let out = gates_output(&[("a: clippy", SCCACHE_EVIDENCE), ("b: other", other)]);
+            assert!(infrastructure_failure(&out).is_none(), "{other}");
+            assert!(!is_infra_findings(&out), "{other}");
+        }
+        let bare = gates_output(&[(
+            "core: test",
+            "      connection reset by peer (os error 10054)",
+        )]);
+        assert!(infrastructure_failure(&bare).is_none());
+        assert!(!is_infra_findings(&bare));
     }
 
     #[test]

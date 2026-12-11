@@ -79,6 +79,10 @@ pub struct VoiceConfig {
     /// sidecar's transcriber already uses. Whitespace separates; double quotes protect a path that
     /// contains spaces, which anything installed under `C:\Program Files` needs. Empty means there is
     /// no transcriber, which is indistinguishable from the pillar being off and is treated as such.
+    // `transcribe_cmd` is the same setting under the name channel configs used. Writing both is a
+    // "duplicate field" parse error rather than one silently winning. The alias must also be listed in
+    // `settings::commands::FIELDS`, or a remote device could set the command through it.
+    #[serde(alias = "transcribe_cmd")]
     #[schemars(extend("x-widget" = "command"))]
     pub stt_command: String,
     /// A resident transcriber on loopback, e.g. `http://127.0.0.1:5018` for whisper.cpp's own

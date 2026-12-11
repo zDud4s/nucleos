@@ -79,6 +79,7 @@ mod tests {
     #[test]
     fn gate_targets_set_is_an_ok_row() {
         let rules = AutopilotRules {
+            gate_after_land: true,
             gate_targets: Some(BTreeMap::from([("core".to_owned(), GatePlace::Local)])),
             ..AutopilotRules::default()
         };

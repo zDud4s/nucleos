@@ -123,7 +123,7 @@ pub async fn gc_project(
         feed(
             pool,
             project_id,
-            &line("dry-run: would delete", &doomed, doomed.len()),
+            &line("dry-run: would remove", &doomed, doomed.len()),
         )
         .await;
         return Ok(Pass::DryRun(doomed));
@@ -142,7 +142,7 @@ pub async fn gc_project(
         }
     }
     if !deleted.is_empty() {
-        feed(pool, project_id, &line("deleted", &deleted, deleted.len())).await;
+        feed(pool, project_id, &line("removed", &deleted, deleted.len())).await;
     }
     Ok(Pass::Deleted(deleted))
 }
@@ -155,7 +155,8 @@ fn line(what: &str, names: &[String], total: usize) -> String {
     } else {
         String::new()
     };
-    format!("{what} {total} branches: {}{tail}", shown.join(", "))
+    let noun = if total == 1 { "branch" } else { "branches" };
+    format!("{what} {total} {noun}: {}{tail}", shown.join(", "))
 }
 
 async fn feed(pool: &SqlitePool, project_id: &str, text: &str) {
@@ -384,7 +385,7 @@ mod tests {
         let left = branches(&repo);
         assert!(!left.contains(&"tree/merged".to_owned()), "{left:?}");
         assert!(left.contains(&"tree/young".to_owned()), "{left:?}");
-        assert!(feed_lines(&pool).await[1].starts_with("deleted"));
+        assert!(feed_lines(&pool).await[1].starts_with("removed 1 branch: tree/merged"));
     }
 
     #[tokio::test]

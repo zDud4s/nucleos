@@ -38,14 +38,22 @@ unadmitted=""
 summary_lines=12
 summary_width=200
 summary_bytes=800
+# Beside that tail, a step that "could not compile" also gets its first compiler diagnostic
+# (`compile_diagnostic`, #820), in its own budget and only once per gate, so the summary stays
+# inside the daemon's 4096 bytes.
+diag_bytes=700
+diag_shown=""
 
 # One file, overwritten by each step: only the step that has just run is ever read back.
 captures="$(mktemp -d 2>/dev/null)" || captures=""
 trap 'rm -rf "$captures"' EXIT
 
 # Persist a step's whole capture, because the kept tail (and the daemon's 4096 bytes) cannot hold a
-# failing test's panic text. Keeps the newest 40 logs; every failure here is swallowed, so a full
-# disk or an odd filesystem can never turn a green step red or change an exit code.
+# failing test's panic text. Red steps' logs go to `gate-logs/failed/`, the rest to `gate-logs/`, and
+# each keeps its own newest 40: a red log must not be rotated away by the green ones that follow it
+# (#820), including those pruned by an older gates.sh in another worktree, which only looks at
+# `gate-logs/*.log`. Every failure here is swallowed, so a full disk or an odd filesystem can never
+# turn a green step red or change an exit code.
 save_log() {
   # save_log <label> <capture> <status>
   local label="$1" capture="$2" status="$3" home logs name path
@@ -58,6 +66,7 @@ save_log() {
     home="${TMPDIR:-/tmp}"
   fi
   logs="$home/scratch/gate-logs"
+  [ "$status" -ne 0 ] && [ "$status" -ne 75 ] && logs="$logs/failed"
   name="$(printf '%s' "$label" | tr -c 'A-Za-z0-9._-' '_')"
   path="$logs/$(date -u +%Y%m%dT%H%M%SZ)-$$-$name.log"
   {
@@ -159,9 +168,26 @@ spawn_enoent_diagnosis() {
   return 0
 }
 
+cargo_only_sccache_transport() {
+  # cargo_only_sccache_transport <capture>: true only when a cargo step "could not compile" and the
+  # output shows nothing wrong but sccache losing its server (#820, #805, #64): at least one sccache
+  # line naming a transport or server fault, no `error[E....]`, no source-located error, and no
+  # `error` line other than cargo's and nextest's own "it failed" ones. Anything it does not
+  # recognise answers false, so a real compile error is never retried. It never decides a verdict:
+  # `run` only uses it to run the step a second time.
+  LC_ALL=C awk '
+    { gsub(/\r/, ""); gsub(/\033\[[0-9;]*m/, ""); low = tolower($0) }
+    /could not compile/ { compile = 1; if ($0 ~ /previous (error|warning)/) bad = 1 }
+    /error\[E[0-9]+\]/ { bad = 1 }
+    /\.rs:[0-9]+:[0-9]+: *(fatal )?error/ { bad = 1 }
+    /^error/ && !/^error: could not compile / && !/^error: command .* exited with / && !/^error: test run failed/ { bad = 1 }
+    low ~ /^[ \t]*sccache: / && low ~ /error reading compile response|failed to read response header|data to or (receive data )?from server|(connect|connecting) to server|server startup failed|timed out waiting for server|os error (10053|10054|10061)/ { transport = 1 }
+    END { exit !(compile && transport && !bad) }' "$1" 2>/dev/null
+}
+
 run() {
   # run <label> <dir> <command...>
-  local label="$1" dir="$2" capture=/dev/null status started retried="" workers
+  local label="$1" dir="$2" capture=/dev/null status started retried="" workers diag
   shift 2
   [ -n "$captures" ] && capture="$captures/step"
   printf '\n=== %s ===\n' "$label"
@@ -221,6 +247,17 @@ run() {
     ( cd "$dir" && NUCLEOS_HEAVY_FULL=1 && export NUCLEOS_HEAVY_FULL && "$@" ) 2>&1 | tee "$capture"
     status="${PIPESTATUS[0]}"
   fi
+  # Ticket #820: a compile that failed only because sccache dropped it says nothing about the
+  # source. Then, and only then, a cargo core step runs once more; that second status is the verdict.
+  if [ -z "$retried" ] && [ "$status" -ne 0 ] && [ "$status" -ne 75 ] \
+      && { [ "$label" = "core: clippy" ] || [ "$label" = "core: invariants" ] || [ "$label" = "core: test" ]; } \
+      && cargo_only_sccache_transport "$capture"; then
+    retried="the first run exited $status on sccache transport/server errors only, with no compiler diagnostic"
+    save_log "$label first try" "$capture" "$status"
+    printf '\nretry %s: %s; running the step once more\n' "$label" "$retried"
+    ( cd "$dir" && NUCLEOS_HEAVY_FULL=1 && export NUCLEOS_HEAVY_FULL && "$@" ) 2>&1 | tee "$capture"
+    status="${PIPESTATUS[0]}"
+  fi
   save_log "$label" "$capture" "$status"
   if [ "$status" -eq 0 ]; then
     printf 'ok   %s\n' "$label"
@@ -234,7 +271,10 @@ run() {
     unadmitted="$unadmitted  $label"$'\n'
   else
     printf 'FAIL %s\n' "$label"
-    failures="$failures  $label"$'\n'"$(kept_lines "$capture")"$'\n'
+    diag=""
+    [ -z "$diag_shown" ] && diag="$(compile_diagnostic "$capture")"
+    [ -n "$diag" ] && diag_shown=1 && diag="$diag"$'\n'
+    failures="$failures  $label"$'\n'"$diag$(kept_lines "$capture")"$'\n'
   fi
   # Repeated under the verdict: the retry line itself is a whole suite's output further up.
   [ -n "$retried" ] && printf 'note %s: this verdict is from a retry; %s\n' "$label" "$retried"
@@ -345,6 +385,45 @@ kept_lines() {
         }
         for (i = 1; i <= nn; i++) print "      " names[i]
         for (i = first; i <= n; i++) print "      " kept[i]
+      }' "$1" 2>/dev/null
+}
+
+compile_diagnostic() {
+  # compile_diagnostic <capture>: for output that says "could not compile", the reason, which cargo
+  # prints far above the tail (#820): the first two `error` blocks (six lines each) and up to four
+  # cause lines (sccache errors, os errors, a rustc that died). At most $diag_bytes, indented like
+  # the tail it goes above; cause lines may take half of it, the blocks get the rest. A long line
+  # keeps both ends, because an exit code is at the end. Prints nothing for any other output.
+  LC_ALL=C awk -v budget="$diag_bytes" -v width="$summary_width" '
+      function cut(s) {
+        if (length(s) <= width) return s
+        return substr(s, 1, width - 65) " ... " substr(s, length(s) - 59)
+      }
+      { gsub(/\r/, ""); gsub(/\033\[[0-9;]*m/, ""); low = tolower($0) }
+      /could not compile/ { compile = 1 }
+      (low ~ /sccache: .*(error|caused by|fail)/ || /\(os error [0-9]+\)/ || /LLVM ERROR|memory allocation of [0-9]+ bytes failed|process didn.t exit successfully/) {
+        line = cut($0)
+        if (!(line in seen) && nc < 4) { seen[line] = 1; cause[++nc] = line }
+        inblock = 0
+        next
+      }
+      /^[ \t]*$/ || /^(warning|error)/ { inblock = 0 }
+      (/^error(\[E[0-9]+\])?: / || /\.rs:[0-9]+:[0-9]+: *(fatal )?error/) && !/^error: (could not compile|command |test run failed)/ {
+        if (blocks < 2) { blocks++; inblock = 1; size = 0 }
+      }
+      inblock && size < 6 { size++; body[++nb] = cut($0) }
+      END {
+        if (!compile) exit
+        for (i = 1; i <= nc; i++) {
+          if (used + length(cause[i]) + 7 > budget / 2) break
+          used += length(cause[i]) + 7; causes = i
+        }
+        for (i = 1; i <= nb; i++) {
+          if (used + length(body[i]) + 7 > budget) break
+          used += length(body[i]) + 7
+          print "      " body[i]
+        }
+        for (i = 1; i <= causes; i++) print "      " cause[i]
       }' "$1" 2>/dev/null
 }
 
