@@ -5390,10 +5390,11 @@ class _InertCache:
 
 
 def _sccache_retry_mod():
-    """scripts/heavy_sccache_retry.py, or None: without it a run is untouched (fail-open)."""
+    """scripts/heavy_tests/heavy_sccache_retry.py, or None: without it a run is untouched
+    (fail-open). It sits in that directory because the tests map claims all of it for `broker`."""
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import heavy_sccache_retry  # type: ignore
+        from heavy_tests import heavy_sccache_retry  # type: ignore
 
         return heavy_sccache_retry
     except Exception:

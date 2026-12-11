@@ -20,7 +20,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 HEAVY = ROOT / "scripts" / "heavy.py"
 sys.path.insert(0, str(ROOT / "scripts"))
-import heavy_sccache_retry as retry  # noqa: E402
+from heavy_tests import heavy_sccache_retry as retry  # noqa: E402
 
 DROP = """\
    Compiling nucleos-core v0.1.0
