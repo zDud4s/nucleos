@@ -423,21 +423,18 @@ pub async fn submit_with(
         Ok(id) => id,
         Err(error) => {
             // A resolver agent's own session is not a person watching for the answer, so a
-            // resolution that could not be admitted has to say so on its own — through the feed's
-            // waiting room, since an unresolved landing is stuck work and earns no immediate ping.
-            // An ordinary landing's caller sees the refusal in its own response.
+            // resolution that could not be admitted has to say so on its own. Written straight to
+            // the feed, not held: only mail waits for the calendar (spec 2026-08-01-calendario-local-design
+            // D14). An ordinary landing's caller sees the refusal in its own response.
             if from_resolution {
                 let summary = format!(
                     "{}'s conflict resolution on {} could not be admitted: {error}",
                     repo.project_id(),
                     source.as_str()
                 );
-                if let Err(notify_error) = crate::integrations::notify::deliver_or_defer(
-                    pool,
-                    RESOLUTION_FAILED_KIND,
-                    &summary,
-                )
-                .await
+                if let Err(notify_error) =
+                    crate::feed::append(pool, None, RESOLUTION_FAILED_KIND, &summary, None, None)
+                        .await
                 {
                     tracing::warn!(%notify_error, "land: could not notify about a failed resolution");
                 }

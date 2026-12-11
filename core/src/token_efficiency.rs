@@ -714,16 +714,18 @@ pub async fn observe_run(pool: &sqlx::SqlitePool, run_id: i64) -> sqlx::Result<(
             continue;
         }
 
-        // Through the waiting room rather than straight to the feed. Governance alerts — kill
-        // switch, budget — are immediate by definition; an efficiency observation is not
-        // governance, and it can wait for the calendar to say the person is free.
+        // Straight to the feed, not through `notify::deliver_or_defer`: only mail waits for the
+        // calendar (spec 2026-08-01-calendario-local-design D14), so this alert is immediate.
         //
         // Logged rather than propagated: a `?` here would abandon every signal after this one for
         // this run, and the streaks they were about to record with it.
-        if let Err(error) = crate::integrations::notify::deliver_or_defer(
+        if let Err(error) = crate::feed::append(
             pool,
+            None,
             FEED_KIND,
             &summarise(signal, &measures, &baseline, streak),
+            None,
+            None,
         )
         .await
         {
