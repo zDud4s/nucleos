@@ -844,10 +844,18 @@ async fn collect_run(
     // agent writes. Off unless configured; a failure is logged, not propagated, since the mail is
     // already filed correctly.
     for verdict in verdicts.iter().filter(|verdict| verdict.class == "action") {
+        let subject: Option<String> = sqlx::query_scalar("SELECT subject FROM emails WHERE id = ?")
+            .bind(verdict.id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, email_id = verdict.id, "calendar: could not read the title");
+                None
+            });
         match crate::integrations::calendar::propose_time_for_action(
             state,
             verdict.id,
-            Some(&verdict.summary),
+            subject.as_deref(),
         )
         .await
         {
@@ -1736,6 +1744,30 @@ mod tests {
         assert_eq!(class.as_deref(), Some("urgent"));
         assert_eq!(summary.as_deref(), Some("server down"));
         assert!(claimed_by(&state.pool, ids[0]).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_time_proposed_for_an_action_message_is_titled_with_its_subject() {
+        let mut state = triage_state().await;
+        state.calendar = std::sync::Arc::new(crate::integrations::calendar::CalendarRuntime {
+            propose_for_actions: true,
+            ..Default::default()
+        });
+        let ids = seed_pending(&state.pool, 1, 1).await;
+        let stdout = transcript(serde_json::json!([
+            {"id": ids[0], "class": "action", "summary": "wants the contract reviewed"},
+        ]));
+        seed_finished_run(&state.pool, "completed", &stdout, &ids).await;
+
+        collect_tick(&state, &mut LoopState::default(), chrono::Utc::now()).await;
+
+        let title: String = sqlx::query_scalar(
+            "SELECT json_extract(tool_input, '$.title') FROM proposals WHERE kind = 'calendar-event'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(title, "hello");
     }
 
     #[tokio::test]
