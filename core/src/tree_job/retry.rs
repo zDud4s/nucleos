@@ -172,13 +172,34 @@ fn gate_steps(output: &str) -> Vec<String> {
     steps
 }
 
-/// Whether a failed unit's output is infrastructure, not the branch's: cargo says it could not
-/// compile and that a process did not exit successfully, but neither rustc nor a test runner said
-/// anything about the code (no `error[..]` or other `error:` line, no failed or panicked test).
-/// Answers the reason to give the gate, which `is_load_reason` reads as load.
+/// What the sccache client prints, on its own `sccache: ` lines, when it loses its server. Never
+/// matched by the OS error number alone, which test output also contains.
+const SCCACHE_TRANSPORT: &[&str] = &[
+    "error reading compile response from server",
+    "Failed to read response header",
+    "Failed to send data to server",
+];
+
+/// Whether a compile died without compiling: cargo says it could not compile because a process did
+/// not exit successfully, or the sccache client lost its server (which can be all that survives of
+/// the output in the tail `gates.sh` keeps).
+fn compiler_crashed(text: &str) -> bool {
+    let lost_server = || {
+        text.lines().any(|line| {
+            let line = line.trim_start();
+            line.starts_with("sccache: ") && SCCACHE_TRANSPORT.iter().any(|m| line.contains(m))
+        })
+    };
+    (text.contains("could not compile") && text.contains("process didn't exit successfully"))
+        || lost_server()
+}
+
+/// Whether a failed unit's output is infrastructure, not the branch's: the compiler crashed or lost
+/// its sccache server, and neither rustc nor a test runner said anything about the code (no
+/// `error[..]` or other `error:` line, no failed or panicked test). Answers the reason to give the
+/// gate, which `is_load_reason` reads as load.
 pub(crate) fn infrastructure_failure(output: &str) -> Option<String> {
-    if !output.contains("could not compile") || !output.contains("process didn't exit successfully")
-    {
+    if !compiler_crashed(output) {
         return None;
     }
     let diagnosed = output.lines().any(|line| {
@@ -191,18 +212,16 @@ pub(crate) fn infrastructure_failure(output: &str) -> Option<String> {
             || line.contains("FAILED")
             || (line.starts_with("error:")
                 && !line.contains("could not compile")
-                && !line.contains("process didn't exit successfully"))
+                && !line.contains("process didn't exit successfully")
+                // nextest wrapping the failed build; gates.sh may cut off its exit code.
+                && !(line.starts_with("error: command `") && line.contains("--no-run")))
     });
     if diagnosed {
         return None;
     }
     // Every step gates.sh lists as failed must itself show the crash; one that does not (a fmt diff,
     // a step with no output) is a real red sitting beside it.
-    let crashed = |evidence: &String| {
-        evidence.contains("could not compile")
-            && evidence.contains("process didn't exit successfully")
-    };
-    if !gate_steps(output).iter().all(crashed) {
+    if !gate_steps(output).iter().all(|step| compiler_crashed(step)) {
         return None;
     }
     Some(
@@ -1174,6 +1193,47 @@ mod tests {
             assert!(infrastructure_failure(&out).is_none(), "{other}");
             assert!(!is_infra_findings(&out), "{other}");
         }
+    }
+
+    const SCCACHE_DROP: &str = "      Compiling nucleos-core v0.1.0\n      sccache: error: failed to execute compile\n      sccache: caused by: error reading compile response from server\n      sccache: caused by: Failed to read response header\n      sccache: caused by: An existing connection was forcibly closed by the remote host. (os error 10054)\n      error: could not compile `nucleos-core` (lib)";
+    const NEXTEST_WRAPPER: &str =
+        "      error: command `cargo test --no-run --message-format json-render-diagnostics";
+
+    #[test]
+    fn a_dropped_sccache_server_is_infrastructure() {
+        assert!(infrastructure_failure(SCCACHE_DROP).is_some());
+        let wrapped = format!("{SCCACHE_DROP}\n{NEXTEST_WRAPPER}` exited with code 101");
+        let out = gates_output(&[("core: test", &wrapped)]);
+        assert!(infrastructure_failure(&out).is_some());
+        assert!(is_infra_findings(&out));
+        // The kept tail lost the `could not compile` line and the end of nextest's.
+        let tail =
+            format!("      sccache: caused by: Failed to read response header\n{NEXTEST_WRAPPER}");
+        assert!(is_infra_findings(&gates_output(&[("core: test", &tail)])));
+    }
+
+    #[test]
+    fn a_real_failure_beside_a_dropped_sccache_server_stays_red() {
+        for other in [
+            "      error[E0308]: mismatched types",
+            "      thread 'x' panicked at src/lib.rs:1",
+            "      test a::b ... FAILED",
+        ] {
+            let same_step = format!("{SCCACHE_DROP}\n{other}");
+            assert!(!is_infra_findings(&same_step), "{other}");
+            let out = gates_output(&[("core: test", SCCACHE_DROP), ("b: other", other)]);
+            assert!(!is_infra_findings(&out), "{other}");
+        }
+        let fmt = "      Diff in src/lib.rs:1:";
+        let out = gates_output(&[("core: test", SCCACHE_DROP), ("core: fmt", fmt)]);
+        assert!(!is_infra_findings(&out));
+    }
+
+    #[test]
+    fn the_os_error_number_alone_is_not_a_dropped_sccache_server() {
+        let counter = "error: could not compile `x` (lib)\ntests run: 10054 (os error 10054)";
+        assert!(infrastructure_failure(counter).is_none());
+        assert!(!is_infra_findings(counter));
     }
 
     #[test]
