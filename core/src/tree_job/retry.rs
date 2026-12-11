@@ -121,6 +121,10 @@ pub(super) fn is_load_reason(reason: &str) -> bool {
         // `crate::verify`'s not-measured reasons for heavy.py exit 75 / 76.
         "broker gave up its queue wait",
         "broker killed a stalled command",
+        // heavy.py's own line when the wait for a build slot or the worktree lock ran out.
+        "heavy: queue timeout",
+        // The verify wait ran out with units still queued or running.
+        "scope verification did not finish in time",
         // The verify queue's own storage and verdict plumbing: the code was not measured,
         // so the gate is neither attempted nor counted.
         "database is locked",
@@ -172,13 +176,34 @@ fn gate_steps(output: &str) -> Vec<String> {
     steps
 }
 
+/// Whether a line is the sccache client saying it lost its server (#811). Only sccache's own
+/// lines count: a bare `os error 10054` is a connection reset any test may report.
+fn is_sccache_reset(line: &str) -> bool {
+    let line = line.trim_start().to_ascii_lowercase();
+    line.starts_with("sccache:")
+        && [
+            "error reading compile response from server",
+            "failed to read response header",
+            "os error 10054",
+        ]
+        .iter()
+        .any(|marker| line.contains(marker))
+}
+
+/// Whether `text` shows a compiler that died without judging the code: cargo's own report of it,
+/// or the sccache reset, which may be all that gates.sh's few kept lines hold of it.
+fn shows_compiler_crash(text: &str) -> bool {
+    (text.contains("could not compile") && text.contains("process didn't exit successfully"))
+        || text.lines().any(is_sccache_reset)
+}
+
 /// Whether a failed unit's output is infrastructure, not the branch's: cargo says it could not
-/// compile and that a process did not exit successfully, but neither rustc nor a test runner said
-/// anything about the code (no `error[..]` or other `error:` line, no failed or panicked test).
-/// Answers the reason to give the gate, which `is_load_reason` reads as load.
+/// compile and that a process did not exit successfully, or sccache lost its server, but neither
+/// rustc nor a test runner said anything about the code (no `error[..]` or other `error:` line, no
+/// failed or panicked test). Answers the reason to give the gate, which `is_load_reason` reads as
+/// load.
 pub(crate) fn infrastructure_failure(output: &str) -> Option<String> {
-    if !output.contains("could not compile") || !output.contains("process didn't exit successfully")
-    {
+    if !shows_compiler_crash(output) {
         return None;
     }
     let diagnosed = output.lines().any(|line| {
@@ -198,16 +223,16 @@ pub(crate) fn infrastructure_failure(output: &str) -> Option<String> {
     }
     // Every step gates.sh lists as failed must itself show the crash; one that does not (a fmt diff,
     // a step with no output) is a real red sitting beside it.
-    let crashed = |evidence: &String| {
-        evidence.contains("could not compile")
-            && evidence.contains("process didn't exit successfully")
-    };
-    if !gate_steps(output).iter().all(crashed) {
+    if !gate_steps(output)
+        .iter()
+        .all(|evidence| shows_compiler_crash(evidence))
+    {
         return None;
     }
     Some(
         "infrastructure failure: a compiler process exited non-zero without any diagnostic \
-         (cargo could not compile, no rustc error), so nothing was measured"
+         (cargo could not compile or sccache lost its server, no rustc error), so nothing was \
+         measured"
             .to_owned(),
     )
 }
@@ -1176,6 +1201,52 @@ mod tests {
         }
     }
 
+    /// What gates.sh keeps of a lost sccache server: the tail, without cargo's own two lines.
+    const SCCACHE_EVIDENCE: &str = "         Compiling nucleos-core v0.1.0 (C:\\wt\\core)\n      sccache: error: failed to execute compile\n      sccache: caused by: error reading compile response from server\n      sccache: caused by: Failed to read response header\n      sccache: caused by: An existing connection was forcibly closed by the remote host. (os error 10054)";
+
+    #[test]
+    fn a_lost_sccache_server_is_infrastructure() {
+        let alone = gates_output(&[("core: clippy", SCCACHE_EVIDENCE)]);
+        assert!(infrastructure_failure(&alone).is_some_and(|reason| is_load_reason(&reason)));
+        assert!(is_infra_findings(&alone));
+        for line in [
+            "      sccache: error reading compile response from server",
+            "      sccache: caused by: Failed to read response header",
+            "      sccache: caused by: connection reset (os error 10054)",
+        ] {
+            let out = gates_output(&[("core: clippy", line)]);
+            assert!(is_infra_findings(&out), "{line}");
+        }
+        let beside_a_crash = gates_output(&[
+            ("core: clippy", SCCACHE_EVIDENCE),
+            ("shell/src-tauri: clippy", CRASH_EVIDENCE),
+        ]);
+        assert!(is_infra_findings(&beside_a_crash));
+    }
+
+    #[test]
+    fn a_real_failure_beside_a_lost_sccache_server_stays_red() {
+        let others = [
+            "      Diff in src/lib.rs:1:",
+            "      error[E0308]: mismatched types",
+            "      error: unused variable: `x`",
+            "      thread 'x' panicked at src/lib.rs:1",
+            "      test a::b ... FAILED",
+            "      Os { code: 10054, message: \"reset\" } (os error 10054)",
+        ];
+        for other in others {
+            let out = gates_output(&[("a: clippy", SCCACHE_EVIDENCE), ("b: other", other)]);
+            assert!(infrastructure_failure(&out).is_none(), "{other}");
+            assert!(!is_infra_findings(&out), "{other}");
+        }
+        let bare = gates_output(&[(
+            "core: test",
+            "      connection reset by peer (os error 10054)",
+        )]);
+        assert!(infrastructure_failure(&bare).is_none());
+        assert!(!is_infra_findings(&bare));
+    }
+
     #[test]
     fn a_gates_sh_header_is_not_a_diagnostic_for_broker_markers() {
         let broker = "      the broker gave up its queue wait (exit 75)";
@@ -1310,6 +1381,21 @@ mod tests {
         assert!(!is_load_reason("the scope gate could not be submitted"));
         assert!(!is_load_reason(
             "scope verification ended errored (os error 206)"
+        ));
+    }
+
+    #[test]
+    fn a_verify_timeout_and_a_build_slot_wait_are_load_reasons() {
+        for reason in [
+            "scope verification did not finish in time (3 of 9 units still queued)",
+            "heavy: QUEUE TIMEOUT (exit 75, infra, retryable, not a build or test failure): in queue for 900s (position 2); nothing was compiled",
+            "heavy: QUEUE TIMEOUT (exit 75, not a build or test failure): waited 900s for the worktree lock; nothing was compiled",
+        ] {
+            assert!(is_load_reason(reason), "{reason}");
+        }
+        // A failing test that talks about timeouts is the code's own red.
+        assert!(!is_load_reason(
+            "assertion failed: the request timed out in the queue before the slot was free"
         ));
     }
 

@@ -97,7 +97,7 @@ pub fn parse_report(text: &str) -> Report {
         contract_used.clear();
     }
 
-    Report {
+    let mut report = Report {
         node_id: header("Node ID").to_string(),
         root_id: header("Root ID").to_string(),
         status: header("Status").to_lowercase(),
@@ -115,6 +115,50 @@ pub fn parse_report(text: &str) -> Report {
         contract_request: prose("contract request"),
         blocked_reason: prose("blocked reason"),
         line_count: lines.iter().filter(|line| !line.trim().is_empty()).count(),
+    };
+    keep_red_expected(&mut report, &cleaned);
+    report
+}
+
+impl Report {
+    /// The tests the node declared as red on purpose (`red_expected: [a, b]`); empty when none.
+    pub fn red_expected(&self) -> Vec<String> {
+        parse_red_expected(&render_handoff(self))
+    }
+}
+
+/// The names on every `red_expected: [a, b]` line of `text`, without repeats. The line may be a
+/// bullet and may be wrapped in backticks, and so may each name.
+fn parse_red_expected(text: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line = strip_bullet(line.trim()).trim_start_matches('`');
+        let Some((list, _)) = line
+            .strip_prefix("red_expected:")
+            .and_then(|rest| rest.trim_start_matches([' ', '\t', '`']).strip_prefix('['))
+            .and_then(|rest| rest.rsplit_once(']'))
+        else {
+            continue;
+        };
+        for name in list.split(',') {
+            let name = name.trim_matches([' ', '\t', '`', '"', '\'']);
+            if !is_none(name) && !names.iter().any(|known| known == name) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    names
+}
+
+/// The daemon rewrites a handoff with [`render_handoff`], which drops a header line or a section it
+/// does not know; a declaration found only there is repeated under the decisions so it survives.
+fn keep_red_expected(report: &mut Report, text: &str) {
+    let declared = parse_red_expected(text);
+    let kept = report.red_expected();
+    if declared.iter().any(|name| !kept.contains(name)) {
+        report
+            .decisions
+            .push(format!("red_expected: [{}]", declared.join(", ")));
     }
 }
 
@@ -395,6 +439,54 @@ None.
             "expected {fragment:?} in {:?}",
             found[0]
         );
+    }
+
+    fn with_decision(line: &str) -> String {
+        FILLED.replace("- kept it pure", line)
+    }
+
+    #[test]
+    fn red_expected_is_read_from_a_line_in_a_section() {
+        let report = parse_report(&with_decision("- red_expected: [a::one, two]"));
+        assert_eq!(report.red_expected(), ["a::one", "two"]);
+    }
+
+    #[test]
+    fn red_expected_is_empty_when_absent_or_none() {
+        assert!(parse_report(FILLED).red_expected().is_empty());
+        for line in [
+            "red_expected: []",
+            "red_expected: none",
+            "red_expected: [none]",
+            "close with `red_expected: [<names>]`",
+        ] {
+            let report = parse_report(&with_decision(line));
+            assert!(report.red_expected().is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn red_expected_ignores_whitespace_and_backticks() {
+        for line in [
+            "- `red_expected: [ a::one ,two ]`",
+            "red_expected:   [`a::one`, `two`,]",
+        ] {
+            let report = parse_report(&with_decision(line));
+            assert_eq!(report.red_expected(), ["a::one", "two"], "{line}");
+        }
+    }
+
+    #[test]
+    fn a_red_expected_header_line_survives_the_rewrite_of_the_handoff() {
+        let text = FILLED.replace(
+            "Contract used: A1, E2 B3",
+            "Contract used: A1, E2 B3\nred_expected: [two]",
+        );
+        let report = parse_report(&text);
+        assert_eq!(report.red_expected(), ["two"]);
+        let rewritten = parse_report(&render_handoff(&report));
+        assert_eq!(rewritten.red_expected(), ["two"]);
+        assert_eq!(rewritten.decisions, report.decisions);
     }
 
     #[test]
