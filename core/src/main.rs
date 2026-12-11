@@ -1088,6 +1088,16 @@ async fn daemon_main() -> std::process::ExitCode {
         tokio::spawn(repo_trigger::run_repo_poller(state.clone()));
     }
     tokio::spawn(execution::worktree::run_gc(state.pool.clone()));
+    // The resource manager walks and records the shared dev home and data dir, so only the
+    // primary instance runs it; it returns at once when its ledger flag is off.
+    if is_primary {
+        tokio::spawn(resources::service::run(
+            state.pool.clone(),
+            data_dir.clone(),
+            resources::service::dev_home(),
+            resources::config::ResourceConfig::from_env(),
+        ));
+    }
     // Every session in a rostered project gets the `verify` box, the main checkout's and a
     // worktree added by hand included, unless the owner switched it off.
     tokio::spawn(verify::provision::run_reconcile_loop(state.pool.clone()));
