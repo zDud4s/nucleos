@@ -63,6 +63,11 @@ pub(super) trait GateIo {
     async fn wait(&self, id: i64, wait: Duration) -> Result<Option<Ticket>, String>;
     /// The base's incident, when every failure of the red `ticket` is already red there.
     async fn inherited(&self, ticket: &Ticket) -> Option<String>;
+    /// Whether the red `ticket` failed exactly the tests the branch declared `red_expected` for
+    /// `head`. An error counts as no. No by default.
+    async fn red_as_expected(&self, _ticket: &Ticket, _head: &str) -> Result<bool, String> {
+        Ok(false)
+    }
     /// Submits a new scope ticket and answers its id. `force` runs units this worktree already ended
     /// at the same fingerprint.
     async fn submit(&self, force: bool) -> Result<i64, String>;
@@ -74,8 +79,13 @@ pub(super) trait GateIo {
     async fn record_failures(&self, _ticket: &Ticket, _red: bool) {}
 }
 
-/// The verdict of a finished ticket; a red is asked whether the base already has it.
-async fn verdict_from(io: &impl GateIo, ticket: &Ticket) -> Result<GateVerdict, NotMeasured> {
+/// The verdict of a finished ticket measured at `head`. A red on exactly the tests declared for
+/// that HEAD is a success; any other red is asked whether the base already has it.
+async fn verdict_from(
+    io: &impl GateIo,
+    head: &str,
+    ticket: &Ticket,
+) -> Result<GateVerdict, NotMeasured> {
     // The caller's own newer ticket replaced this one before it ran: that gate answers, so this is
     // waiting, never a counted failed attempt.
     if ticket.verdict.as_deref() == Some("superseded") {
@@ -86,6 +96,16 @@ async fn verdict_from(io: &impl GateIo, ticket: &Ticket) -> Result<GateVerdict, 
     }
     let verdict = verdict_of(scope_outcome(ticket));
     if let Ok(GateVerdict::Red { .. }) = verdict {
+        match io.red_as_expected(ticket, head).await {
+            Ok(true) => {
+                io.record_failures(ticket, false).await;
+                return Ok(GateVerdict::Green);
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%error, ticket = ticket.ticket, "gate: cannot compare the red with the declared tests");
+            }
+        }
         if let Some(note) = io.inherited(ticket).await {
             return Ok(GateVerdict::Inherited { note });
         }
@@ -150,7 +170,7 @@ pub(super) async fn gate_at_head(
         match io.read(stored.ticket).await? {
             Some(ticket) if !ticket.done => id = Some(stored.ticket),
             Some(ticket) => {
-                let verdict = verdict_from(io, &ticket).await;
+                let verdict = verdict_from(io, head, &ticket).await;
                 note_afresh(io, head, &ticket, &verdict).await?;
                 match verdict {
                     Ok(verdict) => {
@@ -205,7 +225,7 @@ pub(super) async fn gate_at_head(
             ticket.progress.queued, ticket.progress.total
         )));
     }
-    let verdict = verdict_from(io, &ticket).await;
+    let verdict = verdict_from(io, head, &ticket).await;
     // Before the ticket is forgotten: a stop in between must not lose the mark.
     note_afresh(io, head, &ticket, &verdict).await?;
     if matches!(verdict, Err(_) | Ok(GateVerdict::Red { .. })) {
@@ -670,9 +690,11 @@ pub(super) async fn gate_branch(
         worktree,
         head: &head,
     };
-    if recorded_failures(pool, job_id, branch, true)
-        .await
-        .is_some()
+    // A recheck runs only some of the tests, so it could never be red on exactly the declared ones.
+    if !declares_red(pool, job_id, branch, &head).await
+        && recorded_failures(pool, job_id, branch, true)
+            .await
+            .is_some()
     {
         return gate_rechecked_then_tested(
             &io(CHECK_KEY, Kind::Check, false),
@@ -690,6 +712,17 @@ pub(super) async fn gate_branch(
         wait,
     )
     .await
+}
+
+/// Whether the branch declared tests it expects red at `head`; no when the branch cannot be read.
+async fn declares_red(pool: &sqlx::SqlitePool, job_id: &str, branch: &str, head: &str) -> bool {
+    let Ok(Some(job)) = store::load(pool, job_id).await else {
+        return false;
+    };
+    job.manifest
+        .branches
+        .get(branch)
+        .is_some_and(|held| !super::red_declared::names_for(held, head).is_empty())
 }
 
 /// The tests that failed in the branch's last red gate, per group, when the branch is in `fixing`
