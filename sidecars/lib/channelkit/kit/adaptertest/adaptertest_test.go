@@ -52,6 +52,11 @@ func (f *fakeAdapter) CreateTopic(_ context.Context, conversation, name string) 
 	return "42", nil
 }
 
+func (f *fakeAdapter) RenameTopic(_ context.Context, conversation, threadID, name string) error {
+	f.executed = append(f.executed, contract.RenameTopic{Conversation: conversation, ThreadID: threadID, Name: name})
+	return f.err
+}
+
 func realScenarios(t *testing.T) []fixtures.Scenario {
 	t.Helper()
 	sc, err := fixtures.Scenarios()
