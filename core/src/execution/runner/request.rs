@@ -375,7 +375,8 @@ pub(crate) fn start_cli(
     #[cfg(test)]
     CLI_LAUNCHES.with(|count| count.set(count.get() + 1));
     let profile = crate::sandbox::profile_for(&sandbox_scope(request));
-    crate::sandbox::spawn_prepared(command, &profile)
+    // Adopted into the kill-on-close litter before the `TreeKiller` is built, not after.
+    crate::sandbox::spawn_prepared_into(command, &profile, &super::stream::KEPT_ALIVE)
 }
 
 /// A request with every control at its neutral value, for the runners' launch tests.

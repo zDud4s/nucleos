@@ -814,8 +814,11 @@ impl CommandRunner for CodexCliRunner {
         let mut tree_killer: Option<TreeKiller> = killer;
         let _cli_pid = crate::execution::runner::cli_pids::register(&request.env, child.id());
         // Held by the kernel so a hard-killed daemon takes the CLI's whole tree with it.
-        if let Some(pid) = child.id() {
-            KEPT_ALIVE.adopt(pid);
+        // Adopted after the door's `TreeKiller`, so Windows may refuse; surface it, never silent.
+        if let Some(pid) = child.id()
+            && !KEPT_ALIVE.adopt(pid)
+        {
+            tracing::warn!(pid, "CLI not held by the kill-on-close litter");
         }
 
         // The prompt, then EOF, from its own task so a large one cannot block the stdout loop. The

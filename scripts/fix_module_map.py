@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Rewrite core/MODULE_MAP.md so its rows are one per line, unique, sorted by path and free of spec references.
+"""Rewrite core/MODULE_MAP.md so its rows are one per line, unique, sorted by path and free of spec references,
+and every `.rs` file on disk has a row (a moved file's row follows it; a new file gets a TODO row).
 
 Run after a merge that left duplicate or unsorted rows (`core/MODULE_MAP.md merge=union` in
 .gitattributes keeps both sides' rows; this settles them):  python scripts/fix_module_map.py
@@ -109,10 +110,59 @@ def fix(text):
     return strip_map_refs(ci.normalize_map(text))
 
 
+PLACEHOLDER = "TODO: say what this file is responsible for."
+
+
+def files_on_disk(core):
+    """Map keys of every `.rs` file the module-map check scans (`check_invariants.source_dirs`)."""
+    return {
+        prefix + name
+        for prefix, directory in ci.source_dirs(Path(core))
+        for name, _ in ci.rust_files(directory)
+    }
+
+
+def basename(key):
+    return key.rsplit("/", 1)[-1]
+
+
+def add_missing_rows(text, on_disk):
+    """The text with a row for every file in `on_disk` that has none in the map section.
+
+    A file that moved keeps its description: when a row names a file that no longer exists and is
+    the only such row with the new file's name (and the new file the only missing one with it),
+    that row is re-keyed to the new path. Any other missing file gets a row with PLACEHOLDER, for
+    the author to fill. Rows for absent files that are not re-keyed stay: `check_invariants.py`
+    keeps reporting them, as a removal is a judgement this script does not make."""
+    lines = text.split("\n")
+    block = ci.map_block(lines)
+    if block is None:
+        return text
+    mapped = ci.mapped_files(text)
+    missing = sorted(set(on_disk) - mapped)
+    if not missing:
+        return text
+    stale = sorted(mapped - set(on_disk))
+    moved = {}
+    for name in missing:
+        olds = [s for s in stale if basename(s) == basename(name)]
+        news = [m for m in missing if basename(m) == basename(name)]
+        if len(olds) == 1 and len(news) == 1:
+            moved[olds[0]] = name
+    start, end = block
+    for index in range(start, end):
+        line = lines[index].rstrip("\r")
+        key = ci.row_key(line) if line.startswith("| `") else None
+        if key in moved:
+            lines[index] = f"| `{moved[key]}` |" + line[3 + len(key) + 3 :]
+    added = [f"| `{name}` | {PLACEHOLDER} |" for name in missing if name not in moved.values()]
+    return "\n".join(lines[:end] + added + lines[end:])
+
+
 def main(root=HERE.parent):
     path = Path(root) / "core" / "MODULE_MAP.md"
     old = path.read_bytes().decode("utf-8")
-    new = fix(old)
+    new = fix(add_missing_rows(old, files_on_disk(Path(root) / "core")))
     if new == old:
         print("core/MODULE_MAP.md already normalised")
         return 0
