@@ -246,7 +246,10 @@ pub async fn action_pairs(
     }
     // The context-fit pairs are registered in code; a listed `CTX` is already above.
     for (action, rule_id) in FIT_PAIRS {
-        if pairs.iter().any(|p| p.action == action && p.rule_id == rule_id) {
+        if pairs
+            .iter()
+            .any(|p| p.action == action && p.rule_id == rule_id)
+        {
             continue;
         }
         if let Some(pair) = pair_view(pool, cfg, &precisions, action, rule_id, now_ms).await? {
@@ -876,9 +879,14 @@ mod tests {
             assert_eq!(listed.mode, "shadow");
             let unready = promote_pair(&pool, &cfg, action, rule, NOW_MS).await;
             assert!(matches!(unready, Err(ActionError::NotReady)), "{unready:?}");
-            assert_eq!(st::get_action_state(&pool, action, rule).await.unwrap(), None);
+            assert_eq!(
+                st::get_action_state(&pool, action, rule).await.unwrap(),
+                None
+            );
             seed_ready_fit(&pool, action, rule).await;
-            let pair = promote_pair(&pool, &cfg, action, rule, NOW_MS).await.unwrap();
+            let pair = promote_pair(&pool, &cfg, action, rule, NOW_MS)
+                .await
+                .unwrap();
             assert_eq!(
                 (pair.mode.as_str(), pair.changed_by.as_deref()),
                 ("live", Some("owner"))

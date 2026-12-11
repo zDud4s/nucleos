@@ -193,7 +193,11 @@ mod tests {
                 human_verdict: Some(if i < noise { "noise" } else { "useful" }.into()),
                 ..ShadowRow::default()
             };
-            assert!(crate::devtime::store::insert_decision(pool, &row).await.unwrap());
+            assert!(
+                crate::devtime::store::insert_decision(pool, &row)
+                    .await
+                    .unwrap()
+            );
         }
     }
 
