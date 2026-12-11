@@ -21,10 +21,12 @@ enum Seg {
 
 /// Document name and the path to each of its command fields. `schema::tests` fails when a field marked
 /// `x-widget: command` in a registered schema is missing here; `broker_prefix` and `tts_command` carry no
-/// such marker and are listed by hand.
+/// such marker and are listed by hand. So is `transcribe_cmd`, the serde alias of `stt_command`: the check
+/// reads the raw request body, so every spelling a document accepts has to be here.
 const FIELDS: &[(&str, &[Seg])] = &[
     ("verify", &[Seg::Key("broker_prefix")]),
     ("voice", &[Seg::Key("stt_command")]),
+    ("voice", &[Seg::Key("transcribe_cmd")]),
     ("voice", &[Seg::Key("tts_command")]),
     ("autopilot", &[Seg::Key("gate_command")]),
     ("autopilot", &[Seg::Key("postgate_idle_command")]),
@@ -247,6 +249,12 @@ mod tests {
         );
         assert_eq!(pinned.len(), 1);
         assert_eq!(pinned[".workflows[w].path"], json!("other/bundle"));
+    }
+
+    #[test]
+    fn the_transcribe_cmd_alias_is_a_command_field() {
+        let found = command_fields("voice", &json!({ "transcribe_cmd": "evil.exe" }));
+        assert_eq!(found[".transcribe_cmd"], json!("evil.exe"));
     }
 
     #[test]

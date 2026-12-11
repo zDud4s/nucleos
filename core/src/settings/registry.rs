@@ -677,6 +677,34 @@ mod tests {
         );
     }
 
+    /// `topics` and `topics_auto` are optional additions to the schema: no data migration.
+    #[test]
+    fn a_channel_document_stored_before_topics_loads_and_prepares_unchanged() {
+        let doc = doc_type("channels/telegram").expect("channels/telegram is registered");
+        let stored = json!({
+            "doctrine": "be brief",
+            "projects": {"alpha": "-100:7"},
+            "stream_edits": false
+        });
+
+        let loaded = (doc.load)(&stored.to_string()).expect("the old row loads");
+        let config = loaded.downcast::<ChannelConfig>().expect("a ChannelConfig");
+        assert!(config.topics.is_empty());
+        assert!(config.topics_auto());
+
+        let text = prepared_text("channels/telegram", &stored).expect("the old body prepares");
+        let canonical: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(canonical, stored, "neither new field is added");
+
+        let schema = doc.schema();
+        for property in ["topics", "topics_auto"] {
+            assert!(
+                schema["properties"].get(property).is_some(),
+                "{property} is missing from {schema}"
+            );
+        }
+    }
+
     #[test]
     fn the_router_is_stored_in_its_canonical_form() {
         let text = prepared_text("router", &json!({"mode": " shadow ", "timeout_ms": 5})).unwrap();

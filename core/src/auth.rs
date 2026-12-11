@@ -75,10 +75,9 @@ pub fn generate_uuid_v4() -> String {
 /// gate is only a gate while what is behind it cannot be reached another way.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
-    /// The human's key (shell, telegram sidecar, orchestrator turns). Every route.
+    /// The owner's key (the shell and the owner's own tools). Every route.
     ///
-    /// An orchestrator turn may hold it only because `ToolPolicy::McpOnly` leaves it no Bash, Read
-    /// or Write, so it cannot look at its own environment.
+    /// No channel adapter or assistant turn is handed it: each gets a narrower key of its own.
     Control,
     /// One autonomous run's key. Dead the moment the run stops running, and good for exactly the
     /// seven run routes: the gate conversation about its own tool calls (ask, wait, report back),
@@ -369,10 +368,10 @@ const READ_ONLY_ROUTES: &[(Method, &str)] = &[
 /// - `POST /github/requests`: the same answer, and this route IS the leaving the machine. Because
 ///   neither a read-only key nor a run can reach it, the read/act partition of its two tools can
 ///   rest on the parameter TYPES at the tool boundary rather than on the transport.
-/// - `POST /assistant/message`: it buys a turn of the ORCHESTRATOR, spawned holding the control
-///   token (`assistant::chat_key::turn_env`), and the body names its own `origin`, so `"shell"`
-///   buys a rooted turn with Bash and Write. A run-creating key posting here would hold Control by
-///   one hop. Every legitimate caller already holds the control token.
+/// - `POST /assistant/message`: it buys an assistant turn, and the body names its own `origin`, so
+///   `"shell"` buys a rooted turn with Bash and Write on this machine. No turn holds the control
+///   token (`assistant::chat_key::turn_env`), but either kind reaches past what a run-creating key
+///   bought. Admin's.
 const RUN_CREATING_ROUTES: &[(Method, &str)] = &[
     (Method::POST, "/runs"),
     // `Scope::Run` must never reach this: each job starts runs, so a run that could start jobs
@@ -816,9 +815,9 @@ pub fn mint_team_token(team_run_id: &str) -> (String, String) {
 
 /// A process the daemon launches and hands a key of its own, rather than the control token.
 ///
-/// The telegram sidecar deliberately keeps the control token: it is the user's remote control (the
-/// shell's surface), so an allowlist for it would be Control minus a few routes, a boundary in
-/// appearance only.
+/// Each messaging channel's adapter, Telegram's included, gets a per-boot `Channel` key. It runs no
+/// commands and originates no notifications: it relays through its own channel routes, and the core
+/// does the rest.
 ///
 /// `Council` is not a sidecar but belongs here: the enum lists "a subprocess of ours that must not
 /// hold the controls", and a council seat is an agent CLI (up to eight at once) deciding what to
@@ -4608,7 +4607,7 @@ mod tests {
             ("POST", "/autopilot/budget"),
             ("POST", "/autopilot/state"),
             ("POST", "/proposals/7/approve"),
-            // An orchestrator turn holds the control token: see `RUN_CREATING_ROUTES`'s doc.
+            // It can buy a rooted turn with Bash: see `RUN_CREATING_ROUTES`'s doc.
             ("POST", "/assistant/message"),
             ("POST", "/backups/snapshot.db/restore"),
             ("POST", "/system/storage/compact"),
@@ -4955,9 +4954,9 @@ mod tests {
         }
     }
 
-    /// An assistant turn is the orchestrator (spawned with the control token, and `origin` can ask
-    /// for a rooted one with Bash), so a key narrower than Control must not start one. Asserted as
-    /// membership against someone filing this route beside `/runs`.
+    /// The body's `origin` can ask for a rooted assistant turn with Bash, so none of the scoped
+    /// route tables may start one. Asserted as membership against someone filing this route beside
+    /// `/runs`.
     #[test]
     fn no_key_narrower_than_control_can_speak_to_the_assistant() {
         let (method, path) = (Method::POST, "/assistant/message");
