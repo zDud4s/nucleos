@@ -28,6 +28,7 @@ pub mod postgate_worker;
 pub mod probe;
 pub mod provision;
 pub mod queue_api;
+pub use flake::red_expected;
 pub mod render;
 pub mod runs;
 pub mod skip_clippy;
