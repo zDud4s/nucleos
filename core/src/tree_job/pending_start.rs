@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
-use super::branch_start::{PendingStart, remember_pending_start, with_shape};
+use super::branch_start::{PendingStart, Refusal, remember_pending_start, with_shape};
 use super::budget::Admission;
 use super::decisions;
 use super::driver::{now, persist};
@@ -31,7 +31,8 @@ pub(crate) fn has_pending_starts(manifest: &Manifest) -> bool {
 }
 
 /// Stores a start that there is no room to run now (a slot, the disk, a cap or the account limit)
-/// and answers its caller that it is queued, with the refusal as the reason.
+/// and answers its caller that it is queued, with the refusal as the reason. Refused when
+/// [`remember_pending_start`] refuses to store it.
 pub(super) async fn queue_for_room(
     state: &AppState,
     job_id: &str,
@@ -39,9 +40,9 @@ pub(super) async fn queue_for_room(
     pending: &PendingStart<'_>,
     reason: &Value,
     shape: &Value,
-) -> Json<Value> {
-    remember_pending_start(state, job_id, name, pending).await;
-    Json(with_shape(
+) -> Result<Json<Value>, Refusal> {
+    remember_pending_start(state, job_id, name, pending).await?;
+    Ok(Json(with_shape(
         json!({
             "branch": name,
             "queued": true,
@@ -51,7 +52,7 @@ pub(super) async fn queue_for_room(
             "replayed": false,
         }),
         shape,
-    ))
+    )))
 }
 
 /// Replays each start that `branch_start` stored, once admission lets the branch through. Still
