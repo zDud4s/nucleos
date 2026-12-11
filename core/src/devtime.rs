@@ -2223,10 +2223,11 @@ mod tests {
         let mut lines = vec![serde_json::json!({"type": "user", "timestamp": at(0),
             "sessionId": sid, "cwd": cwd, "entrypoint": "cli", "origin": {"kind": "human"},
             "message": {"role": "user", "content": "apply the change"}})];
-        let mut push = |second: u32, key: &str, tokens: u64, name: &str, input: serde_json::Value| {
-            lines.push(call(second, key, tokens, name, input));
-            lines.push(result(second + 1, key));
-        };
+        let mut push =
+            |second: u32, key: &str, tokens: u64, name: &str, input: serde_json::Value| {
+                lines.push(call(second, key, tokens, name, input));
+                lines.push(result(second + 1, key));
+            };
         for (n, second) in [1_u32, 3, 5, 7].into_iter().enumerate() {
             let input = serde_json::json!({"pattern": format!("p{n}")});
             push(second, &format!("g{n}"), 10, "Grep", input);
@@ -2238,17 +2239,25 @@ mod tests {
         let test = serde_json::json!({"command": "cargo test -p fixture"});
         push(15, "t1", 10, "Bash", test.clone());
         push(21, "t2", 10, "Bash", test);
-        push(27, "sleep", 300_000, "Bash", serde_json::json!({"command": "sleep 5"}));
+        push(
+            27,
+            "sleep",
+            300_000,
+            "Bash",
+            serde_json::json!({"command": "sleep 5"}),
+        );
         for (n, second) in [80_u32, 84, 88].into_iter().enumerate() {
             let input = serde_json::json!({"file_path": file(&format!("late{n}.rs")),
                                            "old_string": "x", "new_string": "y"});
             push(second, &format!("e{n}"), 10, "Edit", input);
         }
-        lines.push(serde_json::json!({"type": "assistant", "timestamp": at(100),
+        lines.push(
+            serde_json::json!({"type": "assistant", "timestamp": at(100),
             "sessionId": sid, "cwd": cwd, "entrypoint": "cli",
             "message": {"id": format!("m-end-{sid}"), "model": "claude-x",
                 "usage": {"input_tokens": 10, "output_tokens": 5},
-                "content": [{"type": "text", "text": "done"}]}}));
+                "content": [{"type": "text", "text": "done"}]}}),
+        );
         lines
     }
 
