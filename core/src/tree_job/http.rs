@@ -762,6 +762,11 @@ async fn post_branch(
             format!("paths overlap branch {other}"),
         ));
     }
+    // A start still waiting holds its paths too. Not asked of a replay of an accepted one: two that
+    // already overlap would block each other for ever.
+    if !queued && let Some(error) = super::slots::pending_overlap(&job.manifest, &name, &paths) {
+        return Err(refuse(StatusCode::CONFLICT, error));
+    }
 
     let (floor_gb, max_live) = tree_limits(&job.manifest.project_root);
     let free_disk_gb = if layer == DOCS_LAYER {

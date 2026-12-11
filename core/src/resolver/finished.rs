@@ -12,9 +12,13 @@ pub(super) fn short_head(head: &str) -> &str {
 
 /// Announces `summary` as a failed resolution unless the very same line was announced before.
 ///
+/// The feed row is written at once, whatever the calendar says: only mail waits for it (spec
+/// 2026-08-01-calendario-local-design D14).
+///
 /// "Before" is read from the `feed` (never pruned) and `pending_notifications` (delivered or not;
-/// rows queued before this notice became immediate must not be announced again), so it survives a daemon restart, which empties the in-memory brake in `land_finished`. A failed
-/// lookup announces anyway: a repeated line costs less than a silent one.
+/// rows queued before this notice became immediate must not be announced again), so it survives a
+/// daemon restart, which empties the in-memory brake in `land_finished`. A failed lookup announces
+/// anyway: a repeated line costs less than a silent one.
 pub(super) async fn announce_once(pool: &sqlx::SqlitePool, summary: &str) {
     let already: Result<bool, sqlx::Error> = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM feed WHERE kind = ?1 AND summary = ?2)
