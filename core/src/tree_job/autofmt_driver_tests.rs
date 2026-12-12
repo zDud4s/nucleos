@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -23,6 +24,10 @@ const FMT_RED: &str = "FAIL core: fmt\ngates FAILED:\n  core: fmt\n      Diff in
 const MIXED_RED: &str = "FAIL core: fmt\nFAIL core: test\ngates FAILED:\n  core: fmt\n  core: test\n      Diff in x.rs:1";
 const FMT_BLOCKED: &str = "## Blocked reason\nI may not run cargo; the controller must run \
                            `cargo fmt`.\n\n## Commands for the root\n- cargo fmt\n";
+/// How long a tick that runs a real `cargo fmt` (cold rustfmt discovery, git, under a loaded gate)
+/// may take. The default 30s tick limit flaked at ~62s under load; production allows `FMT_TIMEOUT`
+/// (300s) for the same work, so stay below that.
+const FMT_TICK: Duration = Duration::from_secs(240);
 const KEY_BLOCKED: &str = "## Blocked reason\nI need the owner's API key.\n\n\
                            ## Commands for the root\n- none\n";
 
@@ -186,7 +191,7 @@ async fn a_fmt_only_red_is_formatted_by_the_daemon_without_spending_a_fix() {
     let run = fx.run_ended(NODE, Some("done")).await;
     let gate = FakeGate::answering(vec![]);
 
-    fx.tick(JOB, &gate).await;
+    fx.tick_within(JOB, &gate, FMT_TICK).await;
 
     let api = fx.branch(JOB, "api").await;
     assert_eq!(api.state, "fixing");
@@ -260,7 +265,7 @@ async fn a_leaf_blocked_only_on_cargo_fmt_is_formatted_and_goes_on_to_its_gate()
     handoff_is(&fx, FMT_BLOCKED).await;
     let gate = FakeGate::answering(vec![GateVerdict::Green]);
 
-    fx.tick(JOB, &gate).await;
+    fx.tick_within(JOB, &gate, FMT_TICK).await;
 
     wait_calls(&gate, 1).await;
     assert_eq!(gate.calls(), vec![(JOB.to_owned(), "api".to_owned())]);
