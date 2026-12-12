@@ -148,6 +148,126 @@ class EnsureDir(unittest.TestCase):
         self.assertEqual(len(ci.ensure_dir_problems_for({"core/src/a.rs": 4}, {"core/src/a.rs": 3})), 1)
 
 
+FIX =Path(__file__).resolve().parent / "fix_module_map.py"
+fspec = importlib.util.spec_from_file_location("fix_module_map", FIX)
+fm = importlib.util.module_from_spec(fspec)
+fspec.loader.exec_module(fm)
+
+
+def fixture_core(rows, files, sources=None):
+    """A throwaway `core/` holding `files` (path from core/ -> a one-line fn, or `sources[path]`)
+    and a MODULE_MAP.md whose map section has `rows` (in the given order)."""
+    tmp = tempfile.TemporaryDirectory()
+    core = Path(tmp.name) / "core"
+    for name in files:
+        path = core / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text((sources or {}).get(name, "fn a() {}\n"))
+    body = "".join(f"| `{row}` | does {row} |\n" for row in rows)
+    (core / "MODULE_MAP.md").write_text(f"# Map\n\n## Module map\n\n| File | R |\n|---|---|\n{body}\n## Other\n\ntext\n")
+    return tmp, core
+
+
+class ModuleMapParity(unittest.TestCase):
+    """The cases `the_module_map_matches_the_files_on_disk` fails on, on fixtures, and their repair."""
+
+    def core(self, rows, files):
+        tmp, core = fixture_core(rows, files)
+        self.addCleanup(tmp.cleanup)
+        return core
+
+    def test_nested_and_crate_files_need_rows_like_the_rust_scan(self):
+        core = self.core(["main.rs"], ["src/main.rs", "src/verify/deep/batch.rs", "crates/nucleos-base/src/lib.rs"])
+        found = ci.module_map_problems(core)
+        self.assertEqual(len(found), 2, found)
+        self.assertTrue(any("verify/deep/batch.rs" in p and "no row" in p for p in found))
+        self.assertTrue(any("crates/nucleos-base/src/lib.rs" in p and "no row" in p for p in found))
+
+    def test_a_non_rust_file_and_a_crate_without_src_need_no_row(self):
+        core = self.core(["main.rs"], ["src/main.rs", "src/notes.md", "crates/empty/Cargo.toml"])
+        self.assertEqual(ci.module_map_problems(core), [])
+
+    def test_a_misplaced_row_is_reported_on_both_sides(self):
+        core = self.core(["old/place.rs"], ["src/new/place.rs"])
+        found = ci.module_map_problems(core)
+        self.assertEqual(len(found), 2, found)
+        self.assertTrue(any("new/place.rs" in p and "no row" in p for p in found))
+        self.assertTrue(any("old/place.rs" in p and "no such file" in p for p in found))
+
+    def test_fix_adds_missing_rows_and_the_map_is_clean_after(self):
+        core = self.core(["main.rs"], ["src/main.rs", "src/zz.rs", "src/aa/b.rs", "crates/x/src/lib.rs"])
+        self.assertEqual(len(ci.module_map_problems(core)), 3)
+        self.assertEqual(fm.main(core.parent), 0)
+        self.assertEqual(ci.module_map_problems(core), [])
+        text = (core / "MODULE_MAP.md").read_text()
+        self.assertIn(f"| `zz.rs` | {fm.PLACEHOLDER} |", text)
+        self.assertTrue(text.endswith("\n## Other\n\ntext\n"))
+
+    def test_fix_moves_a_misplaced_row_with_its_description(self):
+        core = self.core(["main.rs", "old/place.rs"], ["src/main.rs", "src/new/place.rs"])
+        fm.main(core.parent)
+        self.assertEqual(ci.module_map_problems(core), [])
+        self.assertIn("| `new/place.rs` | does old/place.rs |", (core / "MODULE_MAP.md").read_text())
+
+    def test_an_ambiguous_move_gets_a_placeholder_and_keeps_the_stale_row_reported(self):
+        core = self.core(["a/mod.rs", "b/mod.rs"], ["src/c/mod.rs"])
+        fm.main(core.parent)
+        found = ci.module_map_problems(core)
+        self.assertEqual(len(found), 2, found)
+        self.assertTrue(all("no such file" in p for p in found))
+        self.assertIn(f"| `c/mod.rs` | {fm.PLACEHOLDER} |", (core / "MODULE_MAP.md").read_text())
+
+    def test_fix_on_a_clean_map_changes_nothing(self):
+        core = self.core(["main.rs"], ["src/main.rs"])
+        before = (core / "MODULE_MAP.md").read_text()
+        fm.main(core.parent)
+        self.assertEqual((core / "MODULE_MAP.md").read_text(), before)
+
+
+class FileSizeParity(unittest.TestCase):
+    """`no_core_file_holds_more_code_than_its_ceiling` on a fixture tree (the scan needs > 100 files)."""
+
+    def core(self, sources, baseline_text):
+        files = [f"src/f{i}.rs" for i in range(101)] + list(sources)
+        tmp, core = fixture_core([], files, sources)
+        self.addCleanup(tmp.cleanup)
+        (core / "file-size-baseline.txt").write_text(baseline_text)
+        return core
+
+    def body(self, lines):
+        return "".join(f"fn f{i}() {{}}\n" for i in range(lines))
+
+    def quietly(self, core):
+        with contextlib.redirect_stderr(io.StringIO()):
+            return ci.file_size_problems(core)
+
+    def test_a_file_past_the_limit_without_a_ceiling_fails(self):
+        core = self.core({"src/big.rs": self.body(ci.LIMIT + 1)}, "")
+        found = self.quietly(core)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("core/src/big.rs", found[0])
+
+    def test_a_file_past_its_ceiling_fails_and_one_under_it_passes(self):
+        core = self.core(
+            {"src/over.rs": self.body(1201), "crates/c/src/under.rs": self.body(1150)},
+            "src/over.rs 1200\ncrates/c/src/under.rs 1200\n",
+        )
+        found = self.quietly(core)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("src/over.rs", found[0])
+
+    def test_test_modules_and_comments_do_not_count_toward_the_limit(self):
+        source = self.body(ci.LIMIT) + "// note\n#[cfg(test)]\nmod tests {\n" + self.body(50) + "}\n"
+        self.assertEqual(self.quietly(self.core({"src/edge.rs": source}, "")), [])
+
+    def test_a_generated_route_index_is_skipped_only_with_its_header(self):
+        header = ci.GENERATED_HEADER + " --write`\n"
+        clean = self.core({ci.GENERATED_FILE: header + self.body(ci.LIMIT + 5)}, "")
+        self.assertEqual(self.quietly(clean), [])
+        forged = self.core({ci.GENERATED_FILE: self.body(ci.LIMIT + 5)}, "")
+        self.assertEqual(len(self.quietly(forged)), 1)
+
+
 class RealRepo(unittest.TestCase):
     def test_this_checkout_passes(self):
         out = io.StringIO()

@@ -217,6 +217,15 @@ export const GRANTABLE_ACTIONS = ["calendar_event", "file_document", "send_email
 /** There is no `deny`: a kind with no row is a kind the team may not ask for. */
 export const GRANT_MODES = ["propose", "allow"] as const;
 
+/**
+ * The mode the daemon acts on, which is not always the one stored: a calendar
+ * event always asks first, so its `allow` is treated as `propose`
+ * (`core/src/team/actions.rs`).
+ */
+export function effectiveGrantMode({ kind, mode }: { kind: string; mode: string }): string {
+  return kind === "calendar_event" && mode === "allow" ? "propose" : mode;
+}
+
 /** Mirrors `core/src/team/trigger.rs`. */
 export const TRIGGER_SOURCES = ["cron", "team_finished", "email_triaged"] as const;
 

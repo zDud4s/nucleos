@@ -1,44 +1,52 @@
-//! Automations that are switched on but can never fire, because a setting they depend on is absent.
+//! Automations whose trigger can never happen, because a setting it depends on is absent.
 //!
-//! A TABLE of rules ([`PRECONDITIONS`]): each row names which automations it applies to and a pure
-//! test over the project's `autopilot` rules meaning "this automation can never fire". Adding a new
-//! inconsistency is one row. [`hits`] is the pure check for one project; [`hits_in`] runs it over
-//! every project of a settings snapshot and [`current_hits`] over the snapshot the daemon reads now.
-//! The health readout (`automations` row) and the warn log at settings load/change are its readers.
+//! [`missing_settings`] is the ONE answer to "why can this trigger not fire under these `autopilot`
+//! rules". Everything else is built on it: [`hits`] is the check for one project (the HTTP door
+//! refuses writes and reports `inert` rules with it), [`hits_in`] runs it over every project of a
+//! settings snapshot and [`current_hits`] over the snapshot the daemon reads now. The health
+//! readout (`automations` row) and the warn log at settings load/change are its readers.
 
-use crate::automations::{Action, AutomationRule, Automations, Trigger};
+use crate::automations::{Automations, Trigger};
 use crate::config::AutopilotRules;
 use crate::settings::{Document, Scope, Snapshot};
 
-/// One precondition: when `applies` holds for an enabled automation and `never_fires` holds for the
-/// project's autopilot rules, the automation is switched on yet can never fire.
-pub struct Precondition {
-    /// A stable id for logs and tests.
-    pub id: &'static str,
-    /// Which automations the row concerns (trigger and action).
-    pub applies: fn(&AutomationRule) -> bool,
-    /// PURE: true when, under these rules, the automation can never fire.
-    pub never_fires: fn(&AutopilotRules) -> bool,
-    /// A short sentence for the owner.
-    pub reason: &'static str,
+/// PURE: whether the owner placed any gate target. Also the `local_green` emitter's own check.
+pub fn gate_targets_declared(rules: &AutopilotRules) -> bool {
+    rules
+        .gate_targets
+        .as_ref()
+        .is_some_and(|targets| !targets.is_empty())
 }
 
-/// The table. One row per known inconsistency.
-pub const PRECONDITIONS: &[Precondition] = &[Precondition {
-    id: "push_needs_gate_targets",
-    applies: push_on_published_green,
-    never_fires: no_gate_targets_and_no_release_branch,
-    reason: "push on published_green answers local_green, which never fires without autopilot gate_targets (and no release_branch is set)",
-}];
-
-fn push_on_published_green(rule: &AutomationRule) -> bool {
-    matches!(rule.on, Trigger::PublishedGreen) && matches!(rule.action, Action::Push { .. })
+/// PURE: the `autopilot` settings `trigger` needs and `rules` lack; empty when it can fire.
+pub fn missing_settings(trigger: &Trigger, rules: &AutopilotRules) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    match trigger {
+        Trigger::PublishedGreen => {
+            // The post-gate tick only handles projects with it on, so without it neither
+            // `local_green` nor `promoted` is ever emitted.
+            if !rules.gate_after_land {
+                missing.push("gate_after_land");
+            }
+            // With a release branch the `Promote` executor emits `promoted`. Without one the
+            // event is `local_green`, which only a green covering the `gate_targets` emits.
+            if rules.release_branch().is_none() && !gate_targets_declared(rules) {
+                missing.push("gate_targets");
+            }
+        }
+        // No settings prerequisite: `ci_watch` depends on pushes made by automations and on a
+        // GitHub origin, not on the autopilot settings.
+        Trigger::CiFinished { .. } => {}
+    }
+    missing
 }
 
-/// Without a release branch `published_green` is `local_green`, and the post-gate only answers it
-/// when the green covers the declared `gate_targets` (`covers_local_targets`): none declared, never.
-fn no_gate_targets_and_no_release_branch(rules: &AutopilotRules) -> bool {
-    rules.gate_targets.is_none() && rules.release_branch().is_none()
+/// The trigger as the document spells it.
+fn trigger_name(trigger: &Trigger) -> &'static str {
+    match trigger {
+        Trigger::PublishedGreen => "published_green",
+        Trigger::CiFinished { .. } => "ci_finished",
+    }
 }
 
 /// One enabled automation that can never fire.
@@ -46,26 +54,27 @@ fn no_gate_targets_and_no_release_branch(rules: &AutopilotRules) -> bool {
 pub struct Hit {
     pub project: String,
     pub automation: String,
-    pub rule: &'static str,
-    pub reason: &'static str,
+    pub trigger: &'static str,
+    /// A short sentence for the owner: `needs <setting> in autopilot settings`.
+    pub reason: String,
 }
 
 /// PURE: the hits for one project's automations and autopilot rules. Disabled automations never hit.
 pub fn hits(project: &str, automations: &Automations, rules: &AutopilotRules) -> Vec<Hit> {
-    let mut out = Vec::new();
-    for automation in automations.rules.iter().filter(|rule| rule.enabled) {
-        for row in PRECONDITIONS {
-            if (row.applies)(automation) && (row.never_fires)(rules) {
-                out.push(Hit {
-                    project: project.to_owned(),
-                    automation: automation.name.clone(),
-                    rule: row.id,
-                    reason: row.reason,
-                });
-            }
-        }
-    }
-    out
+    automations
+        .rules
+        .iter()
+        .filter(|rule| rule.enabled)
+        .filter_map(|rule| {
+            let missing = missing_settings(&rule.on, rules);
+            (!missing.is_empty()).then(|| Hit {
+                project: project.to_owned(),
+                automation: rule.name.clone(),
+                trigger: trigger_name(&rule.on),
+                reason: format!("needs {} in autopilot settings", missing.join(" and ")),
+            })
+        })
+        .collect()
 }
 
 /// PURE over a snapshot: the hits of every project that stores an `automations` document (an
@@ -84,7 +93,8 @@ pub fn hits_in(snapshot: &Snapshot) -> Vec<Hit> {
     out
 }
 
-fn project_hits(snapshot: &Snapshot, project: &str) -> Vec<Hit> {
+/// The hits of one project in `snapshot`; none when either document cannot be read.
+pub fn project_hits(snapshot: &Snapshot, project: &str) -> Vec<Hit> {
     use crate::project::rules::read_from;
     match (
         read_from::<Automations>(snapshot, project),
@@ -106,7 +116,7 @@ pub fn warn(hits: &[Hit]) {
         tracing::warn!(
             project = %hit.project,
             automation = %hit.automation,
-            rule = hit.rule,
+            trigger = hit.trigger,
             "automation is enabled but can never fire: {}",
             hit.reason
         );
@@ -118,7 +128,7 @@ pub fn warn_all(snapshot: &Snapshot) {
     warn(&hits_in(snapshot));
 }
 
-/// After a document write: warn the hits of that project when the document is one the table reads.
+/// After a document write: warn the hits of that project when the document is one the check reads.
 pub fn warn_on_change(snapshot: &Snapshot, scope: &Scope, name: &str) {
     if name != Automations::NAME && name != AutopilotRules::NAME {
         return;
@@ -147,18 +157,87 @@ mod tests {
 
     fn with_gate_targets() -> AutopilotRules {
         AutopilotRules {
+            gate_after_land: true,
             gate_targets: Some(BTreeMap::from([("core".to_owned(), GatePlace::Local)])),
             ..AutopilotRules::default()
         }
     }
 
+    fn with_release_branch() -> AutopilotRules {
+        AutopilotRules {
+            gate_after_land: true,
+            release_branch: Some("release".to_owned()),
+            ..AutopilotRules::default()
+        }
+    }
+
+    #[test]
+    fn published_green_needs_gate_after_land_and_gate_targets_by_default() {
+        assert_eq!(
+            missing_settings(&Trigger::PublishedGreen, &AutopilotRules::default()),
+            vec!["gate_after_land", "gate_targets"]
+        );
+    }
+
+    #[test]
+    fn published_green_needs_gate_after_land_even_with_gate_targets() {
+        let rules = AutopilotRules {
+            gate_after_land: false,
+            ..with_gate_targets()
+        };
+        assert_eq!(
+            missing_settings(&Trigger::PublishedGreen, &rules),
+            vec!["gate_after_land"]
+        );
+    }
+
+    #[test]
+    fn published_green_needs_gate_targets_when_unset_or_empty() {
+        for gate_targets in [None, Some(BTreeMap::new())] {
+            let rules = AutopilotRules {
+                gate_targets,
+                ..with_gate_targets()
+            };
+            assert_eq!(
+                missing_settings(&Trigger::PublishedGreen, &rules),
+                vec!["gate_targets"]
+            );
+        }
+    }
+
+    #[test]
+    fn a_release_branch_needs_gate_after_land_but_no_gate_targets() {
+        assert!(missing_settings(&Trigger::PublishedGreen, &with_release_branch()).is_empty());
+        let rules = AutopilotRules {
+            gate_after_land: false,
+            ..with_release_branch()
+        };
+        assert_eq!(
+            missing_settings(&Trigger::PublishedGreen, &rules),
+            vec!["gate_after_land"]
+        );
+    }
+
+    #[test]
+    fn ci_finished_has_no_settings_prerequisite() {
+        let trigger = Trigger::CiFinished {
+            workflow: "gates".to_owned(),
+        };
+        assert!(missing_settings(&trigger, &AutopilotRules::default()).is_empty());
+    }
+
     #[test]
     fn an_enabled_push_without_gate_targets_is_a_hit() {
-        let found = hits("p1", &automations(true), &AutopilotRules::default());
+        let rules = AutopilotRules {
+            gate_targets: None,
+            ..with_gate_targets()
+        };
+        let found = hits("p1", &automations(true), &rules);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].project, "p1");
         assert_eq!(found[0].automation, "push-when-green");
-        assert_eq!(found[0].rule, "push_needs_gate_targets");
+        assert_eq!(found[0].trigger, "published_green");
+        assert_eq!(found[0].reason, "needs gate_targets in autopilot settings");
     }
 
     #[test]
@@ -168,11 +247,7 @@ mod tests {
 
     #[test]
     fn a_release_branch_clears_the_hit() {
-        let rules = AutopilotRules {
-            release_branch: Some("release".to_owned()),
-            ..AutopilotRules::default()
-        };
-        assert!(hits("p1", &automations(true), &rules).is_empty());
+        assert!(hits("p1", &automations(true), &with_release_branch()).is_empty());
     }
 
     #[test]

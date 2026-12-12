@@ -256,6 +256,19 @@ pub(super) async fn reset_or_create_worktree(
         .await
         .is_ok_and(|entry| entry.is_file())
     {
+        // An EMPTY directory is the leftover of an interrupted removal (Windows), and holds nothing to
+        // lose. `remove_dir` fails on a non-empty one, so it cannot delete anything by mistake.
+        let is_empty =
+            std::fs::read_dir(&integration).is_ok_and(|mut entries| entries.next().is_none());
+        if is_empty && std::fs::remove_dir(&integration).is_ok() {
+            tracing::warn!(
+                path = %integration.display(),
+                "removed an empty orphan directory where the {what} worktree belongs"
+            );
+            // Git may still hold a registry row for the removed directory.
+            let _ = git(project_root, &["worktree", "prune"], deadline).await;
+            return create_integration_worktree(project_root, &integration, what, deadline).await;
+        }
         return Err(Outcome::Failed {
             reason: format!(
                 "{} exists but is not a git worktree; remove that directory and resubmit",

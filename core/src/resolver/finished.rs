@@ -12,9 +12,13 @@ pub(super) fn short_head(head: &str) -> &str {
 
 /// Announces `summary` as a failed resolution unless the very same line was announced before.
 ///
-/// "Before" is read from the `feed` (never pruned) and `pending_notifications` (delivered or not),
-/// so it survives a daemon restart, which empties the in-memory brake in `land_finished`. A failed
-/// lookup announces anyway: a repeated line costs less than a silent one.
+/// The feed row is written at once, whatever the calendar says: only mail notifications are
+/// deferred.
+///
+/// "Before" is read from the `feed` (never pruned) and `pending_notifications` (delivered or not;
+/// an older daemon held these lines there), so it survives a daemon restart, which empties the
+/// in-memory brake in `land_finished`. A failed lookup announces anyway: a repeated line costs less
+/// than a silent one.
 pub(super) async fn announce_once(pool: &sqlx::SqlitePool, summary: &str) {
     let already: Result<bool, sqlx::Error> = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM feed WHERE kind = ?1 AND summary = ?2)
@@ -32,7 +36,7 @@ pub(super) async fn announce_once(pool: &sqlx::SqlitePool, summary: &str) {
         }
     }
     if let Err(error) =
-        crate::integrations::notify::deliver_or_defer(pool, RESOLUTION_FAILED_KIND, summary).await
+        crate::feed::append(pool, None, RESOLUTION_FAILED_KIND, summary, None, None).await
     {
         tracing::warn!(%error, "resolver: could not notify about a failed resolution");
     }

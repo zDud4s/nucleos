@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
-use super::branch_start::{PendingStart, remember_pending_start, with_shape};
+use super::branch_start::{PendingStart, Refusal, remember_pending_start, with_shape};
 use super::budget::Admission;
 use super::decisions;
 use super::driver::{now, persist};
@@ -16,6 +16,7 @@ use super::http::{
     DOCS_LAYER, admission_book, branch_admission, job_lock, live_sizes_gb, tree_limits,
 };
 use super::model::{JOB_TERMINAL_STATE, Manifest};
+use super::pending_order::{Hold, note_hold};
 use super::store::{self, TreeJob};
 use crate::state::AppState;
 use crate::work_nodes;
@@ -30,7 +31,8 @@ pub(crate) fn has_pending_starts(manifest: &Manifest) -> bool {
 }
 
 /// Stores a start that there is no room to run now (a slot, the disk, a cap or the account limit)
-/// and answers its caller that it is queued, with the refusal as the reason.
+/// and answers its caller that it is queued, with the refusal as the reason. Refused when
+/// [`remember_pending_start`] refuses to store it.
 pub(super) async fn queue_for_room(
     state: &AppState,
     job_id: &str,
@@ -38,9 +40,9 @@ pub(super) async fn queue_for_room(
     pending: &PendingStart<'_>,
     reason: &Value,
     shape: &Value,
-) -> Json<Value> {
-    remember_pending_start(state, job_id, name, pending).await;
-    Json(with_shape(
+) -> Result<Json<Value>, Refusal> {
+    remember_pending_start(state, job_id, name, pending).await?;
+    Ok(Json(with_shape(
         json!({
             "branch": name,
             "queued": true,
@@ -50,7 +52,7 @@ pub(super) async fn queue_for_room(
             "replayed": false,
         }),
         shape,
-    ))
+    )))
 }
 
 /// Replays each start that `branch_start` stored, once admission lets the branch through. Still
@@ -320,11 +322,14 @@ async fn retry_pending_start(
             // Disk, slot or project cap: each clears by itself later, so the record stays for the
             // next sweep, and the records queued behind it stay too: dropping it for a missing
             // slot would strand the whole subtree behind it.
+            let refusal = json!(admission.reasons);
+            note_hold(pool, &job.id, name, Hold::Capacity(&refusal)).await;
             return Ok(Replay::Refused);
         }
     }
     // The slot goes to the oldest start of the project that can take it: this one waits.
     if super::pending_order::older_takes_the_slot(pool, job, name, record).await {
+        note_hold(pool, &job.id, name, Hold::Order).await;
         return Ok(Replay::Refused);
     }
     let body = match super::branch_start::start_pending_status(state, &job.id, name, record).await {
@@ -347,7 +352,11 @@ async fn retry_pending_start(
             set_waits_for_base(pool, &job.id, name, base).await?;
             return Ok(Replay::Settled);
         }
-        return Ok(queued_replay(&body));
+        let replay = queued_replay(&body);
+        if replay == Replay::Refused {
+            note_hold(pool, &job.id, name, Hold::Capacity(&body["reason"])).await;
+        }
+        return Ok(replay);
     }
 
     // A record with a decision goes on to answer it, whatever it also waited for.
@@ -355,8 +364,8 @@ async fn retry_pending_start(
         // No owner question was ever asked for it: the record is consumed and the start announced.
         drop_pending_start(pool, &job.id, name).await?;
         let line = format!(
-            "{}: branch {name} started automatically, its base is merged",
-            job.goal
+            "{}: branch «{name}» started automatically, its base is merged",
+            super::store::short_name(pool, job).await
         );
         if let Err(error) = crate::feed::append(
             pool,
@@ -373,30 +382,13 @@ async fn retry_pending_start(
         return Ok(Replay::Settled);
     }
 
-    // Start, then answer, then drop the record: a crash between any two repeats safely. A
-    // congestion record never asked anybody, so it answers nothing. Another record with no id may
-    // still have a decision (a crash between the ask and the id): the id is fixed.
-    let congestion = record["congestion"] == json!(true);
-    if !congestion || record["decision_id"].as_str().is_some() {
-        let generation = record["generation"].as_u64().unwrap_or(1);
-        let fallback = super::branch_start::pending_decision_id(&job.id, name, generation);
-        let decision = record["decision_id"].as_str().unwrap_or(&fallback);
-        let text = format!("slot freed: branch {name} admitted automatically");
-        match decisions::answer(pool, decision, &text, "driver").await {
-            // The owner answered first: their answer stays. No row: nothing was ever asked.
-            Ok(_)
-            | Err(
-                decisions::DecisionError::AlreadyDecided(_) | decisions::DecisionError::NotFound(_),
-            ) => {}
-            Err(error) => {
-                tracing::warn!(job = %job.id, decision, %error, "could not answer the pending start's decision");
-            }
-        }
-    }
+    // Start, then answer, then drop the record: a crash between any two repeats safely.
+    let text = format!("slot freed: branch {name} admitted automatically");
+    answer_pending_decision(pool, &job.id, name, record, &text).await;
     drop_pending_start(pool, &job.id, name).await?;
     let line = format!(
-        "{}: branch {name} admitted automatically, a slot freed",
-        job.goal
+        "{}: branch «{name}» admitted automatically, a slot freed",
+        super::store::short_name(pool, job).await
     );
     if let Err(error) = crate::feed::append(
         pool,
@@ -411,6 +403,57 @@ async fn retry_pending_start(
         tracing::warn!(job = %job.id, %error, "could not announce an admitted pending start");
     }
     Ok(Replay::Settled)
+}
+
+/// Answers the decision the record of `name` asked, if any, with `text`. A congestion record never
+/// asked anybody. Another record with no id may still have a decision (a crash between the ask and
+/// the id): the id is fixed.
+async fn answer_pending_decision(
+    pool: &SqlitePool,
+    job_id: &str,
+    name: &str,
+    record: &Value,
+    text: &str,
+) {
+    if record["congestion"] == json!(true) && record["decision_id"].as_str().is_none() {
+        return;
+    }
+    let generation = record["generation"].as_u64().unwrap_or(1);
+    let fallback = super::branch_start::pending_decision_id(job_id, name, generation);
+    let decision = record["decision_id"].as_str().unwrap_or(&fallback);
+    match decisions::answer(pool, decision, text, "driver").await {
+        // The owner answered first: their answer stays. No row: nothing was ever asked.
+        Ok(_)
+        | Err(
+            decisions::DecisionError::AlreadyDecided(_) | decisions::DecisionError::NotFound(_),
+        ) => {}
+        Err(error) => {
+            tracing::warn!(job = job_id, decision, %error, "could not answer the pending start's decision");
+        }
+    }
+}
+
+/// Consumes the record of `name`, if any, after a start the replay did not make: the branch runs,
+/// so nothing is left to replay and its question, if one was asked, is answered.
+pub(super) async fn consume_started(
+    pool: &SqlitePool,
+    job_id: &str,
+    name: &str,
+) -> Result<(), String> {
+    let Some(job) = store::load(pool, job_id).await.map_err(|e| e.to_string())? else {
+        return Ok(());
+    };
+    let Some(record) = job
+        .manifest
+        .extra
+        .get("pending_starts")
+        .and_then(|pending| pending.get(name))
+    else {
+        return Ok(());
+    };
+    let text = format!("branch {name} was started by a direct call");
+    answer_pending_decision(pool, job_id, name, record, &text).await;
+    drop_pending_start(pool, job_id, name).await
 }
 
 /// Makes the record of `name` wait for `base`, under the job's lock.
@@ -441,7 +484,7 @@ async fn set_waits_for_base(
 
 /// What the parent branch of a pending start lets its replay do.
 #[derive(Debug, PartialEq, Eq)]
-enum ParentGate {
+pub(super) enum ParentGate {
     /// Nothing to wait for here: the replay goes on, and the route has the last word.
     Open,
     /// The parent, in this state, takes no child now but can later.
@@ -453,7 +496,12 @@ enum ParentGate {
 /// PURE: the gate of the parent branch `parent`. A parked branch resumes, possibly to `queued`,
 /// and a queued one opens; a merged, dropped or missing one never takes a child. `waited_alive` is
 /// `waits_for::waited_node_alive` of the parent's waited branch.
-fn parent_gate(manifest: &Manifest, parent: &str, child: &str, waited_alive: bool) -> ParentGate {
+pub(super) fn parent_gate(
+    manifest: &Manifest,
+    parent: &str,
+    child: &str,
+    waited_alive: bool,
+) -> ParentGate {
     let Some(branch) = manifest.branches.get(parent) else {
         return ParentGate::Never(format!("parent branch {parent} is not in this tree"));
     };
@@ -663,12 +711,17 @@ async fn deliver_to_run(state: &AppState, run_id: Option<&str>, text: &str) -> b
         .is_ok()
 }
 
-/// First wait after a failed replay, doubled by each further failure.
-const BACKOFF_BASE_SECS: i64 = 30;
+/// First wait after a failed replay, doubled by each further failure. A minute, so a start that
+/// keeps failing is replayed (and logs its one warning) at 0, 1, 3, 7, 15 and 31 minutes: at most
+/// six times in any hour, the spec's ceiling (A5). Thirty seconds made it seven.
+const BACKOFF_BASE_SECS: i64 = 60;
 /// The longest wait between two replays of one branch.
 const BACKOFF_CAP_SECS: i64 = 3600;
+/// The most replays (each one log line) one branch may make in any hour.
+#[cfg(test)]
+const MAX_REPLAYS_PER_HOUR: usize = 6;
 
-/// PURE: seconds to wait after `attempts` failed replays: 30 s, 60 s, 120 s ... capped at an hour.
+/// PURE: seconds to wait after `attempts` failed replays: 60 s, 120 s, 240 s ... capped at an hour.
 fn backoff_secs(attempts: u64) -> i64 {
     let doubled = BACKOFF_BASE_SECS.saturating_mul(1_i64 << attempts.saturating_sub(1).min(20));
     doubled.min(BACKOFF_CAP_SECS)
@@ -731,7 +784,8 @@ async fn fail_pending_start(
         // The owner may have answered first (or nothing was asked): either way the answer stays.
         let _ = decisions::answer(&state.pool, decision, reason, "driver").await;
     }
-    let line = format!("{}: branch {name} could not start, {reason}", job.goal);
+    let tree = super::store::short_name(&state.pool, job).await;
+    let line = format!("{tree}: branch «{name}» could not start, {reason}");
     if let Err(error) = crate::feed::append(
         &state.pool,
         job.project_id.as_deref(),
@@ -971,6 +1025,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_failing_start_is_replayed_at_most_six_times_in_any_hour() {
+        // Replay times of a start that fails every time, over a day.
+        let mut times = vec![0_i64];
+        let mut attempts = 0_u64;
+        while *times.last().unwrap() < 86_400 {
+            attempts += 1;
+            times.push(times.last().unwrap() + backoff_secs(attempts));
+        }
+        for (index, start) in times.iter().enumerate() {
+            let in_window = times[index..]
+                .iter()
+                .take_while(|at| **at < start + 3600)
+                .count();
+            assert!(
+                in_window <= MAX_REPLAYS_PER_HOUR,
+                "{in_window} replays in the hour from {start} s: {times:?}"
+            );
+        }
+        assert_eq!(&times[..6], &[0, 60, 180, 420, 900, 1860]);
+        assert_eq!(backoff_secs(30), BACKOFF_CAP_SECS, "capped at an hour");
+    }
+
+    #[test]
+    fn only_a_closed_node_that_is_not_the_tree_root_refuses_children() {
+        for status in ["done", "failed", "handoff", "blocked"] {
+            assert!(parent_is_closed(status, false), "{status}");
+            assert!(!parent_is_closed(status, true), "the tree root, {status}");
+        }
+        for status in ["running", "planned", "open"] {
+            assert!(!parent_is_closed(status, false), "{status}");
+        }
+    }
+
     /// A tree job over a temp repository with a zero disk floor; answers the state, the repo's
     /// container (kept alive) and the root node id.
     async fn tree() -> (AppState, tempfile::TempDir, String) {
@@ -1123,6 +1211,72 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(asked, 1);
+    }
+
+    #[tokio::test]
+    async fn a_pending_start_whose_parent_is_done_fails_once_with_the_reason() {
+        let (state, _repo, root) = tree().await;
+        let child = work_nodes::open(
+            &state.pool,
+            Some("project-0"),
+            &work_nodes::NodeLimits::default(),
+            &work_nodes::OpenArgs {
+                parent_id: Some(root),
+                kind: "leaf".into(),
+                title: "child".into(),
+                goal: "child".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE work_nodes SET status = 'done' WHERE id = ?")
+            .bind(&child.id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let mut job = store::load(&state.pool, TREE).await.unwrap().unwrap();
+        job.manifest.extra.insert(
+            "pending_starts".to_owned(),
+            json!({ "late-child": {
+                "generation": 1,
+                "caller": child.id,
+                "goal": "Too late",
+                "prompt": "Do not run.",
+                "paths": ["docs/**"],
+                "layer": "docs",
+                "base": null,
+                "waits_for_base": null,
+                "kind": "leaf",
+            }}),
+        );
+        store::update(&state.pool, &job).await.unwrap();
+
+        retry_pending_starts(&state, TREE).await.unwrap();
+
+        let job = store::load(&state.pool, TREE).await.unwrap().unwrap();
+        assert!(
+            !job.manifest.extra.contains_key("pending_starts"),
+            "the record is consumed"
+        );
+        let branch = &job.manifest.branches["late-child"];
+        assert_eq!(branch.state, "dropped");
+        let reason = branch.extra["drop_reason"].as_str().unwrap();
+        assert!(reason.contains("cannot take new children"), "{reason}");
+        assert!(reason.contains(&child.id), "{reason}");
+        let status: String = sqlx::query_scalar("SELECT status FROM work_nodes WHERE id = ?")
+            .bind(&child.id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "done", "the parent is not reopened");
+
+        // Once: a second sweep finds nothing to fail again.
+        let branches = job.manifest.branches.len();
+        retry_pending_starts(&state, TREE).await.unwrap();
+        let after = store::load(&state.pool, TREE).await.unwrap().unwrap();
+        assert_eq!(after.manifest.branches.len(), branches);
+        assert_eq!(after.manifest.branches["late-child"].state, "dropped");
     }
 
     /// A tree with the stem orchestrator `api` and a pending start of `api-x` asked for by its
