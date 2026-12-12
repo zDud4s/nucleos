@@ -571,11 +571,18 @@ impl AutopilotRules {
     }
 
     /// `bash scripts/gate-diff.sh --only a,b scripts/gates.sh` when `gate_targets` is set, else
-    /// `None`. `--only` takes a comma-separated list.
+    /// `None`. `--only` takes a comma-separated list. On Windows the first word is Git for
+    /// Windows' bash, quoted (`crate::git_bash`), because a bare `bash` there is WSL's.
     pub fn composed_gate_command(&self) -> Option<String> {
+        self.composed_gate_command_with(&crate::git_bash::command_word())
+    }
+
+    /// `composed_gate_command` with an explicit first word (`bash`, or an already quoted path),
+    /// so the formatting is testable without the machine's layout.
+    pub fn composed_gate_command_with(&self, bash: &str) -> Option<String> {
         self.gate_targets.as_ref()?;
         Some(format!(
-            "bash scripts/gate-diff.sh --only {} scripts/gates.sh",
+            "{bash} scripts/gate-diff.sh --only {} scripts/gates.sh",
             self.local_targets().join(",")
         ))
     }
@@ -1743,18 +1750,48 @@ hosted_assistant_model: \"  anthropic/claude-sonnet-4.5  \"
         let rules = rules_from("gate_targets: {shell: ci, hooks: local, core: local}\n").unwrap();
         assert_eq!(rules.local_targets(), vec!["core", "hooks"]);
         assert_eq!(
-            rules.composed_gate_command().as_deref(),
+            rules.composed_gate_command_with("bash").as_deref(),
             Some("bash scripts/gate-diff.sh --only core,hooks scripts/gates.sh")
         );
+    }
+
+    #[test]
+    fn composed_gate_command_takes_a_quoted_git_bash_on_windows() {
+        let rules = rules_from("gate_targets: {core: local}\n").unwrap();
+        let bash = crate::git_bash::program_word("C:/Program Files/Git/bin/bash.exe");
+        let command = rules.composed_gate_command_with(&bash).unwrap();
+        assert_eq!(
+            command,
+            "\"C:/Program Files/Git/bin/bash.exe\" scripts/gate-diff.sh --only core scripts/gates.sh"
+        );
+        let argv = crate::gate::split_command(&command).unwrap();
+        assert_eq!(argv[0], "C:/Program Files/Git/bin/bash.exe");
+        assert_eq!(argv[1], "scripts/gate-diff.sh");
+    }
+
+    #[test]
+    fn composed_gate_command_uses_this_os_bash() {
+        let rules = rules_from("gate_targets: {core: local}\n").unwrap();
+        let tail = " scripts/gate-diff.sh --only core scripts/gates.sh";
+        let command = rules.composed_gate_command().unwrap();
+        if cfg!(windows) {
+            assert!(command.starts_with('"'), "{command}");
+            assert!(command.ends_with(&format!("bash.exe\"{tail}")), "{command}");
+        } else {
+            assert_eq!(command, format!("bash{tail}"));
+        }
     }
 
     #[test]
     fn postgate_command_prefers_the_composed_one() {
         let rules =
             rules_from("gate_command: \"git --version\"\ngate_targets: {core: local}\n").unwrap();
-        assert_eq!(
-            rules.postgate_command().as_deref(),
-            Some("bash scripts/gate-diff.sh --only core scripts/gates.sh")
+        assert_eq!(rules.postgate_command(), rules.composed_gate_command());
+        assert!(
+            rules
+                .postgate_command()
+                .unwrap()
+                .ends_with(" scripts/gate-diff.sh --only core scripts/gates.sh")
         );
     }
 

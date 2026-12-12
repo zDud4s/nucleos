@@ -14,6 +14,7 @@ pub mod finish;
 mod gate;
 pub mod http;
 pub mod model;
+mod orphan_decision;
 pub mod prompts;
 mod rekey;
 mod review;

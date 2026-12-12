@@ -30,7 +30,7 @@ use super::driver::{git, persist};
 use super::engine::apply_transition;
 use super::http::job_lock;
 use super::model::{Branch, JOB_TERMINAL_STATE, Manifest};
-use super::relaunch::{budget_refusal, relaunch_node, run_is_live};
+use super::relaunch::{BudgetGate, budget_gate, relaunch_node, run_is_live};
 use super::rescue;
 use super::store;
 use crate::state::AppState;
@@ -69,6 +69,36 @@ pub(super) fn target_of(handoff: &str) -> Option<String> {
         .next()?
         .trim_matches(|c: char| matches!(c, '`' | '"' | '\''));
     (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// Whether the node of the branch `parent`'s park record waits for is still alive, for
+/// [`super::engine::parent_takes_child`]. Dead: its node row is gone, closed (not `planned` or
+/// `running`), or `running` with a run that ended (a leaked node). A waited branch with no node
+/// bound yet (its start is in flight), no wait at all, or an unreadable row reads as alive: only a
+/// death the store shows lets a replacement in.
+pub(super) async fn waited_node_alive(
+    pool: &sqlx::SqlitePool,
+    manifest: &Manifest,
+    parent: &str,
+) -> bool {
+    let Some(node) =
+        super::engine::parked_wait_branch(manifest, parent).and_then(|b| b.node_id.as_deref())
+    else {
+        return true;
+    };
+    let row: Result<Option<(String, Option<String>)>, _> =
+        sqlx::query_as("SELECT status, run_id FROM work_nodes WHERE id = ?")
+            .bind(node)
+            .fetch_optional(pool)
+            .await;
+    match row {
+        Err(_) => true,
+        Ok(None) => false,
+        Ok(Some((status, run))) => match (status.as_str(), run) {
+            ("running", Some(run)) => run_is_live(pool, &run).await.unwrap_or(true),
+            (status, _) => matches!(status, "planned" | "running"),
+        },
+    }
 }
 
 /// The sibling of `me` that `target` names, by manifest name or by git branch.
@@ -320,9 +350,15 @@ pub(super) async fn release(state: &AppState, job_id: &str) -> Result<(), String
         }
         // A tree whose budget refuses a paid run does not start the node: its branch is resumed and
         // its blocked report takes the normal path (a wait is not taken again).
+        // A budget that could not be read neither starts the node nor spends its waits: nothing of
+        // this release is persisted, so the branches stay parked and the next tick plans again.
         for item in resumed.iter_mut().filter(|item| item.landed) {
             let refused = match &item.node {
-                Some(node) => budget_refusal(pool, node).await.is_some(),
+                Some(node) => match budget_gate(pool, node).await {
+                    BudgetGate::Open => false,
+                    BudgetGate::Refused(_) => true,
+                    BudgetGate::Unreadable => return Ok(()),
+                },
                 None => true,
             };
             if refused {
@@ -459,7 +495,8 @@ pub(super) async fn close_decided(state: &AppState, job_id: &str) -> Result<(), 
             if !sibling(&job.manifest, &me, &target).is_some_and(landed) {
                 continue;
             }
-            if budget_refusal(pool, &node_id).await.is_some() {
+            // Refused or unreadable: no paid start, and the decision stays as it is.
+            if budget_gate(pool, &node_id).await != BudgetGate::Open {
                 continue;
             }
             if unpark_on_decision(&mut job.manifest, &id).is_none() {
@@ -671,7 +708,8 @@ pub(super) async fn release_git(state: &AppState, job_id: &str) -> Result<(), St
             let Some(node) = branch.node_id.clone() else {
                 continue;
             };
-            if budget_refusal(pool, &node).await.is_some() {
+            // Refused or unreadable: no paid start, and the branch stays parked.
+            if budget_gate(pool, &node).await != BudgetGate::Open {
                 continue;
             }
             let prev_state = branch

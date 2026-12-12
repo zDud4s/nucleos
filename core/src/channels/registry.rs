@@ -215,6 +215,8 @@ pub struct Drops {
     pub pairing_failures: u64,
     /// Unknown-sender events over `inbound_limit`'s limits: dropped before any row was written.
     pub unknown_sender_limited: u64,
+    /// Events of a known owner in a conversation that is neither paired nor project-mapped.
+    pub conversation_not_allowed: u64,
     pub counted_since: DateTime<Utc>,
 }
 
@@ -222,8 +224,9 @@ pub struct Drops {
 struct PresenceInner {
     seen: HashMap<&'static str, Seen>,
     launched: HashMap<&'static str, DateTime<Utc>>,
-    /// `(unknown_sender, pairing_failures, unknown_sender_limited)` per channel.
-    drops: HashMap<&'static str, (u64, u64, u64)>,
+    /// `(unknown_sender, pairing_failures, unknown_sender_limited, conversation_not_allowed)` per
+    /// channel.
+    drops: HashMap<&'static str, (u64, u64, u64, u64)>,
     /// Rate limit of unknown senders, asked before ingest writes a `channel_events` row.
     inbound: super::inbound_limit::InboundLimit,
     /// Cache of the required secrets still missing, per channel (`set_secrets_present`).
@@ -282,6 +285,11 @@ impl Presence {
 
     pub fn drop_unknown_sender(&self, channel: &'static str) {
         self.lock().drops.entry(channel).or_default().0 += 1;
+    }
+
+    /// A known owner wrote in a conversation `access::admit` does not allow.
+    pub fn drop_conversation_not_allowed(&self, channel: &'static str) {
+        self.lock().drops.entry(channel).or_default().3 += 1;
     }
 
     /// Whether one more event from this unknown sender may be recorded (`inbound_limit`). A
@@ -348,12 +356,13 @@ impl Presence {
     }
 
     pub fn drops(&self, channel: &str) -> Drops {
-        let (unknown_sender, pairing_failures, unknown_sender_limited) =
+        let (unknown_sender, pairing_failures, unknown_sender_limited, conversation_not_allowed) =
             self.lock().drops.get(channel).copied().unwrap_or_default();
         Drops {
             unknown_sender,
             pairing_failures,
             unknown_sender_limited,
+            conversation_not_allowed,
             counted_since: self.counted_since,
         }
     }
@@ -1691,5 +1700,20 @@ mod tests {
             rows.iter()
                 .all(|r| r.status == crate::health::HealthState::Disabled)
         );
+    }
+
+    #[tokio::test]
+    async fn an_incompatible_hello_shows_as_a_down_health_row() {
+        let st = state().await;
+        st.channels.presence.set_secrets_present("fake", vec![]);
+        record_hello(&st, "fake", &hello("fake", "2.0.0"), at(0))
+            .await
+            .unwrap_err();
+        let readout = list(&st).await.unwrap();
+        let fake = readout.channels.iter().find(|c| c.id == "fake").unwrap();
+        assert_eq!(fake.state, ChannelState::Incompatible);
+        let rows = health_rows(&st).await;
+        let row = rows.iter().find(|r| r.name == "fake_sidecar").unwrap();
+        assert_eq!(row.status, crate::health::HealthState::Down);
     }
 }

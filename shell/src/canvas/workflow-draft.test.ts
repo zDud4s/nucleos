@@ -68,6 +68,69 @@ describe("history", () => {
   });
 });
 
+describe("coalesced history", () => {
+  const type = (h: ReturnType<typeof startHistory>, text: string, key?: string) =>
+    commit(h, setBody(h.present, "nodes/a.md", text), key);
+
+  it("commits with the same key replace the present entry", () => {
+    const d0 = base();
+    let h = startHistory(d0);
+    h = type(h, "h", "body:nodes/a.md");
+    h = type(h, "he", "body:nodes/a.md");
+    h = type(h, "hel", "body:nodes/a.md");
+    expect(h.past).toHaveLength(1);
+    expect(h.present.bodies["nodes/a.md"]).toBe("hel");
+  });
+
+  it("a different key or a keyless commit pushes a new entry", () => {
+    let h = startHistory(base());
+    h = type(h, "a", "body:nodes/a.md");
+    h = commit(h, patchNode(h.present, "b", { label: "B" }), "node:b:label");
+    expect(h.past).toHaveLength(2);
+    h = commit(h, patchNode(h.present, "b", { label: "Bx" }));
+    expect(h.past).toHaveLength(3);
+    h = commit(h, patchNode(h.present, "b", { label: "By" }), "node:b:label");
+    expect(h.past).toHaveLength(4);
+  });
+
+  it("undo after a coalesced run restores the state before the run", () => {
+    const d0 = base();
+    let h = startHistory(d0);
+    h = commit(h, patchNode(d0, "b", { command: "l" }), "node:b:command");
+    h = commit(h, patchNode(h.present, "b", { command: "ls -" }), "node:b:command");
+    h = commit(h, patchNode(h.present, "b", { command: "ls -l" }), "node:b:command");
+    h = undo(h);
+    expect(h.present).toBe(d0);
+    expect(h.past).toHaveLength(0);
+    h = redo(h);
+    expect(h.present.graph.nodes[1]?.command).toBe("ls -l");
+  });
+
+  it("undo, redo and save break the run", () => {
+    let h = startHistory(base());
+    h = type(h, "a", "body:nodes/a.md");
+    h = type(h, "ab", "body:nodes/a.md");
+    h = undo(h);
+    h = type(h, "x", "body:nodes/a.md");
+    expect(h.past).toHaveLength(1);
+    h = markSaved(h);
+    h = type(h, "xy", "body:nodes/a.md");
+    expect(h.past).toHaveLength(2);
+    h = undo(h);
+    expect(isDirty(h)).toBe(false);
+    h = redo(h);
+    h = type(h, "xyz", "body:nodes/a.md");
+    expect(h.past).toHaveLength(3);
+  });
+
+  it("a no-op change keeps the history unchanged", () => {
+    let h = startHistory(base());
+    h = type(h, "a", "body:nodes/a.md");
+    expect(commit(h, h.present, "body:nodes/a.md")).toBe(h);
+    expect(commit(h, h.present)).toBe(h);
+  });
+});
+
 describe("addNode", () => {
   it("picks the smallest unused id and gives an agent a body file", () => {
     const { draft, id } = addNode(base(), "agent", "b");

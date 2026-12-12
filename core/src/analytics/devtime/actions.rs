@@ -496,6 +496,8 @@ mod tests {
             .pairs
             .iter()
             .flat_map(|(action, rules)| rules.iter().map(move |r| (action.as_str(), r.as_str())))
+            // A configured rule with no registry entry (e.g. `CTX`) has no pair view.
+            .filter(|(_, rule_id)| crate::devtime::rules::rule(rule_id).is_some())
             .collect();
         // Non-empty, and the two pairs read by index below come first.
         assert!(

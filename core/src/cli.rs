@@ -276,14 +276,14 @@ pub(super) fn workflow_package_args(
 }
 
 fn print_token() {
-    match secrets::load_secret(TOKEN_KEY) {
+    match token_store::load_daemon_token() {
         Ok(Some(t)) => println!("{t}"),
         Ok(None) => {
             eprintln!("no daemon token stored yet — start the daemon once to generate one");
             std::process::exit(1);
         }
         Err(e) => {
-            eprintln!("failed to read token from the system credential store: {e}");
+            eprintln!("failed to read the daemon token: {e}");
             std::process::exit(1);
         }
     }
@@ -336,7 +336,7 @@ pub(super) fn claimed_override_decision(
 // somebody else schedules it.
 
 async fn land() {
-    let token = match secrets::load_secret(TOKEN_KEY) {
+    let token = match token_store::load_daemon_token() {
         Ok(Some(token)) => token,
         _ => {
             eprintln!("no daemon token stored yet — start the daemon once to generate one");
@@ -426,7 +426,7 @@ async fn restart() -> bool {
         eprintln!("not restarted: {reason}\n\n{}", restart_cli::USAGE);
         std::process::exit(restart_cli::EXIT_USAGE);
     });
-    let token = match secrets::load_secret(TOKEN_KEY) {
+    let token = match token_store::load_daemon_token() {
         Ok(Some(token)) => token,
         _ => {
             eprintln!("not restarted: no daemon token stored yet — start the daemon once");
@@ -490,7 +490,7 @@ async fn verify() -> bool {
             verify_cli::Invocation::Ticket(id, limit) => (limit, Some(id)),
             verify_cli::Invocation::NotVerify => unreachable!("handled by the guard above"),
         };
-        let token = match secrets::load_secret(TOKEN_KEY) {
+        let token = match token_store::load_daemon_token() {
             Ok(Some(token)) => token,
             _ => {
                 eprintln!(
@@ -556,7 +556,7 @@ async fn pressure_report() {
             std::process::exit(1);
         }
     };
-    let token = match secrets::load_secret(TOKEN_KEY) {
+    let token = match token_store::load_daemon_token() {
         Ok(Some(token)) => token,
         _ => {
             eprintln!("no daemon token stored yet — start the daemon once to generate one");
@@ -733,16 +733,17 @@ async fn mcp_tools() {
     };
     // Only the worktree box may fall back to the stored daemon token (an IDE session has no
     // NUCLEOS_DAEMON_TOKEN); every other box fails as it always did.
-    let client =
-        match mcp_tools::client_for_box(&served, daemon_client::DaemonClient::from_env(), || {
-            secrets::load_secret(TOKEN_KEY).map_err(|e| e.to_string())
-        }) {
-            Ok(client) => client,
-            Err(e) => {
-                eprintln!("mcp-tools failed: {e}");
-                std::process::exit(1);
-            }
-        };
+    let client = match mcp_tools::client_for_box(
+        &served,
+        daemon_client::DaemonClient::from_env(),
+        token_store::load_daemon_token,
+    ) {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("mcp-tools failed: {e}");
+            std::process::exit(1);
+        }
+    };
     if let Err(e) = mcp_tools::run_stdio(served, only, client).await {
         eprintln!("mcp-tools failed: {e}");
         std::process::exit(1);
@@ -770,7 +771,7 @@ async fn workflow_sync() {
     if let Some(project) = project {
         body["project_id"] = serde_json::Value::String(project);
     }
-    let token = match secrets::load_secret(TOKEN_KEY) {
+    let token = match token_store::load_daemon_token() {
         Ok(Some(token)) => token,
         _ => {
             eprintln!("no daemon token stored yet — start the daemon once to generate one");

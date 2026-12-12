@@ -191,11 +191,22 @@ pub fn overlap_outside_base_chain(
 }
 
 /// `tree.floor_gb` and `tree.max_live_branches` of the project's `speed.yaml`, else the defaults.
+/// With `tree.max_live_branches_mode: auto` the configured cap is the floor of the auto value the
+/// daemon keeps (`capacity_auto::speed`); `floor_gb` keeps blocking in either mode.
 pub(super) fn tree_limits(project_root: &str) -> (f64, usize) {
-    let doc =
+    let text =
         std::fs::read_to_string(FsPath::new(project_root).join(".nucleos/workflow/speed.yaml"))
-            .ok()
-            .and_then(|text| serde_yaml::from_str::<serde_yaml::Value>(&text).ok());
+            .unwrap_or_default();
+    let (floor, cap) = limits_from_yaml(&text);
+    let cap =
+        crate::execution::capacity_auto::speed::live_branches_in_mode(&text, project_root, cap);
+    (floor, cap)
+}
+
+/// [`tree_limits`] of a `speed.yaml` text as configured (mode `fixed`): a missing or unreadable
+/// value keeps its default.
+pub(crate) fn limits_from_yaml(text: &str) -> (f64, usize) {
+    let doc = serde_yaml::from_str::<serde_yaml::Value>(text).ok();
     let tree = doc.as_ref().and_then(|doc| doc.get("tree"));
     let floor = tree
         .and_then(|tree| tree.get("floor_gb"))
