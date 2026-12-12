@@ -93,7 +93,7 @@ pub async fn red_on_exactly(
     pool: &SqlitePool,
     ticket: i64,
     expected: &[String],
-) -> anyhow::Result<bool> {
+) -> sqlx::Result<bool> {
     if expected.is_empty() {
         return Ok(false);
     }
