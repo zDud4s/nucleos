@@ -8,9 +8,12 @@ mod generated_context;
 mod hook_budget;
 mod job_tools;
 mod leaf_self_check;
+mod leaf_tests;
 mod node_checkout;
 mod node_context;
 mod own_merge;
+#[cfg(test)]
+mod query_count_tests;
 mod queued_git;
 mod run_cache;
 mod web_builtin;
@@ -464,7 +467,8 @@ pub(super) async fn pretooluse_decision_from(
     // A docs node's writes are fenced to its declared paths, so it never gets the tree-node
     // "confined to the workspace" allowance; an unrecognized command asks a person, which a tree
     // run turns into a deny.
-    // Only a shell line is judged by this policy, so no other tool pays the docs read.
+    // Only a shell line is judged by this policy, so no other tool pays the docs read: a warm
+    // `Read` stays within its two-statement budget.
     if unrecognized == classifier::Unrecognized::TreeNode
         && classifier::reads_github_policy(&payload.tool_name)
         && hook_budget::within(
@@ -502,6 +506,12 @@ pub(super) async fn pretooluse_decision_from(
             culprit: None,
             segments: Vec::new(),
         };
+    }
+    // A leaf's test line is refused with the rule that replaces it, and never counted as a denial.
+    if classification.decision.decision != "deny"
+        && let Some(decision) = leaf_tests::leaf_tests_decision(&state, &payload, run_id).await
+    {
+        return decision;
     }
     tracing::info!(
         tool_name = %payload.tool_name,
@@ -1139,7 +1149,9 @@ pub(super) async fn pretooluse_decision_from(
         return Json(Decision {
             decision: "deny".to_owned(),
             reason: format!(
-                "{} is not available to an autonomous run. Nobody is awake to approve it, so this                  is a refusal and not a pause: do not retry it, and do the work with the tools you                  have.",
+                "{} is not available to an autonomous run. Nobody is awake to approve it, so this \
+                 is a refusal and not a pause: do not retry it, and do the work with the tools you \
+                 have.",
                 payload.tool_name
             ),
         });
