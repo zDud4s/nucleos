@@ -2060,7 +2060,7 @@ mod tests {
     async fn an_unmeasured_audit_that_persists_goes_to_the_owner_after_the_bounded_retries() {
         let pool = crate::testdb::fresh_pool().await;
         let id = add_spec(&pool, "unknown-spent", SpecStatus::Discovered).await;
-        // The streak is one failure short of the bound and no longer in its backoff window.
+        // The streak is one failure short of the bound and past its backoff window.
         crate::backoff_store::record_failure(
             &pool,
             crate::backoff_store::KIND_SPEC_RESUME,
