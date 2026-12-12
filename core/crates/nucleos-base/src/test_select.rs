@@ -53,8 +53,11 @@ pub struct Selection {
 ///
 /// With `filters` on, an active group that declares `filters` whose claimed paths ALL match some
 /// filter runs its `select` with `{filter}` set to the union of the matched `expr`s; one path
-/// outside every filter runs `command`. Only iteration runs turn it on: a gate must measure the
-/// whole group, so its callers pass `false`.
+/// outside every filter runs `command`. Iteration runs and a tree branch's own gate
+/// (`submit_narrowed`) turn it on. The postgate, probe, flake-check, integration and any run that
+/// leaves land evidence pass `false`: they measure the whole group. A group whose `select` is the
+/// gate script (`gates.sh core --filter {filter}`) keeps fmt, clippy and the invariants in a
+/// filtered run; only its test step is narrowed, and a filter that matches no test stays red.
 pub fn select(
     map: &TestsMap,
     changed: &[String],
