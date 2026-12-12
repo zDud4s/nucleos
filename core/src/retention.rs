@@ -1,4 +1,4 @@
-//! Age-based retention for the tables that had none (spec `2026-12-12-bd-forma-da-carga`, R1).
+//! Age-based retention for tables that have no other expiry (spec `bd-forma-da-carga`, R1).
 //!
 //! Every pass works in small batches: one `DELETE ... WHERE rowid IN (SELECT rowid ... LIMIT ?)`
 //! (or `UPDATE` for a column that is only emptied) per statement, each through
