@@ -55,9 +55,6 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     RouteEntry {
         method: "POST",
         path: "/brain/folders",
-        purpose: "Post folder.",
-        body: Body::Shapeless("CreateBody"),
-        handler: "post_folder",
         purpose: "Create folder.",
         body: Body::Shapeless("CreateBody"),
         handler: "create_folder",
@@ -93,9 +90,6 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     RouteEntry {
         method: "POST",
         path: "/brain/folders/{id}/move-contents",
-        purpose: "Post move contents.",
-        body: Body::Shapeless("MoveContentsBody"),
-        handler: "post_move_contents",
         purpose: "Move contents.",
         body: Body::Shapeless("MoveContentsBody"),
         handler: "move_contents",

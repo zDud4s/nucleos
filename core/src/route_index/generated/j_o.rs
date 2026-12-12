@@ -146,9 +146,6 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     RouteEntry {
         method: "PATCH",
         path: "/knowledge/{id}/folder",
-        purpose: "Patch lesson folder.",
-        body: Body::Shapeless("ItemFolderBody"),
-        handler: "patch_lesson_folder",
         purpose: "Move lesson.",
         body: Body::Shapeless("ItemFolderBody"),
         handler: "move_lesson",
@@ -366,9 +363,6 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     RouteEntry {
         method: "PATCH",
         path: "/owner-notes/{id}/folder",
-        purpose: "Patch note folder.",
-        body: Body::Shapeless("ItemFolderBody"),
-        handler: "patch_note_folder",
         purpose: "Move note.",
         body: Body::Shapeless("ItemFolderBody"),
         handler: "move_note",
