@@ -313,6 +313,9 @@ enum Prepared {
     Done,
     NeedsOwner,
     NotASpec,
+    /// The audit could not measure (verify answered `Unknown`): tried again on a later pass,
+    /// bounded with back-off, never handed to the owner for it.
+    Retry,
 }
 
 /// Resolves the first of the futures that is ready, removing it. `None` when nothing runs.
@@ -439,6 +442,19 @@ async fn prepare(
         Ok(report) if report.status == SpecStatus::Done && report.verdict == Verdict::Done => {
             Prepared::Done
         }
+        // Verify measured nothing: not the spec's doing, so no tree and no owner; audited again
+        // on a later pass, and only after the bounded retries the owner is asked.
+        Ok(report) if unmeasured_inconclusive(&report) => {
+            let why = format!(
+                "the audit before the tree could not measure: verify {:?}",
+                report.verify
+            );
+            if gate::give_up(pool, &spec.id, &why).await {
+                Prepared::NeedsOwner
+            } else {
+                Prepared::Retry
+            }
+        }
         // Doubt alone: a tree cannot settle it, so the owner decides and no tree is opened.
         Ok(report) if matches!(report.verdict, Verdict::Inconclusive(_)) => {
             mark_needs_owner(pool, &spec.id, &inconclusive_reason(&report)).await?;
@@ -486,6 +502,11 @@ async fn goal_for(
         ));
     }
     Ok(goal)
+}
+
+/// An inconclusive audit whose verify measured nothing: a retry, not an owner matter.
+fn unmeasured_inconclusive(report: &AuditReport) -> bool {
+    report.verify == VerifyState::Unknown && matches!(report.verdict, Verdict::Inconclusive(_))
 }
 
 /// The `needs_owner` reason of a spec whose audit is inconclusive.
@@ -718,6 +739,12 @@ async fn drive_spec(
             Ok(report) if report.status == SpecStatus::Done && report.verdict == Verdict::Done => {
                 return Ok(SpecRun::ended(trees, true));
             }
+            // Verify measured nothing: held for a later pass (bounded, with back-off) instead of
+            // asking the owner about a doubt the machine could not settle.
+            Ok(report) if unmeasured_inconclusive(&report) => {
+                let why = format!("the audit could not measure: verify {:?}", report.verify);
+                return Ok(held_unless_spent(pool, &spec.id, trees, &why).await);
+            }
             Ok(report) if matches!(report.verdict, Verdict::Inconclusive(_)) => {
                 mark_needs_owner(pool, &spec.id, &inconclusive_reason(&report)).await?;
                 return Ok(SpecRun::ended(trees, false));
@@ -869,6 +896,7 @@ pub async fn finish_with<'a>(
                         report.needs_owner.push(spec.id);
                     }
                     Ok(Prepared::NotASpec) => {}
+                    Ok(Prepared::Retry) => report.retry.push(spec.id),
                     // One spec's error stays in that spec, here as in its drive.
                     Err(error) => {
                         tracing::warn!(spec = %spec.id, %error, "preparing a spec errored");
@@ -1930,6 +1958,7 @@ mod tests {
     struct InconclusivePreparer {
         pool: SqlitePool,
         audits: AtomicUsize,
+        verify: VerifyState,
     }
 
     #[async_trait::async_trait]
@@ -1954,11 +1983,118 @@ mod tests {
             self.audits.fetch_add(1, Ordering::SeqCst);
             Ok(AuditReport {
                 reviewer_run_id: "reviewer-1".to_owned(),
-                verify: VerifyState::Unknown,
+                verify: self.verify,
                 verdict: inconclusive(),
                 status: SpecStatus::NeedsOwner,
             })
         }
+    }
+
+    #[tokio::test]
+    async fn an_unmeasured_inconclusive_audit_before_the_tree_is_retried_not_owned() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = add_spec(&pool, "unknown-before", SpecStatus::Discovered).await;
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        let prep = InconclusivePreparer {
+            pool: pool.clone(),
+            audits: AtomicUsize::new(0),
+            verify: VerifyState::Unknown,
+        };
+        let mut config = cfg();
+        config.owned_paths = disjoint(&[&id]);
+
+        let report = finish_with(
+            &pool,
+            &FinishDeps {
+                launcher: &launcher,
+                preparer: &prep,
+            },
+            &config,
+            scope_all(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(launcher.requests().len(), 0);
+        assert!(report.needs_owner.is_empty(), "{report:?}");
+        assert_eq!(report.retry, vec![id.clone()], "{report:?}");
+        let spec = store::get_spec(&pool, &id).await.unwrap().unwrap();
+        assert_ne!(spec.status, SpecStatus::NeedsOwner);
+    }
+
+    #[tokio::test]
+    async fn an_unmeasured_inconclusive_audit_after_a_tree_is_held_not_owned() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = add_spec(&pool, "unknown-after", SpecStatus::Extracted).await;
+        seed_criteria(&pool, &id, &[CriterionStatus::Met, CriterionStatus::Doubt]).await;
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        let prep = ScriptedAuditPreparer {
+            verify: VerifyState::Unknown,
+            verdict: inconclusive(),
+        };
+        let mut config = cfg();
+        config.max_rounds = 3;
+        config.owned_paths = disjoint(&[&id]);
+
+        let report = finish_with(
+            &pool,
+            &FinishDeps {
+                launcher: &launcher,
+                preparer: &prep,
+            },
+            &config,
+            scope_all(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(launcher.requests().len(), 1, "no second tree for a doubt");
+        assert!(report.needs_owner.is_empty(), "{report:?}");
+        let spec = store::get_spec(&pool, &id).await.unwrap().unwrap();
+        assert_ne!(spec.status, SpecStatus::NeedsOwner);
+    }
+
+    #[tokio::test]
+    async fn an_unmeasured_audit_that_persists_goes_to_the_owner_after_the_bounded_retries() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = add_spec(&pool, "unknown-spent", SpecStatus::Discovered).await;
+        // The streak is one failure short of the bound and no longer in its backoff window.
+        crate::backoff_store::record_failure(
+            &pool,
+            crate::backoff_store::KIND_SPEC_RESUME,
+            &gate::error_key(&id),
+            gate::RESUME_ATTEMPTS - 1,
+            chrono::Utc::now() - chrono::Duration::minutes(1),
+        )
+        .await
+        .unwrap();
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        let prep = InconclusivePreparer {
+            pool: pool.clone(),
+            audits: AtomicUsize::new(0),
+            verify: VerifyState::Unknown,
+        };
+        let mut config = cfg();
+        config.owned_paths = disjoint(&[&id]);
+
+        let report = finish_with(
+            &pool,
+            &FinishDeps {
+                launcher: &launcher,
+                preparer: &prep,
+            },
+            &config,
+            scope_all(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.needs_owner, vec![id.clone()], "{report:?}");
+        let spec = store::get_spec(&pool, &id).await.unwrap().unwrap();
+        assert_eq!(spec.status, SpecStatus::NeedsOwner);
     }
 
     #[tokio::test]
@@ -1970,6 +2106,7 @@ mod tests {
         let prep = InconclusivePreparer {
             pool: pool.clone(),
             audits: AtomicUsize::new(0),
+            verify: VerifyState::Red,
         };
         let mut config = cfg();
         config.owned_paths = disjoint(&[&id]);
