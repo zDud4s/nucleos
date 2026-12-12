@@ -273,6 +273,9 @@ tests:
     - scripts/leaf_initial_context.py
     - scripts/tree_autonomy_rate.py
     - scripts/metrics_tests/test_metrics_scripts.py
+    # Context-fit verdict measurement, run by hand; no gate calls it or its test.
+    - scripts/context_fit_measure.py
+    - scripts/metrics_tests/test_context_fit_measure.py
     - scripts/stage-bundle-bins.sh
     # Ticket queue helper run by hand; no gate calls it.
     - scripts/queues.py
