@@ -856,6 +856,8 @@ pub(super) async fn continue_paused_run(
         crate::execution::runner::ToolPolicy::Unrestricted,
         Some(std::path::Path::new(&wt_path)),
     );
+    // Read before the launch closure, which is sync.
+    let vip = job_id.is_some() && super::run_is_vip(&state.pool, resume_id).await;
     // A resumed job node keeps its handoff directory: it is the same node, in the same tree,
     // finishing the same item, and the review node after it still reads `plan.json` from there.
     let mut child_env = run_env(
@@ -875,8 +877,6 @@ pub(super) async fn continue_paused_run(
     );
     // Taken before `prompt` moves into the launch.
     let prompt_for_route = prompt.clone();
-    // Read before the launch closure, which is sync.
-    let vip = job_id.is_some() && super::run_is_vip(&state.pool, resume_id).await;
     // This launch is the owner's answer, so the exec gate holds it to a pause and not to the caps.
     super::limit_brake::in_owner_approval(|| {
         spawn_run(
