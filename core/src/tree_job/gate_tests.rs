@@ -8,6 +8,8 @@ use super::gate::{
     GateIo, Stored, failed_tests_of, gate_at_head, gate_compiled_then_tested,
     gate_rechecked_then_tested, inherit_since,
 };
+use super::model::Branch;
+use super::red_declared::{declare, names_for};
 use crate::verify::plan::{Progress, Ticket, UnitReport};
 
 const WAIT: Duration = Duration::from_millis(1);
@@ -46,6 +48,12 @@ struct Fake {
     afresh: Mutex<Option<String>>,
     /// The `force` of each submission, in order.
     forced: Mutex<Vec<bool>>,
+    /// The branch that holds the `red_expected` declaration, when there is one.
+    declared: Mutex<Option<Branch>>,
+    /// The tests a red ticket failed.
+    failed: Mutex<Vec<String>>,
+    /// Makes `red_as_expected` answer an error.
+    comparison_breaks: Mutex<bool>,
 }
 
 impl Fake {
@@ -54,6 +62,16 @@ impl Fake {
     }
     fn submits(&self) -> usize {
         self.submitted.lock().unwrap().len()
+    }
+    /// A queue whose red tickets fail `failed`, on a branch that declared `expected` for `h1`.
+    fn declaring(expected: &[&str], failed: &[&str]) -> Self {
+        let owned = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let mut branch = Branch::new("b", &[], "l", None);
+        declare(&mut branch, "1", &owned(expected), "h1");
+        let fake = Fake::default();
+        *fake.declared.lock().unwrap() = Some(branch);
+        *fake.failed.lock().unwrap() = owned(failed);
+        fake
     }
 }
 
@@ -73,6 +91,14 @@ impl GateIo for Fake {
     }
     async fn inherited(&self, _ticket: &Ticket) -> Option<String> {
         self.inherited.lock().unwrap().clone()
+    }
+    async fn red_as_expected(&self, _ticket: &Ticket, head: &str) -> Result<bool, String> {
+        if *self.comparison_breaks.lock().unwrap() {
+            return Err("database is locked".to_owned());
+        }
+        let declared = self.declared.lock().unwrap();
+        let names = declared.as_ref().map(|branch| names_for(branch, head));
+        Ok(names.is_some_and(|names| !names.is_empty() && names == *self.failed.lock().unwrap()))
     }
     async fn afresh_head(&self) -> Result<Option<String>, String> {
         Ok(self.afresh.lock().unwrap().clone())
@@ -268,6 +294,90 @@ async fn a_red_the_base_already_has_is_inherited_not_the_branch_s() {
         })
     );
     assert_eq!(fake.submits(), 1);
+}
+
+#[tokio::test]
+async fn a_red_on_exactly_the_declared_tests_is_a_success() {
+    let fake = Fake::declaring(&["a::t"], &["a::t"]);
+    // The success comes first: the base's incident is not asked.
+    *fake.inherited.lock().unwrap() = Some("incident #4".to_owned());
+    assert!(gate_at_head(&fake, "h1", WAIT).await.is_err());
+    fake.set(ticket(100, true, Some("failed")));
+    assert_eq!(
+        gate_at_head(&fake, "h1", WAIT).await,
+        Ok(GateVerdict::Green)
+    );
+    assert_eq!(
+        gate_at_head(&fake, "h1", WAIT).await,
+        Ok(GateVerdict::Green),
+        "a re-gate of that HEAD reads the same success"
+    );
+    assert_eq!(fake.submits(), 1);
+    assert_eq!(*fake.afresh.lock().unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_red_that_is_not_exactly_the_declared_tests_stays_red() {
+    let fake = Fake::declaring(&["a::t"], &["a::t", "b::u"]);
+    assert!(gate_at_head(&fake, "h1", WAIT).await.is_err());
+    fake.set(ticket(100, true, Some("failed")));
+    let verdict = gate_at_head(&fake, "h1", WAIT).await;
+    assert!(
+        matches!(verdict, Ok(GateVerdict::Red { .. })),
+        "{verdict:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_red_that_is_not_the_declared_one_still_reaches_the_inherited_check() {
+    let fake = Fake::declaring(&["a::t"], &["b::u"]);
+    *fake.inherited.lock().unwrap() = Some("incident #4".to_owned());
+    assert!(gate_at_head(&fake, "h1", WAIT).await.is_err());
+    fake.set(ticket(100, true, Some("failed")));
+    assert_eq!(
+        gate_at_head(&fake, "h1", WAIT).await,
+        Ok(GateVerdict::Inherited {
+            note: "incident #4".to_owned()
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_comparison_that_fails_leaves_the_red() {
+    let fake = Fake::declaring(&["a::t"], &["a::t"]);
+    *fake.comparison_breaks.lock().unwrap() = true;
+    assert!(gate_at_head(&fake, "h1", WAIT).await.is_err());
+    fake.set(ticket(100, true, Some("failed")));
+    let verdict = gate_at_head(&fake, "h1", WAIT).await;
+    assert!(
+        matches!(verdict, Ok(GateVerdict::Red { .. })),
+        "{verdict:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_declaration_does_not_cover_the_next_commit() {
+    let fake = Fake::declaring(&["a::t"], &["a::t"]);
+    assert!(gate_at_head(&fake, "h1", WAIT).await.is_err());
+    fake.set(ticket(100, true, Some("failed")));
+    assert_eq!(
+        gate_at_head(&fake, "h1", WAIT).await,
+        Ok(GateVerdict::Green)
+    );
+    // The implementation commit: its tests must be plainly green.
+    assert!(gate_at_head(&fake, "h2", WAIT).await.is_err());
+    fake.set(ticket(101, true, Some("failed")));
+    let verdict = gate_at_head(&fake, "h2", WAIT).await;
+    assert!(
+        matches!(verdict, Ok(GateVerdict::Red { .. })),
+        "{verdict:?}"
+    );
+    assert!(gate_at_head(&fake, "h2", WAIT).await.is_err());
+    fake.set(ticket(102, true, Some("passed")));
+    assert_eq!(
+        gate_at_head(&fake, "h2", WAIT).await,
+        Ok(GateVerdict::Green)
+    );
 }
 
 #[tokio::test]
