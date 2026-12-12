@@ -318,7 +318,7 @@ async fn daemon_main() -> std::process::ExitCode {
         token_store::startup_token(
             &store,
             // Only a FIRST start mints: a token already in the store is returned as it is, prefixed
-            // or not, so the shell, the telegram sidecar and every hook holding it keep working.
+            // or not, so the shell and every hook holding it keep working.
             || auth::mint_secret("ctl"),
         )
     }) {
@@ -888,12 +888,12 @@ async fn daemon_main() -> std::process::ExitCode {
     // configured machine role. Secrets live in
     // Windows Credential Manager, which is NOT under the data directory — so a secondary instance
     // with its own empty database still loads the real Telegram bot token and the real mail
-    // password. Two supervised telegram sidecars poll one account and answer every message twice;
+    // password. Two supervised Telegram adapters would long-poll one bot and fight over its updates;
     // two browser or web sidecars fight over the same fixed ports. A second daemon is for
     // exercising this process's own HTTP and MCP surface, and it does that without any of them.
     let sidecars_wanted = is_primary;
-    // Only channel adapters consume shared inboxes. Other sidecars keep their established startup
-    // behaviour on a secondary machine role.
+    // Channel adapters and the email sidecar consume shared inboxes. Other sidecars keep their
+    // established startup behaviour on a secondary machine role.
     let channel_sidecars_wanted = starts_channel_sidecar(sidecars_wanted, &machine_config);
     let scheduled_routines_wanted = runs_scheduled_routine(&machine_config);
     let sidecar_path = sidecar::binary(sidecar::ECHO);
@@ -1026,6 +1026,44 @@ async fn daemon_main() -> std::process::ExitCode {
     // The v1 Telegram supervisor is gone on purpose: the channel registry launches the v2 adapter
     // (`channels::registry::launch_all`, below). Two supervisors on one bot would both long-poll
     // `getUpdates` and Telegram answers the loser with a 409.
+    // `POST /verify` submits to it, so the handlers need the very instance the worker drains: it is
+    // parked in `verify::install` (an `OnceLock`, because `AppState` is built literally in dozens of
+    // places) before the worker starts. It comes BEFORE the tree relaunch and the spec finishes
+    // below: either can request a verify, and one asked before the install finds no executor.
+    let admission = Arc::new(execution::admission::AdmissionBook::from_config(
+        &verify_config.admission,
+    ));
+    let admission_enabled = verify_config.admission.enabled;
+    let verify_executor = verify::exec::Executor::with_warm_home(
+        state.pool.clone(),
+        verify_config,
+        machine_config_root.clone(),
+        machine_config_root.as_deref().map(nucleos_core::warm::home),
+    );
+    verify::install(verify_executor.clone());
+    // A graph node that names an `agent:` launches as that catalogue agent.
+    execution::job::install_launcher(Arc::new(execution::job::CatalogAgentLauncher));
+    if admission_enabled {
+        // The runs' heavy commands and verify units draw on one budget, verify first.
+        execution::admission::install(admission.clone());
+        verify_executor.share_budget(admission.clone());
+        // Reclaim the grants and waiters of runs that no longer exist.
+        let sweep_state = state.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                ticker.tick().await;
+                let live: std::collections::HashSet<i64> = sweep_state
+                    .run_handles
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .keys()
+                    .copied()
+                    .collect();
+                admission.sweep(&live);
+            }
+        });
+    }
     // Starts again the tree nodes that boot recovery left without a run. Once per boot, off the
     // startup path: each start creates a run.
     // Then takes up again the spec finishes the restart cut off, after tree recovery so that each
@@ -1152,43 +1190,6 @@ async fn daemon_main() -> std::process::ExitCode {
     let refresher = Arc::new(price_refresh::Refresher::for_daemon(state.pool.clone()));
     price_refresh::install(Arc::clone(&refresher));
     tokio::spawn(price_refresh::run_refresh_loop(refresher));
-    // `POST /verify` submits to it, so the handlers need the very instance the worker drains: it is
-    // parked in `verify::install` (an `OnceLock`, because `AppState` is built literally in dozens of
-    // places) before the worker starts. The restart above hands interrupted units straight back to it.
-    let admission = Arc::new(execution::admission::AdmissionBook::from_config(
-        &verify_config.admission,
-    ));
-    let admission_enabled = verify_config.admission.enabled;
-    let verify_executor = verify::exec::Executor::with_warm_home(
-        state.pool.clone(),
-        verify_config,
-        machine_config_root.clone(),
-        machine_config_root.as_deref().map(nucleos_core::warm::home),
-    );
-    verify::install(verify_executor.clone());
-    // A graph node that names an `agent:` launches as that catalogue agent.
-    execution::job::install_launcher(Arc::new(execution::job::CatalogAgentLauncher));
-    if admission_enabled {
-        // The runs' heavy commands and verify units draw on one budget, verify first.
-        execution::admission::install(admission.clone());
-        verify_executor.share_budget(admission.clone());
-        // Reclaim the grants and waiters of runs that no longer exist.
-        let sweep_state = state.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
-            loop {
-                ticker.tick().await;
-                let live: std::collections::HashSet<i64> = sweep_state
-                    .run_handles
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .keys()
-                    .copied()
-                    .collect();
-                admission.sweep(&live);
-            }
-        });
-    }
     // Off for every project unless its rules set `gate_after_land`.
     tokio::spawn(verify::postgate_worker::run_postgate_worker(
         verify_executor.clone(),
@@ -1392,6 +1393,29 @@ async fn daemon_main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_is_installed_before_anything_that_can_request_a_verify() {
+        let source = include_str!("main.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("the source has a production part");
+        let install = production
+            .find(concat!("verify::", "install(verify_executor"))
+            .expect("main installs the verify executor");
+        for requester in [
+            concat!("tree_job::open::", "relaunch_resumed("),
+            concat!("spec_backlog::finish::", "resume_finishes("),
+            concat!("spec_backlog::finish::", "sweep_finishes("),
+            concat!("spec_backlog::finish::", "run_sweep_loop("),
+        ] {
+            let at = production
+                .find(requester)
+                .unwrap_or_else(|| panic!("main starts {requester}"));
+            assert!(install < at, "verify must be installed before {requester}");
+        }
+    }
 
     #[test]
     fn a_secondary_daemon_starts_no_channel_sidecar() {

@@ -18,6 +18,7 @@ use crate::channels::contract::{self, Button, ConversationKey, MAX_RETRY_AFTER_M
 use crate::channels::registry;
 use crate::channels::strings::{self, Text};
 use crate::channels::topics::lifecycle::{self, Lost};
+use crate::channels::topics::rename;
 use crate::state::AppState;
 
 /// Deliveries allowed without an `ok`.
@@ -135,7 +136,7 @@ pub async fn ack(
         i64,
     );
     let row: Option<OutboxRow> = sqlx::query_as(
-        "SELECT state, attempts, conversation, COALESCE(verb, action), payload, class, subject, lease_generation \
+        "SELECT state, attempts, conversation, COALESCE(verb_ext, verb, action), payload, class, subject, lease_generation \
              FROM channel_outbox WHERE id = ? AND channel = ?",
     )
     .bind(id)
@@ -179,6 +180,7 @@ pub async fn ack(
     }
 
     let creation = action == "create_topic";
+    let renaming = action == "rename_topic";
     let decision = match decide(ack, attempts, now, class == Class::Progress.as_str()) {
         // A creation that names no thread created nothing we can address.
         Decision::Done(refs) if creation && refs.first().is_none_or(|r| r.is_empty()) => {
@@ -190,6 +192,9 @@ pub async fn ack(
         Decision::Done(refs) => {
             if creation && let Some(thread) = refs.first() {
                 lifecycle::created(&mut tx, channel, &conversation, &payload, thread).await?;
+            }
+            if renaming {
+                rename::renamed(&mut tx, channel, &payload).await?;
             }
             let refs =
                 serde_json::to_string(&refs).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
@@ -228,6 +233,10 @@ pub async fn ack(
             if creation {
                 let why = reason.to_text();
                 lifecycle::creation_failed(&mut tx, state, channel, &payload, &why, now).await?;
+            } else if renaming {
+                // The old name stays; the next startup tries again. Never re-routed: nothing to carry.
+                let why = reason.to_text();
+                let _warned = rename::rename_failed(&mut tx, channel, &payload, &why).await?;
             } else if reason == FailReason::Adapter(THREAD_NOT_FOUND.to_string())
                 // A lost category topic has its own re-route; the rest is a project thread.
                 && !lifecycle::topic_lost(
@@ -862,7 +871,8 @@ mod tests {
                 contract::OutAction::Send { id, .. }
                 | contract::OutAction::Edit { id, .. }
                 | contract::OutAction::AnswerAction { id, .. }
-                | contract::OutAction::CreateTopic { id, .. } => *id,
+                | contract::OutAction::CreateTopic { id, .. }
+                | contract::OutAction::RenameTopic { id, .. } => *id,
             })
             .collect();
         assert_eq!(ids, vec![other_next]);
@@ -1306,7 +1316,8 @@ mod tests {
                 contract::OutAction::Send { id, .. }
                 | contract::OutAction::Edit { id, .. }
                 | contract::OutAction::AnswerAction { id, .. }
-                | contract::OutAction::CreateTopic { id, .. } => *id,
+                | contract::OutAction::CreateTopic { id, .. }
+                | contract::OutAction::RenameTopic { id, .. } => *id,
             })
             .collect()
     }

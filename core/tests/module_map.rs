@@ -2,28 +2,27 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The package this test is *running in*, checked against the one it was *compiled in*.
+/// The package this test is *running in*, resolved at runtime and validated by its layout.
 ///
 /// **`env!("CARGO_MANIFEST_DIR")` is baked at compile time, and with a shared target directory that
 /// makes it a claim about a different checkout.** A test binary compiled inside a worktree can be
-/// reused by the main checkout (or the reverse) whenever the hashes line up, and it then reads
-/// the other checkout's files and can report PASS having checked nothing.
-///
-/// So the mismatch is an ASSERTION and not a fallback: a test that quietly reads another
-/// checkout's files is worse than one that refuses to run.
+/// reused by the main checkout (or the reverse) whenever the hashes line up. Comparing the baked
+/// path to the working directory therefore failed spuriously for unrelated branches, so the baked
+/// path is not used at all.
 ///
 /// Cargo sets the working directory of an integration test to the package root, so
-/// `current_dir` is the honest answer to *which checkout am I looking at*.
+/// `current_dir` is the honest answer to *which checkout am I looking at*. It is checked to be the
+/// daemon package (`Cargo.toml` here, `MODULE_MAP.md` and `src/main.rs` in `core/` two levels up) so the test never reads from some
+/// unrelated directory it happened to be launched in.
 fn package_root() -> PathBuf {
-    let built_in = Path::new(env!("CARGO_MANIFEST_DIR"));
     let running_in = std::env::current_dir().expect("the working directory should be readable");
-    assert_eq!(
-        built_in,
-        running_in.as_path(),
-        "this test binary was compiled in {} and is running in {} — a shared target directory has \
-         handed this checkout a binary built somewhere else, so every path below would name the \
-         other checkout's files. Touch this file to force a rebuild.",
-        built_in.display(),
+    assert!(
+        running_in.join("Cargo.toml").is_file()
+            && running_in.join("../../MODULE_MAP.md").is_file()
+            && running_in.join("../../src/main.rs").is_file(),
+        "this test runs in {}, which is not the nucleos-daemon package root (no Cargo.toml, or no \
+         MODULE_MAP.md and src/main.rs two levels up); cargo sets the working directory to the \
+         package root, so run it through cargo.",
         running_in.display(),
     );
     running_in

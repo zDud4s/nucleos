@@ -11,6 +11,7 @@ import { isApiRefusal } from "../data/client";
 import {
   GRANTABLE_ACTIONS,
   GRANT_MODES,
+  effectiveGrantMode,
   teamRunIsAlive,
   useCreateTeam,
   useDeleteTeam,
@@ -577,7 +578,7 @@ function TeamForm({
       <Section
         flat={dialog !== undefined}
         title="Powers"
-        note="What this team may do without asking you. Does it: acts on its own. Asks first: drafts it and waits for your OK. Asks you: cannot act, you do it."
+        note="What this team may do without asking you. Does it: acts on its own. Asks first: drafts it and waits for your OK. Asks you: cannot act, you do it. Calendar always asks first: it never acts on its own."
       >
         <Grants grants={form.grants} onChange={(grants) => edit("grants", { grants })} />
       </Section>
@@ -1054,12 +1055,19 @@ export const POWER_LABEL: Record<(typeof GRANTABLE_ACTIONS)[number], string> = {
  * it", and nothing at all is "asks you", the same three words the console's
  * table uses, which is why the empty option is spelled out rather than being a
  * blank line at the top of the list.
+ *
+ * Calendar has no "does it": the daemon always asks first for it, so a stored
+ * `allow` is shown as "asks first". Showing it rewrites nothing — only picking
+ * an option does.
  */
 function Grants({ grants, onChange }: { grants: TeamGrant[]; onChange: (grants: TeamGrant[]) => void }) {
   return (
     <ul className="teams-grants" aria-label="Grants">
       {GRANTABLE_ACTIONS.map((kind) => {
-        const current = grants.find((grant) => grant.kind === kind)?.mode ?? "";
+        const grant = grants.find((held) => held.kind === kind);
+        const current = grant === undefined ? "" : effectiveGrantMode(grant);
+        // A mode the daemon would read as another one is not a choice to offer.
+        const offered = GRANT_MODES.filter((mode) => effectiveGrantMode({ kind, mode }) === mode);
         return (
           <li className="teams-grant" key={kind}>
             <span className="teams-grant-label" title={kind}>
@@ -1075,7 +1083,7 @@ function Grants({ grants, onChange }: { grants: TeamGrant[]; onChange: (grants: 
               }}
             >
               <option value="">Asks you</option>
-              {GRANT_MODES.map((mode) => (
+              {offered.map((mode) => (
                 <option key={mode} value={mode}>
                   {mode === "propose" ? "Asks first" : "Does it"}
                 </option>

@@ -1,18 +1,23 @@
-//! The self-check a tree leaf may run before closing, each form wrapped by
-//! `python scripts/heavy.py`: the formatter, the invariant checker and (only with the setting on)
-//! a crate check (`cargo check -p <crate> --tests` or `cargo clippy -p <crate> --tests`). PURE
-//! form checks plus one comparison of the scripts with the main checkout's copies.
+//! The self-check a tree leaf may run before closing: the invariant checker and the module map
+//! fixer, bare or wrapped by `python scripts/heavy.py`, and, wrapped with the leaf's `--agent`,
+//! the formatter and (only with the setting on) a crate check (`cargo check -p <crate> --tests` or
+//! `cargo clippy -p <crate> --tests`). PURE form checks plus one comparison of the scripts with
+//! the main checkout's copies.
 
+use std::io::Read;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
+use super::approved_scripts::{is_path_python, is_plain_argument};
 use super::shell_shape::program_name;
 use super::write_guards::{heavy_wrapper_arguments, main_checkout_of, split_first_token};
 
-/// PURE: whether `command` is exactly one of the self-check forms, each wrapped by
-/// `python scripts/heavy.py`: `cargo fmt -p <crate>`, `python scripts/check_invariants.py`, and
-/// (only with `self_check`) `cargo check -p <crate> --tests` or `cargo clippy -p <crate> --tests`.
-/// Any metacharacter, quote or other shape is `false`. Script trust is
-/// `leaf_self_check_scripts_intact`'s job.
+/// PURE: whether `command` is exactly one of the self-check forms:
+/// `python scripts/check_invariants.py [args]` or `python scripts/fix_module_map.py [args]`, bare
+/// or wrapped by `python scripts/heavy.py`; or, wrapped with `--agent leaf-<id>`,
+/// `cargo fmt -p <crate>` and (only with `self_check`) `cargo check -p <crate> --tests` or
+/// `cargo clippy -p <crate> --tests`. Any metacharacter, quote or other shape is `false`. Script
+/// trust is `leaf_self_check_scripts_intact`'s job.
 pub fn leaf_self_check_form(command: &str, self_check: bool) -> bool {
     // Harmless dressing (`timeout N`, `2>&1`, `| tail -N`, `; echo rc=$?`) is parsed as whole
     // pieces, so the core below still sees no metacharacter.
@@ -56,7 +61,7 @@ pub fn leaf_self_check_form(command: &str, self_check: bool) -> bool {
     leaf_self_check_core(&core_words.join(" "), self_check)
 }
 
-/// PURE: the bare wrapped form, with no dressing around it. See `leaf_self_check_form`.
+/// PURE: the form with no dressing around it. See `leaf_self_check_form`.
 fn leaf_self_check_core(command: &str, self_check: bool) -> bool {
     const FORBIDDEN: &[char] = &[
         ';', '|', '&', '<', '>', '$', '`', '\n', '\r', '(', ')', '{', '}', '*', '?', '~', '!', '#',
@@ -73,6 +78,17 @@ fn leaf_self_check_core(command: &str, self_check: bool) -> bool {
         let program = program_name(token).to_ascii_lowercase();
         program.starts_with("python") || program == "py"
     };
+    // The two safe-listed repo scripts, which need no broker and so no leaf `--agent`.
+    let approved = |words: &[&str]| {
+        matches!(words, [py, script, arguments @ ..]
+            if is_path_python(py)
+                && (script_is(script, "scripts/check_invariants.py")
+                    || script_is(script, "scripts/fix_module_map.py"))
+                && arguments.iter().all(|a| is_plain_argument(a)))
+    };
+    if approved(&command.split_whitespace().collect::<Vec<_>>()) {
+        return true;
+    }
     let Some((program, rest)) = split_first_token(command) else {
         return false;
     };
@@ -80,9 +96,6 @@ fn leaf_self_check_core(command: &str, self_check: bool) -> bool {
         return false;
     };
     if !is_python(&program) || !script_is(&script, "scripts/heavy.py") {
-        return false;
-    }
-    if leaf_agent_option(rest).is_none() {
         return false;
     }
     let Some(wrapped) = heavy_wrapper_arguments(rest) else {
@@ -96,10 +109,15 @@ fn leaf_self_check_core(command: &str, self_check: bool) -> bool {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     };
+    if approved(&words) {
+        return true;
+    }
+    if leaf_agent_option(rest).is_none() {
+        return false;
+    }
     match words.as_slice() {
         ["cargo", "fmt", "-p", name] => crate_name_ok(name),
         ["cargo", "check" | "clippy", "-p", name, "--tests"] => self_check && crate_name_ok(name),
-        [py, script] => is_python(py) && script_is(script, "scripts/check_invariants.py"),
         _ => false,
     }
 }
@@ -148,6 +166,9 @@ fn leaf_agent_option(mut rest: &str) -> Option<String> {
     id_ok.then_some(id)
 }
 
+/// One deadline for all the git calls of one `leaf_self_check_scripts_intact` call.
+const GIT_DEADLINE: Duration = Duration::from_secs(8);
+
 /// Whether the scripts a self-check would run are byte-identical to the main checkout's, or else
 /// the copy the tree inherited from the trunk (see `inherited_from_trunk`); the worktree's copy
 /// could have been rewritten by the run: the broker, every `heavy_*` module it
@@ -162,6 +183,7 @@ pub fn leaf_self_check_scripts_intact(cwd: &Path, command: &str) -> bool {
     let Some(tree) = cwd.ancestors().find(|a| a.join(".git").exists()) else {
         return false;
     };
+    let deadline = Instant::now() + GIT_DEADLINE;
     let (main_scripts, tree_scripts) = (Path::new(&main).join("scripts"), tree.join("scripts"));
     let mut names = vec!["heavy.py".to_owned()];
     let fixes_map = command.contains("fix_module_map");
@@ -183,7 +205,7 @@ pub fn leaf_self_check_scripts_intact(cwd: &Path, command: &str) -> bool {
         ) else {
             return false;
         };
-        if a != b && !inherited_from_trunk(tree, Path::new(&main), name, &b) {
+        if a != b && !inherited_from_trunk(tree, Path::new(&main), name, &b, deadline) {
             return false;
         }
         for import in heavy_imports(&String::from_utf8_lossy(&b)) {
@@ -201,17 +223,23 @@ pub fn leaf_self_check_scripts_intact(cwd: &Path, command: &str) -> bool {
 /// merge-base of the tree's HEAD and the main checkout's HEAD. That admits a tree cut before the
 /// trunk changed the script, and refuses a script the leaf edited or committed a change to. Any git
 /// failure is `false`.
-fn inherited_from_trunk(tree: &Path, main: &Path, name: &str, tree_bytes: &[u8]) -> bool {
+fn inherited_from_trunk(
+    tree: &Path,
+    main: &Path,
+    name: &str,
+    tree_bytes: &[u8],
+    deadline: Instant,
+) -> bool {
     let path = format!("scripts/{name}");
-    let Some(clean) = git_stdout(tree, &["status", "--porcelain", "--", &path]) else {
+    let Some(clean) = git_stdout(tree, deadline, &["status", "--porcelain", "--", &path]) else {
         return false;
     };
     if !clean.stdout.is_empty() {
         return false;
     }
     let (Some(tree_head), Some(main_head)) = (
-        git_stdout(tree, &["rev-parse", "HEAD"]),
-        git_stdout(main, &["rev-parse", "HEAD"]),
+        git_stdout(tree, deadline, &["rev-parse", "HEAD"]),
+        git_stdout(main, deadline, &["rev-parse", "HEAD"]),
     ) else {
         return false;
     };
@@ -219,14 +247,14 @@ fn inherited_from_trunk(tree: &Path, main: &Path, name: &str, tree_bytes: &[u8])
     if tree_head.is_empty() || main_head.is_empty() {
         return false;
     }
-    let Some(base) = git_stdout(tree, &["merge-base", &tree_head, &main_head]) else {
+    let Some(base) = git_stdout(tree, deadline, &["merge-base", &tree_head, &main_head]) else {
         return false;
     };
     let base = text_of(&base);
     if base.is_empty() {
         return false;
     }
-    git_stdout(tree, &["show", &format!("{base}:{path}")])
+    git_stdout(tree, deadline, &["show", &format!("{base}:{path}")])
         .is_some_and(|blob| blob.stdout == tree_bytes)
 }
 
@@ -240,21 +268,54 @@ fn text_of(out: &GitOut) -> String {
 }
 
 /// Runs `git -C <dir> <args>` synchronously with the repository-redirecting environment cleared;
-/// `None` when it cannot start or exits non-zero.
-fn git_stdout(dir: &Path, args: &[&str]) -> Option<GitOut> {
-    let output = std::process::Command::new("git")
+/// `None` when it cannot start, exits non-zero or outlives `deadline`.
+fn git_stdout(dir: &Path, deadline: Instant, args: &[&str]) -> Option<GitOut> {
+    let mut command = std::process::Command::new("git");
+    command
         .arg("-C")
         .arg(dir)
         .args(args)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .stdin(std::process::Stdio::null())
-        .output()
+        .env_remove("GIT_INDEX_FILE");
+    run_until(command, deadline).map(|stdout| GitOut { stdout })
+}
+
+/// Runs `command` (stdin null, stderr discarded) and returns its stdout if it exits successfully
+/// before `deadline`. Stdout is drained on a helper thread so a large output cannot look like a
+/// hang. On expiry the child is killed and reaped; the helper is never joined, so a grandchild
+/// holding the pipe open cannot block past the deadline.
+fn run_until(mut command: std::process::Command, deadline: Instant) -> Option<Vec<u8>> {
+    use std::process::Stdio;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    output.status.success().then_some(GitOut {
-        stdout: output.stdout,
-    })
+    let mut pipe = child.stdout.take()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        let _ = sender.send(bytes);
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let left = deadline.saturating_duration_since(Instant::now());
+    let bytes = receiver.recv_timeout(left).ok()?;
+    status.success().then_some(bytes)
 }
 
 /// PURE: the files of the `heavy_*` modules a Python source imports, wherever the statement sits
