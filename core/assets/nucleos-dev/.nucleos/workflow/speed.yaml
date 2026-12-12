@@ -18,6 +18,7 @@ default: normal
 # applies after the deadline with no reply. Read by the daemon (tree_job/auto_default.rs).
 # auto_default: false switches every default off.
 autonomy:
+  lease_ttl_minutes: 30 # a live node run silent this long is ended and relaunched by the watchdog
   auto_default: true
   auto_default_deadline_minutes: 120
   auto_default_per_node: 1
