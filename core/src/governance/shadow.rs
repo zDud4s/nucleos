@@ -122,7 +122,7 @@ pub async fn record_decision(
 /// A `shadow_decisions` row ready to insert: every text already redacted and cut, so the writer
 /// that applies it (`record_decision` now, the telemetry writer's batch later) does only SQL.
 #[derive(Debug, Clone)]
-pub(crate) struct DecisionRow {
+pub struct DecisionRow {
     pub run_id: i64,
     pub tool_name: String,
     pub tool_input: String,
@@ -135,7 +135,7 @@ pub(crate) struct DecisionRow {
 }
 
 impl DecisionRow {
-    pub(crate) fn new(
+    pub fn new(
         run_id: i64,
         tool_name: &str,
         tool_input: &Value,
@@ -205,7 +205,7 @@ pub async fn record_outcome(
 
 /// An outcome ready to apply, texts already redacted and cut (see [`DecisionRow`]).
 #[derive(Debug, Clone)]
-pub(crate) struct OutcomeRow {
+pub struct OutcomeRow {
     pub run_id: i64,
     pub tool_name: String,
     pub tool_input: String,
@@ -215,7 +215,7 @@ pub(crate) struct OutcomeRow {
 }
 
 impl OutcomeRow {
-    pub(crate) fn new(
+    pub fn new(
         run_id: i64,
         tool_name: &str,
         tool_input: &Value,

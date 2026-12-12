@@ -128,7 +128,7 @@ impl TelemetryWriter {
 
     /// Queues a decision insert. With `want_id` the call waits (bounded) for the batch that carries
     /// it and returns the row id; without, it returns as soon as the item is queued.
-    pub(crate) async fn decision(&self, row: DecisionRow, want_id: bool) -> Option<i64> {
+    pub async fn decision(&self, row: DecisionRow, want_id: bool) -> Option<i64> {
         let inner = match &self.0 {
             Handle::Queued(inner) => inner,
             #[cfg(test)]
@@ -149,7 +149,7 @@ impl TelemetryWriter {
     }
 
     /// Queues an outcome update, applied after every insert queued before it.
-    pub(crate) async fn outcome(&self, row: OutcomeRow) {
+    pub async fn outcome(&self, row: OutcomeRow) {
         let inner = match &self.0 {
             Handle::Queued(inner) => inner,
             #[cfg(test)]

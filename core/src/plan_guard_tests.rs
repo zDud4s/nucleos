@@ -199,23 +199,21 @@ async fn tree_run_costs_by_root_id_never_scans_the_big_tables() {
         &["root"],
     )
     .await;
-    for plan in [by_root] {
-        // Aliases of `tree_run_ids` / `tree_run_costs` and of its tables, as the view names them.
-        assert_no_scan(
-            &plan,
-            &[
-                "work_nodes",
-                "work_node_runs",
-                "runs",
-                "n",
-                "h",
-                "r",
-                "t",
-                "tree_run_ids",
-                "tree_run_costs",
-            ],
-        );
-    }
+    // Aliases of `tree_run_ids` / `tree_run_costs` and of its tables, as the view names them.
+    assert_no_scan(
+        &by_root,
+        &[
+            "work_nodes",
+            "work_node_runs",
+            "runs",
+            "n",
+            "h",
+            "r",
+            "t",
+            "tree_run_ids",
+            "tree_run_costs",
+        ],
+    );
 }
 
 #[tokio::test]
