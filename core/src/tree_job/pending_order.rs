@@ -320,14 +320,16 @@ pub(super) async fn note_stale(pool: &SqlitePool, job_id: &str) -> Result<(), St
              no longer wanted",
             job.goal, job.id
         );
-        if let Err(error) = crate::feed::append(
-            pool,
-            job.project_id.as_deref(),
-            STALE_FEED_KIND,
-            &line,
-            None,
-            None,
-        )
+        if let Err(error) = crate::storage::retry_write(|| {
+            crate::feed::append(
+                pool,
+                job.project_id.as_deref(),
+                STALE_FEED_KIND,
+                &line,
+                None,
+                None,
+            )
+        })
         .await
         {
             tracing::warn!(job = %job.id, %error, "could not announce a stale pending start");
