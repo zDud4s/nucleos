@@ -154,7 +154,10 @@ mod tests {
         let store = BlobStore::new(&dir);
         let big = "z".repeat(10_000);
         let r = store.write("runs", "7", "stdout", big.as_bytes()).unwrap();
-        assert_eq!(resolve(None, Some(&r), Some(&store)).as_deref(), Some(big.as_str()));
+        assert_eq!(
+            resolve(None, Some(&r), Some(&store)).as_deref(),
+            Some(big.as_str())
+        );
         // A set column still wins over a ref.
         assert_eq!(
             resolve(Some("c".into()), Some(&r), Some(&store)).as_deref(),

@@ -239,9 +239,10 @@ impl AgentSource for DaemonRuns {
             });
         }
         // No live buffer: either the run has not started writing, or it ended.
-        let (status, output) = crate::execution::runs::run_output::get_with_status(&self.pool, run_id)
-            .await?
-            .ok_or(sqlx::Error::RowNotFound)?;
+        let (status, output) =
+            crate::execution::runs::run_output::get_with_status(&self.pool, run_id)
+                .await?
+                .ok_or(sqlx::Error::RowNotFound)?;
         let stdout_tail: Option<String> = output
             .stdout
             .as_deref()
