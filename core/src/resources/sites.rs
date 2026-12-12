@@ -6,7 +6,7 @@ use sqlx::SqlitePool;
 
 use crate::resources::kinds::SiteSpec;
 
-/// Creates the directory and queues its registration. Skeleton: creates the directory, queues nothing.
+/// Creates the directory (and its parents) and returns its path. Registration is not queued yet.
 pub fn ensure_dir(spec: SiteSpec) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(&spec.path)?;
     Ok(spec.path)
