@@ -165,16 +165,21 @@ impl Litter {
 
     /// Puts a process, and everything it goes on to spawn, into the set.
     ///
-    /// Best effort and silent about refusal: refusing to start a child it could not adopt would
-    /// trade a leak for an outage. Same lifetime rule as [`TreeKiller`]: the pid must belong to a
-    /// child the caller still holds, or Windows may have reused it.
-    pub fn adopt(&self, pid: u32) {
+    /// Best effort: refusing to start a child it could not adopt would trade a leak for an outage,
+    /// so a refusal is REPORTED (`false`), never an error. Same lifetime rule as [`TreeKiller`]: the
+    /// pid must belong to a child the caller still holds, or Windows may have reused it.
+    ///
+    /// ORDER MATTERS on Windows: adopt BEFORE a [`TreeKiller`] is made for the same child. The
+    /// killer's fresh job nests under this one, but a shared job that has members refuses a process
+    /// already in a job of its own. A process already held here answers `true`. Off Windows there
+    /// is no job, so nothing is adopted and the answer is `false`.
+    pub fn adopt(&self, pid: u32) -> bool {
         #[cfg(windows)]
         if let Some(job) = &self.job {
-            job.adopt(pid);
+            return job.contains(pid) || job.adopt(pid);
         }
-        #[cfg(not(windows))]
         let _ = pid;
+        false
     }
 }
 
@@ -339,12 +344,12 @@ impl KillOnCloseJob {
 mod windows {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
     };
 
     /// A job object holding one process and, from the moment of assignment, everything it spawns.
@@ -412,6 +417,21 @@ mod windows {
                 // from the job.
                 CloseHandle(process);
                 assigned != 0
+            }
+        }
+
+        /// Whether the process is already a member of this very job.
+        pub fn contains(&self, pid: u32) -> bool {
+            // SAFETY: as in `adopt`; the process handle is closed on every path.
+            unsafe {
+                let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if process.is_null() {
+                    return false;
+                }
+                let mut inside = 0;
+                let asked = IsProcessInJob(process, self.0, &mut inside);
+                CloseHandle(process);
+                asked != 0 && inside != 0
             }
         }
 
@@ -581,6 +601,33 @@ mod tests {
             .await
             .expect("the child outlived the job that was holding it")
             .expect("waiting on the child must succeed");
+    }
+
+    /// The ordering the CLI runners depend on: two children alive at once, each adopted into one
+    /// shared litter BEFORE its killer exists. Both adoptions must be accepted (the killer's job then
+    /// nests under the litter), and the litter must still take both down.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn two_live_children_adopted_before_their_killers_are_both_held() {
+        let litter = Litter::new();
+        let mut first = long_sleep().spawn().expect("`sleep` must be on PATH");
+        let first_pid = first.id().expect("a live child has a pid");
+        assert!(litter.adopt(first_pid), "the first adopt was refused");
+        let _first_killer = TreeKiller::new(first_pid);
+
+        let mut second = long_sleep().spawn().expect("`sleep` must be on PATH");
+        let second_pid = second.id().expect("a live child has a pid");
+        assert!(litter.adopt(second_pid), "the second adopt was refused");
+        let _second_killer = TreeKiller::new(second_pid);
+        assert!(litter.adopt(first_pid), "adopting a member again must hold");
+
+        drop(litter);
+        for child in [&mut first, &mut second] {
+            tokio::time::timeout(Duration::from_secs(10), child.wait())
+                .await
+                .expect("a child outlived the litter holding it")
+                .expect("waiting on the child must succeed");
+        }
     }
 
     /// The control: without it the test above passes just as well against a `sleep` that was never
