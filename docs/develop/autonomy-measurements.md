@@ -78,6 +78,25 @@ The self-check-ab subcommand prints the four criteria, a review of the gate and 
 
 To turn it off, the owner sets the leaf self-check flag to false in speed.yaml. An inconclusive verdict extends the A/B by another 7 days.
 
+### The review queries (q30/q31) and the broker log
+
+The first measurement (2026-11-09) used two throwaway queries, `q30` and `q31`, that lived in a temp folder and were never kept. Their two readings are now part of `self-check-ab`, so nothing outside `scripts/` is needed:
+
+- **q30, the gate's slot wait:** `review.mean_wait_slot_s` (`wait_slot_s` of the `scripts/gates.sh` runs in the broker log), this window against the previous 7 days.
+- **q31, reds per branch:** `review.red_rate` (the share of gate runs that exited non-zero), same two windows. The rate is the broker-log proxy for reds per branch.
+
+Both are read together with the heavy log, so the one command above is the whole 7-day review. Procedure:
+
+1. Note the time the flag went on. Wait 7 days.
+2. Run `python scripts/tree_autonomy_rate.py self-check-ab --since <that time, ISO>`. The output is the four criteria, the review line and the verdict.
+3. `off`: set the flag to false. `keep`: leave it on. `inconclusive` (fewer than 5 samples in any class): extend the A/B by 7 days and run it again.
+
+## Broker limits a leaf meets
+
+- **At most 2 leaf checks in flight:** `heavy.py` counts brokers whose `--agent` starts with `leaf-` (`NUCLEOS_HEAVY_CAP_MAX`, default 2) so one target slot stays free for the gate. A third leaf waits for a place, then exits 75 with the message "nothing was compiled - try again". The leaf closes without the check and records that in its report.
+- **Exit 75 and the Bash timeout:** the daemon sets `BASH_DEFAULT_TIMEOUT_MS=600000` and `BASH_MAX_TIMEOUT_MS=720000` for its child runs. With no `--wait-max` and no `NUCLEOS_HEAVY_WAIT_MAX`, `heavy.py` now ends its wait 30 s before the Bash default timeout (570 s) with exit 75, so the answer arrives before the Bash tool kills the call. Without that variable the wait is unbounded as before.
+- **Exit 76:** the stall watchdog fires after 600 s without CPU, inside the 720 s Bash maximum, so its thread dump is written before the Bash tool could kill the call.
+
 ## Leaf initial context
 
 The leaf prompt was trimmed so a leaf starts with less context. The measure is the context tokens at a leaf run's first usage report:
