@@ -28,6 +28,7 @@ pub mod postgate_worker;
 pub mod probe;
 pub mod provision;
 pub mod queue_api;
+pub mod red_expected;
 pub mod render;
 pub mod runs;
 pub mod skip_clippy;
