@@ -17,7 +17,10 @@ use sqlx::SqlitePool;
 use crate::state::RunHandles;
 
 /// A foreground client should refresh its lease well inside this window while the owner interacts.
-pub const HEARTBEAT_WINDOW_SECONDS: i64 = 120;
+///
+/// The shell beats every 15 s, and only while its window is focused AND saw input in the last 45 s.
+/// 45 s is three beats of slack; the old 120 s kept the scheduler paused long after a person left.
+pub const HEARTBEAT_WINDOW_SECONDS: i64 = 45;
 
 /// Which owner-presence signal prevented a new autonomous start.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -371,6 +374,34 @@ mod tests {
         };
         assert_eq!(scope, AttentionScope::Project("project-a".to_string()));
         assert!(reason.contains("could not read"), "got: {reason}");
+    }
+
+    /// A shell beating every 15 s stays present; one that goes silent (no focus or no input)
+    /// lapses within the window, so the scheduler is not paused for minutes after the owner leaves.
+    #[tokio::test]
+    async fn the_window_outlasts_a_missed_beat_but_lapses_soon_after_silence() {
+        let pool = test_pool().await;
+        let seen = timestamp("2026-07-29T12:00:00Z");
+        record_heartbeat(&pool, &AttentionScope::Global, seen)
+            .await
+            .unwrap();
+
+        assert!(
+            (30..=60).contains(&HEARTBEAT_WINDOW_SECONDS),
+            "must tolerate a missed 15 s beat yet lapse within a minute"
+        );
+        assert!(owner_is_present(&pool, seen + chrono::Duration::seconds(30)).await);
+        assert!(!owner_is_present(&pool, seen + chrono::Duration::seconds(60)).await);
+        assert_eq!(
+            attention_permits_new_run(
+                &pool,
+                &no_runs(),
+                "project-a",
+                seen + chrono::Duration::seconds(60),
+            )
+            .await,
+            AttentionDecision::Allow
+        );
     }
 
     /// The split, pinned from both sides — and the second half is the one that matters.
