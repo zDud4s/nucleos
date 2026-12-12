@@ -1076,8 +1076,10 @@ the contract, not a snapshot.
 | `tree_job/branch_size.rs` | Measures the disk a branch's target directory takes (`dir_size_bytes`): a linked root is resolved first, links met inside the walk are not followed. |
 | `tree_job/branch_start.rs` | `POST /trees/{id}/branch_start`, the whole start of one branch in a single idempotent call for the `tree_branch_start` tool: add, open, node, bind, launch. |
 | `tree_job/budget.rs` | Stub, not implemented yet (wave 5): the admission budget of a tree's branches, per layer, with a docs branch costing nothing. |
+| `tree_job/capped_notice.rs` | Tells the owner once per pending start (marker on the record) when it has stayed refused on the live-branch cap for over an hour; called from `retry_pending_starts`. |
 | `tree_job/checklist.rs` | The node checklist close rule: a node closes only with all items `[x]` or one `[!]`. No database. |
 | `tree_job/checkpoint_ctx.rs` | The `CheckpointContext` of a tree branch's checkpoint commit: the node (or branch), the goal as title, the tree id. Pure. |
+| `tree_job/claim_release.rs` | Releases the path claims of a branch whose node is dead (failed or missing, branch still open/building/fixing/red) so `post_branch` does not refuse a live start with 409 for ever: `holder_is_dead` (PURE), `release_dead_holders`. |
 | `tree_job/close.rs` | Stub, not implemented yet (wave 6): validating a tree node's close through `report` and `checklist` before `work_nodes::close`. |
 | `tree_job/commands.rs` | The closed list of heavy commands the daemon runs for a leaf, scoped to its branch; anything outside it parks the node. |
 | `tree_job/decision_kind.rs` | Classifies a tree decision by structure: a `[kind:<k>] ` tag the raising call site writes (owner-only kinds), else the wording of the question's header only (the appended handoff text never counts); `wants_owner` (a decision run answering `OWNER`) and `governance_in_play` keep governance questions owner-only. |
