@@ -27,7 +27,6 @@ const KEY: &str = "red_expected:";
 /// by commas outside brackets, so a pytest parameter list stays whole; a name that holds a comma of
 /// its own goes in quotes or backticks. The `<test names>` placeholder of the rule's own text is not
 /// a name, and a list that never closes declares nothing.
-#[allow(dead_code)] // The tree gate is its caller, and is not wired yet.
 pub fn parse(report: &str) -> Vec<String> {
     let mut names = BTreeSet::new();
     for (at, _) in report.match_indices(KEY) {
@@ -88,7 +87,6 @@ fn push(found: &mut Vec<String>, item: &str) {
 /// infra, unknown or superseded, every failed unit named its tests, and the failed ids of all units
 /// together are the same set as `expected`: one failure more or one fewer is false. A ticket that
 /// does not exist is false.
-#[allow(dead_code)] // The tree gate is its caller, and is not wired yet.
 pub async fn red_on_exactly(
     pool: &SqlitePool,
     ticket: i64,
