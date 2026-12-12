@@ -231,29 +231,66 @@ async fn bound_tickets(
     let mut holders = vec![(HolderKind::Run, run_id.to_string())];
     holders.extend(job.flatten().map(|job| (HolderKind::Job, job)));
     let mut named = std::collections::BTreeSet::new();
+    let mut own_trees = std::collections::BTreeSet::new();
     for tree_id in trees_of(pool, run_id, project_id).await? {
         if let Some(tree) = crate::tree_job::store::load(pool, &tree_id).await?
             && tree.project_id.as_deref() == Some(project_id)
         {
             named.extend(crate::tree_job::tickets_named(&tree.goal));
+            own_trees.insert(tree_id.clone());
             holders.push((HolderKind::Job, tree_id));
         }
     }
 
     let live = store::list_live(pool, project_id, chrono::Utc::now()).await?;
-    Ok(live
-        .into_iter()
-        .filter(|row| listed.contains(&row.id) && row.status != Status::Probing)
-        .filter(|row| {
-            named.contains(&row.id)
-                || row.holder().is_some_and(|holder| {
-                    holders
-                        .iter()
-                        .any(|(kind, id)| *kind == holder.kind && *id == holder.id)
-                })
-        })
-        .map(|row| row.id)
-        .collect())
+    let mut bound = Vec::new();
+    for row in live {
+        if !listed.contains(&row.id) || row.status == Status::Probing {
+            continue;
+        }
+        let direct = named.contains(&row.id)
+            || row.holder().is_some_and(|holder| {
+                holders
+                    .iter()
+                    .any(|(kind, id)| *kind == holder.kind && *id == holder.id)
+            });
+        if direct || held_by_run_of_own_tree(pool, &row, &own_trees).await? {
+            bound.push(row.id);
+        }
+    }
+    Ok(bound)
+}
+
+/// Whether the ticket is held by an earlier run of a tree this run belongs to. A node's claim is
+/// held as `(Run, run id)`; relaunching the node gives it a new run id, so the claim must follow the
+/// tree. Only `HolderKind::Run` holders qualify: a session holder never binds.
+async fn held_by_run_of_own_tree(
+    pool: &sqlx::SqlitePool,
+    row: &crate::task_claims::TaskRow,
+    own_trees: &std::collections::BTreeSet<String>,
+) -> Result<bool, LookupError> {
+    if own_trees.is_empty() {
+        return Ok(false);
+    }
+    let Some(holder) = row.holder() else {
+        return Ok(false);
+    };
+    if holder.kind != HolderKind::Run {
+        return Ok(false);
+    }
+    let Ok(holder_run) = holder.id.parse::<i64>() else {
+        return Ok(false);
+    };
+    let trees: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT n.tree_job_id FROM work_nodes n
+          WHERE n.run_id = ?1
+             OR n.id IN (SELECT node_id FROM work_node_runs WHERE run_id = ?2)",
+    )
+    .bind(holder_run.to_string())
+    .bind(holder_run)
+    .fetch_all(pool)
+    .await?;
+    Ok(trees.into_iter().flatten().any(|tree| own_trees.contains(&tree)))
 }
 
 /// The tree the run is a node of, and, for a conflict resolver, the tree of the branch whose merge
