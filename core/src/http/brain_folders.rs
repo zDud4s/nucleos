@@ -23,7 +23,10 @@ pub(super) fn routes() -> Router<AppState> {
             "/brain/folders/{id}",
             patch(patch_folder).delete(delete_folder),
         )
-        .route("/brain/folders/{id}/move-contents", post(post_move_contents))
+        .route(
+            "/brain/folders/{id}/move-contents",
+            post(post_move_contents),
+        )
         .route("/brain/folders/{id}/events", get(get_events))
         .route("/owner-notes/{id}/folder", patch(patch_note_folder))
         .route("/knowledge/{id}/folder", patch(patch_lesson_folder))
@@ -234,7 +237,9 @@ async fn get_events(
         .fetch_optional(&state.pool)
         .await?;
     if known.is_none() {
-        return Err(FolderError::new(FolderErrorCode::NotFound, format!("folder {id} not found")).into());
+        return Err(
+            FolderError::new(FolderErrorCode::NotFound, format!("folder {id} not found")).into(),
+        );
     }
     let limit = query.limit.unwrap_or(EVENTS_DEFAULT).clamp(1, EVENTS_MAX);
     let rows: Vec<EventRow> = sqlx::query_as(
@@ -278,7 +283,9 @@ async fn move_one(
     folder_id: i64,
 ) -> Result<Json<serde_json::Value>, Failure> {
     brain_folders::move_item(&state.pool, &Who::Owner, ItemRef { kind, id }, folder_id).await?;
-    Ok(Json(serde_json::json!({ "id": id, "folder_id": folder_id })))
+    Ok(Json(
+        serde_json::json!({ "id": id, "folder_id": folder_id }),
+    ))
 }
 
 /// `PATCH /owner-notes/{id}/folder {folder_id}`: changes the note's folder and nothing else.
