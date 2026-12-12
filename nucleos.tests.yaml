@@ -273,6 +273,8 @@ tests:
     - scripts/leaf_initial_context.py
     - scripts/tree_autonomy_rate.py
     - scripts/metrics_tests/test_metrics_scripts.py
+    - scripts/metrics_tests/fixtures/leaf_initial_context_expected.txt
+    - scripts/metrics_tests/fixtures/leaf_initial_context_stream.jsonl
     - scripts/stage-bundle-bins.sh
     # Ticket queue helper run by hand; no gate calls it.
     - scripts/queues.py

@@ -1864,6 +1864,107 @@ mod tests {
         assert_eq!(legacy_context_warning_rows(&state).await, 0);
     }
 
+    /// Criterion 18: each of D1, D3, D7 and D8 on a live node run adds one warning line through
+    /// the pretool channel, records one `(inject, CTX)` row of its rule, and leaves the decision of
+    /// the call exactly what the same call got before the loop.
+    async fn live_warning_for(
+        calls: Vec<(&'static str, Value)>,
+    ) -> (PreToolUseAnswer, String, i64) {
+        let state = test_state().await;
+        set_context_warning_mode(&state, "live").await;
+        let (run_id, _, _) = seed_node_run(&state, "shadow", "leaf", Some(1_000)).await;
+        let mut last = None;
+        let mut said = 0;
+        let mut first_decision = None;
+        for (tool, input) in calls {
+            let got = answer(&state, run_id, tool, input).await;
+            let first = first_decision.get_or_insert_with(|| got.decision.decision.clone());
+            if got.additional_context.is_some() {
+                said += 1;
+                assert_eq!(
+                    &got.decision.decision, first,
+                    "the warning must not change the decision"
+                );
+            }
+            last = Some(got);
+        }
+        let subject: String = sqlx::query_scalar(
+            "SELECT subject_key FROM devtime_shadow WHERE action = 'inject' AND rule_id = 'CTX'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(context_warning_rows(&state).await, 1);
+        (last.unwrap(), subject, said)
+    }
+
+    #[tokio::test]
+    async fn live_d1_warns_about_a_re_read() {
+        let calls = vec![("Read", read_input()); 3];
+        let (last, subject, said) = live_warning_for(calls).await;
+        let context = last.additional_context.expect("the advisory");
+        assert!(context.contains("re-reading"), "got {context:?}");
+        assert!(subject.starts_with("D1|"), "{subject}");
+        assert_eq!(said, 1);
+    }
+
+    #[tokio::test]
+    async fn live_d3_warns_about_four_searches_with_no_read() {
+        let calls = vec![("Grep", json!({"pattern": "needle"})); 4];
+        let (last, subject, said) = live_warning_for(calls).await;
+        let context = last.additional_context.expect("the advisory");
+        assert!(context.contains("searches in a row"), "got {context:?}");
+        assert!(subject.starts_with("D3|"), "{subject}");
+        assert_eq!(said, 1);
+    }
+
+    #[tokio::test]
+    async fn live_d7_warns_about_a_command_run_again_with_nothing_changed() {
+        let calls = vec![("Bash", json!({"command": "git status"})); 3];
+        let (last, subject, said) = live_warning_for(calls).await;
+        let context = last.additional_context.expect("the advisory");
+        assert!(context.contains("re-running"), "got {context:?}");
+        assert!(subject.starts_with("D7|"), "{subject}");
+        assert_eq!(said, 1);
+    }
+
+    #[tokio::test]
+    async fn live_d8_warns_about_waiting_by_hand() {
+        let poll = json!({"command": "git status"});
+        let sleep = json!({"command": "sleep 2"});
+        // A `sleep` is classified as asking, never allowed, so the hook does not read the hints on
+        // it; the run still sleeps between polls once approved, so those calls are observed
+        // straight through the hints channel and the polls go through the full hook.
+        let state = test_state().await;
+        set_context_warning_mode(&state, "live").await;
+        let (run_id, _, _) = seed_node_run(&state, "shadow", "leaf", Some(1_000)).await;
+        let mut said = 0;
+        let mut last = None;
+        for step in 0..5 {
+            if step % 2 == 1 {
+                let spoken = node_context::hints(&state, run_id, "Bash", &sleep).await;
+                assert!(spoken.is_empty(), "{spoken:?}");
+                continue;
+            }
+            let got = answer(&state, run_id, "Bash", poll.clone()).await;
+            if got.additional_context.is_some() {
+                said += 1;
+            }
+            last = Some(got);
+        }
+        let context = last.unwrap().additional_context.expect("the advisory");
+        assert!(context.contains("waiting by hand"), "got {context:?}");
+        let subject: String = sqlx::query_scalar(
+            "SELECT subject_key FROM devtime_shadow WHERE action = 'inject' AND rule_id = 'CTX'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert!(subject.starts_with("D8|"), "{subject}");
+        assert_eq!(context_warning_rows(&state).await, 1);
+        assert_eq!(said, 1);
+    }
+
     #[tokio::test]
     async fn the_context_warning_ignores_a_run_without_a_node_and_a_mode_that_is_off() {
         let state = test_state().await;
@@ -2894,6 +2995,63 @@ mod tests {
             "the input must be capped: {}",
             stored.len()
         );
+    }
+
+    async fn fenced_run(state: &AppState) -> i64 {
+        let run_id = seed_tree_branch_run(state, "core", &["core/src/**"]).await;
+        sqlx::query("UPDATE work_nodes SET owned_paths = '[\"core/src/**\"]' WHERE run_id = ?")
+            .bind(run_id.to_string())
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        run_id
+    }
+
+    /// The stored input is the call, each string capped to 2 KB, and still valid JSON.
+    #[tokio::test]
+    async fn a_fence_refusal_stores_the_input_capped_to_two_kilobytes() {
+        let state = test_state().await;
+        let run_id = fenced_run(&state).await;
+        let mut input = write_input(Path::new(r"C:\work\repo\shell\x.ts"));
+        input["content"] = json!("y".repeat(50_000));
+
+        decide(&state, run_id, "Write", input).await;
+
+        let stored: String =
+            sqlx::query_scalar("SELECT tool_input FROM shadow_decisions WHERE run_id = ?")
+                .bind(run_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        let stored: Value = serde_json::from_str(&stored).expect("the stored input is JSON");
+        let content = stored["content"].as_str().unwrap();
+        assert!(
+            content.len() <= 2048,
+            "content kept {} bytes",
+            content.len()
+        );
+        assert!(content.starts_with('y'));
+        assert!(stored["file_path"].as_str().unwrap().contains("shell"));
+    }
+
+    /// A write error on the record changes nothing the run sees: same deny, same reason.
+    #[tokio::test]
+    async fn a_failed_fence_record_does_not_change_the_decision() {
+        let state = test_state().await;
+        let run_id = fenced_run(&state).await;
+        let input = write_input(Path::new(r"C:\work\repo\shell\x.ts"));
+
+        let recorded = decide(&state, run_id, "Write", input.clone()).await;
+        assert_eq!(recorded.decision, "deny");
+
+        sqlx::query("ALTER TABLE shadow_decisions RENAME TO shadow_decisions_gone")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let unrecorded = decide(&state, run_id, "Write", input).await;
+
+        assert_eq!(unrecorded.decision, recorded.decision);
+        assert_eq!(unrecorded.reason, recorded.reason);
     }
 
     /// A warm `Read` of a node run does not read the run again: the joined read behind `run_cache`
