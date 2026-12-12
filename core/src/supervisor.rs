@@ -55,6 +55,39 @@ impl Journal {
     }
 }
 
+/// The signal that ended the child, where the platform has them.
+#[cfg(unix)]
+fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
+    std::os::unix::process::ExitStatusExt::signal(status)
+}
+
+#[cfg(not(unix))]
+fn exit_signal(_status: &std::process::ExitStatus) -> Option<i32> {
+    None
+}
+
+/// PURE: why the daemon child ended, in words. A Windows code above 0x7FFF_FFFF is an NTSTATUS
+/// (a crash such as 0xC0000005), so it is shown in hex too.
+fn exit_reason(code: Option<i32>, signal: Option<i32>) -> String {
+    match (code, signal) {
+        (_, Some(signal)) => format!("killed by signal {signal}"),
+        (Some(code), None) if (code as u32) >= 0xC000_0000 => {
+            format!("exit code {code} (0x{:08X}, a crash status)", code as u32)
+        }
+        (Some(code), None) => format!("exit code {code}"),
+        (None, None) => "no exit code".to_string(),
+    }
+}
+
+/// PURE: the journal line written on every daemon exit (the timestamp is added by the journal).
+fn exit_line(pid: Option<u32>, code: Option<i32>, signal: Option<i32>) -> String {
+    let pid = pid.map_or("unknown".to_string(), |pid| pid.to_string());
+    format!(
+        "daemon child (pid {pid}) exited: {}",
+        exit_reason(code, signal)
+    )
+}
+
 /// PURE: whether the supervisor owns its console and may free it. The logon task runs the exe
 /// directly, so Windows gives it a console of its own and only this process is attached (`1`). A
 /// supervisor started from a terminal shares the console with the shell (`> 1`) and must leave it
@@ -148,13 +181,19 @@ pub(super) async fn run() -> i32 {
         command.creation_flags(CREATE_NO_WINDOW);
         let code = match command.spawn() {
             Ok(mut child) => {
-                if let (Some(job), Some(pid)) = (&job, child.id())
+                let pid = child.id();
+                if let (Some(job), Some(pid)) = (&job, pid)
                     && !job.adopt(pid)
                 {
                     journal.say("could not put the daemon in the job object");
                 }
                 match child.wait().await {
-                    Ok(status) => status.code(),
+                    Ok(status) => {
+                        // Every exit leaves a line, stamped by `say`, so a silent gap has a trace.
+                        // The child's stderr is null, so a panic message is not capturable here.
+                        journal.say(&exit_line(pid, status.code(), exit_signal(&status)));
+                        status.code()
+                    }
                     Err(e) => {
                         journal.say(&format!("waiting for the daemon failed: {e}"));
                         None
@@ -225,7 +264,26 @@ pub(super) async fn run() -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::console_is_ours_to_free;
+    use super::{console_is_ours_to_free, exit_line, exit_reason};
+
+    #[test]
+    fn exit_reason_names_code_signal_or_crash_status() {
+        assert_eq!(exit_reason(Some(0), None), "exit code 0");
+        assert_eq!(exit_reason(Some(75), None), "exit code 75");
+        assert_eq!(exit_reason(None, Some(9)), "killed by signal 9");
+        assert_eq!(exit_reason(None, None), "no exit code");
+        let crash = exit_reason(Some(0xC000_0005_u32 as i32), None);
+        assert!(crash.contains("0xC0000005"), "{crash}");
+    }
+
+    #[test]
+    fn exit_line_carries_pid_and_reason() {
+        assert_eq!(
+            exit_line(Some(42), Some(1), None),
+            "daemon child (pid 42) exited: exit code 1"
+        );
+        assert!(exit_line(None, None, None).contains("pid unknown"));
+    }
 
     #[test]
     fn only_a_console_with_one_attached_process_is_freed() {
