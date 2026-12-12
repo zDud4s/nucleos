@@ -42,11 +42,6 @@ fn apply(tool: &str, input: &serde_json::Value, current: &str) -> Option<String>
     match tool {
         "Write" => Some(input.get("content")?.as_str()?.to_owned()),
         "Edit" => replace(current, input),
-        "MultiEdit" => input
-            .get("edits")?
-            .as_array()?
-            .iter()
-            .try_fold(current.to_owned(), |text, edit| replace(&text, edit)),
         _ => None,
     }
 }

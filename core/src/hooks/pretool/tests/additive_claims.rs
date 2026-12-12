@@ -96,10 +96,6 @@ async fn one_new_file_in_own_paths_in_an_existing_group_is_allowed() {
     );
     let written = BASE.replace("Cargo.toml]", "Cargo.toml, src/new.rs]");
     allowed(&fixture.write(&written).await);
-    let multi = json!({"file_path": fixture.file(), "edits": [
-        {"old_string": "Cargo.toml]", "new_string": "Cargo.toml, src/new.rs]"},
-    ]});
-    allowed(&decide(&fixture.state, fixture.run_id, "MultiEdit", multi).await);
 }
 
 #[tokio::test]
