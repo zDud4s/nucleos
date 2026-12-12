@@ -8,6 +8,7 @@
 //! [`Thresholds`] (the `context_fit` section of `devtime.yaml`); the only numbers written here are
 //! the "one is enough" counts of the signals that are a plain yes/no.
 
+pub mod aggregate;
 pub mod learn;
 pub mod store;
 
