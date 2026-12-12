@@ -187,7 +187,9 @@ mod tests {
         let link = site.join("node_modules");
         make_link(&target, &link);
 
-        remove_site(&site, 10, std::slice::from_ref(&link)).await.unwrap();
+        remove_site(&site, 10, std::slice::from_ref(&link))
+            .await
+            .unwrap();
         assert!(!site.exists());
         assert!(target.join("sub").join("a.txt").exists());
         assert!(target.join("b.txt").exists());
