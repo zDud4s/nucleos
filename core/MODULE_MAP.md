@@ -562,7 +562,6 @@ the contract, not a snapshot.
 | `execution/runs/api/phase_tests.rs` | Tests that `POST /runs` with `phase`, `engine` and `parent_run_id` resolves a hard engine pin, refuses an unknown phase, tags the run and gives it a fleet edge to its caller. |
 | `execution/runs/context_given.rs` | What a run was given, read off its stream when it ends: the tool list of the `init` event (`runs.tools_given`) and the input-side tokens of the first assistant turn (`runs.initial_context`), first value wins. |
 | `execution/runs/create.rs` | Creating a run row: the entry points for each kind of run, and `create_run_with`, which provisions it. |
-| `execution/runs/disk_floor.rs` | The free-space floor a project's volume must have before another checkout is opened on it. |
 | `execution/runs/disk_room.rs` | The free-disk floor a project's volume must clear before another checkout is opened (`no_room_on_disk`, `NUCLEOS_MIN_FREE_DISK_GB`). |
 | `execution/runs/handoff.rs` | Handing a run over to a successor when its context fills: the handoff prompt, the successor row and the gate before it. |
 | `execution/runs/launch_route.rs` | `NodeLaunchRoute`: what a node's launcher asked of the llm-router (runner restriction, engine pin, judged-later flag, effort, Codex profile) and `from_choice`, the route a resolved engine choice implies. |
