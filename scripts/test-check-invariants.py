@@ -113,6 +113,41 @@ class ModuleMapShape(unittest.TestCase):
         self.assertEqual(ci.normalize_map(fixed), fixed)
 
 
+class EnsureDir(unittest.TestCase):
+    PROD = "fn a() {\n    std::fs::create_dir_all(p).unwrap();\n}\n"
+    TEST_ONLY = (
+        "fn a() {}\n\n#[cfg(test)]\nmod tests {\n    fn t() {\n"
+        "        std::fs::create_dir_all(p).unwrap();\n    }\n}\n"
+    )
+
+    def repo(self, rel, body, allowlist):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(body)
+        (root / "scripts").mkdir()
+        (root / ci.ENSURE_DIR_ALLOWLIST).write_text(allowlist)
+        return root
+
+    def test_stray_create_dir_all_fails_and_repo_passes(self):
+        root = self.repo("core/src/foo.rs", self.PROD, "# none\n")
+        found = ci.ensure_dir_problems(root)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("core/src/foo.rs", found[0])
+        self.assertIn("ensure_dir", found[0])
+        # Raising the allowlist count clears it.
+        (root / ci.ENSURE_DIR_ALLOWLIST).write_text("1 core/src/foo.rs\n")
+        self.assertEqual(ci.ensure_dir_problems(root), [])
+        # Test modules do not count, and the helper file is exempt.
+        self.assertEqual(ci.ensure_dir_problems(self.repo("core/src/foo.rs", self.TEST_ONLY, "")), [])
+        self.assertEqual(ci.ensure_dir_problems(self.repo(ci.HELPER_FILE, self.PROD, "")), [])
+
+    def test_ceiling_drops_are_not_errors(self):
+        self.assertEqual(ci.ensure_dir_problems_for({"core/src/a.rs": 1}, {"core/src/a.rs": 3}), [])
+        self.assertEqual(len(ci.ensure_dir_problems_for({"core/src/a.rs": 4}, {"core/src/a.rs": 3})), 1)
+
+
 class RealRepo(unittest.TestCase):
     def test_this_checkout_passes(self):
         out = io.StringIO()
