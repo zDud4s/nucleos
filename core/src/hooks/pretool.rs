@@ -1932,17 +1932,36 @@ mod tests {
     async fn live_d8_warns_about_waiting_by_hand() {
         let poll = json!({"command": "git status"});
         let sleep = json!({"command": "sleep 2"});
-        let calls = vec![
-            ("Bash", poll.clone()),
-            ("Bash", sleep.clone()),
-            ("Bash", poll.clone()),
-            ("Bash", sleep),
-            ("Bash", poll),
-        ];
-        let (last, subject, said) = live_warning_for(calls).await;
-        let context = last.additional_context.expect("the advisory");
+        // A `sleep` is classified as asking, never allowed, so the hook does not read the hints on
+        // it; the run still sleeps between polls once approved, so those calls are observed
+        // straight through the hints channel and the polls go through the full hook.
+        let state = test_state().await;
+        set_context_warning_mode(&state, "live").await;
+        let (run_id, _, _) = seed_node_run(&state, "shadow", "leaf", Some(1_000)).await;
+        let mut said = 0;
+        let mut last = None;
+        for step in 0..5 {
+            if step % 2 == 1 {
+                let spoken = node_context::hints(&state, run_id, "Bash", &sleep).await;
+                assert!(spoken.is_empty(), "{spoken:?}");
+                continue;
+            }
+            let got = answer(&state, run_id, "Bash", poll.clone()).await;
+            if got.additional_context.is_some() {
+                said += 1;
+            }
+            last = Some(got);
+        }
+        let context = last.unwrap().additional_context.expect("the advisory");
         assert!(context.contains("waiting by hand"), "got {context:?}");
+        let subject: String = sqlx::query_scalar(
+            "SELECT subject_key FROM devtime_shadow WHERE action = 'inject' AND rule_id = 'CTX'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
         assert!(subject.starts_with("D8|"), "{subject}");
+        assert_eq!(context_warning_rows(&state).await, 1);
         assert_eq!(said, 1);
     }
 
