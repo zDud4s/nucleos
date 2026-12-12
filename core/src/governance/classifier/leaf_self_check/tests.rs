@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{leaf_self_check_form, leaf_self_check_scripts_intact};
+use super::{leaf_self_check_form, leaf_self_check_scripts_intact, run_until};
 use crate::execution::git_exec::testkit::{init_contained_repo, space_free_tempdir};
 
 const FMT: &str = "python scripts/heavy.py -- cargo fmt -p core";
@@ -120,4 +120,26 @@ fn a_path_outside_any_repository_is_still_refused() {
         &dir.path().join("nowhere"),
         FMT
     ));
+}
+
+/// `python -c <code>` as a command, for the runner tests (the repo already needs Python).
+fn python(code: &str) -> std::process::Command {
+    let mut command = std::process::Command::new("python");
+    command.args(["-c", code]);
+    command
+}
+
+#[test]
+fn a_command_that_outlives_the_deadline_yields_none_quickly() {
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_millis(300);
+    assert!(run_until(python("import time; time.sleep(30)"), deadline).is_none());
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+#[test]
+fn a_quick_command_still_returns_its_stdout() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let out = run_until(python("print('hi', end='')"), deadline).expect("should finish");
+    assert_eq!(out, b"hi");
 }
