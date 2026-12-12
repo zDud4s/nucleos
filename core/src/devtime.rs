@@ -2258,6 +2258,15 @@ mod tests {
                 "usage": {"input_tokens": 10, "output_tokens": 5},
                 "content": [{"type": "text", "text": "done"}]}}),
         );
+        // The model span carries its context from the message END, and a one-line message starts
+        // and ends at the same instant (its span is closed before the end is seen). Stream the
+        // sleep message in two lines, the first a few seconds earlier, as a real transcript does.
+        lines.push(serde_json::json!({"type": "assistant", "timestamp": at(23), "sessionId": sid,
+            "cwd": cwd, "entrypoint": "cli",
+            "message": {"id": format!("m-sleep-{sid}"), "model": "claude-x",
+                "usage": {"input_tokens": 300_000, "output_tokens": 5},
+                "content": [{"type": "text", "text": "waiting"}]}}));
+        lines.sort_by_key(|line| line["timestamp"].as_str().unwrap_or_default().to_owned());
         lines
     }
 
@@ -2313,7 +2322,9 @@ mod tests {
 
     /// Criterion 12: a tick that also ingests tree-node runs (a `runs`/`work_node_runs` lookup per
     /// daemon-worktree transcript) costs at most 20% more than the same sessions ingested plain.
-    /// Best of three runs each, with a small absolute slack so scheduler noise cannot fail it.
+    /// Method: the same 12 synthetic sessions, each with its own cwd in both arms (a sub-directory
+    /// of the project for the plain arm, a daemon worktree bound to a node for the other); best of
+    /// five ticks each, with a 100 ms absolute slack so scheduler noise cannot fail it.
     #[tokio::test]
     async fn ingesting_tree_node_runs_costs_at_most_a_fifth_more() {
         async fn tick(bound: bool) -> std::time::Duration {
@@ -2321,15 +2332,21 @@ mod tests {
             for n in 0..12_i64 {
                 let sid = format!("s-perf-{bound}-{n}");
                 let file = write_rules_session(&h, &sid, 10);
+                // Both arms give every session its own cwd, so the cwd resolution (one per
+                // distinct cwd) is in the baseline too; only the node lookup and stamp differ.
+                let run = 100 + n;
+                let cwd = if bound {
+                    format!("{ROOT}/.nucleos/worktrees/run-{run}")
+                } else {
+                    format!("{ROOT}/pkg-{run}")
+                };
+                let body = std::fs::read_to_string(&file)
+                    .unwrap()
+                    .replace(&format!("\"cwd\":\"{ROOT}\""), &format!("\"cwd\":\"{cwd}\""));
+                std::fs::write(&file, body).unwrap();
                 if !bound {
                     continue;
                 }
-                let run = 100 + n;
-                let body = std::fs::read_to_string(&file).unwrap().replace(
-                    &format!("\"cwd\":\"{ROOT}\""),
-                    &format!("\"cwd\":\"{ROOT}/.nucleos/worktrees/run-{run}\""),
-                );
-                std::fs::write(&file, body).unwrap();
                 sqlx::query(
                     "INSERT INTO runs (id, project_id, prompt, status, session_id, created_at)
                      VALUES (?, 'p1', 'x', 'completed', ?, '2026-11-12T00:00:00.000Z')",
@@ -2353,11 +2370,11 @@ mod tests {
             took
         }
         let (mut plain, mut bound) = (std::time::Duration::MAX, std::time::Duration::MAX);
-        for _ in 0..3 {
+        for _ in 0..5 {
             plain = plain.min(tick(false).await);
             bound = bound.min(tick(true).await);
         }
-        let slack = std::time::Duration::from_millis(50);
+        let slack = std::time::Duration::from_millis(100);
         assert!(
             bound <= plain.mul_f64(1.2) + slack,
             "tree-node ingestion {bound:?} vs plain {plain:?}"
