@@ -7,7 +7,8 @@
 //! - an orphan (a running branch node or leaf with no run) is started again from its stored launch
 //!   (a leaf only once it is [`ORPHAN_GRACE_SECS`] old; a leaf that keeps failing fails, as it has
 //!   no branch to park);
-//! - a live run whose lease (its last sign of life) is older than the project's `tree.lease_minutes` ([`lease_from_yaml`], 30 minutes by default) is ended as
+//! - a live run whose lease (its last sign of life) is older than [`lease_ttl`] (`autonomy.lease_ttl_minutes`
+//!   of `speed.yaml`, default [`LEASE_TTL_SECS`]) is ended as
 //!   `interrupted`, so `wrap` starts the node again under its own `watchdog-` chain (a hang spends
 //!   nothing of the `died-` cap). The lease is renewed by `heartbeat`;
 //! - a relaunch that fails (here or in `wrap`) sets a backoff (60 s, doubling, at most 30 min) during
@@ -30,31 +31,30 @@ use super::open::{latest_launch, relaunch_node, run_is_live};
 use super::relaunch::{BudgetGate, budget_gate, refusal_question};
 use super::store;
 
-/// The lease, in minutes, when `speed.yaml` sets no valid `tree.lease_minutes`.
-const DEFAULT_LEASE_MINUTES: i64 = 30;
-/// Larger values are clamped so the deadline arithmetic cannot overflow (about 10 years).
-const MAX_LEASE_MINUTES: i64 = 5_000_000;
+/// A live run with no sign of life for this long has lost its session. Safe to keep short because
+/// the lease is renewed from the run's own events and every hook call (`heartbeat`).
+/// Configurable as `autonomy.lease_ttl_minutes` in `speed.yaml` ([`lease_ttl`]); this is the default.
+pub(super) const LEASE_TTL_SECS: i64 = 30 * 60;
 
-/// `tree.lease_minutes` of a `speed.yaml` text: how long a live run may show no sign of life before
-/// it has lost its session. A missing key, a wrong type, zero or a negative value give
-/// [`DEFAULT_LEASE_MINUTES`].
-pub(super) fn lease_from_yaml(text: &str) -> Duration {
-    let minutes = serde_yaml::from_str::<serde_yaml::Value>(text)
+/// PURE: the lease from the `autonomy.lease_ttl_minutes` of a `speed.yaml`. A missing key, a
+/// mistyped or non-positive value, a value too large for a `Duration`, or malformed text gives
+/// [`LEASE_TTL_SECS`].
+pub(super) fn lease_ttl_from_yaml(text: &str) -> Duration {
+    serde_yaml::from_str::<serde_yaml::Value>(text)
         .ok()
-        .and_then(|doc| doc.get("tree")?.get("lease_minutes")?.as_i64())
+        .and_then(|doc| doc.get("autonomy")?.get("lease_ttl_minutes")?.as_i64())
         .filter(|minutes| *minutes > 0)
-        .unwrap_or(DEFAULT_LEASE_MINUTES);
-    Duration::minutes(minutes.min(MAX_LEASE_MINUTES))
+        .and_then(Duration::try_minutes)
+        .unwrap_or_else(|| Duration::seconds(LEASE_TTL_SECS))
 }
 
-/// The lease of the project's `speed.yaml`, else the default. Safe to keep short because the lease
-/// is renewed from the run's own events and every hook call (`heartbeat`).
-fn lease_ttl(project_root: &str) -> Duration {
-    let text = std::fs::read_to_string(
-        std::path::Path::new(project_root).join(".nucleos/workflow/speed.yaml"),
-    )
-    .unwrap_or_default();
-    lease_from_yaml(&text)
+/// Best effort: the lease of `<root>/.nucleos/workflow/speed.yaml`, else the default.
+pub(super) fn lease_ttl(project_root: &str) -> Duration {
+    std::fs::read_to_string(std::path::Path::new(project_root).join(".nucleos/workflow/speed.yaml"))
+        .map_or_else(
+            |_| Duration::seconds(LEASE_TTL_SECS),
+            |text| lease_ttl_from_yaml(&text),
+        )
 }
 /// The `tree_transitions` row (`key` = the run) that says the watchdog ended that run.
 const ENDED_TRANSITION: &str = "watchdog_end";
@@ -386,9 +386,11 @@ async fn check_node(state: &AppState, node_id: &str, job_id: &str) -> Result<(),
             {
                 return Ok(()); // a dead run is `wrap`'s
             }
+            let ttl = lease_ttl(&job.manifest.project_root);
             let expired = last_beat(pool, node_id, &run_id)
                 .await
-                .is_some_and(|at| Utc::now() > at + lease_ttl(&job.manifest.project_root));
+                .and_then(|at| at.checked_add_signed(ttl))
+                .is_some_and(|deadline| Utc::now() > deadline);
             if expired && let Ok(number) = run_id.parse::<i64>() {
                 mark_ended(pool, node_id, &run_id).await?;
                 // Ending it makes it a run that died without a report: `wrap` starts the node again.
@@ -825,36 +827,27 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_mistyped_zero_or_negative_lease_is_half_an_hour() {
-        let half_hour = Duration::minutes(30);
-        for text in [
-            "",
-            "tree: {}",
-            "tree:\n  lease_minutes: soon",
-            "tree:\n  lease_minutes: 0",
-            "tree:\n  lease_minutes: -5",
-            "tree:\n  lease_minutes: 1.5",
-            ": not yaml [",
-        ] {
-            assert_eq!(lease_from_yaml(text), half_hour, "{text:?}");
-        }
+    fn the_lease_reads_speed_yaml_and_falls_back_to_half_an_hour() {
+        let default = Duration::minutes(30);
+        assert_eq!(lease_ttl_from_yaml(""), default);
+        assert_eq!(lease_ttl_from_yaml("autonomy:\n  other: 1\n"), default);
         assert_eq!(
-            lease_from_yaml("tree:\n  lease_minutes: 45"),
-            Duration::minutes(45)
+            lease_ttl_from_yaml("autonomy:\n  lease_ttl_minutes: 5\n"),
+            Duration::minutes(5)
         );
-    }
-
-    #[test]
-    fn a_huge_lease_does_not_overflow_the_deadline() {
-        let ttl = lease_from_yaml("tree:\n  lease_minutes: 9223372036854775807");
-        assert!(Utc::now().checked_add_signed(ttl).is_some());
+        for bad in ["0", "-3", "\"ten\"", "1.5", "9223372036854775807", "[1]"] {
+            let text = format!("autonomy:\n  lease_ttl_minutes: {bad}\n");
+            assert_eq!(lease_ttl_from_yaml(&text), default, "{bad}");
+        }
+        assert_eq!(lease_ttl_from_yaml("autonomy: [\n"), default);
+        assert_eq!(lease_ttl("Z:/no/such/project"), default);
     }
 
     #[test]
     fn the_shipped_speed_yaml_gives_half_an_hour() {
         let text = include_str!("../../assets/nucleos-dev/.nucleos/workflow/speed.yaml");
-        assert_eq!(lease_from_yaml(text), Duration::minutes(30));
-        assert!(text.contains("lease_minutes: 30"));
+        assert_eq!(lease_ttl_from_yaml(text), Duration::minutes(30));
+        assert!(text.contains("lease_ttl_minutes: 30"));
     }
 
     #[tokio::test]
@@ -862,7 +855,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let workflow = project.path().join(".nucleos/workflow");
         std::fs::create_dir_all(&workflow).unwrap();
-        std::fs::write(workflow.join("speed.yaml"), "tree:\n  lease_minutes: 120\n").unwrap();
+        std::fs::write(workflow.join("speed.yaml"), "autonomy:\n  lease_ttl_minutes: 120\n").unwrap();
         let state = state().await;
         seed_node(&state, Some(53)).await;
         let mut job = store::load(&state.pool, JOB).await.unwrap().unwrap();
@@ -894,7 +887,7 @@ mod tests {
         }
     }
 
-    /// The default lease is half an hour.
+    /// The lease is half an hour.
     #[tokio::test]
     async fn the_lease_is_half_an_hour_and_the_end_it_causes_is_marked_as_the_watchdogs() {
         assert_eq!(lease_ttl("C:/nowhere"), Duration::minutes(30));

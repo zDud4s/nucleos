@@ -11,8 +11,9 @@
 //! `feed.rs` is purely observational and `calendar.rs` knows nothing about notifications; this
 //! module is the only place the two meet.
 //!
-//! NOT deferred: proposals (a pending proposal is agent work blocked on a human) and kill-switch
-//! and budget alerts (governance is immediate). The choice is made per call site, not by a list of
+//! NOT deferred: everything that is not mail (local calendar spec, D14) —
+//! proposals, kill-switch and budget alerts, tree-parked notices, failed-resolution notices and
+//! efficiency alerts all write the feed row directly. The choice is made per call site, not by a list of
 //! kinds here, so "does this wait?" is visible where the notification is written.
 
 use axum::extract::State;
