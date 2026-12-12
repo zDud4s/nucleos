@@ -550,7 +550,13 @@ async fn idle_hold(
     command: &str,
     why: &str,
 ) -> Step {
-    tracing::info!(project = project_id, target, command, reason = why, "postgate: held, machine busy");
+    tracing::info!(
+        project = project_id,
+        target,
+        command,
+        reason = why,
+        "postgate: held, machine busy"
+    );
     let summary = format!(
         "post-merge gate on {target}: the next gate waits for an idle machine (`{command}`: \
          {why}); merges that land meanwhile join the same gate."
@@ -3619,7 +3625,10 @@ gate_after_land: true
 
     #[tokio::test]
     async fn an_idle_hold_older_than_the_cap_lets_the_gate_start_anyway() {
-        let f = fixture(Some("gate_command: \"git --version\"\ngate_after_land: true\n")).await;
+        let f = fixture(Some(
+            "gate_command: \"git --version\"\ngate_after_land: true\n",
+        ))
+        .await;
         let rules = crate::config::AutopilotRules {
             postgate_idle_command: Some("git no-such-subcommand".to_owned()),
             ..Default::default()
@@ -3628,7 +3637,10 @@ gate_after_land: true
         let project = "alpha-hold-cap";
         watchdog::backdate_idle_episode(project, watchdog::hold_cap() + Duration::from_secs(60));
         let step = batch_hold(&f.pool, project, &f.root, "main", &f.tip, &rules).await;
-        assert!(step.is_none(), "past the cap the busy answer no longer holds: {step:?}");
+        assert!(
+            step.is_none(),
+            "past the cap the busy answer no longer holds: {step:?}"
+        );
         assert_eq!(held_lines(&f.pool).await, 0, "nothing was held");
     }
 

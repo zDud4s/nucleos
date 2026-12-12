@@ -266,7 +266,10 @@ mod tests {
         let t0 = Instant::now();
         assert!(!w.hold_exceeded("p", true, CAP, t0));
         assert!(!w.hold_exceeded("p", false, CAP, at(t0, 20)));
-        assert!(!w.hold_exceeded("p", true, CAP, at(t0, 40)), "a new episode");
+        assert!(
+            !w.hold_exceeded("p", true, CAP, at(t0, 40)),
+            "a new episode"
+        );
     }
 
     #[test]
