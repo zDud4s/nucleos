@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod additive_claims;
 mod approved_ticket;
 mod filter_rewrite;
 mod generated_context;
@@ -1366,7 +1367,9 @@ pub(super) async fn pretooluse_decision_from(
 
 #[cfg(test)]
 mod tests {
+    mod additive_claims;
     mod approved_scope;
+    mod tree_binding;
 
     use super::*;
     use crate::conductor::context::handoff_path;
@@ -1377,7 +1380,7 @@ mod tests {
     use serde_json::json;
 
     /// `limits("leaf")`: warn 80k, wrap 100k. `limits("orchestrator")`: warn 100k, wrap 125k. Block is 200k.
-    const LEAF_IN_WARN: i64 = 90_000;
+    const LEAF_IN_WARN: i64 = 100_000;
     const LEAF_OVER_WRAP: i64 = 125_000;
     const ORCHESTRATOR_OVER_WRAP: i64 = 155_000;
     const AT_BLOCK: i64 = 200_000;
