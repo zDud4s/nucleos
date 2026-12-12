@@ -425,9 +425,10 @@ pub(super) fn decision_prompt(
 ) -> String {
     let spec = super::autonomy_rules::spec_line(spec_path);
     let question = super::decision_kind::strip_tag(question);
+    let preamble = super::node_run::HEADLESS_PREAMBLE;
     format!(
-        "You are the orchestrator of a NucleOS tree, deciding for the owner. Standing mandate: \
-         {MANDATE}.\n\nTree goal: {goal}\n{spec}\nNode: {node_id}\nBranch state: {branch_state}\n\n\
+        "{preamble}\n\nYou are the orchestrator of a NucleOS tree, deciding for the owner. \
+         Standing mandate: {MANDATE}.\n\nTree goal: {goal}\n{spec}\nNode: {node_id}\nBranch state: {branch_state}\n\n\
          Question the tree is stuck on:\n{question}\n\n\
          Answer from the spec and repo state. Do not edit anything. Reply with the answer only: a \
          short, concrete instruction for the node, no preamble. Only reply OWNER (the single word, \
@@ -771,6 +772,14 @@ mod decision_run_tests {
             assert!(text.contains(part), "{part}");
         }
         assert!(text.contains("Spec: none"), "{text}");
+    }
+
+    #[test]
+    fn the_prompt_opens_with_the_headless_preamble_once() {
+        use crate::tree_job::node_run::HEADLESS_PREAMBLE;
+        let text = decision_prompt("Ship B", "n7", "b1 is parked", "which way?", None);
+        assert!(text.starts_with(HEADLESS_PREAMBLE), "{text}");
+        assert_eq!(text.matches(HEADLESS_PREAMBLE).count(), 1, "{text}");
     }
 
     #[test]

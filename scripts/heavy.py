@@ -137,6 +137,8 @@ EXIT_STALLED = 76
 EXIT_SPAWN_FAILED = 71  # sysexits EX_OSERR; core/src/verify/exec.rs reads it
 SPAWN_FAILED_MARKER = "heavy: spawn failed: "
 DEFAULT_STALL_S = 600.0
+# Seconds kept between heavy.py's own wait cap and the Bash tool's default timeout (see wait_max_s).
+BASH_MARGIN_S = 30.0
 # Per-kind cap: at most DEFAULT_CAP_MAX brokers whose --agent starts with DEFAULT_CAP_PREFIX in
 # flight at once (leaf self-checks), so one target slot stays free for the gate.
 DEFAULT_CAP_PREFIX = "leaf-"
@@ -822,14 +824,23 @@ def capacity() -> int:
 
 
 def wait_max_s(opt, agent) -> float:
-    """--wait-max > NUCLEOS_HEAVY_WAIT_MAX > unbounded (inf). AGENT_WAIT_MAX_S and
-    CALLER_WAIT_MAX_S stay as constants for importers; they are no longer the default cap."""
+    """--wait-max > NUCLEOS_HEAVY_WAIT_MAX > the child run's Bash timeout minus BASH_MARGIN_S
+    (`BASH_DEFAULT_TIMEOUT_MS`, set by the daemon for its CLI children) > unbounded (inf).
+    The last bound keeps exit 75 ("busy, retry") ahead of the Bash tool killing the call, which
+    would leave the leaf no answer to record. AGENT_WAIT_MAX_S and CALLER_WAIT_MAX_S stay as
+    constants for importers; they are no longer the default cap."""
     for raw in (opt, os.environ.get("NUCLEOS_HEAVY_WAIT_MAX")):
         try:
             if raw not in (None, "") and float(raw) > 0:
                 return float(raw)
         except ValueError:
             pass
+    try:
+        bash_s = float(os.environ.get("BASH_DEFAULT_TIMEOUT_MS", "")) / 1000.0
+        if 0 < bash_s < float("inf"):
+            return max(BASH_MARGIN_S, bash_s - BASH_MARGIN_S)
+    except ValueError:
+        pass
     return float("inf")
 
 
@@ -3868,7 +3879,7 @@ def ensure_sccache_server(env: dict, timeout: float = 15.0) -> None:
         pass
 
 
-def _ensure_sccache_server(env: dict) -> None:
+def _ensure_sccache_wmi_fallback(env: dict) -> None:
     """#805: start the shared sccache server outside our jobs (heavy_sccache_server.py). Fails
     open: a missing module or any error changes nothing."""
     try:
@@ -5674,7 +5685,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             env.update(foreign_profile_env(env))  # #112: another user's profile in the cargo config
         if env is not None and (held or kind == "cargo" or cargo_argv):
             ensure_sccache_server(env)  # #802: before the child joins the kill-on-close job
-            _ensure_sccache_server(env)  # #805: WMI fallback when the job forbids breakaway
+            _ensure_sccache_wmi_fallback(env)  # #805: WMI fallback when the job forbids breakaway
         ff = _failfirst_plan(argv, run_argv, directory)
         run_argv = ff.run_argv
         facts = _test_facts(argv)
