@@ -60,6 +60,9 @@ FROM (
 )
 WHERE runs > 0";
 
+/// The root-cost aggregate row read by [`root_run_totals`].
+type RootCostRow = (i64, Option<f64>, i64, i64, i64, i64, i64);
+
 /// `(runs, measured_usd, unmeasured_runs)` of the tree job `job_id`, or `None` when it has no run.
 /// The root id is read first and bound as a plain parameter: with `root_id = (SELECT ...)` in the
 /// `WHERE`, SQLite may not push the filter into the view's aggregate over a UNION, and then
@@ -76,7 +79,7 @@ pub async fn root_run_totals(
     let Some(root) = root else {
         return Ok(None);
     };
-    let row: Option<(i64, Option<f64>, i64, i64, i64, i64, i64)> =
+    let row: Option<RootCostRow> =
         sqlx::query_as(TREE_RUN_COSTS_BY_ROOT_SQL)
             .bind(root)
             .fetch_optional(pool)
