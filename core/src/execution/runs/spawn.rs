@@ -936,9 +936,11 @@ pub(super) fn spawn_run(
                 }
                 Ok(Err(e)) => {
                     // A launch failure means the CLI never ran — no work happened — so retrying
-                    // cannot double-apply a mutation.
-                    // A permanent launch error (Windows 206/267) cannot be cured by another try.
-                    if attempt < max_attempts && !is_permanent_launch_error(&e) {
+                    // cannot double-apply a mutation. A permanent launch error (Windows
+                    // 206/267) cannot be cured by another try.
+                    let permanent = is_permanent_launch_error(&e)
+                        || super::transient::is_permanent_launch_error(&e.to_string());
+                    if attempt < max_attempts && !permanent {
                         let _ = crate::feed::append(
                             &pool,
                             feed_project_id.as_deref(),

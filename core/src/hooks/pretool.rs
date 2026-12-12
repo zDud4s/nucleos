@@ -5,6 +5,7 @@ use super::*;
 mod approved_ticket;
 mod filter_rewrite;
 mod generated_context;
+mod hook_budget;
 mod job_tools;
 mod leaf_self_check;
 mod node_checkout;
@@ -33,12 +34,19 @@ pub async fn pretooluse_decision(
     let tool_name = payload.tool_name.clone();
     let tool_input = payload.tool_input.clone();
     tracing::debug!(run_id, agent_id = ?payload.agent_id, agent_type = ?payload.agent_type, "pretooluse: caller");
+    let started = Instant::now();
     // Every tool call is a sign of life of the node that owns the run, throttled inside.
-    crate::tree_job::heartbeat::beat_run(&state.pool, run_id).await;
-    let Json(decision) =
-        pretooluse_decision_from(state.clone(), scope, payload, Instant::now()).await;
+    let pool = state.pool.clone();
+    let beat = tokio::spawn(async move {
+        crate::tree_job::heartbeat::beat_run(&pool, run_id).await;
+    });
+    let _ = hook_budget::bounded(hook_budget::HEARTBEAT_LIMIT, run_id, "heartbeat", beat).await;
+    let Json(decision) = pretooluse_decision_from(state.clone(), scope, payload, started).await;
     let updated_input = if matches!(decision.decision.as_str(), "allow" | "asking") {
-        filter_rewrite(&state, run_id, &tool_name, &tool_input).await
+        let rewrite = filter_rewrite(&state, run_id, &tool_name, &tool_input);
+        hook_budget::within(started, run_id, "filter rewrite", rewrite)
+            .await
+            .flatten()
     } else {
         None
     };
@@ -47,13 +55,24 @@ pub async fn pretooluse_decision(
     // Fail open: a notice that cannot be read now stays unread, and the next call asks again.
     let additional_context = if decision.decision == "allow" {
         let now = chrono::Utc::now();
-        let mut parts = crate::task_claims::sessions::take_run_notices(&state.pool, run_id, now)
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(run_id, %error, "pretooluse-decision: could not read the run's ticket notices");
-                Vec::new()
-            });
-        parts.extend(node_context::hints(&state, run_id, &tool_name, &tool_input).await);
+        // Taking the notices marks them read, so it is never cut short: with little time left
+        // they stay unread for the next call.
+        let mut parts = if hook_budget::room_for_uncut_write(started) {
+            crate::task_claims::sessions::take_run_notices(&state.pool, run_id, now)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(run_id, %error, "pretooluse-decision: could not read the run's ticket notices");
+                    Vec::new()
+                })
+        } else {
+            Vec::new()
+        };
+        let hints = node_context::hints(&state, run_id, &tool_name, &tool_input);
+        parts.extend(
+            hook_budget::within(started, run_id, "node hints", hints)
+                .await
+                .unwrap_or_default(),
+        );
         (!parts.is_empty()).then(|| parts.join("\n\n"))
     } else {
         None
@@ -332,6 +351,15 @@ pub(super) async fn pretooluse_decision_from(
         return decision;
     }
 
+    // A tree leaf compiles and tests nothing: that is the gate's. Before every rule that could
+    // allow the command, and never counted as a denial.
+    let node_facts = facts.as_ref().ok().and_then(|found| found.as_deref());
+    if let Some(decision) =
+        leaf_self_check::leaf_cargo_decision(&payload, node_facts, cwd.as_deref())
+    {
+        return decision;
+    }
+
     // The retired `.ai/` layout takes no new writes from any run: its material lives under
     // `<state_dir>` now. Before the docs rule, so a docs run is told where to write instead.
     if let Some(decision) =
@@ -414,12 +442,18 @@ pub(super) async fn pretooluse_decision_from(
     // be a `gh` line. An `Edit` does read the shell rules, so a shared gate would build a
     // per-project GitHub policy in front of every file edit for nothing.
     let rules = if classifier::reads_shell_rules(&payload.tool_name) {
-        shell_rules_of(&state, project_id.as_deref()).await
+        let read = shell_rules_of(&state, project_id.as_deref());
+        hook_budget::within(started, run_id, "project shell rules", read)
+            .await
+            .unwrap_or(ProjectRules::Unreadable)
     } else {
         ProjectRules::none()
     };
     let policy = if classifier::reads_github_policy(&payload.tool_name) {
-        github_policy_of(&state, project_id.as_deref()).await
+        let read = github_policy_of(&state, project_id.as_deref());
+        hook_budget::within(started, run_id, "project GitHub policy", read)
+            .await
+            .unwrap_or(std::borrow::Cow::Borrowed(&state.github.policy))
     } else {
         std::borrow::Cow::Borrowed(&state.github.policy)
     };
@@ -430,8 +464,17 @@ pub(super) async fn pretooluse_decision_from(
     // A docs node's writes are fenced to its declared paths, so it never gets the tree-node
     // "confined to the workspace" allowance; an unrecognized command asks a person, which a tree
     // run turns into a deny.
+    // Only a shell line is judged by this policy, so no other tool pays the docs read.
     if unrecognized == classifier::Unrecognized::TreeNode
-        && node_context::is_docs_node(&state, run_id).await
+        && classifier::reads_github_policy(&payload.tool_name)
+        && hook_budget::within(
+            started,
+            run_id,
+            "docs node lookup",
+            node_context::is_docs_node(&state, run_id),
+        )
+        .await
+        .unwrap_or(true)
     {
         unrecognized = classifier::Unrecognized::AsksAPerson;
     }
@@ -443,7 +486,12 @@ pub(super) async fn pretooluse_decision_from(
         rules.declared(),
         unrecognized,
     ));
-    if leaf_self_check_admitted(&state, &payload, run_id, cwd.as_deref(), &classification).await {
+    let self_check =
+        leaf_self_check_admitted(&state, &payload, run_id, cwd.as_deref(), &classification);
+    if hook_budget::within(started, run_id, "leaf self-check", self_check)
+        .await
+        .unwrap_or(false)
+    {
         classification = classifier::Classification {
             decision: Decision {
                 decision: "allow".to_owned(),
@@ -471,41 +519,31 @@ pub(super) async fn pretooluse_decision_from(
         // records a decision and this is the policy the decision was taken under. Recording the
         // machine's label beside a verdict a project's declaration produced would put the wrong
         // configuration on the evidence, which is the one thing this column exists to prevent.
-        if is_in_flight {
-            match shadow::record_decision(
-                &state.pool,
+        if is_in_flight
+            && let Some(decision_id) = hook_budget::record_shadow(
+                started,
+                &state,
                 run_id,
-                &payload.tool_name,
-                &payload.tool_input,
+                &payload,
                 &classification,
                 policy.digest(),
             )
             .await
-            {
-                Ok(decision_id) => {
-                    if judge_snapshot.for_run(&mode) != crate::judge::JudgeMode::Off
-                        && let Some(cwd) = cwd.as_deref()
-                    {
-                        crate::judge::observe_if_asked(
-                            &state.pool,
-                            &state.judge,
-                            judge_asked(
-                                run_id,
-                                Some(decision_id),
-                                project_id.as_deref(),
-                                cwd,
-                                &payload,
-                                &classification,
-                            ),
-                        );
-                    }
-                }
-                Err(error) => tracing::warn!(
-                    run_id = run_id,
-                    %error,
-                    "pretooluse-decision: failed to record shadow decision"
+            && judge_snapshot.for_run(&mode) != crate::judge::JudgeMode::Off
+            && let Some(cwd) = cwd.as_deref()
+        {
+            crate::judge::observe_if_asked(
+                &state.pool,
+                &state.judge,
+                judge_asked(
+                    run_id,
+                    Some(decision_id),
+                    project_id.as_deref(),
+                    cwd,
+                    &payload,
+                    &classification,
                 ),
-            }
+            );
         }
 
         let read_only = matches!(payload.tool_name.as_str(), "Read" | "Grep" | "Glob")
@@ -524,26 +562,15 @@ pub(super) async fn pretooluse_decision_from(
     }
 
     let shadow_decision_id = if mode == "worktree" && is_in_flight {
-        match shadow::record_decision(
-            &state.pool,
+        hook_budget::record_shadow(
+            started,
+            &state,
             run_id,
-            &payload.tool_name,
-            &payload.tool_input,
+            &payload,
             &classification,
             policy.digest(),
         )
         .await
-        {
-            Ok(decision_id) => Some(decision_id),
-            Err(error) => {
-                tracing::warn!(
-                    run_id = run_id,
-                    %error,
-                    "pretooluse-decision: failed to record shadow decision"
-                );
-                None
-            }
-        }
     } else {
         None
     };
@@ -558,7 +585,8 @@ pub(super) async fn pretooluse_decision_from(
         && is_in_flight
         && matches!(payload.tool_name.as_str(), "Bash" | "PowerShell")
         && let (Some(project_id), Some(cwd)) = (project_id.as_deref(), cwd.as_deref())
-        && observe_verification(
+    {
+        let guard = observe_verification(
             &state,
             run_id,
             project_id,
@@ -566,17 +594,29 @@ pub(super) async fn pretooluse_decision_from(
             &payload,
             &classification.decision.decision,
             shadow_decision_id,
-        )
-        .await
-    {
-        tracing::info!(
-            run_id,
-            "pretooluse-decision: refused a verification command - the project verifies through the daemon"
         );
-        return Json(Decision {
-            decision: "deny".to_owned(),
-            reason: verify_guard_refusal(&mode).to_owned(),
-        });
+        match hook_budget::within(started, run_id, "verification guard", guard).await {
+            Some(true) => {
+                tracing::info!(
+                    run_id,
+                    "pretooluse-decision: refused a verification command - the project verifies through the daemon"
+                );
+                return Json(Decision {
+                    decision: "deny".to_owned(),
+                    reason: verify_guard_refusal(&mode).to_owned(),
+                });
+            }
+            None if hook_budget::unanswered_guard_refuses(
+                project_id,
+                &classification.decision.decision,
+            ) =>
+            {
+                return hook_budget::unchecked_in_time(
+                    "this command against the verification guard",
+                );
+            }
+            _ => {}
+        }
     }
 
     // **A person already declined this exact action in this lineage.**
@@ -595,14 +635,20 @@ pub(super) async fn pretooluse_decision_from(
     // Counted: repeating what the owner refused is what the prober's brake exists for. And it holds
     // whatever `judge_resolve` says, `off` included: it is the owner's decision, not the judge's.
     if classification.decision.decision == "pending_approval" && is_in_flight {
-        match crate::proposals::declined_in_lineage(
+        let input = payload.tool_input.to_string();
+        let lookup = crate::proposals::declined_in_lineage(
             &state.pool,
             lineage_root,
             &payload.tool_name,
-            &payload.tool_input.to_string(),
-        )
-        .await
-        {
+            &input,
+        );
+        // Out of time refuses: falling through could let a grant allow what a person declined.
+        let Some(declined) =
+            hook_budget::within(started, run_id, "declined actions lookup", lookup).await
+        else {
+            return hook_budget::unchecked_in_time("whether a person declined this action");
+        };
+        match declined {
             Ok(true) => {
                 let _ = count_denial_and_stop_a_prober(&state, run_id, &payload.tool_name).await;
                 return Json(Decision {
@@ -639,14 +685,20 @@ pub(super) async fn pretooluse_decision_from(
         // to wait. Counted against the ordinary prober allowance, deliberately: a run told in its
         // resume prompt and again in this reason that the merge is queued, which retries it three
         // times regardless, is not obeying. One that reads either message spends none of it.
-        match crate::proposals::matching_queued_request(
+        let input = payload.tool_input.to_string();
+        let lookup = crate::proposals::matching_queued_request(
             &state.pool,
             run_id,
             &payload.tool_name,
-            &payload.tool_input.to_string(),
-        )
-        .await
-        {
+            &input,
+        );
+        // Out of time refuses: falling through could let a grant allow what the queue holds.
+        let Some(queued) =
+            hook_budget::within(started, run_id, "queued request lookup", lookup).await
+        else {
+            return hook_budget::unchecked_in_time("whether this action is already queued");
+        };
+        match queued {
             Ok(Some(request_id)) => {
                 tracing::info!(
                     run_id = run_id,
@@ -701,6 +753,7 @@ pub(super) async fn pretooluse_decision_from(
                 cwd.as_deref(),
                 &payload,
                 Queueable::Any,
+                started,
             )
             .await
             {
@@ -725,9 +778,10 @@ pub(super) async fn pretooluse_decision_from(
                     agent_type: payload.agent_type.clone(),
                     subagent: payload.subagent,
                 };
-                let who =
-                    crate::role_policy::resolve_requester(&state.pool, &caller, Some(run_id)).await;
-                if !crate::role_policy::may_push(&who) {
+                let requester =
+                    crate::role_policy::resolve_requester(&state.pool, &caller, Some(run_id));
+                let who = hook_budget::within(started, run_id, "push requester", requester).await;
+                if !who.is_some_and(|who| crate::role_policy::may_push(&who)) {
                     return Json(Decision {
                         decision: "deny".to_owned(),
                         reason: crate::role_policy::PUSH_REFUSAL.to_owned(),
@@ -795,6 +849,7 @@ pub(super) async fn pretooluse_decision_from(
             cwd.as_deref(),
             &payload,
             Queueable::MergeOnly,
+            started,
         )
         .await
     {
@@ -811,10 +866,10 @@ pub(super) async fn pretooluse_decision_from(
     // - After the queued request, the declared git operation and the grants: each is an explicit
     //   human decision or already returned its own verdict, and a judge ahead of them could refuse
     //   what a person approved and spend that person's denial allowance. The judge is NOT free of
-    //   the declared-git branch: that branch's git probes (each allowed up to 300 s) run first and
-    //   can return `None`, and the judge's wait then follows them. Both sit inside the
-    //   `HOOK_BUDGET` the hook's caller allows, so the judge is given only what
-    //   `judge_wait(started)` says is left, and below that it merely observes.
+    //   the declared-git branch: that branch's git probes run first and can return `None`, and the
+    //   judge's wait then follows them. Both sit inside `HOOK_BUDGET` (the probes through
+    //   `hook_budget`), so the judge is given only what `judge_wait(started)` says is left, and
+    //   below that it merely observes.
     // - OUTSIDE the `pending && in_flight` block above, because a classifier `allow` never enters
     //   it, and writes the classifier allowed go to the judge.
     // - Before the unattended conversions and the pause below, which only ever see what the judge
@@ -1323,6 +1378,7 @@ pub(super) async fn pretooluse_decision_from(
 #[cfg(test)]
 mod tests {
     mod approved_scope;
+    mod tree_binding;
 
     use super::*;
     use crate::conductor::context::handoff_path;
@@ -3129,5 +3185,321 @@ mod tests {
         let (status, approvals) = run_status_and_action_approvals(&state, run_id).await;
         assert_eq!(status, "running");
         assert_eq!(approvals, 0);
+    }
+
+    /// A tree leaf runs no cargo command that compiles; every other run is untouched.
+    mod leaf_cargo {
+        use super::super::leaf_self_check::runs_compiling_cargo;
+        use super::*;
+        use crate::command_reader::Shell;
+
+        const RULE: &str = "a leaf does not run cargo test";
+
+        /// A leaf run in a linked worktree whose project turns `leaf_self_check` to `flag`, with the
+        /// broker scripts identical in both checkouts. The guard keeps the directories alive.
+        async fn leaf_in_worktree(flag: bool) -> (AppState, tempfile::TempDir, i64, String) {
+            let (tmp, main, wt) = checkout_pair("tree/x");
+            // Git writes this in every linked worktree; the flag is read from the checkout it names.
+            let admin = main.join(".git").join("worktrees").join("wt");
+            std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+            for checkout in [&main, &wt] {
+                std::fs::create_dir_all(checkout.join("scripts")).unwrap();
+                std::fs::write(checkout.join("scripts").join("heavy.py"), "pass\n").unwrap();
+                std::fs::write(
+                    checkout.join("scripts").join("check_invariants.py"),
+                    "pass\n",
+                )
+                .unwrap();
+            }
+            std::fs::create_dir_all(main.join(".nucleos").join("workflow")).unwrap();
+            std::fs::write(
+                main.join(".nucleos").join("workflow").join("speed.yaml"),
+                format!("autonomy:\n  leaf_self_check: {flag}\n"),
+            )
+            .unwrap();
+            let state = test_state().await;
+            let (run_id, node_id, _) = seed_node_run(&state, "worktree", "leaf", Some(1_000)).await;
+            sqlx::query("UPDATE runs SET cwd = ? WHERE id = ?")
+                .bind(wt.to_str().unwrap())
+                .bind(run_id)
+                .execute(&state.pool)
+                .await
+                .unwrap();
+            (state, tmp, run_id, node_id)
+        }
+
+        async fn shell(state: &AppState, run_id: i64, tool: &str, command: &str) -> Decision {
+            decide(state, run_id, tool, json!({ "command": command })).await
+        }
+
+        fn assert_refused(decision: &Decision, what: &str) {
+            assert_eq!(decision.decision, "deny", "{what}: {}", decision.reason);
+            assert!(
+                decision.reason.contains(RULE),
+                "{what}: {}",
+                decision.reason
+            );
+        }
+
+        #[tokio::test]
+        async fn a_leaf_may_not_run_cargo_test_with_the_self_check_flag_on_or_off() {
+            for flag in [false, true] {
+                let (state, _tmp, run_id, node_id) = leaf_in_worktree(flag).await;
+                let decision = shell(&state, run_id, "Bash", "cargo test -p x").await;
+                assert_refused(&decision, "cargo test");
+                for text in [
+                    "tests are the gate's".to_owned(),
+                    "red_expected: [<names>]".to_owned(),
+                    format!("python scripts/heavy.py --agent leaf-{node_id} cargo fmt -p <crate>"),
+                    format!(
+                        "python scripts/heavy.py --agent leaf-{node_id} python scripts/check_invariants.py"
+                    ),
+                ] {
+                    assert!(
+                        decision.reason.contains(&text),
+                        "{text}: {}",
+                        decision.reason
+                    );
+                }
+                // The check form is named only when it is permitted.
+                assert_eq!(
+                    decision.reason.contains("cargo check -p <crate> --tests"),
+                    flag,
+                    "{}",
+                    decision.reason
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_leaf_may_not_reach_cargo_through_a_wrapper_a_cd_or_an_assignment() {
+            let (state, _tmp, run_id, node_id) = leaf_in_worktree(true).await;
+            for command in [
+                format!("python scripts/heavy.py --agent leaf-{node_id} cargo test -p x"),
+                format!("python scripts/heavy.py --agent leaf-{node_id} -- cargo test --workspace"),
+                format!("python scripts/heavy.py --agent leaf-{node_id} cargo check --workspace"),
+                "cd core && cargo test".to_owned(),
+                "RUSTFLAGS=-Dwarnings cargo build".to_owned(),
+                "cargo fmt -p core && cargo clippy --all-targets".to_owned(),
+            ] {
+                assert_refused(&shell(&state, run_id, "Bash", &command).await, &command);
+            }
+            assert_refused(
+                &shell(&state, run_id, "PowerShell", "cd core; cargo test -p x").await,
+                "PowerShell",
+            );
+        }
+
+        #[tokio::test]
+        async fn a_leaf_keeps_its_admitted_self_check_forms() {
+            for flag in [false, true] {
+                let (state, _tmp, run_id, node_id) = leaf_in_worktree(flag).await;
+                let heavy = format!("python scripts/heavy.py --agent leaf-{node_id}");
+                for command in [
+                    format!("{heavy} cargo fmt -p core"),
+                    format!("{heavy} python scripts/check_invariants.py"),
+                ] {
+                    assert_allowed(&shell(&state, run_id, "Bash", &command).await, &command);
+                }
+                for subcommand in ["check", "clippy"] {
+                    let command = format!("{heavy} cargo {subcommand} -p core --tests");
+                    let decision = shell(&state, run_id, "Bash", &command).await;
+                    if flag {
+                        assert_allowed(&decision, &command);
+                    } else {
+                        assert_refused(&decision, &command);
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_leaf_may_still_mention_cargo_and_run_what_does_not_compile() {
+            let (state, _tmp, run_id, _) = leaf_in_worktree(false).await;
+            assert_allowed(
+                &shell(&state, run_id, "Bash", "grep \"cargo test\" README.md").await,
+                "grep",
+            );
+            for command in [
+                "cargo fmt -p core --check",
+                "cargo metadata --no-deps",
+                "cargo tree",
+                "cargo --version",
+            ] {
+                let decision = shell(&state, run_id, "Bash", command).await;
+                assert!(
+                    !decision.reason.contains(RULE),
+                    "{command}: {}",
+                    decision.reason
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_run_that_is_not_a_leaf_may_still_run_cargo_test() {
+            let state = test_state().await;
+            let plain = seed_run(&state, "worktree", Some(1_000)).await;
+            assert_allowed(
+                &shell(&state, plain, "Bash", "cargo test -p x").await,
+                "a run with no node",
+            );
+            for kind in ["orchestrator", "root"] {
+                let (run_id, _, _) = seed_node_run(&state, "worktree", kind, Some(1_000)).await;
+                let decision = shell(&state, run_id, "Bash", "cargo test -p x").await;
+                assert!(
+                    !decision.reason.contains(RULE),
+                    "{kind}: {}",
+                    decision.reason
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn the_cargo_refusal_never_counts_toward_the_denial_limit() {
+            let (state, _tmp, run_id, _) = leaf_in_worktree(false).await;
+            for _ in 0..8 {
+                assert_refused(
+                    &shell(&state, run_id, "Bash", "cargo test -p x").await,
+                    "cargo test",
+                );
+            }
+            let denials: i64 = sqlx::query_scalar("SELECT denials FROM runs WHERE id = ?")
+                .bind(run_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+            assert_eq!(denials, 0);
+        }
+
+        #[test]
+        fn every_compiling_spelling_of_cargo_is_seen() {
+            for command in [
+                "cargo test",
+                "cargo t -p x",
+                "cargo b",
+                "cargo c",
+                "cargo r",
+                "cargo d",
+                "cargo bench",
+                "cargo doc",
+                "cargo rustc -p x",
+                "cargo nextest run --workspace",
+                "cargo build --workspace",
+                "cargo +nightly --color never clippy",
+                "cargo.exe check",
+                "/c/rust/bin/cargo test",
+                "env FOO=1 cargo test",
+                "timeout 600 cargo test",
+                "time cargo build 2>&1 | tail -5",
+                "ls; cargo test",
+                "(cd core && cargo test)",
+                "for p in a b; do cargo test -p $p; done",
+                "echo $(cargo test)",
+                "python3 scripts/heavy.py --prio 1 -- cargo test",
+            ] {
+                assert!(runs_compiling_cargo(command, Shell::Posix), "{command}");
+            }
+            assert!(runs_compiling_cargo(
+                "$env:RUST_LOG='x'; cargo test",
+                Shell::PowerShell
+            ));
+        }
+
+        #[test]
+        fn a_line_that_compiles_nothing_is_left_alone() {
+            for command in [
+                "cargo fmt -p core",
+                "cargo fmt --all -- --check",
+                "cargo metadata",
+                "cargo tree -i serde",
+                "cargo --version",
+                "grep \"cargo test\" x",
+                "rg 'cargo build' core",
+                "echo cargo test",
+                "git commit -m \"cargo test passes\"",
+                "python scripts/check_invariants.py",
+                "python scripts/heavy.py --agent leaf-a cargo fmt -p core",
+            ] {
+                assert!(!runs_compiling_cargo(command, Shell::Posix), "{command}");
+            }
+        }
+    }
+
+    /// A warm `Read` costs at most two SQL statements, counted from sqlx's own statement log.
+    mod warm_read_statements {
+        use super::*;
+        use std::fmt::Debug;
+        use std::sync::Mutex;
+        use tracing::Instrument;
+        use tracing::field::{Field, Visit};
+        use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+        use tracing_subscriber::registry::LookupSpan;
+
+        /// Only statements issued inside this span are counted, so a test sharing the process adds
+        /// none.
+        const COUNTED: &str = "counted_statements";
+
+        static STATEMENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        /// sqlx runs a SQLite statement on the connection's own thread, inside the caller's span. A
+        /// thread-local subscriber never sees that thread, so this layer is installed globally.
+        struct StatementLog;
+
+        impl<S> Layer<S> for StatementLog
+        where
+            S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+        {
+            fn on_event(&self, event: &tracing::Event<'_>, context: Context<'_, S>) {
+                if event.metadata().target() != "sqlx::query" {
+                    return;
+                }
+                let counted = context
+                    .event_scope(event)
+                    .is_some_and(|mut scope| scope.any(|span| span.name() == COUNTED));
+                if counted {
+                    let mut summary = Summary(String::new());
+                    event.record(&mut summary);
+                    STATEMENTS.lock().unwrap().push(summary.0);
+                }
+            }
+        }
+
+        struct Summary(String);
+
+        impl Visit for Summary {
+            fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+                if field.name() == "summary" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_warm_read_makes_at_most_two_statements() {
+            tracing::subscriber::set_global_default(
+                tracing_subscriber::registry().with(StatementLog),
+            )
+            .expect("no other test installs a global subscriber");
+            run_cache::set_test_ttl(Duration::from_secs(60));
+            let state = test_state().await;
+            let (run_id, _, _) = seed_node_run(&state, "worktree", "leaf", Some(1_000)).await;
+            let cold = answer(&state, run_id, "Read", read_input()).await;
+            assert_allowed(&cold.decision, "the cold read");
+
+            let warm = answer(&state, run_id, "Read", read_input())
+                .instrument(tracing::info_span!(COUNTED))
+                .await;
+            run_cache::set_test_ttl(Duration::ZERO);
+            assert_allowed(&warm.decision, "the warm read");
+
+            let statements = STATEMENTS.lock().unwrap().clone();
+            // Zero would mean the count sees nothing, not that the read is free: the verdict is
+            // recorded.
+            assert!(
+                (1..=2).contains(&statements.len()),
+                "a warm read ran {} statements: {statements:#?}",
+                statements.len()
+            );
+        }
     }
 }

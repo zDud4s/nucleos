@@ -402,8 +402,12 @@ impl ClaudeCliRunner {
         // A process meant to outlive its TURN must not outlive the DAEMON.
         // `TreeKiller` only runs on drop; a hard-killed daemon runs no destructor. `KEPT_ALIVE` is a
         // `Litter`, so the kernel takes the whole tree down with this process. Every run is enrolled.
-        if let Some(pid) = child.id() {
-            KEPT_ALIVE.adopt(pid);
+        // Adopted AFTER the sandbox door made the `TreeKiller`, so Windows may refuse (the child
+        // already sits in the killer's job); surface it rather than leave a silent leak.
+        if let Some(pid) = child.id()
+            && !KEPT_ALIVE.adopt(pid)
+        {
+            tracing::warn!(pid, "CLI not held by the kill-on-close litter");
         }
 
         // A steerable run's turns are written in their OWN task, concurrently with the stdout loop

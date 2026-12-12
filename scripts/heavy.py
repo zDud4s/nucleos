@@ -91,6 +91,7 @@ TerminateProcess.
 
 from __future__ import annotations
 
+import collections
 import hashlib
 import json
 import os
@@ -3835,8 +3836,8 @@ def ensure_sccache_server(env: dict, timeout: float = 15.0) -> None:
     """Start the shared sccache server OUTSIDE any job's kill-on-close job, before the child that
     would otherwise start it is spawned.
 
-    WHY (#802): the first rustc client starts the server, so it was born inside that run's job
-    object and died with it (normal exit, stall or pressure kill), cutting every other build's
+    WHY (#802, #811): the first rustc client starts the server, so it was born inside that run's
+    job object and died with it (normal exit, stall or pressure kill), cutting every other build's
     connection ("error reading compile response from server ... os error 10054").
 
     A non-zero exit means a server already runs. An isolated broker (NUCLEOS_HEAVY_DIR, the
@@ -3867,6 +3868,25 @@ def ensure_sccache_server(env: dict, timeout: float = 15.0) -> None:
         pass
 
 
+def _ensure_sccache_server(env: dict) -> None:
+    """#805: start the shared sccache server outside our jobs (heavy_sccache_server.py). Fails
+    open: a missing module or any error changes nothing."""
+    try:
+        exe = _sccache_exe(env)
+        if not exe or os.name != "nt":
+            return
+        if os.environ.get("NUCLEOS_HEAVY_LOCAL") or os.environ.get("NUCLEOS_HEAVY_DIR"):
+            return  # the broker's tests / an isolated broker: never start a real server
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import heavy_sccache_server  # type: ignore
+
+        heavy_sccache_server.ensure_server(env, exe)
+    except Exception:
+        pass
+
+
 def sccache_counters(env: dict, timeout: float = 5.0) -> dict | None:
     """Server-wide hit/miss/non-cacheable totals from `sccache --show-stats`, or None on any
     failure (no sccache, timeout, bad JSON). Best effort: it must never fail a job."""
@@ -3881,34 +3901,6 @@ def sccache_counters(env: dict, timeout: float = 5.0) -> dict | None:
         return parse_sccache_stats(out.stdout.decode("utf-8", "replace"))
     except Exception:
         return None
-
-
-def ensure_sccache_server(env: dict, timeout: float = 10.0) -> None:
-    """Start the shared sccache server from the broker, outside the job's kill-on-close Job
-    object (#811). Left to the first rustc wrapper call, it is born inside one job's tree, dies
-    when that job closes, and resets every other worktree's compile (os error 10054). An
-    "already running" failure is fine. Best effort: it must never fail a job.
-    NUCLEOS_HEAVY_SCCACHE_START=0 turns it off."""
-    try:
-        if os.environ.get("NUCLEOS_HEAVY_SCCACHE_START") == "0":
-            return
-        exe = _sccache_exe(env)
-        if not exe:
-            return
-        cmd = [exe, "--start-server"]
-        # No pipe the server could hold open, and no cwd inside a worktree it would pin.
-        kw: dict = dict(env=env, cwd=tempfile.gettempdir(), stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
-        if os.name != "nt":
-            subprocess.run(cmd, start_new_session=True, **kw)
-            return
-        base = 0x00000200 | 0x08000000  # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
-        try:
-            subprocess.run(cmd, creationflags=base | 0x01000000, **kw)  # breakaway
-        except OSError:
-            subprocess.run(cmd, creationflags=base, **kw)  # an outer job forbids breakaway
-    except Exception:
-        pass
 
 
 def parse_sccache_stats(text: str) -> dict | None:
@@ -5677,10 +5669,12 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                     stripped[k] = env.pop(k)
         if env is not None:
             pin_sccache_env(env)  # one server, one cache for every job (also a wrapper's cargo)
+            _ensure_sccache_server(argv, env)  # before the job below, so it outlives this run
         if env is not None and _is_cargo(argv):
             env.update(foreign_profile_env(env))  # #112: another user's profile in the cargo config
         if env is not None and (held or kind == "cargo" or cargo_argv):
             ensure_sccache_server(env)  # #802: before the child joins the kill-on-close job
+            _ensure_sccache_server(env)  # #805: WMI fallback when the job forbids breakaway
         ff = _failfirst_plan(argv, run_argv, directory)
         run_argv = ff.run_argv
         facts = _test_facts(argv)
@@ -5739,11 +5733,13 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         stop = mark_started(held)
         if stop is not None:
             return stop
+        tail = OutputTail()
         try:
-            code, stats = run_child(argv, env, None)
+            code, stats = run_child(argv, env, None, tap=tail.feed)
         except OSError as exc2:
             code, stats = _spawn_failed(argv, exc2), _new_stats()
-        append_log({
+            tail = None
+        fallback_row = {
             "v": LOG_VERSION, "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "token": had_token, "nested": nested, "in_held": in_held,
             "end": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -5752,7 +5748,9 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             "run_s": round(time.time() - t_start, 3), "compiled": stats["compiled"],
             "fp_hit": False, "fp_miss": False, "exit": code,
             "argv0": argv[0], "argv": _log_argv(argv), "broker_error": f"{type(exc).__name__}: {exc}",
-        }, _safe_state_dir())
+        }
+        _tail_save(tail, _safe_state_dir(), fallback_row)
+        append_log(fallback_row, _safe_state_dir())
         return code
 
     stop = mark_started(held)  # admitted: the unit's warm dir is in use from here on
@@ -5793,15 +5791,17 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         if env is not None and (_is_cargo(argv) or kind == "cargo"):
             ensure_sccache_server(env)  # before the child, so it is not born inside `job`
         sc_before = sccache_counters(env) if env is not None and _is_cargo(argv) else None
-        code, stats = run_child(run_argv, env, job, low=warm,
-                                progress=directory / "progress" / str(os.getpid()),
-                                yield_check=yield_check, on_test_phase=on_test_phase,
-                                tap=row_tap, facts=facts,
-                                held_dir=directory if own_held else None,
-                                held_extra=held_extra)
+        tail = OutputTail()
+        code, stats = _run_brokered(argv, run_argv, env, job, row, low=warm,
+                                    progress=directory / "progress" / str(os.getpid()),
+                                    yield_check=yield_check, on_test_phase=on_test_phase,
+                                    tap=_join_taps(row_tap, tail.feed), facts=facts,
+                                    held_dir=directory if own_held else None,
+                                    held_extra=held_extra)
     except OSError as exc:
         code, stats = _spawn_failed(argv, exc), _new_stats()
         row["broker_error"] = f"spawn: {exc}"
+        tail = None  # the command never ran: there is no output to keep
     except BaseException:
         _release_all(directory, lock_hash, holding, lease)
         raise
@@ -5860,6 +5860,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             _record_fingerprint(directory, fp, root, code, stats)
     except Exception as exc:  # a full disk must never change the job's exit code
         sys.stderr.write(f"heavy: could not record the fingerprint: {exc}\n")
+    _tail_save(tail, directory, row)
     append_log(row, directory)
     if rec.get("dedup_key") and not (stalled or preempted or pressure):
         _dedup_publish(directory, rec, arrival_q, code)
@@ -5907,6 +5908,34 @@ class _InertCache:
         return {}
 
 
+def _sccache_retry_mod():
+    """scripts/heavy_tests/heavy_sccache_retry.py, or None: without it a run is untouched
+    (fail-open). It sits in that directory because the tests map claims all of it for `broker`."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from heavy_tests import heavy_sccache_retry  # type: ignore
+
+        return heavy_sccache_retry
+    except Exception:
+        return None
+
+
+def _ensure_sccache_server(argv: list[str], env: dict) -> None:
+    mod = _sccache_retry_mod()
+    if mod is not None and (_is_cargo(argv) or any(a.endswith("gates.sh") for a in argv)):
+        mod.ensure_server(_sccache_exe(env), env)
+
+
+def _run_brokered(argv: list[str], run_argv: list[str], env: dict | None, job, row: dict,
+                  **kw) -> tuple[int, dict]:
+    """run_child; a cargo run that lost the sccache server runs once more without it (#799). A
+    wrapper is never repeated whole: its inner cargo calls come through the broker themselves."""
+    mod = _sccache_retry_mod() if _is_cargo(argv) else None
+    if mod is None:
+        return run_child(run_argv, env, job, **kw)
+    return mod.run(run_child, run_argv, env, job, row, **kw)
+
+
 def _join_taps(*taps):
     taps = [t for t in taps if t is not None]
     if len(taps) < 2:
@@ -5916,6 +5945,93 @@ def _join_taps(*taps):
         for t in taps:
             t(seg)
     return both
+
+
+# The end of each job's output, kept in `<state dir>/tails/` where it can be read after the job
+# is gone; the job's log.jsonl row names the file.
+TAIL_DIR_NAME = "tails"
+TAIL_MAX_LINES = 200
+TAIL_MAX_BYTES = 64 * 1024
+TAIL_KEEP_FILES = 200
+TAIL_KEEP_S = 7 * 86400.0
+
+
+class OutputTail:
+    """The last TAIL_MAX_LINES output segments, never more than TAIL_MAX_BYTES of them."""
+
+    def __init__(self) -> None:
+        self._lines: collections.deque[bytes] = collections.deque()
+        self._size = 0
+        self._lock = threading.Lock()  # stdout and stderr are pumped by two threads
+
+    def feed(self, seg: bytes) -> None:
+        """One segment of either stream, terminator included. A segment ending in a lone `\\r`
+        is a progress bar redraw, about to be overwritten: keeping them would push the real
+        lines out."""
+        if seg.endswith(b"\r"):
+            return
+        seg = seg[-TAIL_MAX_BYTES:]  # one huge line keeps only its end
+        with self._lock:
+            self._lines.append(seg)
+            self._size += len(seg)
+            while len(self._lines) > TAIL_MAX_LINES or self._size > TAIL_MAX_BYTES:
+                self._size -= len(self._lines.popleft())
+
+    def data(self) -> bytes:
+        with self._lock:
+            return b"".join(self._lines)
+
+    def save(self, directory) -> str | None:
+        """Write the tail to a new file under `directory`/tails and prune the older ones.
+        Returns the file's path, or None when it could not be written."""
+        tails = Path(directory).absolute() / TAIL_DIR_NAME
+        # The pid tells concurrent jobs apart; the random part, a reused pid within a second.
+        name = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{os.urandom(4).hex()}.log"
+        path = tails / name
+        try:
+            tails.mkdir(parents=True, exist_ok=True)
+            with open(path, "xb") as f:
+                f.write(self.data())
+        except OSError:
+            return None
+        _prune_tails(tails, keep=path)
+        return str(path)
+
+
+def _prune_tails(tails: Path, keep: Path) -> None:
+    """Remove tail files older than TAIL_KEEP_S, then the oldest beyond TAIL_KEEP_FILES. `keep`
+    (the file just written) counts towards the limit and is never removed."""
+    found: list[tuple[float, Path]] = []
+    try:
+        for f in tails.glob("*.log"):
+            if f.name == keep.name:
+                continue
+            try:
+                found.append((f.stat().st_mtime, f))
+            except OSError:
+                pass  # another broker pruned it first
+    except OSError:
+        return
+    found.sort(reverse=True)  # newest first
+    now = time.time()
+    for i, (mtime, f) in enumerate(found):
+        if i >= TAIL_KEEP_FILES - 1 or now - mtime > TAIL_KEEP_S:
+            try:
+                f.unlink()
+            except OSError:
+                pass  # already gone, or open in a reader
+
+
+def _tail_save(tail: OutputTail | None, directory: Path, row: dict) -> None:
+    """Write the tail and note its path in the job's log row; never changes the job's outcome."""
+    if tail is None:
+        return
+    try:
+        path = tail.save(directory)
+        if path:
+            row["output_tail"] = path
+    except Exception:
+        pass
 
 
 def _cache_hit(plan, argv: list[str], opts: dict) -> int:
