@@ -272,7 +272,7 @@ pub async fn resolve(pool: &SqlitePool, id: i64, outcome: &ShadowOutcome) -> sql
     .bind(outcome.proposal_id)
     .bind(resolved_at)
     .bind(id)
-    .execute(pool)
+    .execute(&super::writer(pool))
     .await?;
     Ok(res.rows_affected() > 0)
 }
@@ -305,6 +305,7 @@ pub async fn void_stale_thresholds(
     .fetch_all(pool)
     .await?;
     let now = super::now();
+    let writer = super::writer(pool);
     let mut changed = 0;
     for (action, rule_id) in pairs {
         let current = thresholds_hash(cfg, &action, &rule_id);
@@ -317,7 +318,7 @@ pub async fn void_stale_thresholds(
         .bind(&action)
         .bind(&rule_id)
         .bind(current)
-        .execute(pool)
+        .execute(&writer)
         .await?;
         changed += res.rows_affected();
     }
@@ -364,7 +365,7 @@ pub async fn void_pending(pool: &SqlitePool, id: i64) -> sqlx::Result<bool> {
     )
     .bind(super::now())
     .bind(id)
-    .execute(pool)
+    .execute(&super::writer(pool))
     .await?;
     Ok(res.rows_affected() > 0)
 }
@@ -434,7 +435,7 @@ pub async fn set_action_state(pool: &SqlitePool, row: &ActionStateRow) -> sqlx::
     .bind(since)
     .bind(&row.changed_by)
     .bind(&row.reason)
-    .execute(pool)
+    .execute(&super::writer(pool))
     .await?;
     Ok(())
 }
