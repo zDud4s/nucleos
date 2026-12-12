@@ -456,7 +456,7 @@ mod tests {
         let _lock = crate::execution::worktree::test_env_lock();
         let previous = std::env::var_os("NUCLEOS_RESOURCES_CACHES_RELOCATE");
         unsafe { std::env::remove_var("NUCLEOS_RESOURCES_CACHES_RELOCATE") };
-        let env = run_env("tok", 1, None, crate::speed::Capacity::solo());
+        let env = run_env("tok", 1, None, crate::speed::Capacity::solo(), false);
         if let Some(value) = previous {
             unsafe { std::env::set_var("NUCLEOS_RESOURCES_CACHES_RELOCATE", value) };
         }
