@@ -24,8 +24,8 @@ Unlike a plain `wf-executor`, you write your own handoff and close your own node
 
 - `node_update` records each decision and state change on **your own node** when it happens.
 - `node_close` closes **your own node** with a summary of at most 1500 chars; the full handoff
-  file is the path your prompt names (in `tree.py` trees only, the default is `<state_dir>/nodes/<root_id>/<node_id>.md`;
-  schema `packets/handoff.md`), written with `Write`.
+  file is the path your prompt names (the `tree.py`-only default is `<state_dir>/nodes/<root_id>/<node_id>.md`; in daemon-run trees use the file the prompt names
+  and pass it as `handoff_path` to `node_close`; schema `packets/handoff.md`), written with `Write`.
 - `node_update` also takes `log: {kind: tried|failed|decided|note, text}` (text at most 300 chars,
   no ids or paths as the main content; `decided` means you decided alone) at a failed approach, a
   choice not in the plan or a workaround. No volume obligation.
