@@ -231,10 +231,42 @@ pub async fn watchdog_pass(state: &AppState) {
     }
     for text in notices {
         tracing::warn!(notice = %text, "postgate watchdog");
-        if let Err(error) = crate::channels::owner_notice::notify_owner(state, text).await {
+        if let Err(error) = notify_owner(state, text).await {
             tracing::warn!(%error, "postgate watchdog: could not tell the owner");
         }
     }
+}
+
+/// Enqueues `text` to the primary channel's home conversation; with no destination the owner
+/// sees it in the app only. `channels::owner_notice::notify_owner` does the same, but it compiles
+/// in the app crate, above this one.
+async fn notify_owner(state: &crate::state::AppState, text: String) -> sqlx::Result<bool> {
+    use crate::channels::{access, contract, outbox};
+
+    let Some(primary) = access::primary(&state.pool).await? else {
+        return Ok(false);
+    };
+    let Some(home) = access::home_conversation(&state.pool, primary).await? else {
+        return Ok(false);
+    };
+    let mut tx = state.pool.begin().await?;
+    outbox::enqueue(
+        &mut tx,
+        &contract::ConversationKey::new(primary, home),
+        outbox::NewAction::Send {
+            reply_to: None,
+            parts: vec![contract::OutPart::Text { text }],
+            buttons: None,
+            silent: false,
+        },
+        outbox::Class::Notification,
+        None,
+        chrono::Utc::now(),
+    )
+    .await?;
+    tx.commit().await?;
+    outbox::wake(state, primary);
+    Ok(true)
 }
 
 #[cfg(test)]
