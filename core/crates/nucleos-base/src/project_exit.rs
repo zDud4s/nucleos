@@ -32,6 +32,8 @@ const CHAT_OBSERVATIONS: &str = "SELECT id FROM knowledge
 const PROJECT_SCOPED: &[&str] = &[
     "attention_heartbeats",
     "automation_firings",
+    // The project's branch-gc dry-run marker (migration 0401).
+    "branch_gc_dry_runs",
     "browser_profiles",
     "browser_sessions",
     "browser_sites",
@@ -94,6 +96,8 @@ const PROJECT_SCOPED: &[&str] = &[
     // project id, so they stay.
     "session_wakes",
     "shadow_decision_days",
+    // Readiness summary derived from the two rollups around it (migration 0405).
+    "shadow_readiness_summary",
     "shadow_reviewed_actions",
     // The house's rows (`project_id` NULL raw, '' daily) never match a project id, so they stay.
     "slot_samples",

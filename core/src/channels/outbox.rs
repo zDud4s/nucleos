@@ -690,6 +690,26 @@ mod tests {
         assert_eq!(Subject::CaptureDigest(3).to_text(), "capture_digest:3");
     }
 
+    #[tokio::test]
+    async fn the_failed_count_searches_by_channel_state_and_settled_at() {
+        let pool = crate::testdb::fresh_pool().await;
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM channel_outbox \
+             WHERE channel = ? AND state = 'failed' AND settled_at >= ?",
+        )
+        .bind("telegram")
+        .bind("2026-01-01")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(
+            plan.iter().any(|step| step.3.starts_with("SEARCH")
+                && step.3.contains("INDEX channel_outbox_failed")
+                && step.3.contains("settled_at>?")),
+            "{plan:?}"
+        );
+    }
+
     async fn insert(pool: &SqlitePool, channel: &str, state: &str, attempts: i64) -> i64 {
         sqlx::query_scalar(
             "INSERT INTO channel_outbox (channel, conversation, lane, action, payload, class, \
