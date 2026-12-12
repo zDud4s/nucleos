@@ -94,10 +94,10 @@ mod tests {
         )
         .bind(id)
         .bind(id)
-            .bind(status)
-            .execute(pool)
-            .await
-            .unwrap();
+        .bind(status)
+        .execute(pool)
+        .await
+        .unwrap();
     }
 
     fn holder(name: &str, node: &str, state: &str) -> Branch {

@@ -30,7 +30,10 @@ fn is_unnoted_capped(record: &Value, now: chrono::DateTime<chrono::Utc>) -> bool
 }
 
 /// Marks every such record of the job and returns the names of the ones just marked.
-fn mark_capped(manifest: &mut super::model::Manifest, now: chrono::DateTime<chrono::Utc>) -> Vec<String> {
+fn mark_capped(
+    manifest: &mut super::model::Manifest,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<String> {
     let Some(pending) = manifest
         .extra
         .get_mut("pending_starts")
@@ -79,10 +82,7 @@ pub(super) async fn note_capped(state: &AppState, job_id: &str) -> Result<(), St
              a branch that holds a slot may be dead",
             job.goal, job.id
         );
-        if let Err(error) = crate::storage::retry_write(|| {
-            notify_owner(state, text.clone())
-        })
-        .await
+        if let Err(error) = crate::storage::retry_write(|| notify_owner(state, text.clone())).await
         {
             tracing::warn!(job = %job.id, %error, "could not tell the owner of a capped start");
         }
