@@ -290,7 +290,10 @@ async fn held_by_run_of_own_tree(
     .bind(holder_run)
     .fetch_all(pool)
     .await?;
-    Ok(trees.into_iter().flatten().any(|tree| own_trees.contains(&tree)))
+    Ok(trees
+        .into_iter()
+        .flatten()
+        .any(|tree| own_trees.contains(&tree)))
 }
 
 /// The tree the run is a node of, and, for a conflict resolver, the tree of the branch whose merge

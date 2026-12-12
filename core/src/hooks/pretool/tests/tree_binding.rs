@@ -85,7 +85,11 @@ async fn an_approval_held_by_a_run_of_another_tree_does_not_bind() {
 
     let decision = decide(&state, mine, "Write", skill_write(SKILL)).await;
     assert_eq!(decision.decision, "deny", "got {:?}", decision.reason);
-    assert!(decision.reason.contains("no approved ticket bound to this tree"));
+    assert!(
+        decision
+            .reason
+            .contains("no approved ticket bound to this tree")
+    );
 }
 
 #[tokio::test]
@@ -96,5 +100,9 @@ async fn an_approval_held_by_a_session_does_not_bind() {
 
     let decision = decide(&state, run, "Write", skill_write(SKILL)).await;
     assert_eq!(decision.decision, "deny", "got {:?}", decision.reason);
-    assert!(decision.reason.contains("no approved ticket bound to this tree"));
+    assert!(
+        decision
+            .reason
+            .contains("no approved ticket bound to this tree")
+    );
 }
