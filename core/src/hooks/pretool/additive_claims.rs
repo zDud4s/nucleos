@@ -1,5 +1,5 @@
-//! A tree run may add claims to `nucleos.tests.yaml` without an owner-approved ticket (owner
-//! decision 2026-12-12), when the edit is purely additive: parse the file before and after the tool
+//! A tree run may add claims to `nucleos.tests.yaml` without an owner-approved ticket (an owner
+//! decision), when the edit is purely additive: parse the file before and after the tool
 //! call and require that the only difference is new file paths in the `paths` list of groups that
 //! already exist, each inside the run's own fenced paths and naming a file that exists. Anything
 //! else, and every doubt, answers `Err`, and the caller keeps today's behaviour (needs a ticket).
