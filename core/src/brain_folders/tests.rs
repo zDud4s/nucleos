@@ -108,9 +108,9 @@ pub(super) async fn run_backfill(pool: &SqlitePool) {
     panic!("the backfill never finished");
 }
 
-/// The seed statements of 0400, comment lines dropped.
+/// The seed statements of 0401, comment lines dropped.
 fn seed_statements() -> Vec<String> {
-    let sql = include_str!("../../migrations/0400_brain_folders.sql");
+    let sql = include_str!("../../migrations/0401_brain_folders.sql");
     let body: String = sql
         .lines()
         .filter(|line| !line.trim_start().starts_with("--"))
@@ -125,7 +125,7 @@ fn seed_statements() -> Vec<String> {
 
 #[tokio::test]
 async fn migration_seeds_fixed_folders_and_the_fill_files_by_scope_once() {
-    let pool = pool_migrated_through(399).await;
+    let pool = pool_migrated_through(400).await;
     let n1 = add_note(&pool, "remember the milk\nsecond line").await;
     let k_proj = add_lesson(&pool, "project", Some("nucleos"), "Use WAL").await;
     let k_proj2 = add_lesson(&pool, "project", Some("nucleos"), "Pool size").await;
@@ -138,7 +138,7 @@ async fn migration_seeds_fixed_folders_and_the_fill_files_by_scope_once() {
             .await
             .unwrap();
 
-    apply_migration(&pool, 400).await;
+    apply_migration(&pool, 401).await;
     let fixed: Vec<(String, String)> =
         sqlx::query_as("SELECT name, kind FROM brain_folders WHERE parent_id IS NULL ORDER BY id")
             .fetch_all(&pool)

@@ -36,6 +36,7 @@ mod agents;
 mod analytics;
 mod analytics_pipeline;
 mod areas;
+mod brain_folders;
 mod brains;
 mod central;
 mod chat_edit;
@@ -178,6 +179,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::route_index::routes())
         .merge(team::routes())
         .merge(themes::routes())
+        .merge(brain_folders::routes())
         .merge(tree_overview::routes())
         .merge(crate::tree_job::http::routes())
         .merge(crate::tree_job::open::routes())
