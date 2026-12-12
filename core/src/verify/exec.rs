@@ -765,6 +765,14 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
     env.extend(executor.warm_env(&claimed).await);
     env.extend(executor.gate_env(&claimed).await);
     env.extend(crate::verify::skip_clippy::env(&executor.pool, claimed.id).await);
+    let project_root = match claimed.project_id.as_deref() {
+        Some(project) => crate::inspect::project_root(&executor.pool, project)
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    env.extend(crate::verify::gate_crates::env(project_root.as_deref(), &claimed).await);
     // A unit of a VIP tree's branch queue-jumps in the broker: `--prio -1` on the default prefix,
     // and the env var for a unit that reaches `heavy.py` through `gates.sh`.
     let vip = crate::tree_job::slots::worktree_is_vip(&executor.pool, &claimed.worktree).await;
