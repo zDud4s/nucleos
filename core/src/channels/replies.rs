@@ -354,7 +354,7 @@ impl SweepReport {
 
 type FoundRun = (i64, String, String);
 
-/// The stored reply of a run that is no longer running; `None` while it runs, or when it has none.
+/// The stored reply of a run that has stopped running; `None` while it runs, or when it has none.
 async fn reply_of(pool: &SqlitePool, run_id: i64, status: &str) -> sqlx::Result<Option<String>> {
     if is_running(status) {
         return Ok(None);

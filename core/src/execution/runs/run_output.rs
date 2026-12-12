@@ -2,7 +2,7 @@
 //!
 //! Today both live in the `runs.stdout` / `runs.stderr` columns and this reads exactly those.
 //! It exists so that every consumer goes through one function: when a column holds a blob
-//! reference instead of the text (spec G6, step 2 adds the ref columns), only this file changes.
+//! reference instead of the text (the ref columns are added later), only this file changes.
 //! Until then the reference is always `None` and `resolve` is a pass-through, so nothing a caller
 //! sees differs from reading the column itself.
 
@@ -48,7 +48,7 @@ pub async fn get(pool: &SqlitePool, run_id: i64) -> Result<Option<RunOutput>, sq
 }
 
 /// `runs.status` together with the streams, read in one statement so a poll sees a status and the
-/// output that belongs to it. For the callers that used to select `status, stdout[, stderr]`.
+/// output that belongs to it. For the callers that select `status, stdout[, stderr]`.
 pub async fn get_with_status(
     pool: &SqlitePool,
     run_id: i64,
@@ -99,8 +99,8 @@ mod tests {
     async fn pool_with_run(stdout: Option<&str>, stderr: Option<&str>) -> (SqlitePool, i64) {
         let pool = crate::testdb::fresh_pool().await;
         let id: i64 = sqlx::query_scalar(
-            "INSERT INTO runs (prompt, status, stdout, stderr) VALUES ('p', 'done', ?, ?)
-             RETURNING id",
+            "INSERT INTO runs (prompt, status, created_at, stdout, stderr)
+             VALUES ('p', 'completed', 't', ?, ?) RETURNING id",
         )
         .bind(stdout)
         .bind(stderr)
