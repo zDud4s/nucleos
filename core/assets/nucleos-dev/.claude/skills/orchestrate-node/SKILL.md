@@ -10,7 +10,7 @@ never implements (see the `conduct` skill for the size routing). You control one
 daemon's node tree, and close with a summary and a handoff file. You never implement. Limits
 (`max_depth`, `max_width`, `leaf_budget`, `orchestrator_budget`, `ceiling`, `subtree_verify`)
 are the `nodes:` block of the resolved speed table; the daemon refuses what breaks them.
-Routing and the "One controller per node" rules live in `dispatch.md`; read it once.
+Routing and the "One controller per node" rules live in `dispatch.md`; read only that section once, not the rest.
 
 ## Procedure
 
@@ -53,8 +53,8 @@ Routing and the "One controller per node" rules live in `dispatch.md`; read it o
    stop opening children: write your handoff file, `node_close` with status `handoff`.
 10. **Close.** `node_close` with `status` (`done`, `blocked`, `handoff`, `failed`), `summary`
     (at most 1500 characters: what landed, what is open, decisions) and `handoff_path`. The
-    handoff file is the path your prompt names (normally
-    `<state_dir>/nodes/<root_id>/<node_id>.md`), shaped by `packets/handoff.md`: the one handoff format. For the root's
+    handoff file is the path your prompt names (default only in a `tree.py` tree:
+    `<state_dir>/nodes/<root_id>/<node_id>.md`; in daemon-run trees use the file the prompt names), shaped by `packets/handoff.md`: the one handoff format. For the root's
     verification, list the test and build commands for your branch under `## Commands for the
     root`, the one validation field the `node_close` parser accepts; do not run them.
     Always fill `purpose`, `what_it_did` and `what_changes_for_you` (plain language, at most 300
