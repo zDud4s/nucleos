@@ -319,9 +319,7 @@ pub async fn measure(pool: &sqlx::SqlitePool) {
     let checked = tokio::task::spawn_blocking(move || {
         candidates
             .into_iter()
-            .filter(|tree| {
-                !pace::InFlight::is_running(&(tree.owner_kind.clone(), tree.owner_id))
-            })
+            .filter(|tree| !pace::InFlight::is_running(&(tree.owner_kind.clone(), tree.owner_id)))
             .filter_map(|tree| {
                 let key = (tree.owner_kind.clone(), tree.owner_id);
                 let base = tree.base_sha.clone().expect("filtered to Some above");
@@ -336,7 +334,8 @@ pub async fn measure(pool: &sqlx::SqlitePool) {
     })
     .await
     .unwrap_or_default();
-    let (due_trees, due_fps): (Vec<LiveTree>, Vec<Option<Fingerprint>>) = checked.into_iter().unzip();
+    let (due_trees, due_fps): (Vec<LiveTree>, Vec<Option<Fingerprint>>) =
+        checked.into_iter().unzip();
     let mut fps: std::collections::HashMap<(String, i64), Option<Fingerprint>> = due_trees
         .iter()
         .map(|t| (t.owner_kind.clone(), t.owner_id))
