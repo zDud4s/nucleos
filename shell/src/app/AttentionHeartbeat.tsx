@@ -4,7 +4,7 @@ import { postAttention } from "../data/system";
 /** How often a focused, recently-used window says someone is here. */
 const HEARTBEAT_MS = 15000;
 
-/** Input older than this no longer counts as a person being here. */
+/** Input older than this does not count as a person being here. */
 const INPUT_WINDOW_MS = 45000;
 
 const INPUT_EVENTS = ["mousemove", "mousedown", "keydown", "wheel", "scroll", "touchstart"] as const;
