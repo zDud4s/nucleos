@@ -249,7 +249,7 @@ async fn notify_owner(state: &crate::state::AppState, text: String) -> sqlx::Res
     let Some(home) = access::home_conversation(&state.pool, primary).await? else {
         return Ok(false);
     };
-    let mut tx = state.pool.begin().await?;
+    let mut tx = crate::storage::begin_write(&state.pool).await?;
     outbox::enqueue(
         &mut tx,
         &contract::ConversationKey::new(primary, home),
