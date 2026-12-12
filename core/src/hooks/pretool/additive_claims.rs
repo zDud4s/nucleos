@@ -58,7 +58,11 @@ fn replace(text: &str, edit: &serde_json::Value) -> Option<String> {
         None => false,
         Some(flag) => flag.as_bool()?,
     };
-    let found = if old.is_empty() { 0 } else { text.matches(old).count() };
+    let found = if old.is_empty() {
+        0
+    } else {
+        text.matches(old).count()
+    };
     if found == 0 || (found > 1 && !all) {
         return None;
     }
@@ -89,7 +93,9 @@ fn additions(before: &str, after: &str) -> Result<Vec<String>, String> {
             }
         }
         if next != kept.len() {
-            return Err(format!("an existing entry of `{group}` was removed or moved"));
+            return Err(format!(
+                "an existing entry of `{group}` was removed or moved"
+            ));
         }
     }
     let mut seen = std::collections::BTreeSet::new();
@@ -134,7 +140,9 @@ fn claimable(path: &str, root: &Path, owned: &[String], shared: &[String]) -> Re
         && !path.starts_with('/')
         && !path.ends_with('/')
         && !path.contains(['*', '?', '[', ']', '{', '}', '!', '\\', ':'])
-        && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..");
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..");
     if !plain {
         return Err("not a plain file path (glob, directory or climbing path)".to_owned());
     }
@@ -145,8 +153,13 @@ fn claimable(path: &str, root: &Path, owned: &[String], shared: &[String]) -> Re
     ) {
         return Err("outside the paths this run owns".to_owned());
     }
-    let real = root.join(path).canonicalize().map_err(|_| "no such file in the worktree")?;
-    let top = root.canonicalize().map_err(|_| "the worktree cannot be resolved")?;
+    let real = root
+        .join(path)
+        .canonicalize()
+        .map_err(|_| "no such file in the worktree")?;
+    let top = root
+        .canonicalize()
+        .map_err(|_| "the worktree cannot be resolved")?;
     if real.starts_with(&top) && real.is_file() {
         Ok(())
     } else {

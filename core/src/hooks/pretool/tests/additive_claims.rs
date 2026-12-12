@@ -53,7 +53,11 @@ impl Fixture {
     }
 
     fn file(&self) -> String {
-        self.root.join("nucleos.tests.yaml").to_str().unwrap().to_owned()
+        self.root
+            .join("nucleos.tests.yaml")
+            .to_str()
+            .unwrap()
+            .to_owned()
     }
 
     async fn edit(&self, old: &str, new: &str) -> Decision {
@@ -69,15 +73,27 @@ impl Fixture {
 
 fn allowed(decision: &Decision) {
     assert_eq!(decision.decision, "allow", "got {:?}", decision.reason);
-    assert!(decision.reason.contains("only gains claims"), "{:?}", decision.reason);
+    assert!(
+        decision.reason.contains("only gains claims"),
+        "{:?}",
+        decision.reason
+    );
 }
 
 #[tokio::test]
 async fn one_new_file_in_own_paths_in_an_existing_group_is_allowed() {
     let fixture = Fixture::new(&["src/**", "nucleos.tests.yaml"]).await;
 
-    allowed(&fixture.edit("[core/, Cargo.toml]", "[core/, Cargo.toml, src/new.rs]").await);
-    allowed(&fixture.edit("- docs/\n", "- docs/\n        - src/new.rs\n").await);
+    allowed(
+        &fixture
+            .edit("[core/, Cargo.toml]", "[core/, Cargo.toml, src/new.rs]")
+            .await,
+    );
+    allowed(
+        &fixture
+            .edit("- docs/\n", "- docs/\n        - src/new.rs\n")
+            .await,
+    );
     let written = BASE.replace("Cargo.toml]", "Cargo.toml, src/new.rs]");
     allowed(&fixture.write(&written).await);
     let multi = json!({"file_path": fixture.file(), "edits": [
@@ -98,16 +114,34 @@ async fn an_edit_that_is_more_than_additive_claims_is_refused() {
     refused(fixture.edit("gates.sh docs", "gates.sh nothing").await);
     // A removed entry, and a removed entry hidden behind an added one.
     refused(fixture.edit("[core/, Cargo.toml]", "[core/]").await);
-    refused(fixture.edit("[core/, Cargo.toml]", "[core/, src/new.rs]").await);
+    refused(
+        fixture
+            .edit("[core/, Cargo.toml]", "[core/, src/new.rs]")
+            .await,
+    );
     // A moved entry.
-    refused(fixture.edit("[core/, Cargo.toml]", "[Cargo.toml, core/, src/new.rs]").await);
+    refused(
+        fixture
+            .edit("[core/, Cargo.toml]", "[Cargo.toml, core/, src/new.rs]")
+            .await,
+    );
     // A glob, a directory, a missing file, a path outside the fence.
     refused(fixture.edit("Cargo.toml]", "Cargo.toml, src/**]").await);
     refused(fixture.edit("Cargo.toml]", "Cargo.toml, src/]").await);
-    refused(fixture.edit("Cargo.toml]", "Cargo.toml, src/missing.rs]").await);
-    refused(fixture.edit("Cargo.toml]", "Cargo.toml, ../src/new.rs]").await);
+    refused(
+        fixture
+            .edit("Cargo.toml]", "Cargo.toml, src/missing.rs]")
+            .await,
+    );
+    refused(
+        fixture
+            .edit("Cargo.toml]", "Cargo.toml, ../src/new.rs]")
+            .await,
+    );
     // A whole-file write carrying one more change besides the claim.
-    let sneaky = BASE.replace("Cargo.toml]", "Cargo.toml, src/new.rs]").replace("version: 1", "version: 2");
+    let sneaky = BASE
+        .replace("Cargo.toml]", "Cargo.toml, src/new.rs]")
+        .replace("version: 1", "version: 2");
     refused(fixture.write(&sneaky).await);
     // An edit that matches nowhere, and YAML that does not parse.
     refused(fixture.edit("no such text", "src/new.rs").await);
