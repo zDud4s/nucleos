@@ -375,8 +375,13 @@ pub(crate) fn start_cli(
     #[cfg(test)]
     CLI_LAUNCHES.with(|count| count.set(count.get() + 1));
     let profile = crate::sandbox::profile_for(&sandbox_scope(request));
-    // Adopted into the kill-on-close litter before the `TreeKiller` is built, not after.
-    crate::sandbox::spawn_prepared_into(command, &profile, &super::stream::KEPT_ALIVE)
+    // Every CLI is enrolled in `KEPT_ALIVE` here, before the `TreeKiller` takes its own job:
+    // adopting afterwards can be refused by Windows (nested jobs) with nobody told.
+    crate::sandbox::spawn_prepared_into(
+        command,
+        &profile,
+        &crate::execution::runner::stream::KEPT_ALIVE,
+    )
 }
 
 /// A request with every control at its neutral value, for the runners' launch tests.
