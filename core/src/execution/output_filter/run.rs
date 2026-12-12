@@ -6,6 +6,8 @@ use super::{
     EXIT_SENTINEL, FLAG, LINE_MAX_CHARS, LOG_CAP_BYTES, PS_POSTAMBLE, View, footer,
     quote_powershell,
 };
+use crate::resources::kinds::{Creator, Owner, OwnerKind, SiteKind, SiteSpec};
+use crate::resources::sites::ensure_dir;
 use base64::Engine as _;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -254,7 +256,19 @@ impl Log {
             failed: None,
             cap,
         };
-        if let Err(error) = std::fs::create_dir_all(dir) {
+        let spec = SiteSpec {
+            kind: SiteKind::RunOutput,
+            path: dir.to_path_buf(),
+            project_id: None,
+            owner: Owner {
+                kind: OwnerKind::Run,
+                id: None,
+            },
+            created_by: Creator::Nucleos,
+            cap_bytes: SiteKind::RunOutput.default_cap_bytes(),
+            retention: SiteKind::RunOutput.default_retention(),
+        };
+        if let Err(error) = ensure_dir(spec) {
             log.failed = Some(error.to_string());
             return log;
         }
@@ -601,6 +615,17 @@ mod tests {
         // The view is built from the stream, not from the capped log.
         let printed = String::from_utf8(out).unwrap();
         assert!(printed.contains("line 2000"), "{printed}");
+    }
+
+    #[test]
+    fn log_open_creates_the_directory_through_the_site() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a").join("b");
+
+        let log = Log::open(&nested, 1_000_000);
+
+        assert!(nested.is_dir());
+        assert!(log.failed.is_none(), "{:?}", log.failed);
     }
 
     #[test]
