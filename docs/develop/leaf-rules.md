@@ -1,3 +1,8 @@
+---
+title: Leaf rules
+description: What a tree leaf is told, and why; diagnoses and measurements behind the rule text.
+---
+
 # Leaf rules: what a tree leaf is told, and why
 
 Spec: `2026-11-09-arvores-autonomia-design` (sections C, S; criteria 12, 15, 25). This page records the
