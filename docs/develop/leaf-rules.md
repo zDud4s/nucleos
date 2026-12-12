@@ -7,8 +7,7 @@ description: What a tree leaf is told, and why; diagnoses and measurements behin
 
 This page records the diagnoses and measurements that the leaf rule text depends on. The rule text itself
 lives in the bundle (`core/assets/nucleos-dev/`): `agents-block.md`, `.claude/agents/wf-leaf.md`,
-`wf-executor.md`, `.claude/skills/executor/SKILL.md`, `.claude/skills/orchestrate-node/SKILL.md`,
-`.nucleos/workflow/packets/node.md`.
+`wf-executor.md`, the executor and orchestrate-node skills, and the node packet.
 
 ## The single leaf cargo rule
 
@@ -26,10 +25,10 @@ scripts/fix_module_map.py`; split an oversize file, never raise the baseline). N
 
 1. **The rule a leaf read forbade it.** Before commit `cac9609a1` (2026-11-11), `wf-leaf.md` said "You run no
    tests, builds or checks" with no formatting exception. The only exception sat in
-   `orchestrate-node/SKILL.md:81-82`, which a leaf is told never to act on. A leaf that obeyed its own
+   the orchestrate-node skill (lines 81-82), which a leaf is told never to act on. A leaf that obeyed its own
    cockpit never formatted.
 2. **The owner's global rule** ("no subagent runs cargo", 2026-10-05) is loaded by the child CLIs too, and
-   the owner is the only one who may change it (the builder never edits `~/.claude/CLAUDE.md`).
+   the owner is the only one who may change it (the builder never edits the owner's global CLAUDE.md).
 3. **The hook.** The form `cargo fmt -p <crate>` is admitted only by the leaf self-check classifier
    (`governance/classifier/leaf_self_check.rs`); before it existed a leaf's cargo command was refused.
 4. The gate formats all of `core`, so a leaf's `cargo fmt -p` does not protect against drift from other
@@ -69,7 +68,7 @@ creation + cache read tokens). Before (2026-10-29 to 2026-11-10): n=489, median 
 and this page cannot claim it.
 
 What a leaf is given, by size (bytes of text the leaf sees): `agents-block.md` about 5.6 KB (always loaded),
-`wf-leaf.md` 6.1 KB, `executor/SKILL.md` 7.9 KB, the node prompt, the packet, plus the harness's own system
+`wf-leaf.md` 6.1 KB, the executor skill 7.9 KB, the node prompt, the packet, plus the harness's own system
 prompt, tool schemas and skill listing. The bundle text a leaf reads is about 20 KB, roughly 5k tokens, so
 even deleting all of it would give 14% of 35k. The 30% cut needs other levers, none of them rule text:
 
@@ -94,18 +93,18 @@ of the project's `AGENTS.md`. A project receives it only when a bundle version c
 `AGENTS.md` of a worktree made before that still has the old block; it is gitignored and not edited by hand.
 The marker text is `You are a headless node of a tree`, exactly the opening of the daemon's node prompt.
 
-`CLAUDE.md`: no bundle writes it (the daemon manages only the `AGENTS.md` block, see `bootstrap/SKILL.md`),
-and it is gitignored, so no committed file can carry the rule. The owner's `CLAUDE.md` in the main checkout
+CLAUDE.md: no bundle writes it (the daemon manages only the `AGENTS.md` block, see the bootstrap skill),
+and it is gitignored, so no committed file can carry the rule. The owner's CLAUDE.md in the main checkout
 has the rule but conditions it on `You are the agent for NucleOS tree node `, which does not match
 the prompt a node actually gets today. The owner must change that marker to `You are a headless node of a tree`.
 
 ## One dialect for skills and cockpits
 
-- The `tree.py` protocol text (`node_open`, handoff under `<state_dir>/nodes/`) must be marked "only in a
+- The `tree.py` protocol text (`node_open`, handoff files under the project state directory's nodes folder) must be marked "only in a
   `tree.py` tree" in the skills and cockpits a daemon tree materializes. The owner's session did this in
-  `orchestrate-node/SKILL.md`, `wf-orchestrator.md`, `wf-tree-orchestrator.md` and `wf-leaf.md`.
+  the orchestrate-node skill, `wf-orchestrator.md`, `wf-tree-orchestrator.md` and `wf-leaf.md`.
 - `wf-leaf` has `task_report`, and its description admits dispatch by the conductor for a small task
-  (consistent with `conduct/SKILL.md`). `wf-orchestrator` and `wf-tree-orchestrator` have no `verify` or
+  (consistent with the conduct skill). `wf-orchestrator` and `wf-tree-orchestrator` have no `verify` or
   `verify_status`.
-- `node_close` accepts the report `node_prompt` asks for (`packets/handoff.md`, validation field
+- `node_close` accepts the report `node_prompt` asks for (the handoff packet, validation field
   `## Commands for the root`).
