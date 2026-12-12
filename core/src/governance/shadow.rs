@@ -770,7 +770,8 @@ async fn shadow_readiness_incremental(
 
     // The rollup half. Only classes with a rollup row count as classes; a summary row holding just
     // kept reviewed actions (`day_rows = 0`) contributes to a class only if live rows create it.
-    let summary: Vec<(String, String, i64, i64, i64, i64, i64, i64, i64)> = sqlx::query_as(
+    type SummaryRow = (String, String, i64, i64, i64, i64, i64, i64, i64);
+    let summary: Vec<SummaryRow> = sqlx::query_as(
         "SELECT project_id, action_class, day_rows, total, withheld_total, would_pend,
                 reviewed_pend, kept_reviewed, kept_disagreed
          FROM shadow_readiness_summary",
