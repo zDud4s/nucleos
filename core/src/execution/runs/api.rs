@@ -484,7 +484,10 @@ pub struct RunStatusResponse {
     pub gate_exit_code: Option<i32>,
     pub gate_output: Option<String>,
     pub exit_code: Option<i32>,
+    // Not selected by `get_run`: filled from the run-output reader after the fetch.
+    #[sqlx(default)]
     pub stdout: Option<String>,
+    #[sqlx(default)]
     pub stderr: Option<String>,
     pub session_id: Option<String>,
     pub cost_usd: Option<f64>,
@@ -906,7 +909,7 @@ pub async fn get_run(
         // the two inputs `with_prompt_budget` needs to derive the pair of estimates this response
         // does answer.
         "SELECT id, project_id, status, mode, gate_status, gate_exit_code, gate_output, exit_code,
-                stdout, stderr, session_id, cost_usd, input_tokens, output_tokens, cache_read_tokens,
+                session_id, cost_usd, input_tokens, output_tokens, cache_read_tokens,
                 num_turns, context_fill, initial_context, tools_given, steerable, successor_run_id, chat_id, cache_creation_tokens,
                 authored_prompt_chars, model, effort, runner, route_mode, route_decision_id,
                 advised_runner, advised_model, advised_effort, route_failed, account_id
@@ -917,6 +920,12 @@ pub async fn get_run(
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .ok_or(StatusCode::NOT_FOUND)?;
+    let output = super::run_output::get(&state.pool, id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .unwrap_or_default();
+    run.stdout = output.stdout;
+    run.stderr = output.stderr;
 
     let (lineage, truncated) = super::lineage::load(&state.pool, id)
         .await

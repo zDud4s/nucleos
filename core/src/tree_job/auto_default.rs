@@ -689,13 +689,10 @@ async fn collect_decision_run(
     let Ok(number) = run_id.parse::<i64>() else {
         return set_run_result(pool, node_id, id, RUN_FAILED).await;
     };
-    let run: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT status, stdout FROM runs WHERE id = ?")
-            .bind(number)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-    let Some(answer) = run.and_then(|(status, stdout)| answer_of(&status, stdout.as_deref()))
+    let run = crate::execution::runs::run_output::get_with_status(pool, number)
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(answer) = run.and_then(|(status, out)| answer_of(&status, out.stdout.as_deref()))
     else {
         return set_run_result(pool, node_id, id, RUN_FAILED).await;
     };

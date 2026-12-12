@@ -352,7 +352,15 @@ impl SweepReport {
     }
 }
 
-type FoundRun = (i64, String, String, Option<String>);
+type FoundRun = (i64, String, String);
+
+/// The stored reply of a run that is no longer running; `None` while it runs, or when it has none.
+async fn reply_of(pool: &SqlitePool, run_id: i64, status: &str) -> sqlx::Result<Option<String>> {
+    if is_running(status) {
+        return Ok(None);
+    }
+    crate::execution::runs::run_output::stdout(pool, run_id).await
+}
 
 /// Finds turns that have no `channel_turn_replies` row, for every live channel that has a routing
 /// row (an unseeded channel would otherwise be scanned from run 0 and answer its whole history).
@@ -393,7 +401,7 @@ async fn discover_channel(
     // `;` is the character after `:`, so the range is exactly the `<channel>:` prefix and, unlike
     // `LIKE`, it uses the index.
     let runs: Vec<FoundRun> = sqlx::query_as(
-        "SELECT id, chat_id, status, stdout FROM runs \
+        "SELECT id, chat_id, status FROM runs \
          WHERE id > ? AND id <= ? AND mode = 'assistant' AND COALESCE(origin, '') <> 'task' \
          AND chat_id >= ? AND chat_id < ? \
          AND NOT EXISTS (SELECT 1 FROM channel_turn_replies t WHERE t.run_id = runs.id) \
@@ -405,6 +413,13 @@ async fn discover_channel(
     .bind(format!("{channel};"))
     .fetch_all(&state.pool)
     .await?;
+    // Read before the transaction opens, so no pool connection is waited on while it is held.
+    let mut found = Vec::with_capacity(runs.len());
+    for (run_id, chat_id, status) in runs {
+        let stdout = reply_of(&state.pool, run_id, &status).await?;
+        found.push((run_id, chat_id, status, stdout));
+    }
+    let runs = found;
 
     let mut tx = state.pool.begin().await?;
     let mut acked: Vec<contract::ConversationKey> = Vec::new();
@@ -458,18 +473,11 @@ pub struct OpenPass {
     pub running: Vec<RunningTurn>,
 }
 
-/// `(run_id, channel, conversation, status, stdout, created_at, pinged_at)` of an open turn.
-type OpenRow = (
-    i64,
-    String,
-    String,
-    String,
-    Option<String>,
-    String,
-    Option<String>,
-);
+/// `(run_id, channel, conversation, status, created_at, pinged_at)` of an open turn. The reply is
+/// read apart, through the run-output reader (`reply_of`).
+type OpenRow = (i64, String, String, String, String, Option<String>);
 
-const OPEN_TURNS: &str = "SELECT t.run_id, t.channel, t.conversation, r.status, r.stdout, \
+const OPEN_TURNS: &str = "SELECT t.run_id, t.channel, t.conversation, r.status, \
      r.created_at, t.pinged_at \
      FROM channel_turn_replies t JOIN runs r ON r.id = t.run_id \
      WHERE t.replied_at IS NULL";
@@ -520,7 +528,7 @@ pub async fn open_pass(state: &AppState, now: DateTime<Utc>) -> sqlx::Result<Ope
     .fetch_all(&state.pool)
     .await?;
     let mut out = OpenPass::default();
-    for (run_id, channel, conversation, status, stdout, created_at, pinged_at) in rows {
+    for (run_id, channel, conversation, status, created_at, pinged_at) in rows {
         let Some(key) = key_of(&channel, &conversation) else {
             continue;
         };
@@ -533,6 +541,7 @@ pub async fn open_pass(state: &AppState, now: DateTime<Utc>) -> sqlx::Result<Ope
             });
             continue;
         }
+        let stdout = reply_of(&state.pool, run_id, &status).await?;
         let text = final_text(run_id, &status, stdout.as_deref());
         if reply_once(state, &key, run_id, text, now).await? {
             out.report.replied += 1;
@@ -551,7 +560,7 @@ pub async fn reply_now(state: &AppState, run_id: i64) {
     .bind(run_id)
     .fetch_optional(&state.pool)
     .await;
-    let (_, channel, conversation, status, stdout, _, _) = match row {
+    let (_, channel, conversation, status, _, _) = match row {
         Ok(Some(row)) => row,
         Ok(None) => return,
         Err(error) => {
@@ -561,6 +570,13 @@ pub async fn reply_now(state: &AppState, run_id: i64) {
     };
     let Some(key) = key_of(&channel, &conversation).filter(|_| !is_running(&status)) else {
         return;
+    };
+    let stdout = match reply_of(&state.pool, run_id, &status).await {
+        Ok(stdout) => stdout,
+        Err(error) => {
+            tracing::warn!(%error, run_id, "channels: could not read the reply to answer");
+            return;
+        }
     };
     let text = final_text(run_id, &status, stdout.as_deref());
     if let Err(error) = reply_once(state, &key, run_id, text, Utc::now()).await {

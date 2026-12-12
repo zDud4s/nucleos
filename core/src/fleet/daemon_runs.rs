@@ -239,11 +239,13 @@ impl AgentSource for DaemonRuns {
             });
         }
         // No live buffer: either the run has not started writing, or it ended.
-        let (status, stdout_tail): (String, Option<String>) =
-            sqlx::query_as("SELECT status, substr(stdout, -8192) FROM runs WHERE id = ?")
-                .bind(run_id)
-                .fetch_one(&self.pool)
-                .await?;
+        let (status, output) = crate::execution::runs::run_output::get_with_status(&self.pool, run_id)
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)?;
+        let stdout_tail: Option<String> = output
+            .stdout
+            .as_deref()
+            .map(|text| crate::execution::runs::run_output::tail(text, 8192).to_owned());
         let live = matches!(state_of(&status), NodeState::Busy | NodeState::Idle);
         if live || from == FINAL_DONE {
             return Ok(LinesRead {

@@ -30,16 +30,17 @@ pub(super) async fn permanent_error(
     let Ok(number) = run_id.parse::<i64>() else {
         return Ok(None);
     };
-    let stderr: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT stderr FROM runs
-         WHERE id = ? AND status = 'failed' AND COALESCE(stdout, '') = ''",
-    )
-    .bind(number)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    Ok(stderr
-        .flatten()
+    let Some((status, output)) = crate::execution::runs::run_output::get_with_status(pool, number)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    if status != "failed" || !output.stdout.as_deref().unwrap_or("").is_empty() {
+        return Ok(None);
+    }
+    Ok(output
+        .stderr
         .filter(|error| super::retry::is_permanent_spawn_error(error)))
 }
 

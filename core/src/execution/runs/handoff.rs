@@ -514,15 +514,14 @@ pub(super) async fn prepare_handoff_successor_bounded(
     run_timeout: Option<std::time::Duration>,
     max_turns: Option<i64>,
 ) -> sqlx::Result<Option<HandoffSuccessor>> {
-    let (status, context_fill, existing_successor, job_id, transcript, steerable): (
+    let (status, context_fill, existing_successor, job_id, steerable): (
         String,
         Option<i64>,
         Option<i64>,
         Option<i64>,
-        Option<String>,
         i64,
     ) = sqlx::query_as(
-        "SELECT status, context_fill, successor_run_id, job_id, stdout, steerable
+        "SELECT status, context_fill, successor_run_id, job_id, steerable
          FROM runs WHERE id = ?",
     )
     .bind(run_id)
@@ -575,6 +574,7 @@ pub(super) async fn prepare_handoff_successor_bounded(
     // Read from the row rather than from memory: both callers reach here AFTER the terminal write,
     // so `stdout` is the finished stream, and `extract_reply` is the same parse the rest of the
     // daemon uses to turn one into a reply.
+    let transcript = super::run_output::stdout(pool, run_id).await?;
     let reply = transcript
         .as_deref()
         .and_then(crate::execution::runner::extract_reply);

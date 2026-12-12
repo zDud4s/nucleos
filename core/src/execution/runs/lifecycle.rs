@@ -20,6 +20,8 @@ pub(super) struct RunStopRow {
     pub(super) status: String,
     pub(super) mode: String,
     pub(super) exit_code: Option<i64>,
+    /// Not selected: filled from the run-output reader after the fetch.
+    #[sqlx(default)]
     pub(super) stderr: Option<String>,
     pub(super) successor_run_id: Option<i64>,
     pub(super) created_at: String,
@@ -79,8 +81,8 @@ pub async fn get_run_stop(
     Path(id): Path<i64>,
     Query(query): Query<StopQuery>,
 ) -> Result<Json<crate::execution::run_stop::RunStopResponse>, StatusCode> {
-    let row = sqlx::query_as::<_, RunStopRow>(
-        "SELECT status, mode, exit_code, stderr, successor_run_id, created_at, completed_at
+    let mut row = sqlx::query_as::<_, RunStopRow>(
+        "SELECT status, mode, exit_code, successor_run_id, created_at, completed_at
          FROM runs WHERE id = ?",
     )
     .bind(id)
@@ -88,6 +90,9 @@ pub async fn get_run_stop(
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .ok_or(StatusCode::NOT_FOUND)?;
+    row.stderr = super::run_output::stderr(&state.pool, id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let kind = crate::execution::run_stop::derive_kind(&row.status)
         .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
