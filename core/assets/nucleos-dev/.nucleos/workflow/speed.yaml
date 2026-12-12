@@ -51,6 +51,8 @@ tree:
   # Live leaves allowed across ALL of the project's trees (default 4). A leaf over it waits like one
   # over max_live_branches; automatic launches defer; the owner's tree_launch counts but is never refused.
   max_live_leaves: 4
+  # Minutes without a sign of life before the watchdog ends a live node run (read by the daemon; not stale_minutes).
+  lease_minutes: 30
   seed_gb_per_layer: 8
   lock_wait_minutes: 10
   stale_minutes: 30

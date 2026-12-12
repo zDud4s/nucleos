@@ -7,7 +7,7 @@
 //! - an orphan (a running branch node or leaf with no run) is started again from its stored launch
 //!   (a leaf only once it is [`ORPHAN_GRACE_SECS`] old; a leaf that keeps failing fails, as it has
 //!   no branch to park);
-//! - a live run whose lease (its last sign of life) is older than [`LEASE_TTL_SECS`] is ended as
+//! - a live run whose lease (its last sign of life) is older than the project's `tree.lease_minutes` ([`lease_from_yaml`], 30 minutes by default) is ended as
 //!   `interrupted`, so `wrap` starts the node again under its own `watchdog-` chain (a hang spends
 //!   nothing of the `died-` cap). The lease is renewed by `heartbeat`;
 //! - a relaunch that fails (here or in `wrap`) sets a backoff (60 s, doubling, at most 30 min) during
@@ -30,9 +30,32 @@ use super::open::{latest_launch, relaunch_node, run_is_live};
 use super::relaunch::{BudgetGate, budget_gate, refusal_question};
 use super::store;
 
-/// A live run with no sign of life for this long has lost its session. Safe to keep short because
-/// the lease is renewed from the run's own events and every hook call (`heartbeat`).
-pub(super) const LEASE_TTL_SECS: i64 = 30 * 60;
+/// The lease, in minutes, when `speed.yaml` sets no valid `tree.lease_minutes`.
+const DEFAULT_LEASE_MINUTES: i64 = 30;
+/// Larger values are clamped so the deadline arithmetic cannot overflow (about 10 years).
+const MAX_LEASE_MINUTES: i64 = 5_000_000;
+
+/// `tree.lease_minutes` of a `speed.yaml` text: how long a live run may show no sign of life before
+/// it has lost its session. A missing key, a wrong type, zero or a negative value give
+/// [`DEFAULT_LEASE_MINUTES`].
+pub(super) fn lease_from_yaml(text: &str) -> Duration {
+    let minutes = serde_yaml::from_str::<serde_yaml::Value>(text)
+        .ok()
+        .and_then(|doc| doc.get("tree")?.get("lease_minutes")?.as_i64())
+        .filter(|minutes| *minutes > 0)
+        .unwrap_or(DEFAULT_LEASE_MINUTES);
+    Duration::minutes(minutes.min(MAX_LEASE_MINUTES))
+}
+
+/// The lease of the project's `speed.yaml`, else the default. Safe to keep short because the lease
+/// is renewed from the run's own events and every hook call (`heartbeat`).
+fn lease_ttl(project_root: &str) -> Duration {
+    let text = std::fs::read_to_string(
+        std::path::Path::new(project_root).join(".nucleos/workflow/speed.yaml"),
+    )
+    .unwrap_or_default();
+    lease_from_yaml(&text)
+}
 /// The `tree_transitions` row (`key` = the run) that says the watchdog ended that run.
 const ENDED_TRANSITION: &str = "watchdog_end";
 const PARKED: &str = "parked";
@@ -365,7 +388,7 @@ async fn check_node(state: &AppState, node_id: &str, job_id: &str) -> Result<(),
             }
             let expired = last_beat(pool, node_id, &run_id)
                 .await
-                .is_some_and(|at| Utc::now() > at + Duration::seconds(LEASE_TTL_SECS));
+                .is_some_and(|at| Utc::now() > at + lease_ttl(&job.manifest.project_root));
             if expired && let Ok(number) = run_id.parse::<i64>() {
                 mark_ended(pool, node_id, &run_id).await?;
                 // Ending it makes it a run that died without a report: `wrap` starts the node again.
@@ -801,10 +824,80 @@ mod tests {
         assert_eq!(leaf_row(&state).await.1, None);
     }
 
-    /// The lease is half an hour.
+    #[test]
+    fn a_missing_mistyped_zero_or_negative_lease_is_half_an_hour() {
+        let half_hour = Duration::minutes(30);
+        for text in [
+            "",
+            "tree: {}",
+            "tree:\n  lease_minutes: soon",
+            "tree:\n  lease_minutes: 0",
+            "tree:\n  lease_minutes: -5",
+            "tree:\n  lease_minutes: 1.5",
+            ": not yaml [",
+        ] {
+            assert_eq!(lease_from_yaml(text), half_hour, "{text:?}");
+        }
+        assert_eq!(
+            lease_from_yaml("tree:\n  lease_minutes: 45"),
+            Duration::minutes(45)
+        );
+    }
+
+    #[test]
+    fn a_huge_lease_does_not_overflow_the_deadline() {
+        let ttl = lease_from_yaml("tree:\n  lease_minutes: 9223372036854775807");
+        assert!(Utc::now().checked_add_signed(ttl).is_some());
+    }
+
+    #[test]
+    fn the_shipped_speed_yaml_gives_half_an_hour() {
+        let text = include_str!("../../assets/nucleos-dev/.nucleos/workflow/speed.yaml");
+        assert_eq!(lease_from_yaml(text), Duration::minutes(30));
+        assert!(text.contains("lease_minutes: 30"));
+    }
+
+    #[tokio::test]
+    async fn a_project_speed_yaml_changes_what_the_sweep_expires() {
+        let project = tempfile::tempdir().unwrap();
+        let workflow = project.path().join(".nucleos/workflow");
+        std::fs::create_dir_all(&workflow).unwrap();
+        std::fs::write(workflow.join("speed.yaml"), "tree:\n  lease_minutes: 120\n").unwrap();
+        let state = state().await;
+        seed_node(&state, Some(53)).await;
+        let mut job = store::load(&state.pool, JOB).await.unwrap().unwrap();
+        job.manifest.project_root = project.path().to_string_lossy().into_owned();
+        store::save(&state.pool, &job).await.unwrap();
+        sqlx::query(
+            "INSERT INTO runs (id, prompt, status, created_at) VALUES (53, 'p', 'running', ?)",
+        )
+        .bind(OLD)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        beat(&state.pool, NODE).await.unwrap();
+        let beat_ago = |minutes: i64| (Utc::now() - Duration::minutes(minutes)).to_rfc3339();
+
+        for (minutes, ended) in [(90, false), (150, true)] {
+            sqlx::query("UPDATE node_watchdog SET beat_at = ? WHERE node_id = ?")
+                .bind(beat_ago(minutes))
+                .bind(NODE)
+                .execute(&state.pool)
+                .await
+                .unwrap();
+            sweep(&state).await;
+            assert_eq!(
+                ended_by_watchdog(&state.pool, NODE, "53").await,
+                ended,
+                "{minutes} minutes with a 120 minute lease"
+            );
+        }
+    }
+
+    /// The default lease is half an hour.
     #[tokio::test]
     async fn the_lease_is_half_an_hour_and_the_end_it_causes_is_marked_as_the_watchdogs() {
-        assert_eq!(LEASE_TTL_SECS, 30 * 60);
+        assert_eq!(lease_ttl("C:/nowhere"), Duration::minutes(30));
         let state = state().await;
         seed_node(&state, Some(53)).await;
         sqlx::query(
