@@ -222,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn docs_path_refuses_the_ai_directory_itself_and_its_other_children() {
+    fn docs_path_refuses_the_state_dir_itself_and_its_other_children() {
         for path in [
             "<state_dir>",
             "<state_dir>/",

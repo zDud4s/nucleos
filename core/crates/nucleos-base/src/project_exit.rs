@@ -85,6 +85,8 @@ const PROJECT_SCOPED: &[&str] = &[
     "project_slots",
     "proposals",
     "repo_trigger_state",
+    // The resource manager's audit of reclaim decisions taken for the project: its history.
+    "resource_actions",
     "run_presets",
     "runs",
     "scheduler_state",
@@ -108,6 +110,9 @@ const PROJECT_SCOPED: &[&str] = &[
     "target_watch",
     // Their event log hangs off task_claims (VIA_PARENT below).
     "task_claims",
+    // The project's task metrics (migration 0386): per-project history. The owner's interventions
+    // hang off them and are deleted in `remove`, ahead of the loop.
+    "task_metrics",
     "task_sessions",
     // Jobs with no project never match. `tree_transitions` and `tree_budgets` have no `project_id`
     // and no foreign key, so neither this list nor VIA_PARENT reaches them: they are written out
@@ -126,6 +131,9 @@ const PROJECT_SCOPED: &[&str] = &[
     "workflow_records",
     "worktree_touched_paths",
     "worktrees",
+    // Ledger rows of the project's write sites. Only the rows go, never the directories; a re-added
+    // folder registers its sites again. Rows with no project (`project_id` NULL) never match.
+    "write_sites",
 ];
 
 /// The tables that belong to a project through a parent rather than by carrying its name.
@@ -149,11 +157,12 @@ const VIA_PARENT: &[(&str, &str, &str)] = &[
     // The CASCADE would take it anyway; listing it keeps the forget explicit.
     ("run_loadout", "run_id", "runs"),
     // The owner's path approvals on a ticket (migration 0383). The CASCADE would take them too.
+    ("task_approved_merges", "task_id", "task_claims"),
     ("task_approved_paths", "task_id", "task_claims"),
     // A task claim's event log, owned through its task.
     ("task_claim_events", "task_id", "task_claims"),
     ("task_claim_reports", "task_id", "task_claims"),
-    // The append-only facts journal of a tree job (migration 0355): owned by the project through its
+    // The append-only facts journal of a tree job (migration 0356): owned by the project through its
     // tree job only, like the claim logs above.
     ("tree_journal", "tree_job_id", "tree_jobs"),
 ];
@@ -578,6 +587,9 @@ pub async fn remove(
                     SELECT id FROM work_nodes WHERE project_id = ?1 AND id = root_id
                     UNION
                     SELECT root_node_id FROM tree_jobs WHERE project_id = ?1)",
+            // The owner's interventions on a task (migration 0386): no foreign key, like the above.
+            "DELETE FROM task_interventions
+              WHERE task_id IN (SELECT id FROM task_metrics WHERE project_id = ?1)",
         ] {
             forgotten += sqlx::query(sql)
                 .bind(project_id)
@@ -718,7 +730,7 @@ fn too_big_beside(root: &Path, homes: impl IntoIterator<Item = String>) -> bool 
         .components()
         .filter(|part| matches!(part, Component::Normal(_)))
         .count();
-    if normal < 2 {
+    if normal < 2 || macos_system_folder(root) {
         return true;
     }
     // The home directory, and everything it is inside: `C:/Users` is the one that gets missed, and
@@ -733,6 +745,41 @@ fn too_big_beside(root: &Path, homes: impl IntoIterator<Item = String>) -> bool 
         }
     }
     false
+}
+
+/// PURE (no file system): the macOS folders two components deep that hold far more than a project.
+///
+/// Refused: a whole mounted disk (`/Volumes/<name>`), `/Users/Shared`, `/Applications` and anything
+/// inside it (an installed app, never a project), and anything under `/System`. Matched on path
+/// components and case-insensitively, as the default macOS volume is; a `/`-rooted path holding
+/// `..` is refused too, since its depth says nothing. Applied on every OS: these
+/// names only match a path rooted at `/` with no drive prefix, which Windows refuses as relative
+/// already, and on Linux a refusal there costs one sentence, never a disk.
+fn macos_system_folder(root: &Path) -> bool {
+    use std::path::Component;
+
+    let mut components = root.components();
+    if components.next() != Some(Component::RootDir) {
+        return false;
+    }
+    let mut names = Vec::new();
+    for part in components {
+        match part {
+            Component::Normal(name) => names.push(name.to_str().unwrap_or_default()),
+            // `..` makes the depth meaningless (`/Volumes/Disk/x/..` is the disk): refuse.
+            _ => return true,
+        }
+    }
+    let is = |index: usize, expected: &str| {
+        names
+            .get(index)
+            .is_some_and(|name| name.eq_ignore_ascii_case(expected))
+    };
+    let depth = names.len();
+    (is(0, "Volumes") && depth <= 2)
+        || (is(0, "Users") && is(1, "Shared") && depth <= 2)
+        || is(0, "Applications")
+        || is(0, "System")
 }
 
 /// Whether this project's folder may be deleted, and why not when it may not.
@@ -1963,6 +2010,24 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+            sqlx::query(
+                "INSERT INTO task_metrics
+                     (id, project_id, source, size_class, requested_at, created_at, updated_at)
+                 VALUES (?, ?, 'tree', 'small', 'x', 'x', 'x')",
+            )
+            .bind(format!("m-{project}"))
+            .bind(project)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO task_interventions (task_id, kind, at, source, source_ref)
+                 VALUES (?, 'correction', 'x', 'prompt', 'r')",
+            )
+            .bind(format!("m-{project}"))
+            .execute(&pool)
+            .await
+            .unwrap();
         }
 
         remove(&pool, "alpha", true).await.unwrap();
@@ -1971,6 +2036,8 @@ mod tests {
             ("task_claims", 1_i64),
             ("task_claim_events", 1),
             ("task_sessions", 1),
+            ("task_metrics", 1),
+            ("task_interventions", 1),
         ] {
             let left: i64 =
                 sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
@@ -1981,6 +2048,13 @@ mod tests {
                 left, expected,
                 "{table}: alpha's rows must go and bravo's must stay"
             );
+        }
+        for sql in [
+            "SELECT id FROM task_metrics",
+            "SELECT task_id FROM task_interventions",
+        ] {
+            let kept: String = sqlx::query_scalar(sql).fetch_one(&pool).await.unwrap();
+            assert_eq!(kept, "m-bravo", "{sql}: the surviving row must be bravo's");
         }
     }
 
@@ -2384,6 +2458,50 @@ mod tests {
         assert!(too_big_beside(Path::new("/home/someone"), home()));
         assert!(too_big_beside(Path::new("/home"), home()));
         assert!(!too_big_beside(Path::new("/home/someone/repos"), home()));
+    }
+
+    /// A whole external disk, the shared account folder, installed apps and the system: refused by
+    /// component matching alone, so this runs on every OS (`/x` parses as root + names on Windows).
+    #[test]
+    fn macos_disks_shared_apps_and_system_folders_are_never_deleted() {
+        for refused in [
+            "/Volumes/Backup",
+            "/volumes/backup",
+            "/Users/Shared",
+            "/Applications",
+            "/Applications/Xcode.app",
+            "/Applications/Tools/thing",
+            "/System",
+            "/System/Library",
+            "/System/Volumes/Data/x",
+            "/Volumes/Backup/work/..",
+        ] {
+            assert!(macos_system_folder(Path::new(refused)), "{refused}");
+        }
+        for allowed in [
+            "/Volumes/Backup/work",
+            "/Users/Shared/work",
+            "/Users/me/repos/alpha",
+            "/opt/Applications/x",
+            "C:/System/x",
+            "repos/System",
+        ] {
+            assert!(!macos_system_folder(Path::new(allowed)), "{allowed}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn too_big_beside_refuses_the_macos_folders_and_keeps_projects_inside_a_disk() {
+        let nowhere = || Vec::<String>::new();
+        assert!(too_big_beside(Path::new("/Volumes/Backup"), nowhere()));
+        assert!(too_big_beside(Path::new("/Users/Shared"), nowhere()));
+        assert!(too_big_beside(Path::new("/Applications/X"), nowhere()));
+        assert!(too_big_beside(Path::new("/System/Library"), nowhere()));
+        assert!(!too_big_beside(
+            Path::new("/Volumes/Backup/alpha"),
+            nowhere()
+        ));
     }
 
     /// A monorepo and one of its own packages, both on the roster: deleting the outer folder would

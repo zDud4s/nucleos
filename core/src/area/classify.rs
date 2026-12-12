@@ -55,7 +55,14 @@ fn starts_a_word(text: &str, keyword: &str) -> bool {
 /// Fills `agents.area` for `source = 'user'` rows that have none; returns how many were set. Only
 /// an existing `areas` row is written, and an area the owner already set is never touched, so a
 /// second run sets nothing.
+///
+/// This is the area module's startup step, so it also writes the seed principles
+/// ([`super::seed_craft_principles`], idempotent); a failure there is logged and does not stop the
+/// classification.
 pub async fn classify_user_agents(pool: &SqlitePool) -> sqlx::Result<usize> {
+    if let Err(error) = super::seed_craft_principles(pool).await {
+        tracing::warn!(%error, "could not seed the area principles");
+    }
     let rows: Vec<(String, String)> =
         sqlx::query_as("SELECT id, speciality FROM agents WHERE source = 'user' AND area IS NULL")
             .fetch_all(pool)

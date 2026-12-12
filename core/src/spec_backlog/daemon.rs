@@ -441,9 +441,25 @@ fn spec_tree_body(request: &TreeRequest) -> Result<serde_json::Value, String> {
         .project_id
         .as_deref()
         .ok_or_else(|| "the spec has no project, and a tree needs one".to_owned())?;
+    let stem = request
+        .feature_branch
+        .strip_prefix("spec/")
+        .unwrap_or(&request.feature_branch);
+    let title: String = format!("Finish spec {stem}")
+        .chars()
+        .take(crate::tree_job::http::LAUNCH_TITLE_MAX)
+        .collect();
+    let purpose: String = format!(
+        "Carries the spec {stem} through to its end and lands it on the integration branch."
+    )
+    .chars()
+    .take(crate::tree_job::http::LAUNCH_PURPOSE_MAX)
+    .collect();
     Ok(serde_json::json!({
         "id": request.id,
         "goal": request.goal,
+        "title": title,
+        "purpose": purpose,
         "feature_branch": request.feature_branch,
         "project_root": request.project_root,
         "project_id": project_id,
@@ -813,9 +829,15 @@ pub async fn settle_intent(
             false
         }
         Ok(report) => {
-            if report.deferred_reason.is_some() {
-                // Held at the global branch cap: it clears by itself as branches land, so the
-                // intent keeps waiting and no disk line is written.
+            // A spec held for a later pass (a tree live at the ceiling) keeps the intent whatever
+            // its age, even beside specs short of disk: the sweep must still adopt its tree.
+            let held = !report.retry.is_empty();
+            if held {
+                note_failure(pool, project_id).await;
+            }
+            if held || report.deferred_reason.is_some() {
+                // Held for a later pass, or at the global branch cap (it clears by itself as
+                // branches land): the intent keeps waiting and no disk line is written.
                 false
             } else if intent_is_past_ceiling(created_at) {
                 // A line in the feed, never a decision: answering cannot make the disk bigger.
@@ -1830,6 +1852,52 @@ mod tests {
 
         assert!(intents(&state).await.is_empty());
         assert!(!backing_off(&state.pool, "sweep-failing-old").await);
+    }
+
+    /// AC27 / E3: a tree still live at the 24 h ceiling comes back in `retry`. Its intent is kept
+    /// past the intent ceiling, even beside a spec short of disk, so the sweep adopts the tree after
+    /// a backoff; nothing goes to the owner.
+    #[tokio::test]
+    async fn a_tree_live_at_the_ceiling_keeps_its_intent_for_the_sweep_to_adopt() {
+        let state = sweep_state().await;
+        store::write_finish_intent_at(&state.pool, "sweep-live", &hours_ago(25))
+            .await
+            .unwrap();
+        store::write_finish_intent_at(&state.pool, "sweep-live-disk", &hours_ago(25))
+            .await
+            .unwrap();
+        let pass = |_state: AppState, project: String| async move {
+            let deferred = if project == "sweep-live-disk" {
+                vec!["spec-short-of-disk".to_owned()]
+            } else {
+                Vec::new()
+            };
+            Ok::<_, FinishError>(FinishReport {
+                retry: vec!["spec-with-a-live-tree".to_owned()],
+                deferred,
+                ..Default::default()
+            })
+        };
+
+        sweep_with(&state, pass).await;
+
+        assert_eq!(
+            intent_projects(&state).await,
+            vec!["sweep-live".to_owned(), "sweep-live-disk".to_owned()],
+            "a held spec keeps its intent past the ceiling"
+        );
+        for project in ["sweep-live", "sweep-live-disk"] {
+            assert!(backing_off(&state.pool, project).await, "{project} waits");
+            assert!(
+                feed_lines(&state, project).await.is_empty(),
+                "{project}: nothing dropped, nothing announced"
+            );
+        }
+        let owner_decisions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM decisions")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(owner_decisions, 0, "never a question for the owner");
     }
 
     #[tokio::test]

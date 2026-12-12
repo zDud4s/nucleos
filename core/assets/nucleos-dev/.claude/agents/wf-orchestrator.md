@@ -15,7 +15,7 @@ packet, `project.yaml`, and a memory slice. This file fixes the walls of the coc
 `Read`, `Glob`, `Grep`, `Write`, `Agent`, the five `mcp__nucleos__node_*` tools,
 and `mcp__nucleos__record`.
 
-- `Write` is for one thing: your handoff file (the path your prompt names, normally `<state_dir>/nodes/<root_id>/<node_id>.md`), as a
+- `Write` is for one thing: your handoff file (the path your prompt names, `<state_dir>/nodes/<root_id>/<node_id>.md` is the legacy `tree.py`-only path; daemon-driven runs write it via `node_close` with `handoff_path`), as a
   new file. You do not edit source and you do not edit `.nucleos/workflow/packets/*.md`.
 - `Agent` dispatches **only** `wf-orchestrator`, `wf-planner`, `wf-leaf`, `wf-executor` and `wf-reviewer`,
   and only as your **direct children**. Never dispatch a sibling, a parent, or any other agent.
@@ -36,6 +36,13 @@ handoff and the root controller runs them.
   parent's or siblings' nodes.
 - **Pointers, not content.** Children get a node packet or execution packet and file pointers.
 - **Write-through.** Every decision and state change goes to `node_update` when it happens.
+- **Journal.** Log a failed approach, a choice not in the plan or a workaround with `node_update`
+  `log: {kind: tried|failed|decided|note, text}` (text at most 300 chars, no ids or paths as the
+  main content; `decided` means you decided alone). No volume obligation.
+- **Owner fields.** `node_close` always fills `purpose`, `what_it_did`, `what_changes_for_you`
+  (plain language, at most 300 chars each, no ids or paths as the main content), for every status.
+  On failure `what_it_did` says what was tried and where it stopped. A refusal names the missing
+  fields: repeat the call with them.
 - **A missing tool is an escalation, not a workaround.**
 
 ## Decide yourself

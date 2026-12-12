@@ -219,6 +219,7 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     // a branch that conflicts and goes to the resolver (held, as `job_item_conflicted` is), a manifest
     // that cannot be read, a root run that did not start, and a node left without its relaunch.
     work_tree_pending: { tone: "info", label: "node tree start admitted" },
+    work_tree_pending_stale: { tone: "paused", label: "node tree start waiting for days" },
     work_tree_conflict: { tone: "paused", label: "node tree branch did not merge" },
     work_tree_corrupt: { tone: "danger", label: "node tree unreadable" },
     work_tree_root_start_failed: { tone: "danger", label: "node tree root did not start" },
@@ -302,6 +303,9 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     // as still going.
     vcs_request_settled: { tone: "info", label: "git request no longer needs you" },
     vcs_resolution_started: { tone: "info", label: "conflict resolution started" },
+    // The resolver continued an earlier, stopped resolution of the same operation from its saved
+    // work (`resolver/continuation.rs`): a fact.
+    vcs_resolution_continued: { tone: "info", label: "conflict resolution continued" },
     vcs_resolution_cancelled: { tone: "off", label: "conflict resolution stopped" },
     // The resolver set a head-of-line row aside for an hour (`resolver/skips.rs`): it cannot start it and needs a person.
     vcs_resolution_skipped: { tone: "pending", label: "conflict resolution skipped" },
@@ -385,13 +389,15 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     backup_taken: { tone: "info", label: "automatic backup taken" },
     backup_failed: { tone: "danger", label: "automatic backup failed" },
     "web.read": { tone: "info", label: "web page read" },
-    // A recorded voice memo (`integrations/voice.rs`); the line names the row, never the words.
+    // `integrations/voice.rs`: a memo is a document and gets a line (a dictation gets none); the line never carries the words.
     "voice.memo": { tone: "info", label: "voice memo recorded" },
     // `execution/runs/limit_brake.rs` (raw SQL): claude launches are held while the plan limit or the failure breaker pauses them; the journal's briefing counts these lines.
     claude_run_limit: { tone: "paused", label: "claude launches held by a limit" },
   },
-  /** Rule settings are shell derivations: armed is stated, capped is a ceiling, and never-fires is a fault. */
-  rule: { armed: { tone: "info", label: "armed" }, "never-fires": { tone: "danger", label: "never fires" }, capped: { tone: "paused", label: "capped today" }, unseen: { tone: "info", label: "no commit seen yet" } },
+  /** Rule settings are shell derivations: armed is stated, capped is a ceiling, and never-fires is a fault.
+   * `inert` is the settings read listing an enabled rule whose trigger cannot fire until a setting is added, so it is held.
+   */
+  rule: { armed: { tone: "info", label: "armed" }, "never-fires": { tone: "danger", label: "never fires" }, capped: { tone: "paused", label: "capped today" }, unseen: { tone: "info", label: "no commit seen yet" }, inert: { tone: "paused", label: "Inert" } },
   /** Folder facts are derived by the shell; an unnamed folder is off, while a missing named one is a fault.
    * A healthy folder is the absence of a fact, so `ok` is absent rather than a map row nobody renders.
    */

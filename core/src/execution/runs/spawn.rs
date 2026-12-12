@@ -414,6 +414,9 @@ pub(super) fn spawn_run(
             // previous attempt's mirror has nothing left to say; dropped on every exit path.
             let _live_context_fill =
                 mirror_context_fill(&pool, id, std::sync::Arc::clone(&context_fill));
+            // The pair is on the row seconds into the run, not only once it has ended.
+            let _live_given =
+                super::context_given::mirror(&pool, id, std::sync::Arc::clone(&transcript));
             let _watch = crate::tree_job::heartbeat::watch_run(
                 &pool,
                 id,
@@ -598,17 +601,22 @@ pub(super) fn spawn_run(
                             },
                             Some(worktree),
                         ) => Some(
-                            gate_run_with(
-                                &pool,
-                                id,
-                                project_id.as_deref(),
-                                worktree,
-                                std::path::Path::new(project_root),
-                                command,
-                                *scoped_final,
-                                crate::verify::installed(),
-                            )
-                            .await,
+                            match crate::resolver::premark::before_gate(&pool, id, worktree).await {
+                                Some(refused) => refused,
+                                None => {
+                                    gate_run_with(
+                                        &pool,
+                                        id,
+                                        project_id.as_deref(),
+                                        worktree,
+                                        std::path::Path::new(project_root),
+                                        command,
+                                        *scoped_final,
+                                        crate::verify::installed(),
+                                    )
+                                    .await
+                                }
+                            },
                         ),
                         ("completed", GateConfig::Unreadable(reason), _) => {
                             Some(crate::gate::GateOutcome::Errored {

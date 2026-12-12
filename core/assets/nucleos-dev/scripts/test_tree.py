@@ -134,6 +134,23 @@ class Registry(CliCase):
             self.ok("status")
         self.assertEqual(sorted(calls),["tree_doctor", "tree_pending", "tree_plan"])
 
+    def test_help_says_tree_py_is_retired_once_r1_r5_are_in_production(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            tree.main(["--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        text = " ".join(out.getvalue().split())
+        self.assertIn("deprecated", text)
+        self.assertIn("retired once R1-R5", text)
+
+    def test_status_lists_the_pending_queue(self):
+        import tree_pending
+
+        self.init()
+        tree_pending.run_add(argparse.Namespace(
+            tree="root-1", node="n1", transition="close", tool="node_close", payload='{"id": "n1"}'))
+        self.assertEqual([e["node"] for e in self.ok("status")["pending"]], ["n1"])
+
     def test_a_refusal_prints_the_error_and_exits_two(self):
         code, out = self.cli("init", "../x", "--feature-branch", "f", "--goal", "g")
         self.assertEqual((code, out["verb"]), (2, "init"))
@@ -303,6 +320,17 @@ class Prompt(CliCase):
         self.assertIn("MARKER DELIVERY", self.prompt()["prompt"])
         with mock.patch.dict(ts.OUTCOME_STATUS, {"split": "blocked"}):
             self.assertIn("done -> done; split and contract_request and blocked -> blocked", self.prompt()["prompt"])
+
+    def test_the_prompt_carries_the_fill_in_report_template_with_placeholders_filled(self):
+        # F1-TEMPLATE: the packet's `### template` block is copied under `## Report`.
+        text = self.prompt("n-tpl", "leaf")["prompt"]
+        report = text[text.index("## Report"):]
+        self.assertIn("Model report (fill every field):", report)
+        self.assertIn("Node ID: n-tpl", report)  # master (#370) fills the ids
+        self.assertIn("Role: leaf", report)
+        self.assertNotIn("{role}", report)
+        self.assertNotIn("{handoff}", report)
+        self.assertNotIn("<!--", report)
 
     def test_pointers_reach_the_node_record_as_a_node_update_payload(self):
         out = self.ok("prompt", "n-7", "--branch", "core", "--kind", "leaf", "--goal", "Add the wheel",

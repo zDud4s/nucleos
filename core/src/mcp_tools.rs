@@ -1377,34 +1377,54 @@ mod tests {
         (HOSTED_TOOLS, "a hosted turn"),
     ];
 
-    /// The dispatch in `LocalToolBox::call` is a second list of names beside the three above, and
-    /// two lists that must agree are two lists that will not. This is what makes them agree: a tool
-    /// offered to anybody and forgotten in the match fails here rather than at runtime, where it
-    /// would look like the model choosing badly.
-    #[tokio::test]
-    async fn every_offered_tool_can_be_dispatched() {
-        use crate::models::local_agent::ToolBox;
-
-        let pool = { crate::testdb::fresh_shared_pool().await };
-
+    /// The dispatch in `LocalToolBox::call` (`LOCAL_DISPATCH`) is a second list of names beside the
+    /// offered ones, and two lists that must agree are two lists that will not. This is what makes
+    /// them agree: a tool offered to anybody and missing from the dispatch table fails here rather
+    /// than at runtime, where it would look like the model choosing badly.
+    ///
+    /// Pure, with no box and no network: `call` answers "has no local dispatch" exactly when
+    /// `local_tool` answers `None` (and the match on `LocalTool` is exhaustive), so asking
+    /// `local_tool` is the same check as calling every tool against a dead port.
+    #[test]
+    fn every_offered_tool_can_be_dispatched() {
         for (list, audience) in EVERY_OFFERED_LIST {
-            // Pointed at a port nothing listens on: a dispatched call fails to CONNECT, which is a
-            // different error from "no local dispatch" and is what tells the two apart without a
-            // daemon. Built per list because `allowed` is what `call` refuses an unoffered name by.
-            let toolbox = LocalToolBox::with_tools(
-                "http://127.0.0.1:1".to_string(),
-                "unused".to_string(),
-                pool.clone(),
-                list,
-            );
             for name in *list {
-                let answer = toolbox.call(name, &serde_json::json!({})).await;
                 assert!(
-                    !answer.text.contains("has no local dispatch"),
+                    local_tool(name).is_some(),
                     "{name} is offered to {audience} and has no arm in LocalToolBox::call"
                 );
             }
         }
+        // The loadout doors are offered through `granted`, not through any list above.
+        for name in BOX_ONLY_TOOLS {
+            assert!(
+                local_tool(name).is_some(),
+                "{name} is a loadout door and has no arm in LocalToolBox::call"
+            );
+        }
+    }
+
+    /// `call` still answers an unknown name with "has no local dispatch": the table above is what
+    /// `call` consults, not a parallel list.
+    #[tokio::test]
+    async fn a_name_outside_the_dispatch_table_has_no_local_dispatch() {
+        use crate::models::local_agent::ToolBox;
+
+        const UNDISPATCHED: &[&str] = &["no_such_tool"];
+        assert!(local_tool("no_such_tool").is_none());
+        let pool = crate::testdb::fresh_shared_pool().await;
+        let toolbox = LocalToolBox::with_tools(
+            "http://127.0.0.1:1".to_string(),
+            "unused".to_string(),
+            pool,
+            UNDISPATCHED,
+        );
+        let answer = toolbox.call("no_such_tool", &serde_json::json!({})).await;
+        assert!(
+            answer.text.contains("no_such_tool has no local dispatch"),
+            "{}",
+            answer.text
+        );
     }
 
     /// The names a local box advertises, read from its schemas the way a model reads them.
@@ -3240,6 +3260,8 @@ mod tests {
         let mut args = serde_json::json!({
             "id": "tree-1",
             "goal": "Ship it",
+            "title": "Ship it",
+            "purpose": "Gets the feature shipped so people can use it.",
             "feature_branch": "feat/tree",
             "project_root": "C:/repo",
         });
@@ -3274,10 +3296,37 @@ mod tests {
     #[test]
     fn tree_launch_body_carries_every_field_of_the_daemon_route() {
         let body = tree_launch_args(None).into_body();
-        for field in ["id", "goal", "feature_branch", "project_root"] {
+        for field in [
+            "id",
+            "goal",
+            "title",
+            "purpose",
+            "feature_branch",
+            "project_root",
+        ] {
             assert!(body[field].is_string(), "{field} missing from {body}");
         }
         assert!(body["project_id"].is_null(), "{body}");
+    }
+
+    /// `priority` reaches the daemon body as a boolean: true when asked, false when left out.
+    #[test]
+    fn tree_launch_body_carries_priority() {
+        let mut args = serde_json::json!({
+            "id": "tree-3",
+            "goal": "Ship it",
+            "title": "Ship it",
+            "purpose": "Gets the feature shipped so people can use it.",
+            "feature_branch": "feat/tree",
+            "project_root": "C:/repo",
+            "priority": true,
+        });
+        let params: TreeLaunchParams = serde_json::from_value(args.clone()).unwrap();
+        assert_eq!(params.into_body()["priority"], serde_json::json!(true));
+
+        args.as_object_mut().unwrap().remove("priority");
+        let params: TreeLaunchParams = serde_json::from_value(args).unwrap();
+        assert_eq!(params.into_body()["priority"], serde_json::json!(false));
     }
 
     /// `after` is forwarded as the JSON key `after` when given, and is null when left out.
@@ -3286,6 +3335,8 @@ mod tests {
         let mut args = serde_json::json!({
             "id": "tree-2",
             "goal": "Ship it",
+            "title": "Ship it",
+            "purpose": "Gets the feature shipped so people can use it.",
             "feature_branch": "feat/tree",
             "project_root": "C:/repo",
             "after": "tree-1",
@@ -3305,6 +3356,8 @@ mod tests {
         let mut args = serde_json::json!({
             "id": "tree-3",
             "goal": "Ship it",
+            "title": "Ship it",
+            "purpose": "Ship the feature to the owner",
             "feature_branch": "feat/tree",
             "project_root": "C:/repo",
             "engine": "codex",
@@ -3774,6 +3827,10 @@ mod tests {
         assert!(
             verify_properties.contains_key("task_id"),
             "verify lost its task_id"
+        );
+        assert!(
+            verify_properties.contains_key("force"),
+            "verify lost its force"
         );
     }
 

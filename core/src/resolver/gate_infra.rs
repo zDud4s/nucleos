@@ -40,11 +40,14 @@ const BACKOFF_CAP: chrono::Duration = chrono::Duration::seconds(600);
 
 /// Words of an errored gate's reason that name infrastructure, not the merge: the scope
 /// verification ran out of time with units still queued, the gate command hit its timeout, or a gate
-/// script in the worktree differs from the project root's. Compared in lower case.
-const INFRA_MARKERS: [&str; 3] = [
+/// script in the worktree differs from the project root's, or the database was starved (pool
+/// timeout, locked file). Compared in lower case.
+const INFRA_MARKERS: [&str; 5] = [
     "did not finish in time",
     "gate command timed out",
     "differs from the project root",
+    "pool timed out",
+    "database is locked",
 ];
 
 /// Whether an errored gate's stored reason (`runs.gate_output`) is one of the infrastructure errors
@@ -329,6 +332,20 @@ mod tests {
         assert!(!is_infra_reason(Some(
             "the project has no gate command configured"
         )));
+    }
+
+    #[test]
+    fn a_pool_timeout_is_infrastructure() {
+        let reason = "could not read scope verification ticket 9577: pool timed out while waiting for an open connection";
+        assert!(is_infra_reason(Some(reason)));
+        assert!(is_infra_gate("errored", Some(reason)));
+    }
+
+    #[test]
+    fn a_locked_database_is_infrastructure() {
+        let reason = "could not read scope verification ticket 9577: database is locked";
+        assert!(is_infra_reason(Some(reason)));
+        assert!(is_infra_gate("errored", Some(reason)));
     }
 
     #[test]

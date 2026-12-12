@@ -30,6 +30,7 @@ pub mod empty_dir;
 pub mod gate;
 #[cfg(test)]
 mod guard;
+pub mod probe;
 pub mod real_run;
 pub mod repo;
 #[cfg(windows)]
@@ -46,7 +47,7 @@ use tokio::process::Command;
 #[cfg(not(windows))]
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 
-use crate::process_tree::{TreeKiller, spawn_in_own_group};
+use crate::process_tree::{Litter, TreeKiller, spawn_in_own_group};
 
 pub use crossing::{
     CrossingError, CrossingWriter, InProcessWriter, Untrusted, current_writer, read_crossing,
@@ -323,13 +324,42 @@ pub fn switch_dir() -> Option<PathBuf> {
         .map(|dirs| dirs.config_dir().to_path_buf())
 }
 
-/// The status given the directory holding the switch file.
-pub fn status_with(config_dir: Option<&Path>) -> SandboxStatus {
-    if config_dir.is_some_and(switch_is_off) {
+/// False until phase 3b is done: no computed status takes effect, so nothing is armed and no
+/// refusal reaches production.
+const BACKEND_WIRED: bool = false;
+
+/// The status the findings of `--sandbox-probe` justify: [`SandboxStatus::Armed`] only when both
+/// the probe and the daemon-side checks found nothing; else refused, naming the first place.
+pub fn judge(probe: &[probe::Finding], daemon: &[probe::Finding]) -> SandboxStatus {
+    let mut findings = probe.iter().chain(daemon);
+    let Some(first) = findings.next() else {
+        return SandboxStatus::Armed;
+    };
+    let mut reason = format!("sandbox recusada: {} em {}", first.why, first.place);
+    let more = findings.count();
+    if more > 0 {
+        reason.push_str(&format!(" (e mais {more})"));
+    }
+    SandboxStatus::Refused { reason }
+}
+
+/// What the daemon reports: the switch wins, and `computed` counts only once a backend is wired.
+fn effective(off: bool, computed: SandboxStatus) -> SandboxStatus {
+    if off {
         SandboxStatus::Off
+    } else if BACKEND_WIRED {
+        computed
     } else {
         SandboxStatus::NoBackend
     }
+}
+
+/// The status given the directory holding the switch file.
+pub fn status_with(config_dir: Option<&Path>) -> SandboxStatus {
+    effective(
+        config_dir.is_some_and(switch_is_off),
+        SandboxStatus::NoBackend,
+    )
 }
 
 /// The status as the daemon sees it now.
@@ -574,13 +604,29 @@ fn apply_profile_env(command: &mut Command, profile: &Profile) {
 
 /// The one launch every spawn goes through. With no backend the profile is not enforced; its env is
 /// applied only when the profile asks for it ([`Profile::env_applied`]).
-fn launch(mut command: Command, profile: &Profile) -> io::Result<Contained> {
+fn launch(command: Command, profile: &Profile) -> io::Result<Contained> {
+    launch_into(command, profile, None)
+}
+
+/// [`launch`], also putting the child in `litter` when there is one.
+///
+/// The litter takes the child BEFORE the [`TreeKiller`] does: Windows lets the killer's fresh job
+/// nest under a shared job, but refuses to add a process that already sits in a job of its own to a
+/// shared job with other members, and `Litter::adopt` says nothing about a refusal.
+fn launch_into(
+    mut command: Command,
+    profile: &Profile,
+    litter: Option<&Litter>,
+) -> io::Result<Contained> {
     if profile.env_applied {
         apply_profile_env(&mut command, profile);
     }
     spawn_in_own_group(&mut command);
     command.kill_on_drop(true);
     let child = command.spawn()?;
+    if let (Some(litter), Some(pid)) = (litter, child.id()) {
+        litter.adopt(pid);
+    }
     let killer = child.id().map(TreeKiller::new);
     #[cfg(windows)]
     let child = ContainedChild::Plain(child);
@@ -654,6 +700,15 @@ pub fn spawn(argv: &[String], cwd: &Path, profile: &Profile) -> io::Result<Conta
 /// `profile`. For runners that build a richer `Command` than `spawn` takes.
 pub fn spawn_prepared(command: Command, profile: &Profile) -> io::Result<Contained> {
     launch(command, profile)
+}
+
+/// [`spawn_prepared`], with the child put in `litter` before its [`TreeKiller`] is built.
+pub fn spawn_prepared_into(
+    command: Command,
+    profile: &Profile,
+    litter: &Litter,
+) -> io::Result<Contained> {
+    launch_into(command, profile, Some(litter))
 }
 
 #[cfg(test)]
@@ -1020,6 +1075,30 @@ mod tests {
             !seen.contains("secret"),
             "the token reached the child: {seen}"
         );
+    }
+
+    #[test]
+    fn armed_requires_the_probe_and_the_daemon_checks() {
+        let bad = [probe::Finding::new("C:\\tools", "it can be written")];
+        assert_eq!(judge(&[], &[]), SandboxStatus::Armed);
+        assert!(judge(&bad, &[]).refuses_runs());
+        assert!(judge(&[], &bad).refuses_runs());
+        // Until a backend is wired, no verdict takes effect.
+        assert_eq!(effective(false, judge(&[], &[])), SandboxStatus::NoBackend);
+        assert_eq!(effective(false, judge(&bad, &[])), SandboxStatus::NoBackend);
+        assert_eq!(effective(true, judge(&bad, &[])), SandboxStatus::Off);
+    }
+
+    #[test]
+    fn refused_has_a_banner_naming_the_exact_place() {
+        let findings = [
+            probe::Finding::new("C:\\tools\\bin", "it can be written"),
+            probe::Finding::new("C:\\other", "it can be listed"),
+        ];
+        let banner = judge(&findings, &[]).banner().expect("a banner");
+        assert!(banner.contains("C:\\tools\\bin"), "{banner}");
+        assert!(banner.contains("it can be written"), "{banner}");
+        assert!(banner.contains("(e mais 1)"), "{banner}");
     }
 
     #[tokio::test]

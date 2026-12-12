@@ -36,6 +36,21 @@ class ForeignProfileTest(unittest.TestCase):
         self.assertIn("link-arg=-BC:/Users/Dudas/.rustup/x/gcc-ld", flags)
         self.assertNotIn("Paulo", out["CARGO_ENCODED_RUSTFLAGS"])
 
+    def test_rehomed_flags_drop_pe_timestamp(self):
+        # The env var replaces the repo config's rustflags, so it must carry the flag that
+        # keeps proc-macro DLLs byte-identical across target dirs (sccache hashes externs).
+        out = heavy.foreign_profile_env({"USERPROFILE": "C:\\Users\\Dudas"}, self._cfg(CFG))
+        flags = out["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
+        self.assertEqual(flags[-2:], ["-C", "link-arg=-Wl,--no-insert-timestamp"])
+        self.assertEqual(flags.count("link-arg=-Wl,--no-insert-timestamp"), 1)
+
+    def test_reproducible_link_only_windows_gnu_and_once(self):
+        f = ["-C", "link-arg=-fuse-ld=lld"]
+        self.assertEqual(heavy.with_reproducible_link(f, "x86_64-unknown-linux-gnu"), f)
+        once = heavy.with_reproducible_link(f, "x86_64-pc-windows-gnu")
+        self.assertEqual(heavy.with_reproducible_link(once, "x86_64-pc-windows-gnu"), once)
+        self.assertEqual(f, ["-C", "link-arg=-fuse-ld=lld"])  # input not mutated
+
     def test_own_profile_untouched(self):
         cfg = CFG.replace("Paulo", "Dudas")
         self.assertEqual(heavy.foreign_profile_env({"USERPROFILE": "C:\\Users\\Dudas"},

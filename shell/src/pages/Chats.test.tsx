@@ -86,6 +86,7 @@ import { POLL } from "../data/poll";
 import type { AssistantTurnRow, ToolCall } from "../lib/turns";
 import { daemonFetch, daemonState, renderApp } from "../test/harness";
 import { resetHeld } from "../chats/held";
+import { clearDraft } from "../chats/drafts";
 import type { ProjectSummary } from "../data/system";
 import { saveMachines } from "../data/machineStore";
 import { chatMachineOf } from "../data/chatMachines";
@@ -105,28 +106,17 @@ beforeEach(() => {
   dictation.trouble = null;
   localStorage.clear();
   resetHeld();
-  return forgetDrafts();
+  forgetDrafts();
 });
 
 /**
  * Drafts are module state (`chats/drafts.ts`), so one test's half-typed words would open the next
  * test's conversation of the same id with the box already full. There is no "forget all" on the
  * module, only `clearDraft(id)`, so the ids this file uses are cleared one by one.
- *
- * Imported by a computed specifier and under a `try`, so that a build that does not have the module
- * yet fails the tests that are ABOUT drafts and not every test in the file.
  */
-async function forgetDrafts() {
-  const spec = "../chats/drafts";
-  try {
-    const drafts = (await import(/* @vite-ignore */ spec)) as {
-      clearDraft?: (chatId: string) => void;
-    };
-    for (const id of ["c-1", "c-2", "c-3", "new-1", "0d2b-a-uuid-9f1", "d-1", "d-2"]) {
-      drafts.clearDraft?.(id);
-    }
-  } catch {
-    // The module is not there yet; nothing to forget.
+function forgetDrafts() {
+  for (const id of ["c-1", "c-2", "c-3", "new-1", "0d2b-a-uuid-9f1", "d-1", "d-2"]) {
+    clearDraft(id);
   }
 }
 
@@ -6392,8 +6382,10 @@ describe("Chats - a turn while it is running", () => {
 
     // "thinking" is the wrong word for a wait on something that is compiling.
     expect(await screen.findByText(/running cargo test dates::…/)).toBeDefined();
-    // Started 84 seconds ago, and the reading moves — which is what says it is alive.
-    expect(await screen.findByText("1:24")).toBeDefined();
+    // Started 84 seconds ago, and the reading moves — which is what says it is alive. Read with
+    // slack: under a loaded run the page draws a second or more after the fixture was built, and
+    // an exact "1:24" then times out on "1:25" (ticket #708).
+    expect(await screen.findByText(/^1:(2[4-9]|[3-5]\d)$/)).toBeDefined();
   });
 
   it("stops the clock when the turn lands", async () => {
@@ -6420,7 +6412,8 @@ describe("Chats - a turn while it is running", () => {
     // and a bare `findByText` would match both.
     const transcript = await screen.findByRole("list", { name: "Transcript" });
     expect(within(transcript).getByText("thinking…")).toBeDefined();
-    expect(within(transcript).getByText(/^0:0\d$/)).toBeDefined();
+    // Seconds, not an exact count: a loaded run can take past ten of them to get here (#708).
+    expect(within(transcript).getByText(/^0:[0-5]\d$/)).toBeDefined();
 
     transcripts["c-1"] = [turnRow({ id: 7, status: "completed", answer: "done" })];
     await act(async () => {
