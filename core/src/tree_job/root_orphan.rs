@@ -24,7 +24,7 @@ const SWEEP_LIMIT: usize = 100;
 /// True when `git status --porcelain` shows a change that is the branch's own work. What the daemon
 /// itself writes into a worktree (`TREE_EXCLUDES`, which a tracked file keeps showing) and the
 /// project's links (`links`) do not count.
-pub(super) fn has_work_changes(porcelain: &str, links: &[String]) -> bool {
+pub(crate) fn has_work_changes(porcelain: &str, links: &[String]) -> bool {
     porcelain.lines().any(|line| {
         let path = line.get(3..).unwrap_or("").trim().trim_matches('"');
         let path = path.trim_end_matches('/');
