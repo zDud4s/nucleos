@@ -3,9 +3,9 @@ use sqlx::SqlitePool;
 use super::*;
 use crate::testdb::{apply_migration, fresh_pool, pool_migrated_through};
 
-const AT: &str = "2026-12-01T10:00:00+00:00";
+pub(super) const AT: &str = "2026-12-01T10:00:00+00:00";
 
-async fn add_note(pool: &SqlitePool, text: &str) -> i64 {
+pub(super) async fn add_note(pool: &SqlitePool, text: &str) -> i64 {
     sqlx::query_scalar(
         "INSERT INTO owner_notes (note_text, origin, state, created_at, updated_at)
          VALUES (?, 'shell', 'active', ?, ?) RETURNING id",
@@ -18,7 +18,7 @@ async fn add_note(pool: &SqlitePool, text: &str) -> i64 {
     .unwrap()
 }
 
-async fn add_lesson(
+pub(super) async fn add_lesson(
     pool: &SqlitePool,
     scope_kind: &str,
     scope_id: Option<&str>,
@@ -37,14 +37,14 @@ async fn add_lesson(
     .unwrap()
 }
 
-fn note(id: i64) -> ItemRef {
+pub(super) fn note(id: i64) -> ItemRef {
     ItemRef {
         kind: ItemKind::Note,
         id,
     }
 }
 
-fn lesson(id: i64) -> ItemRef {
+pub(super) fn lesson(id: i64) -> ItemRef {
     ItemRef {
         kind: ItemKind::Lesson,
         id,
@@ -57,16 +57,16 @@ async fn orphans(pool: &SqlitePool) -> i64 {
 }
 
 /// The orphan helper: no item may point at a folder that does not exist after any operation.
-async fn assert_no_orphans(pool: &SqlitePool) {
+pub(super) async fn assert_no_orphans(pool: &SqlitePool) {
     assert_eq!(orphans(pool).await, 0, "an item points at a missing folder");
 }
 
-async fn path_of(pool: &SqlitePool, folder: i64) -> String {
+pub(super) async fn path_of(pool: &SqlitePool, folder: i64) -> String {
     let mut conn = pool.acquire().await.unwrap();
     folder_path(&mut conn, folder).await.unwrap()
 }
 
-async fn item_folder_path(pool: &SqlitePool, item: ItemRef) -> String {
+pub(super) async fn item_folder_path(pool: &SqlitePool, item: ItemRef) -> String {
     let mut conn = pool.acquire().await.unwrap();
     let resolved = resolve_item_path(
         &mut conn,
@@ -84,7 +84,7 @@ async fn folder_count(pool: &SqlitePool) -> i64 {
         .unwrap()
 }
 
-async fn events(pool: &SqlitePool, kind: &str) -> Vec<(Option<i64>, String, String)> {
+pub(super) async fn events(pool: &SqlitePool, kind: &str) -> Vec<(Option<i64>, String, String)> {
     sqlx::query_as(
         "SELECT folder_id, detail, who FROM brain_folder_events WHERE kind = ? ORDER BY id",
     )
@@ -94,12 +94,12 @@ async fn events(pool: &SqlitePool, kind: &str) -> Vec<(Option<i64>, String, Stri
     .unwrap()
 }
 
-async fn top(pool: &SqlitePool, name: &str) -> i64 {
+pub(super) async fn top(pool: &SqlitePool, name: &str) -> i64 {
     let mut conn = pool.acquire().await.unwrap();
     resolve_folder_path(&mut conn, name).await.unwrap()
 }
 
-async fn run_backfill(pool: &SqlitePool) {
+pub(super) async fn run_backfill(pool: &SqlitePool) {
     for _ in 0..100 {
         if backfill_batch(pool).await.unwrap() == 0 {
             return;
@@ -108,9 +108,9 @@ async fn run_backfill(pool: &SqlitePool) {
     panic!("the backfill never finished");
 }
 
-/// The seed statements of 0398, comment lines dropped.
+/// The seed statements of 0401, comment lines dropped.
 fn seed_statements() -> Vec<String> {
-    let sql = include_str!("../../migrations/0398_brain_folders.sql");
+    let sql = include_str!("../../migrations/0401_brain_folders.sql");
     let body: String = sql
         .lines()
         .filter(|line| !line.trim_start().starts_with("--"))
@@ -125,7 +125,7 @@ fn seed_statements() -> Vec<String> {
 
 #[tokio::test]
 async fn migration_seeds_fixed_folders_and_the_fill_files_by_scope_once() {
-    let pool = pool_migrated_through(397).await;
+    let pool = pool_migrated_through(400).await;
     let n1 = add_note(&pool, "remember the milk\nsecond line").await;
     let k_proj = add_lesson(&pool, "project", Some("nucleos"), "Use WAL").await;
     let k_proj2 = add_lesson(&pool, "project", Some("nucleos"), "Pool size").await;
@@ -138,7 +138,7 @@ async fn migration_seeds_fixed_folders_and_the_fill_files_by_scope_once() {
             .await
             .unwrap();
 
-    apply_migration(&pool, 398).await;
+    apply_migration(&pool, 401).await;
     let fixed: Vec<(String, String)> =
         sqlx::query_as("SELECT name, kind FROM brain_folders WHERE parent_id IS NULL ORDER BY id")
             .fetch_all(&pool)

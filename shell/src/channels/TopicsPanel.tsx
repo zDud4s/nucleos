@@ -15,11 +15,11 @@ import { ChannelCardBox } from "./ChannelDetail";
 import "./topics.css";
 
 const NAME: Record<TopicCategory, string> = {
-  trabalho: "Trabalho",
-  verificacao: "Verificação",
-  limpeza: "Limpeza",
-  falhas: "Falhas",
-  outros: "Outros",
+  trabalho: "Work",
+  verificacao: "Verification",
+  limpeza: "Cleanup",
+  falhas: "Failures",
+  outros: "Other",
 };
 
 const REASON: Record<NonNullable<ChannelTopic["reason"]>, string> = {
