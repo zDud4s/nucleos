@@ -50,17 +50,32 @@ fn the_sweep_matches_a_table_whole_and_reads_or_ignore_variants() {
     let insert = ["INSERT", " INTO"].concat();
     let ignore = ["INSERT", " OR IGNORE INTO"].concat();
     let replace = ["INSERT", " OR REPLACE INTO"].concat();
-    assert_eq!(missing(&format!("\"{insert} knowledge (title) VALUES (?)\"")), 1);
-    assert_eq!(missing(&format!("\"{ignore} knowledge (title) VALUES (?)\"")), 1);
-    assert_eq!(missing(&format!("\"{replace} knowledge(title) VALUES (?)\"")), 1);
+    assert_eq!(
+        missing(&format!("\"{insert} knowledge (title) VALUES (?)\"")),
+        1
+    );
+    assert_eq!(
+        missing(&format!("\"{ignore} knowledge (title) VALUES (?)\"")),
+        1
+    );
+    assert_eq!(
+        missing(&format!("\"{replace} knowledge(title) VALUES (?)\"")),
+        1
+    );
     assert_eq!(
         missing(&format!(
             "\"{insert} knowledge (title, folder_id) VALUES (?, ?)\""
         )),
         0
     );
-    assert_eq!(missing(&format!("\"{insert} knowledge_fts (rowid) VALUES (?)\"")), 0);
-    assert_eq!(missing(&format!("\"{insert} knowledge_events (note) VALUES (?)\"")), 0);
+    assert_eq!(
+        missing(&format!("\"{insert} knowledge_fts (rowid) VALUES (?)\"")),
+        0
+    );
+    assert_eq!(
+        missing(&format!("\"{insert} knowledge_events (note) VALUES (?)\"")),
+        0
+    );
 }
 
 #[test]
@@ -175,7 +190,11 @@ async fn writer_operations_leave_no_item_without_a_folder() {
             .unwrap();
     assert!(lesson_folder.is_some(), "a proposed lesson has a folder");
 
-    assert_eq!(null_folders(&pool).await, 0, "no writer leaves a NULL folder");
+    assert_eq!(
+        null_folders(&pool).await,
+        0,
+        "no writer leaves a NULL folder"
+    );
     assert_no_orphans(&pool).await;
 }
 
