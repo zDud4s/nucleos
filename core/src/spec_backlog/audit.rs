@@ -299,13 +299,18 @@ pub async fn audit_with_mode(
         done(&spec, &reviewed, verify_state, &facts),
         mode.declared_implemented,
     );
+    // A verify that measured nothing (`Unknown`) is not the spec's doing: the verdict stays
+    // inconclusive but the spec is not handed to the owner, and the finish pass retries the audit.
+    let unmeasured =
+        verify_state == VerifyState::Unknown && matches!(verdict, Verdict::Inconclusive(_));
     let status = match verdict {
         Verdict::Done => SpecStatus::Done,
+        Verdict::Inconclusive(_) if unmeasured => SpecStatus::Audited,
         Verdict::Inconclusive(_) => SpecStatus::NeedsOwner,
         Verdict::NotDone(_) => SpecStatus::Audited,
     };
     // One open question while the audit is inconclusive, closed by the first audit that is not.
-    let inconclusive = matches!(verdict, Verdict::Inconclusive(_)).then(|| {
+    let inconclusive = (matches!(verdict, Verdict::Inconclusive(_)) && !unmeasured).then(|| {
         format!(
             "{INCONCLUSIVE_QUESTION_PREFIX}{} ({}). Every unsettled criterion is in doubt, none \
              is a clear miss, so another tree would not settle it. Is the spec done?",
@@ -320,9 +325,15 @@ pub async fn audit_with_mode(
     )
     .await?;
     let reason = (status != SpecStatus::Done).then(|| format!("{verdict:?}"));
-    store::set_audit_result(pool, spec_id, status, reason.as_deref(), &spec.content_sha)
-        .await
-        .map_err(stale_or_store)?;
+    if unmeasured {
+        // `last_audited_sha` stays as it was, so the next pass audits the spec again instead of
+        // taking it straight to a tree.
+        store::set_status(pool, spec_id, status, reason.as_deref()).await?;
+    } else {
+        store::set_audit_result(pool, spec_id, status, reason.as_deref(), &spec.content_sha)
+            .await
+            .map_err(stale_or_store)?;
+    }
     Ok(AuditReport {
         reviewer_run_id: answer.run.run_id,
         verify: verify_state,
@@ -637,7 +648,7 @@ mod tests {
                 review(2, CriterionStatus::Doubt, None),
             ],
         );
-        let verify = FakeVerify::new(VerifyState::Unknown);
+        let verify = FakeVerify::new(VerifyState::Red);
 
         let report = fx.run_before_tree(&reviewer, &verify).await.unwrap();
 
@@ -682,6 +693,30 @@ mod tests {
         let green = FakeVerify::new(VerifyState::Green);
         let report = fx.run_before_tree(&done, &green).await.unwrap();
         assert_eq!(report.verdict, Verdict::Done);
+        assert_eq!(open_inconclusive_questions(&fx.questions().await), 0);
+    }
+
+    /// A verify that measured nothing is not an owner matter: the audit stays inconclusive, but the
+    /// spec is not parked with the owner, no question is raised, and `last_audited_sha` is not set
+    /// so the next pass audits again.
+    #[tokio::test]
+    async fn doubts_with_an_unmeasured_verify_do_not_go_to_the_owner() {
+        let fx = Fixture::new(&["the widget renders"]).await;
+        let reviewer = FakeReviewer::answering(
+            "review-1",
+            None,
+            vec![review(1, CriterionStatus::Doubt, None)],
+        );
+        let verify = FakeVerify::new(VerifyState::Unknown);
+
+        let report = fx.run_before_tree(&reviewer, &verify).await.unwrap();
+
+        assert!(matches!(report.verdict, Verdict::Inconclusive(_)));
+        assert_eq!(report.verify, VerifyState::Unknown);
+        assert_eq!(report.status, SpecStatus::Audited);
+        let spec = fx.spec().await;
+        assert_eq!(spec.status, SpecStatus::Audited);
+        assert_eq!(spec.last_audited_sha, None);
         assert_eq!(open_inconclusive_questions(&fx.questions().await), 0);
     }
 
