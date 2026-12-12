@@ -14,7 +14,11 @@ One controller per node: every node of the tree (root, each sub-orchestrator, ea
 controller, which dispatches only its DIRECT children, never a phase of another node or a grandchild. Leaf
 phases are never controllers: a leaf does not dispatch, call `create_run` or start another run, and does not
 read `dispatch.md` or the `orchestrate*` skills to act on them. Routing and the full rules live in
+<<<<<<< HEAD
+`dispatch.md` ("One controller per node"); read only that section, once.
+=======
 `dispatch.md` ("One controller per node"); read only that section once, not the rest.
+>>>>>>> fix/ticket-883
 
 ## Procedure
 
