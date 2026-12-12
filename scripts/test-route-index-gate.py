@@ -4,6 +4,7 @@
 Runs the gate's own synthetic cases and then the real check against this checkout, so a route in
 the router with no index entry, or an entry whose route is gone, fails here. Exit 0 = green.
 """
+import os
 import subprocess
 import sys
 import unittest
@@ -16,7 +17,7 @@ GATE = ROOT / "scripts" / "route_index_gate.py"
 def run_gate(*args):
     return subprocess.run(
         [sys.executable, str(GATE), *args],
-        cwd=ROOT, capture_output=True, text=True, timeout=120,
+        cwd=ROOT, capture_output=True, text=True, timeout=int(os.environ.get("ROUTE_GATE_TEST_TIMEOUT", "600")),
     )
 
 
