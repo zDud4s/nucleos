@@ -24,9 +24,9 @@ fn leaf_self_check_enabled(cwd: &Path) -> bool {
 }
 
 /// Whether this call is a tree leaf's self-check: an `unrecognized` shell line that is exactly
-/// one of the broker-wrapped forms `classifier::leaf_self_check_form` admits, run by a `Leaf`, with
-/// the broker scripts byte-identical to the main checkout's. The cheap pure parse goes first, and
-/// the role is read only once it matched. Never lifts a `deny` or a destructive class.
+/// one of the forms `classifier::leaf_self_check_form` admits, run by a `Leaf`, with the broker
+/// scripts byte-identical to the main checkout's. The cheap pure parse goes first, and the role is
+/// read only once it matched. Never lifts a `deny` or a destructive class.
 pub(super) async fn leaf_self_check_admitted(
     state: &AppState,
     payload: &PreToolUsePayload,
@@ -45,9 +45,16 @@ pub(super) async fn leaf_self_check_admitted(
     ) else {
         return false;
     };
-    if !classifier::leaf_self_check_form(command, leaf_self_check_enabled(cwd))
-        || !classifier::leaf_self_check_scripts_intact(cwd, command)
-    {
+    // Off the async worker: it reads files and waits on `git`, and the caller's time limit can
+    // only fire while this future yields.
+    let (command, cwd) = (command.to_owned(), cwd.to_path_buf());
+    let trusted = tokio::task::spawn_blocking(move || {
+        classifier::leaf_self_check_form(&command, leaf_self_check_enabled(&cwd))
+            && classifier::leaf_self_check_scripts_intact(&cwd, &command)
+    })
+    .await
+    .unwrap_or(false);
+    if !trusted {
         return false;
     }
     let caller = crate::role_policy::Caller {

@@ -200,6 +200,78 @@ async fn auto_without_live_state_answers_the_fixed_value() {
     );
 }
 
+/// A fixed per-project override is listed too, so the shell can switch it back to auto.
+#[tokio::test]
+async fn a_fixed_project_override_is_in_the_configured_numbers() {
+    let pool = crate::testdb::fresh_pool().await;
+    sqlx::query(
+        "INSERT INTO autopilot_state (project_id, mode, max_concurrent_slots) VALUES ('p', 'off', 3)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO autopilot_state (project_id, mode) VALUES ('none', 'off')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let configured = configured(&pool).await;
+    assert!(configured.contains(&("slots:p".to_owned(), "fixed".to_owned(), 3)));
+    assert!(configured.iter().all(|(key, _, _)| key != "slots:none"));
+}
+
+/// `set_mode` writes the column and the next readout shows it; both directions, a project key,
+/// and the refusals that write nothing.
+#[tokio::test]
+async fn set_mode_writes_and_refreshes_the_readout() {
+    let pool = crate::testdb::fresh_pool().await;
+    sqlx::query(
+        "INSERT INTO autopilot_state (project_id, mode, max_concurrent_slots) VALUES ('sm', 'off', 2)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mode_in_readout = |key: &str| {
+        readout()
+            .numbers
+            .into_iter()
+            .find(|n| n.key == key)
+            .map(|n| n.mode)
+    };
+
+    set_mode(&pool, WAVE_WORKERS, "auto").await.unwrap();
+    assert_eq!(mode_in_readout(WAVE_WORKERS).as_deref(), Some("auto"));
+    set_mode(&pool, WAVE_WORKERS, "fixed").await.unwrap();
+    assert_eq!(mode_in_readout(WAVE_WORKERS).as_deref(), Some("fixed"));
+
+    let key = project_key("sm");
+    set_mode(&pool, &key, "auto").await.unwrap();
+    assert_eq!(mode_in_readout(&key).as_deref(), Some("auto"));
+    set_mode(&pool, &key, "fixed").await.unwrap();
+    assert_eq!(mode_in_readout(&key).as_deref(), Some("fixed"));
+
+    assert!(matches!(
+        set_mode(&pool, "nope", "auto").await,
+        Err(SetModeError::UnknownKey)
+    ));
+    assert!(matches!(
+        set_mode(&pool, "slots:", "auto").await,
+        Err(SetModeError::UnknownKey)
+    ));
+    assert!(matches!(
+        set_mode(&pool, SLOTS, "turbo").await,
+        Err(SetModeError::BadMode)
+    ));
+    assert!(matches!(
+        set_mode(&pool, "slots:ghost", "auto").await,
+        Err(SetModeError::NoSuchProject)
+    ));
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM autopilot_state")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+}
+
 #[test]
 fn the_heavy_dir_follows_the_broker() {
     // Only the shape: the variable itself is process-wide and other tests may read it.

@@ -18,6 +18,8 @@ export interface History {
   present: Draft;
   future: Draft[];
   saved: Draft;
+  /** The coalesce key of the last commit; undo, redo, save and a keyless commit clear it. */
+  lastKey?: string;
 }
 
 export type NodeKindRaw = RawNode["type"];
@@ -26,21 +28,40 @@ export function startHistory(draft: Draft): History {
   return { past: [], present: draft, future: [], saved: draft };
 }
 
-export function commit(h: History, next: Draft): History {
+/** The history without a coalesce key: the next keyed commit starts a new undo step. */
+function unkeyed(h: History): History {
+  const out = { ...h };
+  delete out.lastKey;
+  return out;
+}
+
+/**
+ * Records `next` as one undo step. Consecutive commits with the same `key` (typing in one field:
+ * `node:<id>:<field>`, `edge:<i>:<field>`, `body:<path>`) replace the present entry instead of
+ * pushing a new one, so a run of keystrokes undoes as a whole. A keyless commit, undo, redo or
+ * save ends the run.
+ */
+export function commit(h: History, next: Draft, key?: string): History {
   if (next === h.present) return h;
-  return { ...h, past: [...h.past, h.present], present: next, future: [] };
+  const base = unkeyed(h);
+  const coalesce = key !== undefined && key === h.lastKey && h.past.length > 0;
+  const out: History = coalesce
+    ? { ...base, present: next, future: [] }
+    : { ...base, past: [...h.past, h.present], present: next, future: [] };
+  if (key !== undefined) out.lastKey = key;
+  return out;
 }
 
 export function undo(h: History): History {
   const previous = h.past[h.past.length - 1];
   if (previous === undefined) return h;
-  return { ...h, past: h.past.slice(0, -1), present: previous, future: [h.present, ...h.future] };
+  return { ...unkeyed(h), past: h.past.slice(0, -1), present: previous, future: [h.present, ...h.future] };
 }
 
 export function redo(h: History): History {
   const next = h.future[0];
   if (next === undefined) return h;
-  return { ...h, past: [...h.past, h.present], present: next, future: h.future.slice(1) };
+  return { ...unkeyed(h), past: [...h.past, h.present], present: next, future: h.future.slice(1) };
 }
 
 export function isDirty(h: History): boolean {
@@ -50,7 +71,7 @@ export function isDirty(h: History): boolean {
 /** The present draft becomes the saved one; renames restart from empty. */
 export function markSaved(h: History): History {
   const saved: Draft = { ...h.present, renames: {} };
-  return { ...h, present: saved, saved };
+  return { ...unkeyed(h), present: saved, saved };
 }
 
 function withGraph(d: Draft, nodes: RawNode[], edges: RawEdge[]): Draft {

@@ -27,6 +27,54 @@ func (b *topicBot) CreateForumTopic(_ context.Context, chatID int64, name string
 	return b.id, b.err
 }
 
+// renameBot records editForumTopic calls and answers with err.
+type renameBot struct {
+	fakeSendBot
+	chats, threads []int64
+	names          []string
+	err            error
+}
+
+func (b *renameBot) EditForumTopic(_ context.Context, chatID, threadID int64, name string) error {
+	b.chats = append(b.chats, chatID)
+	b.threads = append(b.threads, threadID)
+	b.names = append(b.names, name)
+	return b.err
+}
+
+func TestRenameTopicKeepsTheThread(t *testing.T) {
+	bot := &renameBot{}
+	if err := New(bot, nil).RenameTopic(context.Background(), "-100123", "42", "Work"); err != nil {
+		t.Fatal(err)
+	}
+	if len(bot.chats) != 1 || bot.chats[0] != -100123 || bot.threads[0] != 42 || bot.names[0] != "Work" {
+		t.Fatalf("calls = %v %v %v", bot.chats, bot.threads, bot.names)
+	}
+}
+
+func TestRenameTopicRefusesBadInput(t *testing.T) {
+	for _, in := range [][2]string{{"nope", "42"}, {"-100123:5", "42"}, {"-100123", "x"}, {"-100123", "0"}} {
+		bot := &renameBot{}
+		err := New(bot, nil).RenameTopic(context.Background(), in[0], in[1], "Work")
+		var ee *kit.ExecError
+		if !errors.As(err, &ee) || ee.Retryable || ee.Reason != "invalid_action" {
+			t.Fatalf("%v: err = %v", in, err)
+		}
+		if len(bot.chats) != 0 {
+			t.Fatalf("%v reached the Bot API", in)
+		}
+	}
+}
+
+func TestRenameTopicFailureIsClassified(t *testing.T) {
+	bot := &renameBot{err: &telegram.APIError{Method: "editForumTopic", StatusCode: 400, Description: "Bad Request: not enough rights to manage topics"}}
+	err := New(bot, nil).RenameTopic(context.Background(), "-100123", "42", "Work")
+	var ee *kit.ExecError
+	if !errors.As(err, &ee) || ee.Retryable || ee.Reason != contract.ReasonNoRights {
+		t.Fatalf("err = %v", err)
+	}
+}
+
 func TestCreateTopicReturnsThreadID(t *testing.T) {
 	bot := &topicBot{id: 77}
 	thread, err := New(bot, nil).CreateTopic(context.Background(), "-100123", "nucleos")

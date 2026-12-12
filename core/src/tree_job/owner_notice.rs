@@ -1,8 +1,9 @@
 //! Tells the owner a tree is waiting for them.
 //!
-//! `decisions::park*` writes the decision and a feed line of its own kind, but nothing announces
-//! it through the notification path (`integrations::notify`), which is what honours the calendar
-//! and what the forwarders read. The driver calls `announce_park` once per newly created decision.
+//! `decisions::park*` writes the decision and a feed line of its own kind, but not the notice for
+//! the owner. The notice is written straight to the feed, which is what the forwarders read: only
+//! mail notifications wait for the calendar (local calendar spec, D14). The driver calls
+//! `announce_park` once per newly created decision.
 
 use sqlx::SqlitePool;
 
@@ -15,12 +16,13 @@ const SUMMARY_MAX_CHARS: usize = 300;
 /// Announces that `tree_id` is waiting for the owner. Never fails: an error is logged only, as the
 /// decision itself is already stored and the notice must not undo the park.
 pub(super) async fn announce_park(pool: &SqlitePool, tree_id: &str, question: &str) {
-    let summary = summary_of(tree_id, question);
-    if announced_recently(pool, tree_id, &summary).await {
+    let name = tree_name(pool, tree_id).await;
+    let summary = summary_of(&name, question);
+    if announced_recently(pool, &name, &summary).await {
         return;
     }
     if let Err(error) =
-        crate::integrations::notify::deliver_or_defer(pool, TREE_PARKED_KIND, &summary).await
+        crate::feed::append(pool, None, TREE_PARKED_KIND, &summary, None, None).await
     {
         tracing::warn!(tree = tree_id, %error, "could not announce a tree waiting for the owner");
     }
@@ -29,17 +31,26 @@ pub(super) async fn announce_park(pool: &SqlitePool, tree_id: &str, question: &s
     super::session_wake::kick();
 }
 
+/// The tree's short name ([`super::store::short_name`]); a job that cannot be read is named by its
+/// id, so the notice still goes out.
+async fn tree_name(pool: &SqlitePool, tree_id: &str) -> String {
+    match super::store::load(pool, tree_id).await {
+        Ok(Some(job)) => super::store::short_name(pool, &job).await,
+        _ => tree_id.to_owned(),
+    }
+}
+
 /// Whether a notice of the same cause (the summary with its digits removed) for this tree is on
 /// the feed from the last hour. Read from the feed, so a restart does not forget it. A failed read
 /// says no: a repeated notice is better than a lost one.
-async fn announced_recently(pool: &SqlitePool, tree_id: &str, summary: &str) -> bool {
+async fn announced_recently(pool: &SqlitePool, name: &str, summary: &str) -> bool {
     let since =
         chrono::Utc::now() - chrono::Duration::minutes(super::decisions::ANNOUNCE_DEDUP_MINUTES);
     let rows: Result<Vec<(String, String)>, _> = sqlx::query_as(
         "SELECT summary, created_at FROM feed WHERE kind = ? AND summary LIKE ?          ORDER BY id DESC LIMIT 200",
     )
     .bind(TREE_PARKED_KIND)
-    .bind(format!("tree {tree_id} is waiting for you: %"))
+    .bind(format!("{}%", lead_of(name)))
     .fetch_all(pool)
     .await;
     let key = super::decisions::cause_key(summary);
@@ -52,9 +63,15 @@ async fn announced_recently(pool: &SqlitePool, tree_id: &str, summary: &str) -> 
     })
 }
 
-/// `tree <id> is waiting for you: <question>`, cut on a char boundary.
-fn summary_of(tree_id: &str, question: &str) -> String {
-    format!("tree {tree_id} is waiting for you: {question}")
+/// The fixed start of a notice about the tree `name`.
+fn lead_of(name: &str) -> String {
+    format!("tree «{name}» is waiting for you: ")
+}
+
+/// `tree «<name>» is waiting for you: <question>` on one line, cut on a char boundary.
+fn summary_of(name: &str, question: &str) -> String {
+    let question = question.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{}{question}", lead_of(name))
         .chars()
         .take(SUMMARY_MAX_CHARS)
         .collect()
@@ -141,7 +158,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_busy_calendar_defers_the_notice() {
+    async fn a_busy_calendar_does_not_hold_the_notice() {
         let pool = crate::testdb::fresh_pool().await;
         let lisbon = chrono_tz::Europe::Lisbon;
         let local: NaiveDateTime = Utc::now()
@@ -165,15 +182,15 @@ mod tests {
         announce_park(&pool, "t1", "q").await;
 
         assert_eq!(
-            count(&pool, "SELECT COUNT(*) FROM pending_notifications").await,
-            1
-        );
-        assert_eq!(
             count(
                 &pool,
                 "SELECT COUNT(*) FROM feed WHERE kind = 'tree_needs_owner'"
             )
             .await,
+            1
+        );
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM pending_notifications").await,
             0
         );
     }

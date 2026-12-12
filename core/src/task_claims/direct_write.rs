@@ -58,11 +58,10 @@ pub enum Scan {
     },
 }
 
-/// The resolver loop's step: `scan_projects`, then the stale tickets, which are closed even when
-/// the projects cannot be listed.
+/// The resolver loop's step: `scan_projects`. The stale-ticket sweep (`autoclose::close_stale`) is a
+/// step of its own, so this step's git work and timeout cannot starve it.
 pub async fn scan_all(pool: &SqlitePool) {
     scan_projects(pool).await;
-    super::autoclose::close_stale(pool).await;
 }
 
 /// Scans every project with a folder. Fail-open: a failed project is logged and the next one runs.

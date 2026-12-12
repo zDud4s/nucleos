@@ -234,6 +234,30 @@ func (c *Client) CreateForumTopic(ctx context.Context, chatID int64, name string
 	return topic.MessageThreadID, nil
 }
 
+// EditForumTopic renames the topic threadID of a forum supergroup. Telegram refusing because the
+// name is already the one asked for (TOPIC_NOT_MODIFIED) is a success: renaming is idempotent.
+func (c *Client) EditForumTopic(ctx context.Context, chatID, threadID int64, name string) error {
+	_, err := c.callContext(ctx, "editForumTopic", map[string]any{
+		"chat_id":           chatID,
+		"message_thread_id": threadID,
+		"name":              name,
+	})
+	if IsTopicNotModified(err) {
+		return nil
+	}
+	return err
+}
+
+// IsTopicNotModified reports whether err is Telegram saying a topic edit changed nothing.
+func IsTopicNotModified(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	upper := strings.ToUpper(apiErr.Description)
+	return strings.Contains(upper, "TOPIC_NOT_MODIFIED") || strings.Contains(upper, "NOT MODIFIED")
+}
+
 type CallbackQuery struct {
 	ID      string   `json:"id"`
 	Data    string   `json:"data"`

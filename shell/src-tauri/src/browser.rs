@@ -952,10 +952,24 @@ fn owner_env(data_dir: PathBuf, port: Option<u16>) -> EnvInfo {
     }
 }
 
+/// Whether the agent environment is really isolated. Windows only: its proxy and CDP port travel as
+/// WebView2 browser arguments and its storage as a WebView2 data directory; WKWebView and WebKitGTK
+/// ignore both, so elsewhere an agent webview would skip the proxy, share the owner's storage and
+/// hand out a CDP URL nothing listens on. A `const` like [`OWNER_CDP`], so the Windows-only path
+/// stays compiled (and used) on every target.
+const AGENT_ENV_SUPPORTED: bool = cfg!(windows);
+
+/// The error the agent environment answers with where [`AGENT_ENV_SUPPORTED`] is false; the
+/// frontend reports any `browser_env_ensure` error as `{ ok: false, reason }`.
+const AGENT_ENV_UNSUPPORTED: &str = "agent_env_unsupported_platform";
+
 /// Builds (or reuses, or rebuilds) the agent environment of `key` for `proxy_addr`. Blocking-thread
 /// only: it calls `add_child`, which must not run on the main thread (see the module docs). Calls
 /// are serialised by `Browser::agent_gate`; the registry lock is never held across webview work.
 fn ensure_agent_env(app: &AppHandle, key: &EnvKey, proxy_addr: &str) -> Result<EnvInfo, String> {
+    if !AGENT_ENV_SUPPORTED {
+        return Err(AGENT_ENV_UNSUPPORTED.to_string());
+    }
     let state = app.state::<Browser>();
     let _gate = state.agent_gate.lock().unwrap_or_else(|e| e.into_inner());
     let no_project = key.is_no_project();
@@ -1034,6 +1048,10 @@ fn build_agent_env(
     proxy_addr: &str,
     generation: u32,
 ) -> Result<EnvInfo, String> {
+    // Never describe a proxy or a CDP port the platform's webview would ignore.
+    if !AGENT_ENV_SUPPORTED {
+        return Err(AGENT_ENV_UNSUPPORTED.to_string());
+    }
     let base = app.path().local_data_dir().map_err(|e| e.to_string())?;
     let port = free_loopback_port()?;
     let extra = agent_args(proxy_addr, port);
@@ -2096,6 +2114,14 @@ mod tests {
     #[test]
     fn owner_cdp_is_a_windows_only_feature() {
         assert_eq!(OWNER_CDP, cfg!(windows));
+    }
+
+    /// Off Windows the agent webview ignores the proxy and data-directory arguments, so the agent
+    /// environment must answer "unsupported" instead of claiming isolation.
+    #[test]
+    fn the_agent_env_is_a_windows_only_feature() {
+        assert_eq!(AGENT_ENV_SUPPORTED, cfg!(windows));
+        assert_eq!(AGENT_ENV_UNSUPPORTED, "agent_env_unsupported_platform");
     }
 
     #[test]

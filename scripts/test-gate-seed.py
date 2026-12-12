@@ -199,6 +199,70 @@ class SeedTests(unittest.TestCase):
         self.assertRegex(err.getvalue(), r"gates: seeded \d+ entries from .* \(kind=build, linked=\d+, copied=\d+ MB\)")
 
 
+class MasterDonorTests(unittest.TestCase):
+    """The master checkout's warm target dir is preferred over a more recent sibling."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.warm = Path(self._tmp.name) / "warm"
+        self.target = self.warm / "me" / "target"
+        self.pools = Path(self._tmp.name) / "devhome"
+        self.pools.mkdir()
+        self.env = {"NUCLEOS_HEAVY_TD_ROOT": str(self.pools)}
+        self.master = self.warm / gate_seed.warm_id("C:/Projects/Repo") / "target"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def find(self, kinds=("build",)):
+        return gate_seed.find_donor(str(self.target), time.time(), kinds, self.env, master=str(self.master))
+
+    def test_master_preferred_over_newer_sibling(self):
+        make_donor(self.warm, self.master.parent.name, age=7200)
+        make_donor(self.warm, "newer", age=3600)
+        self.assertEqual(self.find(), str(self.master))
+
+    def test_fallback_when_master_missing(self):
+        make_donor(self.warm, "older", age=7200)
+        make_donor(self.warm, "newer", age=3600)
+        self.assertEqual(self.find(), str(self.warm / "newer" / "target"))
+
+    def test_fallback_when_master_stale(self):
+        make_donor(self.warm, self.master.parent.name, age=4 * 86400)
+        make_donor(self.warm, "sibling", age=7200)
+        self.assertEqual(self.find(), str(self.warm / "sibling" / "target"))
+
+    def test_fallback_when_master_busy(self):
+        make_donor(self.warm, self.master.parent.name, age=5)
+        make_donor(self.warm, "sibling", age=7200)
+        self.assertEqual(self.find(), str(self.warm / "sibling" / "target"))
+
+    def test_fallback_when_master_lacks_kind(self):
+        make_check_donor(self.warm, self.master.parent.name)  # rmeta-only: no build artifacts
+        make_donor(self.warm, "sibling", age=7200)
+        self.assertEqual(self.find(("build",)), str(self.warm / "sibling" / "target"))
+        self.assertEqual(self.find(("check",)), str(self.master))
+
+    def test_warm_id_is_lexical_and_case_insensitive(self):
+        a = gate_seed.warm_id("C:/Projects/Repo")
+        self.assertEqual(len(a), 16)
+        for same in ("c:/projects/repo", "C:\\Projects\\Repo", "C:/Projects/Repo/", "//?/C:/Projects/Repo"):
+            self.assertEqual(gate_seed.warm_id(same), a, same)
+        self.assertNotEqual(gate_seed.warm_id("C:/Projects/Other"), a)
+
+    def test_master_worktree_from_porcelain(self):
+        text = ("worktree C:/Projects/Repo\nHEAD 1111\nbranch refs/heads/feature\n\n"
+                "worktree C:/Projects/Repo/.wt/m\nHEAD 2222\nbranch refs/heads/master\n\n"
+                "worktree C:/Projects/Repo/.wt/d\nHEAD 3333\ndetached\n")
+        self.assertEqual(gate_seed.master_worktree(text), "C:/Projects/Repo/.wt/m")
+        no_master = "worktree C:/Projects/Repo\nHEAD 1111\nbranch refs/heads/feature\n"
+        self.assertEqual(gate_seed.master_worktree(no_master), "C:/Projects/Repo")
+        self.assertIsNone(gate_seed.master_worktree(""))
+
+    def test_master_target_fails_open_outside_a_repo(self):
+        self.assertIsNone(gate_seed.master_target(str(self.target), cwd=str(self.pools)))
+
+
 class NativePathTests(unittest.TestCase):
     def test_drive_path_converted(self):
         self.assertEqual(gate_seed.native_path("/c/Users/x", windows=True), "C:/Users/x")
