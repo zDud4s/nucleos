@@ -200,6 +200,13 @@ pub async fn watch_model_request(
     Some(request_tx)
 }
 
+/// PURE. A launch error no retry can cure: Windows os error 206 (command line or file name too
+/// long) and 267 (invalid directory name). Matched on the text, case-insensitively.
+pub(super) fn is_permanent_launch_error(e: &std::io::Error) -> bool {
+    let text = e.to_string().to_lowercase();
+    text.contains("os error 206") || text.contains("os error 267")
+}
+
 /// Whether a run can be a conflict resolution, decided from what the spawner already holds. A
 /// resolution is created never steerable (`NewRun::provisioned`) and its resume and handoff
 /// successors copy `steerable` from it, nothing ever sets it later, so a steerable run is never
@@ -930,7 +937,8 @@ pub(super) fn spawn_run(
                 Ok(Err(e)) => {
                     // A launch failure means the CLI never ran — no work happened — so retrying
                     // cannot double-apply a mutation.
-                    if attempt < max_attempts {
+                    // A permanent launch error (Windows 206/267) cannot be cured by another try.
+                    if attempt < max_attempts && !is_permanent_launch_error(&e) {
                         let _ = crate::feed::append(
                             &pool,
                             feed_project_id.as_deref(),
