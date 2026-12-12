@@ -2261,11 +2261,13 @@ mod tests {
         // The model span carries its context from the message END, and a one-line message starts
         // and ends at the same instant (its span is closed before the end is seen). Stream the
         // sleep message in two lines, the first a few seconds earlier, as a real transcript does.
-        lines.push(serde_json::json!({"type": "assistant", "timestamp": at(23), "sessionId": sid,
+        lines.push(
+            serde_json::json!({"type": "assistant", "timestamp": at(23), "sessionId": sid,
             "cwd": cwd, "entrypoint": "cli",
             "message": {"id": format!("m-sleep-{sid}"), "model": "claude-x",
                 "usage": {"input_tokens": 300_000, "output_tokens": 5},
-                "content": [{"type": "text", "text": "waiting"}]}}));
+                "content": [{"type": "text", "text": "waiting"}]}}),
+        );
         lines.sort_by_key(|line| line["timestamp"].as_str().unwrap_or_default().to_owned());
         lines
     }
@@ -2340,9 +2342,10 @@ mod tests {
                 } else {
                     format!("{ROOT}/pkg-{run}")
                 };
-                let body = std::fs::read_to_string(&file)
-                    .unwrap()
-                    .replace(&format!("\"cwd\":\"{ROOT}\""), &format!("\"cwd\":\"{cwd}\""));
+                let body = std::fs::read_to_string(&file).unwrap().replace(
+                    &format!("\"cwd\":\"{ROOT}\""),
+                    &format!("\"cwd\":\"{cwd}\""),
+                );
                 std::fs::write(&file, body).unwrap();
                 if !bound {
                     continue;
