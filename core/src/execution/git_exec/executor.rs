@@ -250,6 +250,14 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
                             }
                             Ok(_) => {}
                         }
+                        // Before the gate: a tree the test map does not cover is refused without
+                        // spending a test run on it.
+                        if lands_on_the_integration_branch(request, target)
+                            && let Err(outcome) =
+                                refuse_unclaimed_files(project_root, &computed, deadline).await
+                        {
+                            return outcome;
+                        }
                         // Measured on the commit `compute_merge` left at the integration worktree's
                         // HEAD — the tree `target` is about to become — and BEFORE `publish` moves
                         // anything. `integration_worktree`, not `prepare_integration_worktree`, which

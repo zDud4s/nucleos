@@ -166,9 +166,14 @@ function NewWorkflow({ projectId, onCreated }: { projectId: string; onCreated: (
     <form
       aria-label="New workflow"
       className="ws-flows-new"
+      onKeyDown={(event) => {
+        if (event.key !== "Escape") return;
+        event.stopPropagation();
+        panel.close();
+      }}
       onSubmit={(event) => {
         event.preventDefault();
-        if (trimmed === "") return;
+        if (trimmed === "" || create.isPending) return;
         create.mutate(
           { projectId, name: trimmed },
           {
@@ -187,7 +192,10 @@ function NewWorkflow({ projectId, onCreated }: { projectId: string; onCreated: (
           autoFocus
           value={name}
           spellCheck={false}
-          onChange={(event) => setName(event.target.value)}
+          onChange={(event) => {
+            setName(event.target.value);
+            if (create.isError) create.reset();
+          }}
           className="ws-flows-input"
         />
         <Button type="submit" variant="primary" disabled={trimmed === "" || create.isPending}>
@@ -198,14 +206,24 @@ function NewWorkflow({ projectId, onCreated }: { projectId: string; onCreated: (
         </Button>
       </div>
       {create.isError ? (
-        isApiRefusal(create.error) ? (
-          <RefusalNote refusal={create.error} sentences={REFUSALS} />
-        ) : (
-          <ErrorNote>The {DAEMON_NAME} gave no reply, so nothing was created.</ErrorNote>
-        )
+        <p role="alert" className="text-sm text-tone-danger-fg">
+          {createRefusalText(create.error)}
+        </p>
       ) : null}
     </form>
   );
+}
+
+/** What a refusal to create says, in words the person can act on. */
+function createRefusalText(error: unknown): string {
+  if (isApiRefusal(error)) {
+    if (error.status === 400) return "That is not a usable name.";
+    if (error.status === 409) return "That name is taken.";
+    return error.detail !== "" ? error.detail : error.code;
+  }
+  return error instanceof Error && error.message !== ""
+    ? error.message
+    : `The ${DAEMON_NAME} gave no reply, so nothing was created.`;
 }
 
 /**
@@ -541,7 +559,7 @@ function InstalledRow({
             />
           </Tip>
         ) : (
-          <Tip tip="Ejecting gives this project its own copy, and it stops receiving updates.">
+          <Tip tip="Ejecting gives this project its own copy, and it stops receiving updates. The first Save rewrites graph.yaml: its comments and the order of its keys are lost.">
             <ConfirmButton
               variant="ghost"
               label="Eject to edit"

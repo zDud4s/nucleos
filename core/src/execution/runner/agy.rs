@@ -375,8 +375,11 @@ impl CommandRunner for AgyCliRunner {
         let mut tree_killer: Option<TreeKiller> = killer;
         let _cli_pid = super::cli_pids::register(&request.env, child.id());
         // Held by the kernel so a hard-killed daemon takes the CLI's whole tree with it.
-        if let Some(pid) = child.id() {
-            KEPT_ALIVE.adopt(pid);
+        // Adopted after the door's `TreeKiller`, so Windows may refuse; surface it, never silent.
+        if let Some(pid) = child.id()
+            && !KEPT_ALIVE.adopt(pid)
+        {
+            tracing::warn!(pid, "CLI not held by the kill-on-close litter");
         }
 
         let stdout = child.take_stdout().expect("stdout piped above");

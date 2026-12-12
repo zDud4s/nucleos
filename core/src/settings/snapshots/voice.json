@@ -70,6 +70,14 @@
       "minimum": 0,
       "type": "integer"
     },
+    "router_confidence_percent": {
+      "default": 90,
+      "description": "PROVISIONAL: the router's minimum confidence, in percent, to act without asking. Below it the\nrouter asks aloud; asking is cheap and a silent mistake is not. High on purpose until a real\nsession sets a number.",
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": "integer"
+    },
     "stt_command": {
       "default": "",
       "description": "Split into program + args, with the audio path appended last — the contract the Telegram\nsidecar's transcriber already uses. Whitespace separates; double quotes protect a path that\ncontains spaces, which anything installed under `C:\\Program Files` needs. Empty means there is\nno transcriber, which is indistinguishable from the pillar being off and is treated as such.",

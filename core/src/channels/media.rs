@@ -597,6 +597,25 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn an_oversize_image_goes_as_a_file() {
+            let (state, _dir) = state_with_root().await;
+            // Just over the limit once base64-encoded; "fake" cannot store that many bytes.
+            let bytes = vec![0u8; crate::assistant::MAX_IMAGE_CHARS / 4 * 3 + 3];
+            let media = store(&state, "telegram", "image/png", &bytes, Utc::now())
+                .await
+                .unwrap();
+            let relative = open(&state, "telegram", &media).await.unwrap().relative;
+            let parts = [InPart::Image {
+                media,
+                caption: None,
+            }];
+            let input = to_turn_input(&state, "telegram", &parts).await;
+            assert!(input.images.is_empty());
+            assert_eq!(input.text, format!("file at {relative}"));
+            assert!(input.non_text && input.refused.is_empty());
+        }
+
+        #[tokio::test]
         async fn a_file_becomes_a_path_line() {
             let (state, _dir) = state_with_root().await;
             let media = stored(&state, "application/pdf", b"pdf").await;
@@ -952,6 +971,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows, 0);
+    }
+
+    #[tokio::test]
+    async fn route_media_above_axums_2_mb_default_is_accepted_under_the_manifest_limit() {
+        let (state, _dir) = state_with_root().await;
+        let key = route_key(&state, "telegram").await;
+        let size = 3 * 1024 * 1024;
+        assert!(size < registry::by_id("telegram").unwrap().max_media_bytes);
+        let (status, _, body) = call(
+            &state,
+            &key,
+            "POST",
+            "/channels/telegram/media",
+            Some("application/pdf"),
+            vec![0; size],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(answer["media_id"].as_str().unwrap().starts_with("m_"));
     }
 
     #[tokio::test]

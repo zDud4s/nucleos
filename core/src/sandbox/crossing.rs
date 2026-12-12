@@ -237,10 +237,13 @@ impl CrossingWriter for InProcessWriter {
             name.to_string_lossy(),
             std::process::id()
         ));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        // Crossing files may hold secrets (the turn MCP config): user-only from creation, so the
+        // rename never exposes them under the default umask.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&temp)?;
         let written = file.write_all(bytes).and_then(|()| file.sync_all());
         drop(file);
         let renamed = written.and_then(|()| std::fs::rename(&temp, &target));

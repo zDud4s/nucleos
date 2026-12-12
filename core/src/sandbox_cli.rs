@@ -23,8 +23,10 @@ use crate::db::sandbox_units::{self, UnitBinding};
 #[cfg(windows)]
 use crate::instance_lock::InstanceLock;
 #[cfg(windows)]
+use crate::settings_cli::EXIT_FAILED;
+#[cfg(windows)]
 use crate::settings_cli::{EXIT_DAEMON_LIVE, PROBE_WAIT, daemon_answers_on, lock_exit_code};
-use crate::settings_cli::{EXIT_FAILED, EXIT_NO_DATABASE, EXIT_OK, EXIT_USAGE};
+use crate::settings_cli::{EXIT_NO_DATABASE, EXIT_OK, EXIT_USAGE};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
