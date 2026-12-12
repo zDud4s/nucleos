@@ -14,6 +14,7 @@
 pub mod agent;
 pub mod autostart;
 pub mod backup;
+pub mod blob_store;
 pub mod browser_client;
 pub mod browser_policy;
 pub mod command_reader;
