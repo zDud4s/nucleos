@@ -127,6 +127,7 @@ tests:
         - scripts/merge_module_map.py
         - scripts/test-fix-module-map.py
         - scripts/begin_allowlist.txt
+        - scripts/ensure_dir_allowlist.txt
         - scripts/test_begin_invariants.py
         - scripts/check-landing-branch-literal.py
         - scripts/test-check-landing-branch-literal.py
@@ -194,6 +195,7 @@ tests:
         - scripts/merge_module_map.py
         - scripts/test-fix-module-map.py
         - scripts/begin_allowlist.txt
+        - scripts/ensure_dir_allowlist.txt
         - scripts/test_begin_invariants.py
         - scripts/check-landing-branch-literal.py
         - scripts/test-check-landing-branch-literal.py
