@@ -1,307 +1,656 @@
-//! The brain's folder tree (`/brain/folders*`, `PATCH /owner-notes/{id}/folder`,
-//! `PATCH /knowledge/{id}/folder`). Owner-only by omission from every scoped route table in
-//! `auth.rs`; every write is the owner's (`Who::Owner`).
-//!
-//! Failures answer `{"error": "<code>", "detail": "..."}` with the status of [`status_of`].
-
-use axum::response::Response;
-use axum::routing::patch;
-use serde::Deserializer;
+//! The owner's door to the brain folders (`/brain/folders*`, plus `/owner-notes/{id}/folder` and
+//! `/knowledge/{id}/folder`). Owner-only by omission from every scoped route table in `auth.rs`
+//! (default-deny): no run, service, team, assistant or narrower API token reaches it, so every
+//! write here is made as [`Who::Owner`] and `agent_visible` can only be set by the owner.
+//! Errors answer `{"error": "<code>", "detail": "..."}` with the module's codes.
 
 use super::*;
 use crate::brain_folders::{
-    self, FolderError, FolderErrorCode, ItemKind, ItemRef, Visibility, Who,
+    self as folders, FolderError, FolderErrorCode, ItemKind, ItemRef, Visibility, Who,
 };
-
-#[cfg(test)]
-mod tests;
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
-        .route("/brain/folders", get(get_tree).post(post_folder))
+        .route("/brain/folders", get(get_tree).post(create_folder))
         .route(
             "/brain/folders/{id}",
-            patch(patch_folder).delete(delete_folder),
+            delete(delete_folder).patch(patch_folder),
         )
-        .route(
-            "/brain/folders/{id}/move-contents",
-            post(post_move_contents),
-        )
+        .route("/brain/folders/{id}/move-contents", post(move_contents))
+        .route("/brain/folders/{id}/agent-visible", put(put_visibility))
+        .route("/brain/folders/{id}/text", get(get_text).put(put_text))
         .route("/brain/folders/{id}/events", get(get_events))
-        .route("/owner-notes/{id}/folder", patch(patch_note_folder))
-        .route("/knowledge/{id}/folder", patch(patch_lesson_folder))
+        .route("/owner-notes/{id}/folder", axum::routing::patch(move_note))
+        .route("/knowledge/{id}/folder", axum::routing::patch(move_lesson))
 }
 
-/// The HTTP status of a folder error: 404 `not_found`, 403 `forbidden`, 409 for a clash with the
-/// tree as it is (`exists`, `cycle`, `not_empty`), 400 for a request that cannot be right
-/// (`too_deep`, `invalid_name`, `invalid_path`, `too_long`), 500 `internal`.
-pub(super) fn status_of(code: FolderErrorCode) -> StatusCode {
+type Failure = (StatusCode, Json<FolderError>);
+
+/// `not_found` 404; `exists`, `not_empty`, `cycle` 409; `too_deep`, `invalid_name`, `too_long`,
+/// `invalid_path` 422; `forbidden` 403; a database failure 500.
+fn status_of(code: FolderErrorCode) -> StatusCode {
     match code {
         FolderErrorCode::NotFound => StatusCode::NOT_FOUND,
-        FolderErrorCode::Forbidden => StatusCode::FORBIDDEN,
-        FolderErrorCode::Exists | FolderErrorCode::Cycle | FolderErrorCode::NotEmpty => {
+        FolderErrorCode::Exists | FolderErrorCode::NotEmpty | FolderErrorCode::Cycle => {
             StatusCode::CONFLICT
         }
         FolderErrorCode::TooDeep
         | FolderErrorCode::InvalidName
-        | FolderErrorCode::InvalidPath
-        | FolderErrorCode::TooLong => StatusCode::BAD_REQUEST,
+        | FolderErrorCode::TooLong
+        | FolderErrorCode::InvalidPath => StatusCode::UNPROCESSABLE_ENTITY,
+        FolderErrorCode::Forbidden => StatusCode::FORBIDDEN,
         FolderErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
-/// A failure as a response: `{"error", "detail"}` with a status. The database detail of an
-/// internal error is logged, not sent.
-struct Failure(StatusCode, serde_json::Value);
-
-impl From<FolderError> for Failure {
-    fn from(mut error: FolderError) -> Failure {
-        if error.code == FolderErrorCode::Internal {
-            tracing::warn!(detail = %error.detail, "a brain folder operation failed");
-            error.detail = "the database failed".to_string();
-        }
-        let status = status_of(error.code);
-        Failure(status, serde_json::to_value(&error).unwrap_or_default())
-    }
+fn fail(error: FolderError) -> Failure {
+    (status_of(error.code()), Json(error))
 }
 
-impl From<sqlx::Error> for Failure {
-    fn from(error: sqlx::Error) -> Failure {
-        FolderError::from(error).into()
-    }
-}
-
-impl IntoResponse for Failure {
-    fn into_response(self) -> Response {
-        (self.0, Json(self.1)).into_response()
-    }
-}
-
-/// A request that is not shaped right: 400 `invalid_request`.
-fn bad_request(detail: &str) -> Failure {
-    Failure(
-        StatusCode::BAD_REQUEST,
-        serde_json::json!({ "error": "invalid_request", "detail": detail }),
-    )
-}
-
-/// A field that may be absent (`None`), null (`Some(None)`) or a value (`Some(Some(v))`).
-fn present<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    T: Deserialize<'de>,
-    D: Deserializer<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Some)
-}
-
-/// `GET /brain/folders`: every folder with its counts, every item, the unfiled count.
-async fn get_tree(State(state): State<AppState>) -> Result<Json<serde_json::Value>, Failure> {
-    let tree = brain_folders::list_tree(&state.pool).await?;
-    Ok(Json(serde_json::to_value(tree).unwrap_or_default()))
+/// Present (even as `null`) reads as `Some`; absent stays `None` through `#[serde(default)]`.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<i64>>, D::Error> {
+    Option::<i64>::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
-struct CreateBody {
+pub(super) struct CreateBody {
+    name: String,
     #[serde(default)]
     parent_id: Option<i64>,
-    name: String,
 }
 
-/// `POST /brain/folders {parent_id?, name}` → 201 `{id}`.
-async fn post_folder(
+#[derive(Deserialize)]
+pub(super) struct PatchBody {
+    name: Option<String>,
+    /// A parent id moves the folder there; `null` moves it to the top level; absent leaves it.
+    #[serde(default, deserialize_with = "present")]
+    parent_id: Option<Option<i64>>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct MoveContentsBody {
+    to: i64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct VisibilityBody {
+    visibility: Visibility,
+}
+
+#[derive(Deserialize)]
+pub(super) struct TextBody {
+    text: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ItemFolderBody {
+    folder_id: i64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct EventsQuery {
+    limit: Option<i64>,
+}
+
+/// The whole tree: folders, items, the unfiled count and the Inbox id.
+pub(super) async fn get_tree(
+    State(state): State<AppState>,
+) -> Result<Json<folders::FolderTree>, Failure> {
+    folders::list_tree(&state.pool)
+        .await
+        .map(Json)
+        .map_err(fail)
+}
+
+pub(super) async fn create_folder(
     State(state): State<AppState>,
     Json(body): Json<CreateBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), Failure> {
-    let id =
-        brain_folders::create_folder(&state.pool, &Who::Owner, body.parent_id, &body.name).await?;
+    let id = folders::create_folder(&state.pool, &Who::Owner, body.parent_id, &body.name)
+        .await
+        .map_err(fail)?;
     Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": id }))))
 }
 
-#[derive(Deserialize)]
-struct PatchBody {
-    #[serde(default)]
-    name: Option<String>,
-    /// Absent: leave; null: move to the top level; a number: move under that folder.
-    #[serde(default, deserialize_with = "present")]
-    parent_id: Option<Option<i64>>,
-    /// Absent: leave; null or empty: clear.
-    #[serde(default, deserialize_with = "present")]
-    text: Option<Option<String>>,
-    /// `"inherit"`, `"on"`, `"off"`; a bool is `on` / `off`.
-    #[serde(default)]
-    agent_visible: Option<serde_json::Value>,
-}
-
-fn visibility_of(value: &serde_json::Value) -> Option<Visibility> {
-    match value {
-        serde_json::Value::Bool(true) => Some(Visibility::On),
-        serde_json::Value::Bool(false) => Some(Visibility::Off),
-        serde_json::Value::String(word) => match word.as_str() {
-            "inherit" => Some(Visibility::Inherit),
-            "on" => Some(Visibility::On),
-            "off" => Some(Visibility::Off),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// `PATCH /brain/folders/{id}`: any of `name` (rename), `parent_id` (move), `text`,
-/// `agent_visible`, applied in that order; the first failure stops it (what came before stays).
-async fn patch_folder(
+/// Renames and/or moves. A move runs first (it is the likelier to be refused), then the rename;
+/// each is its own transaction, so a rename refused after a move leaves the move in place.
+pub(super) async fn patch_folder(
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Json(body): Json<PatchBody>,
 ) -> Result<Json<serde_json::Value>, Failure> {
-    let visibility = match &body.agent_visible {
-        Some(value) => Some(
-            visibility_of(value)
-                .ok_or_else(|| bad_request("agent_visible is \"inherit\", \"on\" or \"off\""))?,
-        ),
-        None => None,
-    };
-    if body.name.is_none()
-        && body.parent_id.is_none()
-        && body.text.is_none()
-        && visibility.is_none()
-    {
-        return Err(bad_request("nothing to change"));
-    }
-    if let Some(name) = &body.name {
-        brain_folders::rename_folder(&state.pool, &Who::Owner, id, name).await?;
-    }
-    if let Some(parent) = body.parent_id {
-        brain_folders::move_folder(&state.pool, &Who::Owner, id, parent).await?;
-    }
-    if let Some(text) = &body.text {
-        brain_folders::set_folder_text(&state.pool, &Who::Owner, id, text.as_deref()).await?;
-    }
-    if let Some(visibility) = visibility {
-        brain_folders::set_agent_visible(&state.pool, &Who::Owner, id, visibility).await?;
-    }
+    let pool = state.pool.clone();
+    // Two transactions in a row: a client hanging up between them must not leave half of it done.
+    uncancellable(async move {
+        if let Some(parent) = body.parent_id {
+            folders::move_folder(&pool, &Who::Owner, id, parent).await?;
+        }
+        if let Some(name) = &body.name {
+            folders::rename_folder(&pool, &Who::Owner, id, name).await?;
+        }
+        Ok::<_, FolderError>(())
+    })
+    .await
+    .map_err(|status| {
+        (
+            status,
+            Json(FolderError::new(
+                FolderErrorCode::Internal,
+                "the request was interrupted",
+            )),
+        )
+    })?
+    .map_err(fail)?;
     Ok(Json(serde_json::json!({ "id": id })))
 }
 
-/// `DELETE /brain/folders/{id}`: an empty folder only (`not_empty` → 409).
-async fn delete_folder(
+pub(super) async fn delete_folder(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, Failure> {
-    brain_folders::delete_folder(&state.pool, &Who::Owner, id).await?;
+    folders::delete_folder(&state.pool, &Who::Owner, id)
+        .await
+        .map_err(fail)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
-struct MoveContentsBody {
-    dest_id: i64,
-}
-
-/// `POST /brain/folders/{id}/move-contents {dest_id}` → the counts moved.
-async fn post_move_contents(
+/// Moves everything directly in the folder into `to`, in one transaction.
+pub(super) async fn move_contents(
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Json(body): Json<MoveContentsBody>,
-) -> Result<Json<brain_folders::MovedCounts>, Failure> {
-    let moved = brain_folders::move_contents(&state.pool, &Who::Owner, id, body.dest_id).await?;
-    Ok(Json(moved))
+) -> Result<Json<folders::MovedCounts>, Failure> {
+    folders::move_contents(&state.pool, &Who::Owner, id, body.to)
+        .await
+        .map(Json)
+        .map_err(fail)
 }
 
-#[derive(Deserialize)]
-struct EventsQuery {
-    limit: Option<i64>,
+/// Owner only: the one door to a folder's `agent_visible` setting.
+pub(super) async fn put_visibility(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<VisibilityBody>,
+) -> Result<StatusCode, Failure> {
+    folders::set_agent_visible(&state.pool, &Who::Owner, id, body.visibility)
+        .await
+        .map_err(fail)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
-/// How many events `GET /brain/folders/{id}/events` returns when `limit` is absent, and the most
-/// it ever returns.
-const EVENTS_DEFAULT: i64 = 100;
-const EVENTS_MAX: i64 = 500;
+pub(super) async fn put_text(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<TextBody>,
+) -> Result<StatusCode, Failure> {
+    folders::set_folder_text(&state.pool, &Who::Owner, id, body.text.as_deref())
+        .await
+        .map_err(fail)?;
+    Ok(StatusCode::NO_CONTENT)
+}
 
-type EventRow = (
-    i64,
-    Option<String>,
-    Option<i64>,
-    String,
-    Option<String>,
-    String,
-    String,
-);
+pub(super) async fn get_text(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, Failure> {
+    let mut conn = state.pool.acquire().await.map_err(|e| fail(e.into()))?;
+    let text = folders::folder_text(&mut conn, id).await.map_err(fail)?;
+    Ok(Json(serde_json::json!({ "text": text })))
+}
 
-/// `GET /brain/folders/{id}/events[?limit=]`: the events of the folder, newest first.
-async fn get_events(
+/// Who did what to the folder and when; folder names and paths only, never note text.
+pub(super) async fn get_events(
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Query(query): Query<EventsQuery>,
-) -> Result<Json<serde_json::Value>, Failure> {
-    let known: Option<i64> = sqlx::query_scalar("SELECT id FROM brain_folders WHERE id = ?")
-        .bind(id)
-        .fetch_optional(&state.pool)
-        .await?;
-    if known.is_none() {
-        return Err(
-            FolderError::new(FolderErrorCode::NotFound, format!("folder {id} not found")).into(),
-        );
-    }
-    let limit = query.limit.unwrap_or(EVENTS_DEFAULT).clamp(1, EVENTS_MAX);
-    let rows: Vec<EventRow> = sqlx::query_as(
-        "SELECT id, item_kind, item_id, kind, detail, who, at
-           FROM brain_folder_events WHERE folder_id = ? ORDER BY id DESC LIMIT ?",
-    )
-    .bind(id)
-    .bind(limit)
-    .fetch_all(&state.pool)
-    .await?;
-    let events: Vec<serde_json::Value> = rows
-        .into_iter()
-        .map(|(event_id, item_kind, item_id, kind, detail, who, at)| {
-            let detail = detail
-                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-                .unwrap_or(serde_json::Value::Null);
-            serde_json::json!({
-                "id": event_id,
-                "folder_id": id,
-                "item_kind": item_kind,
-                "item_id": item_id,
-                "kind": kind,
-                "detail": detail,
-                "who": who,
-                "at": at,
-            })
-        })
-        .collect();
-    Ok(Json(serde_json::json!({ "events": events })))
+) -> Result<Json<Vec<folders::FolderEvent>>, Failure> {
+    folders::list_events(&state.pool, id, query.limit.unwrap_or(100))
+        .await
+        .map(Json)
+        .map_err(fail)
 }
 
-#[derive(Deserialize)]
-struct ItemFolderBody {
-    folder_id: i64,
-}
-
-async fn move_one(
+async fn move_item(
     state: &AppState,
     kind: ItemKind,
     id: i64,
     folder_id: i64,
-) -> Result<Json<serde_json::Value>, Failure> {
-    brain_folders::move_item(&state.pool, &Who::Owner, ItemRef { kind, id }, folder_id).await?;
-    Ok(Json(
-        serde_json::json!({ "id": id, "folder_id": folder_id }),
-    ))
+) -> Result<StatusCode, Failure> {
+    folders::move_item(&state.pool, &Who::Owner, ItemRef { kind, id }, folder_id)
+        .await
+        .map_err(fail)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
-/// `PATCH /owner-notes/{id}/folder {folder_id}`: changes the note's folder and nothing else.
-async fn patch_note_folder(
+pub(super) async fn move_note(
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Json(body): Json<ItemFolderBody>,
-) -> Result<Json<serde_json::Value>, Failure> {
-    move_one(&state, ItemKind::Note, id, body.folder_id).await
+) -> Result<StatusCode, Failure> {
+    move_item(&state, ItemKind::Note, id, body.folder_id).await
 }
 
-/// `PATCH /knowledge/{id}/folder {folder_id}`: changes the lesson's folder and nothing else.
-async fn patch_lesson_folder(
+pub(super) async fn move_lesson(
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Json(body): Json<ItemFolderBody>,
-) -> Result<Json<serde_json::Value>, Failure> {
-    move_one(&state, ItemKind::Lesson, id, body.folder_id).await
+) -> Result<StatusCode, Failure> {
+    move_item(&state, ItemKind::Lesson, id, body.folder_id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::auth::{Scope, Service, permits};
+
+    async fn call(
+        state: &AppState,
+        method: &str,
+        uri: &str,
+        body: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("Authorization", "Bearer test-token");
+        let body = match body {
+            Some(body) => {
+                request = request.header("content-type", "application/json");
+                Body::from(body.to_owned())
+            }
+            None => Body::empty(),
+        };
+        let response = super::super::build_router(state.clone())
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    async fn state() -> AppState {
+        super::super::tests::test_state().await
+    }
+
+    async fn new_folder(state: &AppState, name: &str, parent: Option<i64>) -> i64 {
+        let body = serde_json::json!({ "name": name, "parent_id": parent }).to_string();
+        let (status, json) = call(state, "POST", "/brain/folders", Some(&body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{json}");
+        json["id"].as_i64().unwrap()
+    }
+
+    async fn add_note(state: &AppState, text: &str) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO owner_notes (note_text, origin, state, created_at, updated_at, folder_id)
+             VALUES (?, 'shell', 'active', 't', 't',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox')) RETURNING id",
+        )
+        .bind(text)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn add_lesson(state: &AppState, title: &str) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO knowledge
+               (layer, scope_kind, source, kind, title, body, status, created_at, folder_id)
+             VALUES ('semantic', 'global', 'distiller', 'memory', ?, 'b', 'active', 't',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox')) RETURNING id",
+        )
+        .bind(title)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_tree_and_the_folder_writes_round_trip_with_the_owner_in_the_events() {
+        let state = state().await;
+        let (status, tree) = call(&state, "GET", "/brain/folders", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(tree["inbox_id"].as_i64().is_some());
+        for key in ["folders", "items", "unfiled"] {
+            assert!(tree.get(key).is_some(), "{key}");
+        }
+
+        let a = new_folder(&state, "Alpha", None).await;
+        let b = new_folder(&state, "Beta", None).await;
+        let (status, error) = call(
+            &state,
+            "POST",
+            "/brain/folders",
+            Some(r#"{"name":"alpha"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["error"], "exists");
+        assert!(error["detail"].is_string());
+
+        let uri = format!("/brain/folders/{a}");
+        let (status, _) = call(
+            &state,
+            "PATCH",
+            &uri,
+            Some(&format!(r#"{{"name":"Gamma","parent_id":{b}}}"#)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, tree) = call(&state, "GET", "/brain/folders", None).await;
+        let moved = tree["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == a)
+            .unwrap();
+        assert_eq!(
+            (moved["name"].as_str(), moved["parent_id"].as_i64()),
+            (Some("Gamma"), Some(b))
+        );
+
+        let (status, _) = call(&state, "PATCH", &uri, Some(r#"{"parent_id":null}"#)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, tree) = call(&state, "GET", "/brain/folders", None).await;
+        let top = tree["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == a)
+            .unwrap();
+        assert!(top["parent_id"].is_null());
+
+        let (_, events) = call(&state, "GET", &format!("{uri}/events"), None).await;
+        let events = events.as_array().unwrap();
+        assert!(events.len() >= 3, "{events:?}");
+        assert!(events.iter().all(|e| e["who"] == "owner"));
+        assert_eq!(events[0]["event"], "folder_move");
+        assert!(events[0]["at"].is_string());
+
+        let (status, _) = call(&state, "DELETE", &uri, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, error) = call(&state, "DELETE", &uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(error["error"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn the_module_codes_map_to_their_statuses() {
+        let state = state().await;
+        let (_, tree) = call(&state, "GET", "/brain/folders", None).await;
+        let inbox = tree["inbox_id"].as_i64().unwrap();
+        let (status, error) =
+            call(&state, "DELETE", &format!("/brain/folders/{inbox}"), None).await;
+        assert_eq!(
+            (status, error["error"].as_str()),
+            (StatusCode::FORBIDDEN, Some("forbidden"))
+        );
+
+        let (status, error) =
+            call(&state, "POST", "/brain/folders", Some(r#"{"name":"a/b"}"#)).await;
+        assert_eq!(
+            (status, error["error"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_name"))
+        );
+
+        let parent = new_folder(&state, "P", None).await;
+        let child = new_folder(&state, "C", Some(parent)).await;
+        let (status, error) = call(
+            &state,
+            "PATCH",
+            &format!("/brain/folders/{parent}"),
+            Some(&format!(r#"{{"parent_id":{child}}}"#)),
+        )
+        .await;
+        assert_eq!(
+            (status, error["error"].as_str()),
+            (StatusCode::CONFLICT, Some("cycle"))
+        );
+
+        let (status, error) =
+            call(&state, "DELETE", &format!("/brain/folders/{parent}"), None).await;
+        assert_eq!(
+            (status, error["error"].as_str()),
+            (StatusCode::CONFLICT, Some("not_empty"))
+        );
+
+        let mut deepest = child;
+        for level in 3..=8 {
+            deepest = new_folder(&state, &format!("L{level}"), Some(deepest)).await;
+        }
+        let body = format!(r#"{{"name":"too deep","parent_id":{deepest}}}"#);
+        let (status, error) = call(&state, "POST", "/brain/folders", Some(&body)).await;
+        assert_eq!(
+            (status, error["error"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("too_deep"))
+        );
+    }
+
+    #[tokio::test]
+    async fn move_contents_moves_folders_and_items_together() {
+        let state = state().await;
+        let from = new_folder(&state, "From", None).await;
+        let to = new_folder(&state, "To", None).await;
+        let sub = new_folder(&state, "Sub", Some(from)).await;
+        let note = add_note(&state, "a note").await;
+        let lesson = add_lesson(&state, "a lesson").await;
+        for (uri, id) in [("owner-notes", note), ("knowledge", lesson)] {
+            let (status, _) = call(
+                &state,
+                "PATCH",
+                &format!("/{uri}/{id}/folder"),
+                Some(&format!(r#"{{"folder_id":{from}}}"#)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{uri}");
+        }
+        let (status, moved) = call(
+            &state,
+            "POST",
+            &format!("/brain/folders/{from}/move-contents"),
+            Some(&format!(r#"{{"to":{to}}}"#)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (moved["items"].as_u64(), moved["folders"].as_u64()),
+            (Some(2), Some(1))
+        );
+        let (_, tree) = call(&state, "GET", "/brain/folders", None).await;
+        let in_to = tree["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["folder_id"] == to)
+            .count();
+        assert_eq!(in_to, 2);
+        let sub_row = tree["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == sub)
+            .unwrap();
+        assert_eq!(sub_row["parent_id"], to);
+
+        let (status, error) = call(
+            &state,
+            "POST",
+            &format!("/brain/folders/{from}/move-contents"),
+            Some(r#"{"to":999999}"#),
+        )
+        .await;
+        assert_eq!(
+            (status, error["error"].as_str()),
+            (StatusCode::NOT_FOUND, Some("not_found"))
+        );
+    }
+
+    #[tokio::test]
+    async fn item_moves_report_a_missing_item_or_folder() {
+        let state = state().await;
+        let folder = new_folder(&state, "F", None).await;
+        let body = format!(r#"{{"folder_id":{folder}}}"#);
+        for uri in ["/owner-notes/999999/folder", "/knowledge/999999/folder"] {
+            let (status, error) = call(&state, "PATCH", uri, Some(&body)).await;
+            assert_eq!(
+                (status, error["error"].as_str()),
+                (StatusCode::NOT_FOUND, Some("not_found")),
+                "{uri}"
+            );
+        }
+        let note = add_note(&state, "n").await;
+        let (status, _) = call(
+            &state,
+            "PATCH",
+            &format!("/owner-notes/{note}/folder"),
+            Some(r#"{"folder_id":999999}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(
+            &state,
+            "PATCH",
+            &format!("/owner-notes/{note}/folder"),
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, events) = call(
+            &state,
+            "GET",
+            &format!("/brain/folders/{folder}/events"),
+            None,
+        )
+        .await;
+        let item_move = events
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["event"] == "item_move")
+            .unwrap();
+        assert_eq!(
+            (item_move["who"].as_str(), item_move["item_kind"].as_str()),
+            (Some("owner"), Some("note"))
+        );
+        assert!(
+            !item_move.to_string().contains("\"n\"") || item_move["detail"].get("text").is_none(),
+            "no note text in an event"
+        );
+    }
+
+    #[tokio::test]
+    async fn text_and_visibility_are_set_by_the_owner_and_text_is_capped() {
+        let state = state().await;
+        let folder = new_folder(&state, "Docs", None).await;
+        let text_uri = format!("/brain/folders/{folder}/text");
+        let (status, got) = call(&state, "GET", &text_uri, None).await;
+        assert_eq!((status, got["text"].is_null()), (StatusCode::OK, true));
+
+        let (status, _) = call(
+            &state,
+            "PUT",
+            &text_uri,
+            Some(r#"{"text":"what lives here"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, got) = call(&state, "GET", &text_uri, None).await;
+        assert_eq!(got["text"], "what lives here");
+
+        let long = serde_json::json!({ "text": "x".repeat(4001) }).to_string();
+        let (status, error) = call(&state, "PUT", &text_uri, Some(&long)).await;
+        assert_eq!(
+            (status, error["error"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("too_long"))
+        );
+        let exact = serde_json::json!({ "text": "x".repeat(4000) }).to_string();
+        let (status, _) = call(&state, "PUT", &text_uri, Some(&exact)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = call(&state, "PUT", &text_uri, Some(r#"{"text":null}"#)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, got) = call(&state, "GET", &text_uri, None).await;
+        assert!(got["text"].is_null());
+        let (status, _) = call(&state, "GET", "/brain/folders/999999/text", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let uri = format!("/brain/folders/{folder}/agent-visible");
+        let (status, _) = call(&state, "PUT", &uri, Some(r#"{"visibility":"on"}"#)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, tree) = call(&state, "GET", "/brain/folders", None).await;
+        let row = tree["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == folder)
+            .unwrap();
+        assert_eq!(
+            (row["visibility"].as_str(), row["agent_visible"].as_bool()),
+            (Some("on"), Some(true))
+        );
+        let (status, _) = call(&state, "PUT", &uri, Some(r#"{"visibility":"maybe"}"#)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let (_, events) = call(
+            &state,
+            "GET",
+            &format!("/brain/folders/{folder}/events?limit=2"),
+            None,
+        )
+        .await;
+        let events = events.as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|e| e["who"] == "owner"));
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.to_string().contains("what lives here"))
+        );
+    }
+
+    /// Every route of this module, with a concrete path.
+    const ROUTES: &[(&str, &str)] = &[
+        ("GET", "/brain/folders"),
+        ("POST", "/brain/folders"),
+        ("PATCH", "/brain/folders/7"),
+        ("DELETE", "/brain/folders/7"),
+        ("POST", "/brain/folders/7/move-contents"),
+        ("PUT", "/brain/folders/7/agent-visible"),
+        ("GET", "/brain/folders/7/text"),
+        ("PUT", "/brain/folders/7/text"),
+        ("GET", "/brain/folders/7/events"),
+        ("PATCH", "/owner-notes/7/folder"),
+        ("PATCH", "/knowledge/7/folder"),
+    ];
+
+    #[test]
+    fn only_the_owner_reaches_the_folder_routes_so_agent_visible_is_the_owners_alone() {
+        use crate::auth::ApiTokenLevel;
+        let scoped = [
+            Scope::Run(7),
+            Scope::TeamRun("t".into()),
+            Scope::Assistant,
+            Scope::Service(Service::Email),
+            Scope::Service(Service::Council),
+            Scope::Service(Service::Remote),
+            Scope::ApiToken(ApiTokenLevel::ReadOnly),
+            Scope::ApiToken(ApiTokenLevel::RunCreating),
+        ];
+        for (method, path) in ROUTES {
+            let method = Method::from_bytes(method.as_bytes()).unwrap();
+            for scope in &scoped {
+                assert!(
+                    !permits(scope, &method, path),
+                    "{scope:?} must not reach {method} {path}"
+                );
+            }
+            assert!(permits(&Scope::Control, &method, path), "{method} {path}");
+        }
+    }
 }

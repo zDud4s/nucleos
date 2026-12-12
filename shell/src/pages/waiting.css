@@ -458,14 +458,6 @@
   overflow-wrap: anywhere;
 }
 
-.waiting-git-conflicts ul {
-  margin: var(--space-1) 0 0;
-  padding-left: var(--space-2);
-  list-style: none;
-  font-size: var(--text-xs);
-  overflow-wrap: anywhere;
-}
-
 /**
  * Prose the card is read for, at the card's own rank.
  *
@@ -1175,7 +1167,6 @@
 .waiting-provenance-list,
 .waiting-paths,
 .waiting-addresses,
-.waiting-git-conflicts ul,
 .waiting-segments,
 .waiting-culprit-segment,
 .waiting-reasoning-block {
@@ -1196,11 +1187,6 @@
   flex-shrink: 0;
 }
 
-.waiting-decisions-scroll {
-  max-height: 60vh;
-  overflow-y: auto;
-}
-
 .waiting-decisions-group {
   display: flex;
   align-items: flex-start;
@@ -1213,19 +1199,6 @@
   flex: 1;
   min-width: 0;
   overflow-wrap: anywhere;
-}
-
-.waiting-decisions-body,
-.waiting-decisions-handled {
-  max-height: 40vh;
-  overflow-y: auto;
-}
-
-/* The wrapper above scrolls, "Show more" included; the list inside must not scroll a second time. */
-.waiting-queue .waiting-decisions-body .ui-rows,
-.waiting-decisions-handled .ui-rows {
-  max-height: none;
-  overflow: visible;
 }
 
 .waiting-decision {

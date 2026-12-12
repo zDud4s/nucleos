@@ -73,3 +73,20 @@ async fn other_exam_notices_go_to_the_other_topic() {
     send_notices(&state, &[notice]).await;
     assert_eq!(conversations(&state).await, vec!["-100:5".to_owned()]);
 }
+
+#[tokio::test]
+async fn an_exam_notice_reaches_the_channel_as_one_line() {
+    let state = ready().await;
+    let notice = "Area a: infra failures differ\n  between the two conditions.".to_owned();
+    send_notices(&state, &[notice]).await;
+    // The payload is JSON, so a newline in the text would show as `\n`.
+    let text: String = sqlx::query_scalar("SELECT payload FROM channel_outbox")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert!(
+        text.contains("Area a: infra failures differ between the two conditions."),
+        "{text}"
+    );
+    assert!(!text.contains("\\n"), "{text}");
+}

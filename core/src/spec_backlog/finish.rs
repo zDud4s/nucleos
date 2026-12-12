@@ -313,6 +313,9 @@ enum Prepared {
     Done,
     NeedsOwner,
     NotASpec,
+    /// The audit could not measure (verify answered `Unknown`): tried again on a later pass,
+    /// bounded with back-off, never handed to the owner for it.
+    Retry,
 }
 
 /// Resolves the first of the futures that is ready, removing it. `None` when nothing runs.
@@ -439,6 +442,19 @@ async fn prepare(
         Ok(report) if report.status == SpecStatus::Done && report.verdict == Verdict::Done => {
             Prepared::Done
         }
+        // Verify measured nothing: not the spec's doing, so no tree and no owner; audited again
+        // on a later pass, and only after the bounded retries the owner is asked.
+        Ok(report) if unmeasured_inconclusive(&report) => {
+            let why = format!(
+                "the audit before the tree could not measure: verify {:?}",
+                report.verify
+            );
+            if gate::give_up(pool, &spec.id, &why).await {
+                Prepared::NeedsOwner
+            } else {
+                Prepared::Retry
+            }
+        }
         // Doubt alone: a tree cannot settle it, so the owner decides and no tree is opened.
         Ok(report) if matches!(report.verdict, Verdict::Inconclusive(_)) => {
             mark_needs_owner(pool, &spec.id, &inconclusive_reason(&report)).await?;
@@ -486,6 +502,11 @@ async fn goal_for(
         ));
     }
     Ok(goal)
+}
+
+/// An inconclusive audit whose verify measured nothing: a retry, not an owner matter.
+fn unmeasured_inconclusive(report: &AuditReport) -> bool {
+    report.verify == VerifyState::Unknown && matches!(report.verdict, Verdict::Inconclusive(_))
 }
 
 /// The `needs_owner` reason of a spec whose audit is inconclusive.
@@ -561,6 +582,20 @@ async fn wait_tree_retrying(
             }
             other => return other,
         }
+    }
+}
+
+/// Holds the spec for a later pass, unless that has happened too often and the owner is asked.
+async fn held_unless_spent(
+    pool: &SqlitePool,
+    spec_id: &str,
+    trees: Vec<String>,
+    reason: &str,
+) -> SpecRun {
+    if gate::give_up(pool, spec_id, reason).await {
+        SpecRun::ended(trees, false)
+    } else {
+        SpecRun::held(trees)
     }
 }
 
@@ -671,6 +706,7 @@ async fn drive_spec(
             if launched.is_ok() {
                 // The launcher took the tree: from here a missing tree really vanished.
                 store::set_tree_launched(pool, &spec.id).await?;
+                gate::recovered(pool, &spec.id).await;
             }
             (request.id, launched)
         };
@@ -691,7 +727,8 @@ async fn drive_spec(
                 if !accepted {
                     tracing::warn!(spec = %spec.id, %reason, "the tree could not be launched");
                     trees.retain(|launched| *launched != tree_id);
-                    return Ok(SpecRun::held(trees));
+                    let why = format!("the tree could not be launched: {reason}");
+                    return Ok(held_unless_spent(pool, &spec.id, trees, &why).await);
                 }
                 last = Some(format!("round {round}: the tree failed: {reason}"));
                 continue;
@@ -701,6 +738,12 @@ async fn drive_spec(
         match preparer.audit(&spec.id, &lineage).await {
             Ok(report) if report.status == SpecStatus::Done && report.verdict == Verdict::Done => {
                 return Ok(SpecRun::ended(trees, true));
+            }
+            // Verify measured nothing: held for a later pass (bounded, with back-off) instead of
+            // asking the owner about a doubt the machine could not settle.
+            Ok(report) if unmeasured_inconclusive(&report) => {
+                let why = format!("the audit could not measure: verify {:?}", report.verify);
+                return Ok(held_unless_spent(pool, &spec.id, trees, &why).await);
             }
             Ok(report) if matches!(report.verdict, Verdict::Inconclusive(_)) => {
                 mark_needs_owner(pool, &spec.id, &inconclusive_reason(&report)).await?;
@@ -728,7 +771,8 @@ async fn drive_spec(
             // `needs_owner`; the spec keeps its tree and the next pass audits it again.
             Err(reason) if is_transient_db_error(&reason) => {
                 tracing::warn!(spec = %spec.id, %reason, "the audit hit a busy database; retried on the next pass");
-                return Ok(SpecRun::held(trees));
+                let why = format!("the audit hit a busy database: {reason}");
+                return Ok(held_unless_spent(pool, &spec.id, trees, &why).await);
             }
             Err(reason) => last = Some(format!("round {round}: the audit failed: {reason}")),
         }
@@ -834,20 +878,35 @@ pub async fn finish_with<'a>(
                 prep_deferred.push(spec.id);
             }
             SpecStatus::Discovered | SpecStatus::Extracting => {
-                match prepare(pool, deps.preparer, &spec).await? {
-                    Prepared::Ready => {
+                let prepared = prepare(pool, deps.preparer, &spec).await;
+                if prepared.is_ok() {
+                    gate::recovered(pool, &spec.id).await;
+                }
+                match prepared {
+                    Ok(Prepared::Ready) => {
                         let fresh = store::get_spec(pool, &spec.id).await?.unwrap_or(spec);
                         runnable.push(fresh);
                     }
-                    Prepared::Done => {
+                    Ok(Prepared::Done) => {
                         done_ids.insert(spec.id.clone());
                         report.done.push(spec.id);
                     }
-                    Prepared::NeedsOwner => {
+                    Ok(Prepared::NeedsOwner) => {
                         stopped.insert(spec.id.clone());
                         report.needs_owner.push(spec.id);
                     }
-                    Prepared::NotASpec => {}
+                    Ok(Prepared::NotASpec) => {}
+                    Ok(Prepared::Retry) => report.retry.push(spec.id),
+                    // One spec's error stays in that spec, here as in its drive.
+                    Err(error) => {
+                        tracing::warn!(spec = %spec.id, %error, "preparing a spec errored");
+                        if gate::give_up(pool, &spec.id, &error.to_string()).await {
+                            stopped.insert(spec.id.clone());
+                            report.needs_owner.push(spec.id);
+                        } else {
+                            report.retry.push(spec.id);
+                        }
+                    }
                 }
             }
             _ => runnable.push(spec),
@@ -900,6 +959,7 @@ pub async fn finish_with<'a>(
             || done_ids.contains(target)
             || stopped.contains(target)
             || prep_deferred.contains(target)
+            || report.retry.contains(target)
         {
             continue;
         }
@@ -1024,7 +1084,19 @@ pub async fn finish_with<'a>(
                 let (launcher, preparer) = (deps.launcher, deps.preparer);
                 let nonce = fresh_nonce();
                 running.push(Box::pin(async move {
-                    let outcome = drive_spec(pool, launcher, preparer, config, spec, nonce).await;
+                    let mut outcome =
+                        drive_spec(pool, launcher, preparer, config, spec, nonce).await;
+                    // Counted here, not by the loop: it must not await the database while trees run.
+                    match &outcome {
+                        Err(error) => {
+                            tracing::warn!(spec = %id, %error, "a spec's finish errored");
+                            if gate::give_up(pool, &id, &error.to_string()).await {
+                                outcome = Ok(SpecRun::ended(Vec::new(), false));
+                            }
+                        }
+                        Ok(run) if !run.postponed => gate::recovered(pool, &id).await,
+                        Ok(_) => {}
+                    }
                     (id, outcome)
                 }));
             } else {
@@ -1041,13 +1113,9 @@ pub async fn finish_with<'a>(
         running_paths.retain(|(running_id, _)| *running_id != id);
         // One spec's error stays in that spec: it is retried by a later pass while the independent
         // specs go on.
-        let outcome = match outcome {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                tracing::warn!(spec = %id, %error, "a spec's finish errored; it is retried later");
-                report.retry.push(id);
-                continue;
-            }
+        let Ok(outcome) = outcome else {
+            report.retry.push(id);
+            continue;
         };
         report.trees.extend(outcome.trees);
         if outcome.elsewhere {
@@ -1890,6 +1958,7 @@ mod tests {
     struct InconclusivePreparer {
         pool: SqlitePool,
         audits: AtomicUsize,
+        verify: VerifyState,
     }
 
     #[async_trait::async_trait]
@@ -1914,11 +1983,118 @@ mod tests {
             self.audits.fetch_add(1, Ordering::SeqCst);
             Ok(AuditReport {
                 reviewer_run_id: "reviewer-1".to_owned(),
-                verify: VerifyState::Unknown,
+                verify: self.verify,
                 verdict: inconclusive(),
                 status: SpecStatus::NeedsOwner,
             })
         }
+    }
+
+    #[tokio::test]
+    async fn an_unmeasured_inconclusive_audit_before_the_tree_is_retried_not_owned() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = add_spec(&pool, "unknown-before", SpecStatus::Discovered).await;
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        let prep = InconclusivePreparer {
+            pool: pool.clone(),
+            audits: AtomicUsize::new(0),
+            verify: VerifyState::Unknown,
+        };
+        let mut config = cfg();
+        config.owned_paths = disjoint(&[&id]);
+
+        let report = finish_with(
+            &pool,
+            &FinishDeps {
+                launcher: &launcher,
+                preparer: &prep,
+            },
+            &config,
+            scope_all(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(launcher.requests().len(), 0);
+        assert!(report.needs_owner.is_empty(), "{report:?}");
+        assert_eq!(report.retry, vec![id.clone()], "{report:?}");
+        let spec = store::get_spec(&pool, &id).await.unwrap().unwrap();
+        assert_ne!(spec.status, SpecStatus::NeedsOwner);
+    }
+
+    #[tokio::test]
+    async fn an_unmeasured_inconclusive_audit_after_a_tree_is_held_not_owned() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = add_spec(&pool, "unknown-after", SpecStatus::Extracted).await;
+        seed_criteria(&pool, &id, &[CriterionStatus::Met, CriterionStatus::Doubt]).await;
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        let prep = ScriptedAuditPreparer {
+            verify: VerifyState::Unknown,
+            verdict: inconclusive(),
+        };
+        let mut config = cfg();
+        config.max_rounds = 3;
+        config.owned_paths = disjoint(&[&id]);
+
+        let report = finish_with(
+            &pool,
+            &FinishDeps {
+                launcher: &launcher,
+                preparer: &prep,
+            },
+            &config,
+            scope_all(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(launcher.requests().len(), 1, "no second tree for a doubt");
+        assert!(report.needs_owner.is_empty(), "{report:?}");
+        let spec = store::get_spec(&pool, &id).await.unwrap().unwrap();
+        assert_ne!(spec.status, SpecStatus::NeedsOwner);
+    }
+
+    #[tokio::test]
+    async fn an_unmeasured_audit_that_persists_goes_to_the_owner_after_the_bounded_retries() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = add_spec(&pool, "unknown-spent", SpecStatus::Discovered).await;
+        // The streak is one failure short of the bound and past its backoff window.
+        crate::backoff_store::record_failure(
+            &pool,
+            crate::backoff_store::KIND_SPEC_RESUME,
+            &gate::error_key(&id),
+            gate::RESUME_ATTEMPTS - 1,
+            chrono::Utc::now() - chrono::Duration::minutes(1),
+        )
+        .await
+        .unwrap();
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        let prep = InconclusivePreparer {
+            pool: pool.clone(),
+            audits: AtomicUsize::new(0),
+            verify: VerifyState::Unknown,
+        };
+        let mut config = cfg();
+        config.owned_paths = disjoint(&[&id]);
+
+        let report = finish_with(
+            &pool,
+            &FinishDeps {
+                launcher: &launcher,
+                preparer: &prep,
+            },
+            &config,
+            scope_all(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.needs_owner, vec![id.clone()], "{report:?}");
+        let spec = store::get_spec(&pool, &id).await.unwrap().unwrap();
+        assert_eq!(spec.status, SpecStatus::NeedsOwner);
     }
 
     #[tokio::test]
@@ -1930,6 +2106,7 @@ mod tests {
         let prep = InconclusivePreparer {
             pool: pool.clone(),
             audits: AtomicUsize::new(0),
+            verify: VerifyState::Red,
         };
         let mut config = cfg();
         config.owned_paths = disjoint(&[&id]);
@@ -2727,6 +2904,167 @@ mod tests {
         assert_eq!(spec.tree_id.as_deref(), Some(report.trees[0].as_str()));
         assert_eq!(report.retry, vec![id.clone()]);
         assert!(report.needs_owner.is_empty());
+    }
+
+    /// AC14 / E1: an error in one spec's drive (here its tree id cannot be written) stays in that
+    /// spec: it is handed back in `retry`, not to the owner, and the independent spec finishes.
+    #[tokio::test]
+    async fn an_error_in_one_spec_does_not_stop_the_independent_ones() {
+        let pool = crate::testdb::fresh_pool().await;
+        let broken = add_spec(&pool, "errs", SpecStatus::Extracted).await;
+        let fine = add_spec(&pool, "independent", SpecStatus::Extracted).await;
+        // Audited: `broken` is an id this test minted through `add_spec`; no outside input.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER fail_one_tree_id BEFORE UPDATE OF tree_id ON specs \
+             WHEN NEW.id = '{broken}' BEGIN SELECT RAISE(ABORT, 'injected fault'); END"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        let prep = FakePreparer::new(&pool, &log, &[&broken, &fine]);
+        let mut config = cfg();
+        config.owned_paths = disjoint(&[&broken, &fine]);
+        let deps = FinishDeps {
+            launcher: &launcher,
+            preparer: &prep,
+        };
+
+        let first = finish_with(&pool, &deps, &config, scope_all())
+            .await
+            .expect("one spec's error does not fail the pass");
+
+        assert_eq!(first.retry, vec![broken.clone()], "{first:?}");
+        assert_eq!(first.done, vec![fine.clone()], "{first:?}");
+        assert!(first.needs_owner.is_empty(), "{first:?}");
+        assert_ne!(status_of(&pool, &broken).await, SpecStatus::NeedsOwner);
+
+        // The fault gone, a later pass finishes the spec that errored.
+        sqlx::query("DROP TRIGGER fail_one_tree_id")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let second = finish_with(&pool, &deps, &config, scope_all())
+            .await
+            .unwrap();
+        assert_eq!(second.done, vec![broken.clone()], "{second:?}");
+        assert!(second.retry.is_empty(), "{second:?}");
+    }
+
+    /// AC14: an error while preparing one spec (its status cannot be written) does not fail the
+    /// pass: it and what waits on it are retried, and the independent spec finishes.
+    #[tokio::test]
+    async fn an_error_preparing_one_spec_does_not_stop_the_independent_ones() {
+        let pool = crate::testdb::fresh_pool().await;
+        let broken = add_spec(&pool, "a-broken", SpecStatus::Discovered).await;
+        let fine = add_spec(&pool, "b-fine", SpecStatus::Extracted).await;
+        let after = add_spec(&pool, "c-after-broken", SpecStatus::Extracted).await;
+        store::add_dep(&pool, &after, &broken, DepSource::Owner)
+            .await
+            .unwrap();
+        // Audited: `broken` is an id this test minted through `add_spec`; no outside input.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER fail_one_status BEFORE UPDATE OF status ON specs \
+             WHEN NEW.id = '{broken}' BEGIN SELECT RAISE(ABORT, 'injected fault'); END"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        let prep = FakePreparer::new(&pool, &log, &[&fine]);
+        prep.fail_first_extraction();
+        let mut config = cfg();
+        config.owned_paths = disjoint(&[&broken, &fine, &after]);
+        let deps = FinishDeps {
+            launcher: &launcher,
+            preparer: &prep,
+        };
+
+        let report = finish_with(&pool, &deps, &config, scope_all())
+            .await
+            .expect("one spec's error does not fail the pass");
+
+        let mut retry = vec![broken.clone(), after.clone()];
+        retry.sort();
+        assert_eq!(report.retry, retry, "{report:?}");
+        assert_eq!(report.done, vec![fine], "{report:?}");
+        assert!(report.blocked.is_empty(), "{report:?}");
+    }
+
+    /// Leaves one attempt of the spec's error streak, with its backoff window already over.
+    async fn spend_all_but_one_attempt(pool: &SqlitePool, spec_id: &str) {
+        let past = chrono::Utc::now() - chrono::Duration::minutes(1);
+        crate::backoff_store::record_failure(
+            pool,
+            crate::backoff_store::KIND_SPEC_RESUME,
+            &gate::error_key(spec_id),
+            gate::RESUME_ATTEMPTS - 1,
+            past,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_spec_that_keeps_erroring_goes_to_the_owner_at_the_cap() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = add_spec(&pool, "keeps-erring", SpecStatus::Extracted).await;
+        // Audited: `id` is an id this test minted through `add_spec`; no outside input.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER always_fail_tree_id BEFORE UPDATE OF tree_id ON specs \
+             WHEN NEW.id = '{id}' BEGIN SELECT RAISE(ABORT, 'injected fault'); END"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        spend_all_but_one_attempt(&pool, &id).await;
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        let prep = FakePreparer::new(&pool, &log, &[]);
+        let mut config = cfg();
+        config.owned_paths = disjoint(&[&id]);
+        let deps = FinishDeps {
+            launcher: &launcher,
+            preparer: &prep,
+        };
+
+        let report = finish_with(&pool, &deps, &config, scope_all())
+            .await
+            .unwrap();
+
+        assert_eq!(report.needs_owner, vec![id.clone()], "{report:?}");
+        assert!(report.retry.is_empty(), "{report:?}");
+        assert_eq!(status_of(&pool, &id).await, SpecStatus::NeedsOwner);
+    }
+
+    #[tokio::test]
+    async fn a_launch_refused_at_the_cap_goes_to_the_owner() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = add_spec(&pool, "always-refused", SpecStatus::Extracted).await;
+        spend_all_but_one_attempt(&pool, &id).await;
+        let log = Log::default();
+        let launcher = RefusingLauncher {
+            ids: Mutex::new(Vec::new()),
+            refuse: AtomicUsize::new(1),
+        };
+        let prep = FakePreparer::new(&pool, &log, &[]);
+        let mut config = cfg();
+        config.owned_paths = disjoint(&[&id]);
+        let deps = FinishDeps {
+            launcher: &launcher,
+            preparer: &prep,
+        };
+
+        let report = finish_with(&pool, &deps, &config, scope_all())
+            .await
+            .unwrap();
+
+        assert_eq!(report.needs_owner, vec![id.clone()], "{report:?}");
+        assert!(report.trees.is_empty(), "{report:?}");
+        assert!(report.retry.is_empty(), "{report:?}");
+        assert_eq!(status_of(&pool, &id).await, SpecStatus::NeedsOwner);
     }
 
     struct RefusingLauncher {

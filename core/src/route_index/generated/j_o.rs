@@ -149,6 +149,9 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Patch lesson folder.",
         body: Body::Shapeless("ItemFolderBody"),
         handler: "patch_lesson_folder",
+        purpose: "Move lesson.",
+        body: Body::Shapeless("ItemFolderBody"),
+        handler: "move_lesson",
     },
     RouteEntry {
         method: "POST",
@@ -366,6 +369,9 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Patch note folder.",
         body: Body::Shapeless("ItemFolderBody"),
         handler: "patch_note_folder",
+        purpose: "Move note.",
+        body: Body::Shapeless("ItemFolderBody"),
+        handler: "move_note",
     },
     RouteEntry {
         method: "POST",

@@ -1,5 +1,5 @@
 //! Brain folders (spec "brain em árvore", phase F1): one folder tree the owner, the agents
-//! and the themes organise notes and lessons in. Tables from migration 0398: `brain_folders`,
+//! and the themes organise notes and lessons in. Tables from migration 0401: `brain_folders`,
 //! `brain_folder_events`, and a `folder_id` column on the notes table and on `knowledge`.
 //!
 //! What a folder is, and is not:
@@ -20,13 +20,14 @@
 //!
 //! Errors are [`FolderError`], which serialises as `{"error": "<code>", "detail": "..."}`.
 //!
-//! The fill of `folder_id` on rows that existed before 0398 is a background backfill
+//! The fill of `folder_id` on rows that existed before 0401 is a background backfill
 //! ([`register_backfill`]), because migrations above 0358 carry DDL only.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
 
 mod backfill;
+mod events;
 mod items;
 mod notes;
 mod ops;
@@ -35,6 +36,7 @@ mod tree;
 pub use backfill::{
     BACKFILL_NAME, backfill_batch, default_for, default_for_note, register_backfill,
 };
+pub use events::{FolderEvent, MAX_EVENTS, list_events};
 pub use items::{ResolvedItem, item_path, item_slug, move_item, move_item_in, resolve_item_path};
 pub use ops::{
     MovedCounts, create_folder, delete_folder, folder_text, move_contents, move_folder,
@@ -160,7 +162,7 @@ impl Who {
 /// means visible, `Off` hidden. A chain that is `Inherit` all the way up is hidden. So a folder the
 /// owner opens is open with every subfolder below it, until a subfolder the owner closes, which
 /// closes it and its own subfolders (unless one of those is opened again).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Visibility {
     /// Follow the parent ([`VISIBLE_INHERIT`], the default of every folder).
@@ -388,4 +390,8 @@ pub(crate) async fn record_event(
 }
 
 #[cfg(test)]
+mod rule_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod writer_tests;

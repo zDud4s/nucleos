@@ -256,13 +256,25 @@ pub(super) async fn feed_subject(pool: &SqlitePool, owner: Owner) -> Option<feed
     }
 }
 
+/// How a feed line names a worktree: its branch, else the last component of its folder — never the
+/// absolute path, which stays in the app.
+pub(super) fn worktree_name(worktree: &WorktreeRow) -> String {
+    if !worktree.branch.trim().is_empty() {
+        return worktree.branch.clone();
+    }
+    Path::new(&worktree.path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "a worktree".to_owned())
+}
+
 /// Records what became of a branch after its worktree was collected. Kept branches are announced
 /// too — an unmerged branch left behind is a thing the human may want to look at, not a silent leak.
 pub(super) async fn feed_branch_outcome(pool: &SqlitePool, worktree: &WorktreeRow, deleted: bool) {
     if deleted {
         return;
     }
-    let summary = format!("kept unmerged branch {}", worktree.branch);
+    let summary = format!("kept the unmerged branch «{}»", worktree_name(worktree));
     let subject = match worktree.owner() {
         Some(owner) => feed_subject(pool, owner).await,
         None => None,

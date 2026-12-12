@@ -5,6 +5,9 @@ pub mod http;
 pub mod lifecycle;
 #[cfg(test)]
 mod lifecycle_tests;
+pub mod rename;
+#[cfg(test)]
+mod rename_tests;
 
 use std::collections::BTreeMap;
 

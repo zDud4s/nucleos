@@ -58,6 +58,9 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Post folder.",
         body: Body::Shapeless("CreateBody"),
         handler: "post_folder",
+        purpose: "Create folder.",
+        body: Body::Shapeless("CreateBody"),
+        handler: "create_folder",
     },
     RouteEntry {
         method: "DELETE",
@@ -74,6 +77,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "patch_folder",
     },
     RouteEntry {
+        method: "PUT",
+        path: "/brain/folders/{id}/agent-visible",
+        purpose: "Put visibility.",
+        body: Body::Shapeless("VisibilityBody"),
+        handler: "put_visibility",
+    },
+    RouteEntry {
         method: "GET",
         path: "/brain/folders/{id}/events",
         purpose: "Get events.",
@@ -86,6 +96,23 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Post move contents.",
         body: Body::Shapeless("MoveContentsBody"),
         handler: "post_move_contents",
+        purpose: "Move contents.",
+        body: Body::Shapeless("MoveContentsBody"),
+        handler: "move_contents",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/brain/folders/{id}/text",
+        purpose: "Get text.",
+        body: Body::None,
+        handler: "get_text",
+    },
+    RouteEntry {
+        method: "PUT",
+        path: "/brain/folders/{id}/text",
+        purpose: "Put text.",
+        body: Body::Shapeless("TextBody"),
+        handler: "put_text",
     },
     RouteEntry {
         method: "POST",
@@ -723,6 +750,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Each concurrency number's mode and live value (`capacity_auto`), and why.",
         body: Body::None,
         handler: "get_capacity",
+    },
+    RouteEntry {
+        method: "PUT",
+        path: "/concurrency/capacity/{key}",
+        purpose: "Sets one number's mode, `fixed` or `auto`; the key is a readout key (`slots`, `total`, `wave_workers`, `slots:<project>`).",
+        body: Body::Shapeless("CapacityModeRequest"),
+        handler: "put_capacity_mode",
     },
     RouteEntry {
         method: "POST",

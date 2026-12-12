@@ -597,6 +597,25 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn an_oversize_image_goes_as_a_file() {
+            let (state, _dir) = state_with_root().await;
+            // Just over the limit once base64-encoded; "fake" cannot store that many bytes.
+            let bytes = vec![0u8; crate::assistant::MAX_IMAGE_CHARS / 4 * 3 + 3];
+            let media = store(&state, "telegram", "image/png", &bytes, Utc::now())
+                .await
+                .unwrap();
+            let relative = open(&state, "telegram", &media).await.unwrap().relative;
+            let parts = [InPart::Image {
+                media,
+                caption: None,
+            }];
+            let input = to_turn_input(&state, "telegram", &parts).await;
+            assert!(input.images.is_empty());
+            assert_eq!(input.text, format!("file at {relative}"));
+            assert!(input.non_text && input.refused.is_empty());
+        }
+
+        #[tokio::test]
         async fn a_file_becomes_a_path_line() {
             let (state, _dir) = state_with_root().await;
             let media = stored(&state, "application/pdf", b"pdf").await;

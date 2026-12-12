@@ -15,6 +15,13 @@ vi.mock("../data/client", async (original) => ({
  * Redefining it is the only way to say "the window is in the tray".
  */
 let visibility: DocumentVisibilityState = "visible";
+let focused = true;
+
+function input(name: string = "keydown") {
+  act(() => {
+    window.dispatchEvent(new Event(name));
+  });
+}
 
 function setVisibility(next: DocumentVisibilityState) {
   visibility = next;
@@ -28,6 +35,8 @@ beforeEach(() => {
   daemon.apiFetch.mockReset();
   daemon.apiFetch.mockResolvedValue(undefined);
   visibility = "visible";
+  focused = true;
+  vi.spyOn(document, "hasFocus").mockImplementation(() => focused);
   Object.defineProperty(document, "visibilityState", {
     configurable: true,
     get: () => visibility,
@@ -35,6 +44,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
@@ -74,19 +84,56 @@ describe("AttentionHeartbeat", () => {
     expect(beats()).toBe(1);
   });
 
-  it("beats every thirty seconds while it can see someone", () => {
+  it("beats every fifteen seconds while the person keeps providing input", () => {
     render(<AttentionHeartbeat />);
     expect(beats()).toBe(1);
 
     act(() => {
-      vi.advanceTimersByTime(30000);
+      vi.advanceTimersByTime(15000);
     });
     expect(beats()).toBe(2);
 
+    input("keydown");
+    act(() => {
+      vi.advanceTimersByTime(30000);
+    });
+    expect(beats()).toBe(4);
+  });
+
+  it("goes silent once input is older than the window, even if visible and focused", () => {
+    render(<AttentionHeartbeat />);
     act(() => {
       vi.advanceTimersByTime(60000);
     });
-    expect(beats()).toBe(4);
+    const before = beats();
+    // Mount plus ticks inside the 45 s input window only; never the ticks after it.
+    expect(before).toBeLessThanOrEqual(4);
+
+    act(() => {
+      vi.advanceTimersByTime(120000);
+    });
+    expect(beats()).toBe(before);
+  });
+
+  it("posts nothing without window focus, whatever the input", () => {
+    focused = false;
+    render(<AttentionHeartbeat />);
+    input("mousemove");
+    act(() => {
+      vi.advanceTimersByTime(120000);
+    });
+    expect(beats()).toBe(0);
+  });
+
+  it("resumes immediately on the first input after an idle spell", () => {
+    render(<AttentionHeartbeat />);
+    act(() => {
+      vi.advanceTimersByTime(300000);
+    });
+    const before = beats();
+
+    input("wheel");
+    expect(beats()).toBe(before + 1);
   });
 
   it("stops beating when the window is hidden again", () => {

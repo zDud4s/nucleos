@@ -266,13 +266,18 @@ pub async fn note_finding(
     let title = clip(fact.lines().next().unwrap_or_default(), 80);
     let now = chrono::Utc::now().to_rfc3339();
     let job_scope = job_id.to_string();
+    let mut tx = crate::storage::begin_write(pool).await?;
+    let folder_id = crate::brain_folders::default_for(&mut tx, "job", Some(&job_scope))
+        .await
+        .map_err(sqlx::Error::from)?;
     let inserted = sqlx::query(
         "INSERT INTO knowledge
            (layer, status, scope_kind, scope_id, source, generator, evidence, observations,
-            fingerprint, kind, title, body, proposal_id, origin_run_id, created_at, activated_at)
+            fingerprint, kind, title, body, proposal_id, origin_run_id, created_at, activated_at,
+            folder_id)
          SELECT
            'working', 'live', 'job', ?, 'run', NULL, ?, NULL,
-           NULL, 'memory', ?, ?, NULL, ?, ?, NULL
+           NULL, 'memory', ?, ?, NULL, ?, ?, NULL, ?
           WHERE (SELECT COUNT(*) FROM knowledge
                   WHERE scope_kind = 'job' AND scope_id = ? AND status = 'live') < ?",
     )
@@ -282,13 +287,16 @@ pub async fn note_finding(
     .bind(fact)
     .bind(run_id)
     .bind(now)
+    .bind(folder_id)
     .bind(&job_scope)
     .bind(MAX_LIVE_FINDINGS_PER_JOB)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     if inserted.rows_affected() == 0 {
+        // Dropped without a commit: the folder `default_for` may have made goes with it.
         Err(FindingError::TooMany)
     } else {
+        tx.commit().await?;
         Ok(inserted.last_insert_rowid())
     }
 }
