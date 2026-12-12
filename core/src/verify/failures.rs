@@ -7,6 +7,10 @@
 //! Covered: libtest (pretty format), cargo-nextest, pytest, vitest, `go test`. Anything else, and any output whose
 //! own failure count disagrees with the lines seen or that was truncated, yields `None`: the caller
 //! then treats the unit as "no ids" and it falls to the group-level rules.
+//!
+//! The column is still filled for every red row: `verify_runs` stores a marker id
+//! ([`UNNAMED_PREFIX`]) where no test was named. A marker is not a test name, so whoever reads the
+//! column goes through [`named_from_json`], which gives such a row back as `None`.
 
 use std::collections::BTreeSet;
 
@@ -16,6 +20,29 @@ use crate::knowledge::strip_ansi;
 
 /// What `gate::TailBuffer::render` prepends when the output exceeded the cap.
 pub const TRUNCATION_MARK: &str = "…[output truncated; showing tail]";
+
+/// Starts the marker id of a red row whose output named no test; the unit's group (or, without
+/// one, its command) follows.
+pub const UNNAMED_PREFIX: &str = "unnamed:";
+
+/// Whether `id` is a marker and not a test. A second colon is a Rust path in a module called
+/// `unnamed`, which is a real test.
+pub fn is_unnamed(id: &str) -> bool {
+    id.strip_prefix(UNNAMED_PREFIX)
+        .is_some_and(|rest| !rest.starts_with(':'))
+}
+
+/// The `failed_tests` value of a red row of `unit` with no parsed ids.
+pub fn unnamed_json(unit: &str) -> String {
+    serde_json::json!({ "tests": [format!("{UNNAMED_PREFIX}{unit}")], "files": [] }).to_string()
+}
+
+/// A stored `failed_tests` value as readers see it: markers dropped, `None` when no test is left.
+pub fn named_from_json(json: &str) -> Option<Failures> {
+    let mut failures: Failures = serde_json::from_str(json).ok()?;
+    failures.tests.retain(|id| !is_unnamed(id));
+    (!failures.tests.is_empty()).then_some(failures)
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Failures {
