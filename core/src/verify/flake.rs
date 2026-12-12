@@ -14,7 +14,7 @@ use serde_json::json;
 use sqlx::SqlitePool;
 
 use crate::task_claims::{TaskKey, machine};
-use crate::verify::failures::Failures;
+use crate::verify::failures;
 use crate::verify::plan::Ticket;
 use crate::verify::resolve;
 
@@ -43,9 +43,12 @@ pub async fn recent_reds(
     own_worktree: &str,
     now: DateTime<Utc>,
 ) -> sqlx::Result<Vec<Elsewhere>> {
+    // Rows holding only an unnamed marker are left out here, so they take none of `ROWS_READ`.
     let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT worktree, failed_tests, finished_at FROM verify_runs \
          WHERE status = 'failed' AND failed_tests IS NOT NULL AND project_id = ? AND worktree != ? \
+         AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(failed_tests) THEN failed_tests \
+         ELSE '{}' END, '$.tests') WHERE value NOT GLOB 'unnamed:[^:]*') \
          ORDER BY id DESC LIMIT ?",
     )
     .bind(project_id)
@@ -59,7 +62,7 @@ pub async fn recent_reds(
         let recent = finished_at
             .and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
             .is_some_and(|at| at >= since);
-        let Ok(failures) = serde_json::from_str::<Failures>(&json) else {
+        let Some(failures) = failures::named_from_json(&json) else {
             continue;
         };
         if !recent {
@@ -199,6 +202,7 @@ async fn open_incident(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::verify::failures::Failures;
 
     fn set(items: &[&str]) -> BTreeSet<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
@@ -320,6 +324,20 @@ mod tests {
         assert_eq!(names, ["w1", "w2"]);
         assert_eq!(reds[0].tests, set(&["a::t", "a::u"]));
         assert!(failed_elsewhere(&set(&["a::t"]), &reds));
+    }
+
+    #[tokio::test]
+    async fn a_red_that_named_no_test_is_not_a_red_elsewhere() {
+        let pool = crate::testdb::fresh_pool().await;
+        let now = Utc::now();
+        seed(&pool, "w1", &["unnamed:core"], now).await;
+        seed(&pool, "w2", &["unnamed::a_real_test"], now).await;
+
+        let reds = recent_reds(&pool, "p", "own", now).await.unwrap();
+
+        let names: Vec<&str> = reds.iter().map(|red| red.worktree.as_str()).collect();
+        assert_eq!(names, ["w2"]);
+        assert_eq!(reds[0].tests, set(&["unnamed::a_real_test"]));
     }
 
     #[tokio::test]

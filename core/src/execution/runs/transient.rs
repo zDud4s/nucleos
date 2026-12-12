@@ -12,7 +12,14 @@ const BACKOFF_MS: [u64; 3] = [100, 300, 700];
 
 /// Whether an error text says the database was momentarily busy: SQLite's `database is locked`,
 /// `database table is locked`, `SQLITE_BUSY`, or the pool out of connections (`pool timed out`).
+///
+/// Never for a text naming Windows `os error 206` (command line or file name too long) or `267`
+/// (directory name invalid), whatever else it says: a spawn refused that way fails the same way on
+/// every try, so it must fail the branch at the first attempt rather than be waited out as `_held`.
 pub fn is_transient_message(message: &str) -> bool {
+    if is_permanent_launch_error(message) {
+        return false;
+    }
     let message = message.to_ascii_lowercase();
     [
         "database is locked",
@@ -22,6 +29,14 @@ pub fn is_transient_message(message: &str) -> bool {
     ]
     .iter()
     .any(|marker| message.contains(marker))
+}
+
+/// Whether a launch error names Windows `os error 206` or `267`, which every further try repeats.
+pub fn is_permanent_launch_error(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    ["os error 206", "os error 267"]
+        .iter()
+        .any(|marker| message.contains(marker))
 }
 
 /// [`is_transient_message`] for a typed error: `PoolTimedOut` always, anything else by its text.
@@ -95,6 +110,38 @@ mod tests {
         }
         assert!(is_transient_error(&sqlx::Error::PoolTimedOut));
         assert!(!is_transient_error(&sqlx::Error::RowNotFound));
+    }
+
+    /// AC3: a residual 206/267 is never a passing fault, even beside a busy-database text.
+    #[test]
+    fn a_permanent_spawn_error_is_never_transient() {
+        for text in [
+            "failed to spawn claude: The filename or extension is too long. (os error 206)",
+            "failed to spawn claude: The directory name is invalid. (os error 267)",
+            "database is locked (os error 206)",
+            "pool timed out; then failed to spawn git (OS ERROR 267)",
+        ] {
+            assert!(!is_transient_message(text), "{text}");
+        }
+        assert_eq!(
+            feed_kind_for(
+                "worktree_provision_failed",
+                "database is locked (os error 206)"
+            ),
+            "worktree_provision_failed"
+        );
+    }
+
+    /// AC3: the launch retry loop gives up at once on a 206/267, and only on those.
+    #[test]
+    fn only_206_and_267_are_permanent_launch_errors() {
+        for code in [206, 267] {
+            let error = std::io::Error::from_raw_os_error(code).to_string();
+            assert!(is_permanent_launch_error(&error), "{error}");
+        }
+        for text in ["program not found (os error 2)", "database is locked", ""] {
+            assert!(!is_permanent_launch_error(text), "{text}");
+        }
     }
 
     #[test]
