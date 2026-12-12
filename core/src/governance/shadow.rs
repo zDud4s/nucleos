@@ -122,7 +122,7 @@ pub async fn record_decision(
 /// A `shadow_decisions` row ready to insert: every text already redacted and cut, so the writer
 /// that applies it (`record_decision` now, the telemetry writer's batch later) does only SQL.
 #[derive(Debug, Clone)]
-pub(crate) struct DecisionRow {
+pub struct DecisionRow {
     pub run_id: i64,
     pub tool_name: String,
     pub tool_input: String,
@@ -135,7 +135,7 @@ pub(crate) struct DecisionRow {
 }
 
 impl DecisionRow {
-    pub(crate) fn new(
+    pub fn new(
         run_id: i64,
         tool_name: &str,
         tool_input: &Value,
@@ -205,7 +205,7 @@ pub async fn record_outcome(
 
 /// An outcome ready to apply, texts already redacted and cut (see [`DecisionRow`]).
 #[derive(Debug, Clone)]
-pub(crate) struct OutcomeRow {
+pub struct OutcomeRow {
     pub run_id: i64,
     pub tool_name: String,
     pub tool_input: String,
@@ -215,7 +215,7 @@ pub(crate) struct OutcomeRow {
 }
 
 impl OutcomeRow {
-    pub(crate) fn new(
+    pub fn new(
         run_id: i64,
         tool_name: &str,
         tool_input: &Value,
@@ -748,6 +748,10 @@ pub async fn readiness_summary_seed(pool: &SqlitePool) -> sqlx::Result<u64> {
     Ok(1)
 }
 
+/// One summary row: `(project_id, action_class, day_rows, total, withheld_total, would_pend,
+/// reviewed_pend, kept_reviewed, kept_disagreed)`.
+type SummaryRow = (String, String, i64, i64, i64, i64, i64, i64, i64);
+
 /// `shadow_readiness` from the maintained summary plus the live rows. Same result as
 /// [`shadow_readiness_full`]: per class, counts are summary + live; distinct reviewed actions are
 /// the kept ones (summary) plus the live ones NOT already kept, and a live disagreement about an
@@ -770,7 +774,7 @@ async fn shadow_readiness_incremental(
 
     // The rollup half. Only classes with a rollup row count as classes; a summary row holding just
     // kept reviewed actions (`day_rows = 0`) contributes to a class only if live rows create it.
-    let summary: Vec<(String, String, i64, i64, i64, i64, i64, i64, i64)> = sqlx::query_as(
+    let summary: Vec<SummaryRow> = sqlx::query_as(
         "SELECT project_id, action_class, day_rows, total, withheld_total, would_pend,
                 reviewed_pend, kept_reviewed, kept_disagreed
          FROM shadow_readiness_summary",
