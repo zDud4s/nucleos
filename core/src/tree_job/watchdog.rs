@@ -855,7 +855,11 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let workflow = project.path().join(".nucleos/workflow");
         std::fs::create_dir_all(&workflow).unwrap();
-        std::fs::write(workflow.join("speed.yaml"), "autonomy:\n  lease_ttl_minutes: 120\n").unwrap();
+        std::fs::write(
+            workflow.join("speed.yaml"),
+            "autonomy:\n  lease_ttl_minutes: 120\n",
+        )
+        .unwrap();
         let state = state().await;
         seed_node(&state, Some(53)).await;
         let mut job = store::load(&state.pool, JOB).await.unwrap().unwrap();
