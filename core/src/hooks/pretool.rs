@@ -1369,6 +1369,7 @@ pub(super) async fn pretooluse_decision_from(
 mod tests {
     mod additive_claims;
     mod approved_scope;
+    mod tree_binding;
 
     use super::*;
     use crate::conductor::context::handoff_path;

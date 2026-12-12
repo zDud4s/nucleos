@@ -683,6 +683,7 @@ the contract, not a snapshot.
 | `hooks/pretool/run_cache.rs` | The per-run cache of what PreToolUse reads about a run: one joined read of the run row, its tree node and the job's `requested` flag, kept 3 s for an in-flight run and keyed by pool and run id. Fresh on purpose: rules, grants, declined actions, queued requests, roles, loadout and ticket notices. Entries of runs that left `run_handles` are evicted on the next call or insert. |
 | `hooks/pretool/tests/additive_claims.rs` | Tests of the additive-claims lift: an added path in an existing group is allowed; a new group, a changed command, a removed entry, a path outside the fence, a whole-file rewrite with another change and bad YAML are refused. |
 | `hooks/pretool/tests/approved_scope.rs` | Tests of the owner-approval lift (#483): approval and declared scope together, never-approvable files, and the condition each refusal names. |
+| `hooks/pretool/tests/tree_binding.rs` | Tests that an approved ticket held by an earlier run of the same tree binds for a later run, and not across trees or for a session holder. |
 | `hooks/pretool/web_builtin.rs` | The PreToolUse branch that lets a job node whose agent declares `web` use Claude's `WebFetch`/`WebSearch`, recording the untrusted read first (a failure to record it refuses the call). |
 | `hooks/proposals.rs` | Advice on a proposal before it is filed, and telling the council about it. |
 | `hooks/rooted.rs` | Deciding for a run rooted in a conversation: its turn, what is allowed there, and `rooted_decision`. |
