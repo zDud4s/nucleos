@@ -264,7 +264,9 @@ pub(super) async fn degrade(
             }))
         }
         // Nothing to rewrite: neither has a poorer form. `create_topic` is never degraded.
-        other @ (OutAction::AnswerAction { .. } | OutAction::CreateTopic { .. }) => Ok(Some(other)),
+        other @ (OutAction::AnswerAction { .. }
+        | OutAction::CreateTopic { .. }
+        | OutAction::RenameTopic { .. }) => Ok(Some(other)),
     }
 }
 
@@ -568,6 +570,22 @@ mod tests {
             let got = run(pool, &full_caps(), edit(id, t)).await;
             assert_eq!(got["type"], "send", "{got}");
             assert_eq!(got["conversation"], "c1");
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_of_a_failed_target_becomes_a_send() {
+        let state = crate::channels::testkit::state().await;
+        let pool = &state.pool;
+        // Failed with nothing to point at, and failed but delivered before (refs kept).
+        let bare = insert(pool, "c1", "failed", None, None, None).await;
+        let with_refs = insert(pool, "c1", "failed", Some("[\"p1\"]"), None, None).await;
+        let id = insert(pool, "c1", "pending", None, None, None).await;
+        for t in [bare, with_refs] {
+            let got = run(pool, &full_caps(), edit(id, t)).await;
+            assert_eq!(got["type"], "send", "{got}");
+            assert_eq!(got["conversation"], "c1");
+            assert_eq!(texts(&got), vec!["hi".to_string()]);
         }
     }
 

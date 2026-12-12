@@ -100,14 +100,15 @@ class ToolchainTests(unittest.TestCase):
         self.run_cmd(self.ARGV)
         self.run_cmd(self.ARGV, NUCLEOS_HEAVY_FORCE="1")
         self.assertEqual(self.cache_rows()[-1]["cache"], "skip_forced")
-        self.run_cmd(self.ARGV, NUCLEOS_HEAVY_FULL="1")
+        self.run_cmd(self.ARGV + ["a::one"], NUCLEOS_HEAVY_FULL="1")
         self.assertEqual(self.cache_rows()[-1]["cache"], "skip_full")
         self.run_cmd(["cargo", "build"])
         self.assertEqual(self.cache_rows()[-1]["cache"], "uncacheable")
         self.run_cmd(["cargo", "test", "-p", "y"], exit_code=1, out=base.CARGO_FAIL)
         last = self.cache_rows()[-1]
         self.assertEqual(last["cache_store"], "store_skip_fail")
-        self.run_cmd(["cargo", "test", "-p", "y"])
+        # G6 known-red replay is disabled here so the failed-first path is exercised.
+        self.run_cmd(["cargo", "test", "-p", "y"], NUCLEOS_GATES_SKIP_KNOWN_RED="0")
         self.assertEqual(self.cache_rows()[-1]["cache"], "skip_failfirst")
 
     def test_stat_failure_gives_unknown_and_does_not_crash(self) -> None:

@@ -38,7 +38,7 @@ use super::pending_start::queue_for_room;
 pub(super) use super::pending_start::{
     GENERATION_KEY, current_generation, heal_pending_decision, pending_decision_id,
 };
-use super::pending_start::{ask_for_pending, set_decision_id};
+use super::pending_start::{ask_for_pending, consume_started, set_decision_id};
 use super::start_log::{self, StartShape};
 use super::store::{self, StoreError, launch_recovering};
 use crate::auth::Scope;
@@ -397,21 +397,23 @@ fn unmerged_base<'m>(
 /// Stores a start that has to wait under `manifest.extra["pending_starts"][name]`. A start that
 /// waits for its base or for congestion (a slot or the disk) asks nobody; any other asks the owner
 /// once, without parking the caller. Idempotent by name: a name already pending is left as it is
-/// and asks nothing. A failure is logged, never the request's.
+/// and asks nothing. A failure is logged, never the request's. The one refusal: a start with no
+/// branch whose paths another one began waiting on since `post_branch` let it through, asked again
+/// here because that check ran under an earlier hold of the job lock.
 pub(super) async fn remember_pending_start(
     state: &AppState,
     job_id: &str,
     name: &str,
     pending: &PendingStart<'_>,
-) {
+) -> Result<(), Refusal> {
     let lock = job_lock(job_id);
     let _guard = lock.lock().await;
     let mut job = match store::load(&state.pool, job_id).await {
         Ok(Some(job)) => job,
-        Ok(None) => return,
+        Ok(None) => return Ok(()),
         Err(error) => {
             tracing::warn!(%error, job = job_id, "could not read the job to record a pending start");
-            return;
+            return Ok(());
         }
     };
     if job
@@ -421,7 +423,12 @@ pub(super) async fn remember_pending_start(
         .and_then(|held| held.get(name))
         .is_some()
     {
-        return;
+        return Ok(());
+    }
+    if !job.manifest.branches.contains_key(name)
+        && let Some(error) = super::slots::pending_overlap(&job.manifest, name, pending.paths)
+    {
+        return Err(refuse(StatusCode::CONFLICT, error));
     }
     // The record goes first, without a decision id: a crash after it leaves a record that the next
     // driver pass heals (`heal_pending_decision`), never a decision no record knows about. It
@@ -460,12 +467,12 @@ pub(super) async fn remember_pending_start(
     job.updated_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
     if let Err(error) = store::update(&state.pool, &job).await {
         tracing::warn!(%error, job = job_id, branch = name, "could not record a pending start");
-        return;
+        return Ok(());
     }
     // A start that waits for its base, or for a slot or the disk, asks nobody: the driver replays it
     // when the base merges or the room appears.
     if pending.waits_for_base.is_some() || pending.congestion {
-        return;
+        return Ok(());
     }
     // Then the ask, then the id into the record. Both failures are healed by the next pass.
     let asked = match ask_for_pending(
@@ -481,7 +488,7 @@ pub(super) async fn remember_pending_start(
         Ok(id) => id,
         Err(error) => {
             tracing::warn!(%error, job = job_id, branch = name, "could not ask about a pending start");
-            return;
+            return Ok(());
         }
     };
     if set_decision_id(&mut job, name, &asked)
@@ -489,6 +496,7 @@ pub(super) async fn remember_pending_start(
     {
         tracing::warn!(%error, job = job_id, branch = name, "could not store a pending start's decision id");
     }
+    Ok(())
 }
 
 /// [`start_pending_status`] with the refusal folded into one string, for tests that only need to
@@ -532,7 +540,7 @@ pub(super) async fn start_pending_status(
         "estimate_tokens": record["estimate_tokens"],
     });
     call(
-        routes(),
+        routes().layer(Extension(DriverReplay)),
         state,
         format!("/trees/{job_id}/branch_start"),
         body,
@@ -544,14 +552,20 @@ pub(super) async fn start_pending_status(
     })
 }
 
+/// Marks a request as the driver's replay of a pending record, which consumes that record itself.
+#[derive(Clone, Copy)]
+struct DriverReplay;
+
 /// `POST /trees/{id}/branch_start`. Checked first: the names, then the job, the caller (404 when it
 /// is not a node of this tree) and a finished job (409). Then the five steps; a refusal at any of
 /// them answers as that step does and leaves the earlier ones in place for the replay. `replayed` is
-/// true only when every step found its work already done.
+/// true only when every step found its work already done. A branch started here leaves no pending
+/// start behind.
 async fn post_branch_start(
     State(state): State<AppState>,
     Path(id): Path<String>,
     scope: Option<Extension<Scope>>,
+    replay: Option<Extension<DriverReplay>>,
     body: Result<Json<StartBody>, JsonRejection>,
 ) -> Result<Json<Value>, Refusal> {
     let body = body
@@ -559,7 +573,27 @@ async fn post_branch_start(
         .map_err(|rejection| refuse(StatusCode::BAD_REQUEST, rejection.body_text()));
     let asked = body.as_ref().ok().and_then(|body| body.name.clone());
     let outcome = match body {
-        Ok(body) => start_branch(&state, &id, scope.map(|Extension(scope)| scope), body).await,
+        // Ticket #780: past step 5's claim the launch key is reserved with no run until the run
+        // exists. A client that gives up mid-launch must not drop this future there and leave the
+        // key orphaned (409 `Unresolved` to every replay until it is stale), so the work runs to
+        // its end on its own task whatever the connection does.
+        Ok(body) => {
+            let (work_state, work_id) = (state.clone(), id.clone());
+            let scope = scope.map(|Extension(scope)| scope);
+            let direct_name = body.name.clone().filter(|_| replay.is_none());
+            crate::door::uncancellable(async move {
+                let outcome = start_branch(&work_state, &work_id, scope, body).await;
+                if let (Ok(Json(answer)), Some(name)) = (&outcome, direct_name)
+                    && answer["queued"] != json!(true)
+                    && let Err(error) = consume_started(&work_state.pool, &work_id, &name).await
+                {
+                    tracing::warn!(job = %work_id, branch = %name, %error, "could not consume the pending record of a started branch");
+                }
+                outcome
+            })
+            .await
+            .unwrap_or_else(|status| Err(refuse(status, "the branch start task failed")))
+        }
         Err(refusal) => Err(refusal),
     };
     if let Err((status, Json(refusal))) = &outcome {
@@ -873,7 +907,7 @@ async fn start_branch(
                     estimate,
                     parent: parent.as_deref(),
                 };
-                remember_pending_start(&state, &id, &name, &pending).await;
+                remember_pending_start(&state, &id, &name, &pending).await?;
                 return Ok(Json(with_shape(
                     json!({
                         "branch": name,
@@ -905,7 +939,7 @@ async fn start_branch(
                     estimate,
                     parent: parent.as_deref(),
                 };
-                return Ok(queue_for_room(
+                return queue_for_room(
                     &state,
                     &id,
                     &name,
@@ -913,7 +947,7 @@ async fn start_branch(
                     &refusal["error"],
                     &shape_json,
                 )
-                .await);
+                .await;
             }
             return Err((status, Json(refusal)));
         }
@@ -954,7 +988,7 @@ async fn start_branch(
             estimate,
             parent: parent.as_deref(),
         };
-        remember_pending_start(&state, &id, &name, &pending).await;
+        remember_pending_start(&state, &id, &name, &pending).await?;
         return Ok(Json(with_shape(
             json!({
                 "branch": name,
@@ -996,7 +1030,7 @@ async fn start_branch(
             Err((status, Json(refusal)))
                 if layer != "docs" && open_refusal_is_waitable(status, &refusal) =>
             {
-                return Ok(queue_for_room(
+                return queue_for_room(
                     &state,
                     &id,
                     &name,
@@ -1004,7 +1038,7 @@ async fn start_branch(
                     &refusal["error"],
                     &shape_json,
                 )
-                .await);
+                .await;
             }
             Err(refusal) => return Err(refusal),
         };
@@ -1097,7 +1131,7 @@ async fn start_branch(
             let account = matches!(error, NodeRunError::Create(CreateRunError::AccountLimit(_)));
             let reason = Value::String(error.to_string());
             let mut queued =
-                queue_for_room(&state, &id, &name, &for_room, &reason, &shape_json).await;
+                queue_for_room(&state, &id, &name, &for_room, &reason, &shape_json).await?;
             // An account's limit frees no room by waiting in line: `pending_start` reads this so the
             // record does not hold back the ones behind it.
             if account {
@@ -1447,6 +1481,30 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(job.manifest.branches["later"].node_id.is_some());
+    }
+
+    /// A caller that repeats the start by hand starts the branch: nothing is left to replay.
+    #[tokio::test]
+    async fn a_direct_start_consumes_the_remembered_record() {
+        let (state, app, caller, _repo) = tree().await;
+        post(&app, &uri(), body(&caller)).await;
+        post(&app, &uri(), dependent_body(&caller)).await;
+        let mut job = job_of(&state).await;
+        job.manifest.branches.get_mut("notes").unwrap().state = "merged".to_owned();
+        crate::tree_job::store::update(&state.pool, &job)
+            .await
+            .unwrap();
+
+        let (status, started) = post(&app, &uri(), dependent_body(&caller)).await;
+
+        assert_eq!(status, StatusCode::OK, "{started:?}");
+        assert!(started["run_id"].is_number(), "{started:?}");
+        let job = job_of(&state).await;
+        let pending = job.manifest.extra.get("pending_starts");
+        assert!(
+            pending.is_none_or(|pending| pending["later"].is_null()),
+            "{pending:?}"
+        );
     }
 
     /// The root closes as `done` once its dispatch report arrives, before the base merges. The replay
@@ -2322,7 +2380,9 @@ mod tests {
             estimate: Some(180_000),
             parent: Some("api"),
         };
-        remember_pending_start(&state, TREE, "api-x", &pending).await;
+        remember_pending_start(&state, TREE, "api-x", &pending)
+            .await
+            .unwrap();
         let record = job_of(&state).await.manifest.extra["pending_starts"]["api-x"].clone();
         assert_eq!(record["kind"], "orchestrator");
         assert_eq!(record["estimate_tokens"], 180_000);
@@ -2897,6 +2957,113 @@ mod tests {
         let job = job_of(&state).await;
         assert!(job.manifest.branches.contains_key("first"));
         assert!(!job.manifest.branches.contains_key("second"));
+    }
+
+    /// A one-slot tree whose slot a building branch holds, with `first` queued on `core/a/**`.
+    async fn full_tree_with_a_pending_start() -> (AppState, Router, String, Repo) {
+        let (state, app, caller, repo) = one_slot_tree().await;
+        std::fs::write(
+            repo.path.join(".nucleos/workflow/speed.yaml"),
+            "tree:\n  floor_gb: 0\n  max_live_branches: 1\n  max_live_leaves: 12\n",
+        )
+        .unwrap();
+        let mut job = job_of(&state).await;
+        let mut filler = crate::tree_job::model::Branch::new("filler", &[], "core", None);
+        filler.state = "building".to_owned();
+        job.manifest.branches.insert("filler".to_owned(), filler);
+        crate::tree_job::store::update(&state.pool, &job)
+            .await
+            .unwrap();
+        let body = code_body(&caller, "first", "Build it", &["core/a/**"]);
+        let (status, queued) = post(&app, &uri(), body).await;
+        assert_eq!(status, StatusCode::OK, "{queued:?}");
+        assert_eq!(queued["pending"], true, "{queued:?}");
+        (state, app, caller, repo)
+    }
+
+    #[tokio::test]
+    async fn a_start_overlapping_a_pending_one_is_refused_and_not_stored() {
+        let (state, app, caller, _repo) = full_tree_with_a_pending_start().await;
+        let before = job_of(&state).await.manifest.extra["pending_starts"].clone();
+
+        let body = code_body(&caller, "again", "Build it anew", &["core/a/x/**"]);
+        let (status, refused) = post(&app, &uri(), body).await;
+
+        assert_eq!(status, StatusCode::CONFLICT, "{refused:?}");
+        let error = refused["error"].as_str().unwrap();
+        assert!(error.contains("pending start first"), "{error}");
+        assert!(error.contains("already queued"), "{error}");
+        assert!(refused.get("waitable").is_none(), "{refused:?}");
+        assert!(refused.get("reasons").is_none(), "{refused:?}");
+        let job = job_of(&state).await;
+        assert_eq!(job.manifest.extra["pending_starts"], before);
+        assert!(!job.manifest.branches.contains_key("again"));
+
+        // The write asks again, for a start that passed the route before `first` was stored.
+        let paths = ["core/a/**".to_owned()];
+        let late = PendingStart {
+            caller: &caller,
+            goal: "Build it anew",
+            prompt: "Do not run.",
+            paths: &paths,
+            pointers: &[],
+            layer: "core",
+            base: None,
+            waits_for_base: None,
+            congestion: true,
+            kind: Kind::Leaf,
+            estimate: None,
+            parent: None,
+        };
+        let (status, _) = remember_pending_start(&state, TREE, "late", &late)
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            job_of(&state).await.manifest.extra["pending_starts"],
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn a_start_disjoint_from_a_pending_one_still_queues() {
+        let (state, app, caller, _repo) = full_tree_with_a_pending_start().await;
+
+        let body = code_body(&caller, "second", "Build the other", &["core/b/**"]);
+        let (status, queued) = post(&app, &uri(), body).await;
+
+        assert_eq!(status, StatusCode::OK, "{queued:?}");
+        assert_eq!(queued["pending"], true, "{queued:?}");
+        assert!(job_of(&state).await.manifest.extra["pending_starts"]["second"].is_object());
+    }
+
+    #[tokio::test]
+    async fn a_repeated_pending_start_still_answers_pending() {
+        let (_state, app, caller, _repo) = full_tree_with_a_pending_start().await;
+
+        let body = code_body(&caller, "first", "Build it", &["core/a/**"]);
+        let (status, queued) = post(&app, &uri(), body).await;
+
+        assert_eq!(status, StatusCode::OK, "{queued:?}");
+        assert_eq!(queued["pending"], true, "{queued:?}");
+    }
+
+    /// Trees that already hold two overlapping records must not have each block the other.
+    #[tokio::test]
+    async fn a_replay_is_not_refused_for_another_overlapping_pending_start() {
+        let (state, _app, _caller, _repo) = full_tree_with_a_pending_start().await;
+        let mut job = job_of(&state).await;
+        let record = job.manifest.extra["pending_starts"]["first"].clone();
+        job.manifest.extra.get_mut("pending_starts").unwrap()["twin"] = record.clone();
+        job.manifest.branches.get_mut("filler").unwrap().state = "dropped".to_owned();
+        crate::tree_job::store::update(&state.pool, &job)
+            .await
+            .unwrap();
+
+        start_pending(&state, TREE, "first", &record).await.unwrap();
+
+        let job = job_of(&state).await;
+        assert!(job.manifest.branches["first"].node_id.is_some());
     }
 
     #[tokio::test]

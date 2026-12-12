@@ -18,9 +18,15 @@ re-hashes everything, ~360 ms). It is the tree, not HEAD: a commit of verified c
 tree as it was and rightly still hits; HEAD is stored in the entry for the record. Ignored files
 (target/, node_modules/) are not part of the state.
 
-Never cached: a failure (and it drops the key's entry), a narrowed (failed-first) success, a run
-whose source state changed while it ran, anything under NUCLEOS_HEAVY_FULL=1 (the daemon's final
-gate always really runs). A failed-first record for the key means the last run failed: no hit.
+Never cached: a failure (and it drops the key's entry), a narrowed (failed-first) success, an
+interrupted run, a run whose source state changed while it ran. A failed-first record of this
+worktree+argv blocks a hit only while the worktree is still in the state it was recorded in.
+
+The daemon's final gate (NUCLEOS_HEAVY_FULL=1, or a postgate-/integration- tree): only an
+unfiltered `cargo clippy`, `cargo nextest run` or `cargo test` whose toolchain fingerprint has no
+UNKNOWN part looks up (outcome `hit_full` / `miss_full`) and stores its own green; any other
+command there (a test filter, `-E`, a non-cargo runner, an unknown toolchain) really runs and
+stores nothing (`skip_full`). See `final_replayable`.
 
 Switches (environment):
   NUCLEOS_HEAVY_CACHE=0   off: no lookup, no store
@@ -149,6 +155,48 @@ def cacheable(argv: list[str]) -> bool:
     # bash scripts/gates.sh is not cached: it picks its targets from a merge-base diff, and the
     # outer lookup runs before it exports NUCLEOS_HEAVY_FULL. Its inner commands cache.
     return False
+
+
+_FILTER_FLAGS = ("-E", "--filter-expr", "--filterset", "--partition", "--skip", "--exact")
+
+
+def final_replayable(argv: list[str], parts: dict | None) -> bool:
+    """May a final-gate run (NUCLEOS_HEAVY_FULL=1 / postgate- / integration- tree) replay an exact
+    green of its key and store its own? Only `cargo clippy ...`, `cargo nextest run ...` and
+    `cargo test ...` that select no test subset (no positional test-name filter before or after
+    `--`, none of _FILTER_FLAGS), with every toolchain fingerprint part known. clippy's `--`
+    carries lint flags, not filters, so it is not inspected."""
+    if not argv or _prog(argv) != "cargo" or not cacheable(argv) or _has_unknown(parts or {}):
+        return False
+    pre, post = list(argv[1:]), []
+    if "--" in pre:
+        i = pre.index("--")
+        pre, post = pre[:i], pre[i + 1:]
+    try:
+        import heavy_failfirst as ff  # type: ignore
+
+        cargo_vf, libtest_vf = set(ff._CARGO_VALUE_FLAGS), set(ff._LIBTEST_VALUE_FLAGS)
+        positionals = ff._positionals
+    except (ImportError, AttributeError):
+        return False
+    words = positionals(pre, cargo_vf)
+    if words[:1] == ["clippy"]:
+        return len(words) == 1
+    if any(a.split("=")[0] in _FILTER_FLAGS for a in pre + post):
+        return False
+    if words[:2] in (["nextest", "run"], ["nextest", "r"]):
+        rest = words[2:]
+    elif words[:1] in (["test"], ["t"]):
+        rest = words[1:]
+    else:
+        return False
+    return not rest and not positionals(post, libtest_vf)
+
+
+def _has_unknown(obj) -> bool:
+    if isinstance(obj, dict):
+        return any(_has_unknown(v) for v in obj.values())
+    return obj == UNKNOWN
 
 
 # ------------------------------------------------------------------ source state
@@ -584,8 +632,15 @@ def prepare(argv: list[str], directory: Path, cwd: str, environ=None, err=None, 
                  "env": _digest(env_part(environ))}
         try:
             if full_forced(environ, cwd):
-                plan.outcome = "skip_full"
-                return plan  # the daemon's final gate: really run, and store nothing
+                if not final_replayable(argv, parts):
+                    plan.outcome = "skip_full"
+                    return plan  # a filtered/unknown-toolchain final gate: run, store nothing
+                plan.store = True  # its own full green is remembered like any other
+                if not forced(environ):
+                    plan.hit = _load(directory, plan.key)
+                plan.outcome = ("skip_forced" if forced(environ)
+                                else "hit_full" if plan.hit is not None else "miss_full")
+                return plan
             plan.store = True
             if forced(environ):
                 plan.outcome = "skip_forced"
@@ -607,10 +662,17 @@ def prepare(argv: list[str], directory: Path, cwd: str, environ=None, err=None, 
 
 
 def _failfirst_pending(directory: Path, cwd: str, argv: list[str]) -> bool:
-    """A failed-first record means the last run of this command failed."""
+    """A failed-first record of this worktree+argv blocks a hit only while the worktree is still
+    in the state the failure was recorded in (same HEAD, same dirty files with the same mtimes).
+    A record left by another tree is stale: a green entry keyed by the current tree is proof on
+    its own, and a red run of that tree has already dropped the key (Plan.finish)."""
     try:
         import heavy_failfirst  # type: ignore
 
-        return heavy_failfirst.load(directory, cwd, argv) is not None
-    except ImportError:
+        rec = heavy_failfirst.load(directory, cwd, argv)
+        if rec is None:
+            return False
+        head, dirty = heavy_failfirst._snapshot(cwd)
+        return rec.get("head") == head and (rec.get("dirty") or {}) == dirty
+    except Exception:
         return False

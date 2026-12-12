@@ -4,16 +4,17 @@
 //! the ladder's fix retries (`ladder::Kind::Fix`), or when a chain of relaunches ran out of
 //! retries (`wrap`). Before that question goes out, the node is started once more with the evidence
 //! of the failure in its prompt (key `rescue-<dead run>`): this is the ladder's "diagnose and
-//! decide" rung. The allowance is counted in `tree_launches`, the way fixes are: one rescue per
-//! node since the owner's last answer (`decision-<id>` launch), so an answer is a fresh allowance
-//! and a rescue that fails too falls through to the park.
+//! decide" rung. The allowance is counted in `tree_launches`, the way fixes are: `rescues` (the
+//! project's `speed.yaml`, [`attempt_within`]) per node since the owner's last answer
+//! (`decision-<id>` launch), so an answer is a fresh allowance and a rescue that fails too falls
+//! through to the park.
 
 use std::path::Path;
 
 use sqlx::SqlitePool;
 
-use super::ladder::{Kind, Spent, Step, next_step};
-use super::relaunch::{RESCUE_PREFIX, budget_refusal, relaunch_node};
+use super::ladder::{AutonomyLimits, Kind, Spent, Step, next_step};
+use super::relaunch::{BUDGET_UNREADABLE, BudgetGate, RESCUE_PREFIX, budget_gate, relaunch_node};
 use crate::state::AppState;
 use crate::work_nodes;
 
@@ -36,7 +37,7 @@ pub(super) fn tail(text: &str, max: usize) -> &str {
 /// last handoff, when one was written.
 pub(super) fn stopped_suffix(outcome: &str, handoff: Option<&str>) -> String {
     let mut suffix = format!(
-        "\n\nYour previous run ended {outcome}. This is the one automatic rescue run before the owner is asked: find what stopped you, fix the cause and finish the node again."
+        "\n\nYour previous run ended {outcome}. This is an automatic rescue run before the owner is asked: find what stopped you, fix the cause and finish the node again."
     );
     if let Some(handoff) = handoff.map(str::trim).filter(|text| !text.is_empty()) {
         suffix.push_str("\n\nYour last handoff said:\n");
@@ -49,7 +50,7 @@ pub(super) fn stopped_suffix(outcome: &str, handoff: Option<&str>) -> String {
 /// (`fix`, the findings and what to do with them) and the warning that this is the last try.
 pub(super) fn red_suffix(fix: &str) -> String {
     format!(
-        "{fix}\n\nThis is the one automatic rescue run left: the gate stayed red after the automatic fixes, so look for the root cause rather than patching the last finding."
+        "{fix}\n\nThis is the last automatic rescue run before the owner is asked: the gate stayed red after the automatic fixes, so look for the root cause rather than patching the last finding."
     )
 }
 
@@ -84,17 +85,44 @@ async fn spent(pool: &SqlitePool, node_id: &str, key: &str) -> Result<i64, Strin
     .map_err(|e| e.to_string())
 }
 
+/// The allowance of the callers that do not read the project's limits yet (`driver`, `stalled`,
+/// `final_verify`): one rescue, the old `rescues` value. Their branches switch to
+/// [`attempt_within`] (`ladder` module doc).
+const UNSWITCHED_RESCUES: i64 = 1;
+
 /// Starts the node's one rescue run after `dead_run` with `suffix` on its prompt. `Ok(true)` when
 /// it was started; `Ok(false)` when the allowance is spent or the tree's budget refuses a paid run,
-/// and the caller parks.
+/// and the caller parks. A budget that could not be read is `Err(BUDGET_UNREADABLE)`: nothing
+/// started, nothing to park on.
 pub(super) async fn attempt(
     state: &AppState,
     node_id: &str,
     dead_run: &str,
     suffix: &str,
 ) -> Result<bool, String> {
+    attempt_up_to(state, UNSWITCHED_RESCUES, node_id, dead_run, suffix).await
+}
+
+/// [`attempt`] under the project's `limits`: up to `limits.rescues` rescue runs per owner answer.
+pub(super) async fn attempt_within(
+    state: &AppState,
+    limits: &AutonomyLimits,
+    node_id: &str,
+    dead_run: &str,
+    suffix: &str,
+) -> Result<bool, String> {
+    attempt_up_to(state, limits.rescues, node_id, dead_run, suffix).await
+}
+
+async fn attempt_up_to(
+    state: &AppState,
+    rescues: i64,
+    node_id: &str,
+    dead_run: &str,
+    suffix: &str,
+) -> Result<bool, String> {
     let key = format!("{RESCUE_PREFIX}{dead_run}");
-    let diagnosed = spent(&state.pool, node_id, &key).await? >= 1;
+    let diagnosed = spent(&state.pool, node_id, &key).await? >= rescues;
     let rung = next_step(
         Kind::Rescue,
         Spent {
@@ -105,8 +133,11 @@ pub(super) async fn attempt(
     if rung != Step::Diagnose {
         return Ok(false);
     }
-    if budget_refusal(&state.pool, node_id).await.is_some() {
-        return Ok(false);
+    match budget_gate(&state.pool, node_id).await {
+        BudgetGate::Open => {}
+        BudgetGate::Refused(_) => return Ok(false),
+        // Neither started nor spent: the caller must not park, and a later tick asks again.
+        BudgetGate::Unreadable => return Err(BUDGET_UNREADABLE.to_owned()),
     }
     relaunch_node(state, node_id, dead_run, &key, Some(suffix)).await?;
     Ok(true)

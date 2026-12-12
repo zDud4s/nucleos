@@ -54,6 +54,12 @@ struct CreateTopicPayload {
     name: String,
 }
 
+#[derive(Deserialize)]
+struct RenameTopicPayload {
+    thread_id: String,
+    name: String,
+}
+
 /// The adapter-facing copy of a stored row, before degradation. `None` when the stored payload does
 /// not decode.
 fn build(id: i64, conversation: String, action: &str, payload: &str) -> Option<OutAction> {
@@ -95,6 +101,15 @@ fn build(id: i64, conversation: String, action: &str, payload: &str) -> Option<O
             Some(OutAction::CreateTopic {
                 id,
                 conversation,
+                name: p.name,
+            })
+        }
+        "rename_topic" => {
+            let p: RenameTopicPayload = serde_json::from_str(payload).ok()?;
+            Some(OutAction::RenameTopic {
+                id,
+                conversation,
+                thread_id: p.thread_id,
                 name: p.name,
             })
         }
@@ -192,7 +207,7 @@ async fn lease_once(
     // The oldest unsettled ordered row of each conversation, only if it is pending (a live lease
     // blocks its conversation), plus every due immediate row.
     let due: Vec<(i64, String, String, String)> = sqlx::query_as(
-        "SELECT o.id, o.conversation, COALESCE(o.verb, o.action), o.payload FROM channel_outbox o \
+        "SELECT o.id, o.conversation, COALESCE(o.verb_ext, o.verb, o.action), o.payload FROM channel_outbox o \
          WHERE o.channel = ?1 AND o.state = 'pending' AND o.due_at <= ?2 \
          AND (o.lane = 'immediate' OR (o.lane = 'ordered' AND o.id = \
               (SELECT MIN(x.id) FROM channel_outbox x \
@@ -331,7 +346,8 @@ mod tests {
             OutAction::Send { id, .. }
             | OutAction::Edit { id, .. }
             | OutAction::AnswerAction { id, .. }
-            | OutAction::CreateTopic { id, .. } => *id,
+            | OutAction::CreateTopic { id, .. }
+            | OutAction::RenameTopic { id, .. } => *id,
         }
     }
 
@@ -512,6 +528,50 @@ mod tests {
         let id = task.await.unwrap();
         assert_eq!(ids(&got), vec![id]);
         assert!(started.elapsed() < StdDuration::from_secs(300));
+    }
+
+    #[tokio::test]
+    async fn waiting_returns_when_a_retry_falls_due_without_a_wake() {
+        let state = crate::channels::testkit::state().await;
+        let id = push(&state, "c1").await;
+        // A retry put back one second in the future; nobody calls `wake`.
+        sqlx::query("UPDATE channel_outbox SET due_at = ? WHERE id = ?")
+            .bind(stamp(at(1)))
+            .bind(id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let started = Instant::now();
+        let got = lease(&state, "fake", StdDuration::from_secs(30), at(0))
+            .await
+            .unwrap();
+        assert_eq!(ids(&got), vec![id]);
+        let waited = started.elapsed();
+        assert!(waited < StdDuration::from_secs(10), "{waited:?}");
+    }
+
+    #[tokio::test]
+    async fn waiting_returns_when_a_lease_expires_without_a_wake() {
+        let state = crate::channels::testkit::state().await;
+        let id = push(&state, "c1").await;
+        assert_eq!(ids(&poll(&state, at(0)).await), vec![id]);
+        // The lease runs out one second from now; nobody calls `wake`.
+        sqlx::query("UPDATE channel_outbox SET lease_until = ? WHERE id = ?")
+            .bind(stamp(at(1)))
+            .bind(id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let started = Instant::now();
+        let got = lease(&state, "fake", StdDuration::from_secs(30), at(0))
+            .await
+            .unwrap();
+        assert_eq!(ids(&got), vec![id]);
+        assert_eq!(row(&state.pool, id).await.1, 2);
+        let waited = started.elapsed();
+        assert!(waited < StdDuration::from_secs(10), "{waited:?}");
     }
 
     #[tokio::test]

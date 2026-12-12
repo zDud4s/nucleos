@@ -1323,7 +1323,7 @@
   outline-offset: 1px;
 }
 
-/* -- notifications: which feed kinds still reach Telegram ---------------- */
+/* -- notifications: which feed kinds still reach a messaging channel ----- */
 
 /* The families as a grid of cards, so a dozen switches fit on one screen. A
    card that is opened grows on its own; its neighbours keep their height. */

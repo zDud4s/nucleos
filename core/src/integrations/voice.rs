@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use crate::state::AppState;
 
+pub mod synthetic;
 pub mod turn;
 
 /// Longest capture accepted, and therefore the size of the biggest request body.
@@ -1156,6 +1157,12 @@ fn db_error(error: sqlx::Error) -> axum::response::Response {
 ///   text. `answered_by_a_local_agent_loop` is the one place that knows these `answered_by` values.
 /// - A CLI turn streams JSONL into the tail and `stdout`, so the text comes back via `extract_reply`.
 async fn answer_so_far(state: &AppState, turn_id: i64) -> Option<(String, bool)> {
+    // A turn that stores its answer as two fields speaks `voice_speech` and nothing else; `detail`
+    // is never read on this path (see `voice_turn`). Checked before the tail, which would otherwise
+    // stream the raw, undivided text.
+    if let Some(stored) = synthetic::stored_speech(&state.pool, turn_id).await {
+        return Some(stored);
+    }
     if let Some(stream) = crate::execution::runs::read_tail(&state.run_tails, turn_id, 0) {
         return Some((
             crate::execution::runner::live_from_stream(&stream).text,
@@ -1292,7 +1299,7 @@ pub fn transcriber_for(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     async fn pool() -> sqlx::SqlitePool {
@@ -2226,7 +2233,7 @@ mod tests {
     // ---------------------------------------------------------------------------------------------
 
     /// An `AppState` whose voice runtime is whatever the test needs and whose runner never runs.
-    async fn conversing_state(voice: VoiceRuntime) -> AppState {
+    pub(crate) async fn conversing_state(voice: VoiceRuntime) -> AppState {
         AppState {
             startup_config: Default::default(),
             token: crate::auth::Token("t".into()),
