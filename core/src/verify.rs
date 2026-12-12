@@ -18,6 +18,7 @@ pub mod failures;
 pub mod fingerprint;
 pub mod flake;
 pub mod flaky;
+pub mod gate_crates;
 pub mod guard;
 pub mod ide_box;
 pub mod inherit;
@@ -932,6 +933,20 @@ pub async fn confirm_measured_tree(
         tokio::time::sleep(poll_delay(SETTLE_POLL, started.elapsed())).await;
     };
 
+    // A crate-narrowed unit measured part of the group, so its green covers no tree.
+    if ticket
+        .units
+        .iter()
+        .filter_map(|unit| unit.run_id)
+        .any(gate_crates::was_narrowed)
+    {
+        tracing::info!(
+            ticket = id,
+            "verify: a unit ran over a crate subset; no tree recorded"
+        );
+        return;
+    }
+
     let deadline = Instant::now() + OPERATION_TIMEOUT;
     match clean_tree(&worktree, deadline).await {
         Ok(Some(now)) if now == submitted => {}
@@ -1021,6 +1036,15 @@ async fn settle(
         tokio::time::sleep(poll_delay(SETTLE_POLL, started.elapsed())).await;
     };
     if state.status != verify_runs::STATUS_PASSED {
+        return;
+    }
+    // A green over a crate subset has the argv and fingerprint of a whole one: caching it would
+    // serve it to a request that asked for all four crates.
+    if gate_crates::was_narrowed(candidate.run_id) {
+        tracing::info!(
+            run = candidate.run_id,
+            "crate-narrowed green returned, not cached"
+        );
         return;
     }
 
