@@ -10671,6 +10671,68 @@ tests:
         assert_eq!(*runner.calls.lock().unwrap(), 2);
     }
 
+    /// A runner whose launch always fails with a permanent Windows error. The text says
+    /// "os error 206" on every platform, since the number's own message is OS dependent.
+    struct PermanentLaunchFailure {
+        calls: std::sync::Mutex<u32>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::execution::runner::CommandRunner for PermanentLaunchFailure {
+        async fn run_prompt(
+            &self,
+            _request: crate::execution::runner::RunRequest,
+            _session_tx: tokio::sync::mpsc::UnboundedSender<String>,
+            _transcript: Arc<std::sync::Mutex<String>>,
+        ) -> std::io::Result<crate::execution::runner::RunOutcome> {
+            *self.calls.lock().unwrap() += 1;
+            Err(std::io::Error::other(
+                "The filename or extension is too long. (os error 206)",
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn autonomous_run_does_not_retry_a_permanent_launch_failure() {
+        let (mut state, _fake) = test_state_with_runner(None, Duration::from_secs(5)).await;
+        let runner = Arc::new(PermanentLaunchFailure {
+            calls: std::sync::Mutex::new(0),
+        });
+        state.runner = runner.clone();
+
+        let id = create_run_inner(&state, "go".into(), None, None, "shadow", false)
+            .await
+            .unwrap();
+
+        let (status, attempt) = poll_run(&state, id, "failed").await;
+        assert_eq!(status, "failed");
+        assert_eq!(
+            attempt, 1,
+            "os error 206 fails the branch on the first occurrence"
+        );
+        assert_eq!(*runner.calls.lock().unwrap(), 1);
+        let stderr: Option<String> = sqlx::query_scalar("SELECT stderr FROM runs WHERE id = ?")
+            .bind(id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert!(stderr.unwrap_or_default().contains("os error 206"));
+    }
+
+    #[test]
+    fn permanent_launch_errors_are_206_and_267_only() {
+        let err = |m: &str| std::io::Error::other(m.to_string());
+        assert!(spawn::is_permanent_launch_error(&err(
+            "boom (OS Error 206)"
+        )));
+        assert!(spawn::is_permanent_launch_error(&err(
+            "bad dir (os error 267)"
+        )));
+        assert!(!spawn::is_permanent_launch_error(&err(
+            "fake launch failure"
+        )));
+    }
+
     #[tokio::test]
     async fn manual_run_does_not_retry_a_launch_failure() {
         let (state, runner) = test_state_with_runner(None, Duration::from_secs(5)).await;
