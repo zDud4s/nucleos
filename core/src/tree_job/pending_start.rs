@@ -66,6 +66,9 @@ pub(super) async fn retry_pending_starts(state: &AppState, job_id: &str) -> Resu
     if let Err(error) = super::pending_order::note_stale(&state.pool, job_id).await {
         tracing::warn!(job = job_id, %error, "could not surface a stale pending start");
     }
+    if let Err(error) = super::capped_notice::note_capped(state, job_id).await {
+        tracing::warn!(job = job_id, %error, "could not tell the owner of a capped start");
+    }
     let Some(job) = store::load(&state.pool, job_id)
         .await
         .map_err(|e| e.to_string())?

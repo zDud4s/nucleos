@@ -63,13 +63,19 @@ pub(super) async fn gate(
     project_id: Option<&str>,
     reason: &str,
 ) -> Option<Decision> {
-    let sentence = if node_context::is_tree_run(state, run_id).await {
+    let is_tree = node_context::is_tree_run(state, run_id).await;
+    let sentence = if is_tree {
         node_context::TREE_RUN_CANNOT_WAIT_FOR_APPROVAL
     } else if node_context::is_resolution_run(state, run_id).await {
         node_context::RESOLVER_RUN_CANNOT_WAIT_FOR_APPROVAL
     } else {
         return None;
     };
+    if is_tree
+        && let Some(decision) = additive_claims_allow(state, payload, run_id, cwd, project_id).await
+    {
+        return Some(decision);
+    }
     match judge(state, payload, run_id, cwd, project_id).await {
         Ok((target, ticket)) => Some(allow(state, payload, run_id, &target, ticket).await),
         Err(failed) => {
@@ -86,6 +92,66 @@ pub(super) async fn gate(
             })
         }
     }
+}
+
+/// An `allow` for an edit of `nucleos.tests.yaml` that only adds claims inside the run's own
+/// paths (see `additive_claims`); `None` for anything else, which then needs a ticket as before.
+async fn additive_claims_allow(
+    state: &AppState,
+    payload: &PreToolUsePayload,
+    run_id: i64,
+    cwd: Option<&str>,
+    project_id: Option<&str>,
+) -> Option<Decision> {
+    let file_path = payload.tool_input.get("file_path")?.as_str()?;
+    let (cwd, project_id) = (cwd?, project_id?);
+    let target = classifier::approvable_target(file_path, Path::new(cwd))?;
+    if !target.eq_ignore_ascii_case(additive_claims::TEST_MAP) {
+        return None;
+    }
+    let current = std::fs::read_to_string(Path::new(cwd).join(additive_claims::TEST_MAP)).ok()?;
+    let owned = declared_paths(&state.pool, run_id).await.ok()?;
+    let shared = crate::node_scope::project_limits(&state.pool, Some(project_id))
+        .await
+        .shared_files;
+    let claimed = match additive_claims::new_claims(
+        &payload.tool_name,
+        &payload.tool_input,
+        &current,
+        Path::new(cwd),
+        &owned,
+        &shared,
+    ) {
+        Ok(claimed) => claimed,
+        Err(why) => {
+            tracing::info!(run_id, %why, "tests.yaml edit is not purely additive: needs a ticket");
+            return None;
+        }
+    };
+    let list = claimed.join(", ");
+    tracing::info!(
+        run_id,
+        tool = %payload.tool_name,
+        action_class = "self-governing-file",
+        claimed = %list,
+        "pretooluse-decision: purely additive claims in nucleos.tests.yaml"
+    );
+    let _ = crate::feed::append(
+        &state.pool,
+        None,
+        "action_authorized",
+        &format!(
+            "authorized {} of {target} for run {run_id}: additive claims only ({list})",
+            payload.tool_name
+        ),
+        Some(run_id),
+        Some(&crate::feed::run_subject(&state.pool, run_id).await),
+    )
+    .await;
+    Some(Decision {
+        decision: "allow".to_owned(),
+        reason: format!("{target} only gains claims for {list}, inside this run's own paths"),
+    })
 }
 
 /// The approved target and its ticket, or the first condition that does not hold.
@@ -231,29 +297,69 @@ async fn bound_tickets(
     let mut holders = vec![(HolderKind::Run, run_id.to_string())];
     holders.extend(job.flatten().map(|job| (HolderKind::Job, job)));
     let mut named = std::collections::BTreeSet::new();
+    let mut own_trees = std::collections::BTreeSet::new();
     for tree_id in trees_of(pool, run_id, project_id).await? {
         if let Some(tree) = crate::tree_job::store::load(pool, &tree_id).await?
             && tree.project_id.as_deref() == Some(project_id)
         {
             named.extend(crate::tree_job::tickets_named(&tree.goal));
+            own_trees.insert(tree_id.clone());
             holders.push((HolderKind::Job, tree_id));
         }
     }
 
     let live = store::list_live(pool, project_id, chrono::Utc::now()).await?;
-    Ok(live
+    let mut bound = Vec::new();
+    for row in live {
+        if !listed.contains(&row.id) || row.status == Status::Probing {
+            continue;
+        }
+        let direct = named.contains(&row.id)
+            || row.holder().is_some_and(|holder| {
+                holders
+                    .iter()
+                    .any(|(kind, id)| *kind == holder.kind && *id == holder.id)
+            });
+        if direct || held_by_run_of_own_tree(pool, &row, &own_trees).await? {
+            bound.push(row.id);
+        }
+    }
+    Ok(bound)
+}
+
+/// Whether the ticket is held by an earlier run of a tree this run belongs to. A node's claim is
+/// held as `(Run, run id)`; relaunching the node gives it a new run id, so the claim must follow the
+/// tree. Only `HolderKind::Run` holders qualify: a session holder never binds.
+async fn held_by_run_of_own_tree(
+    pool: &sqlx::SqlitePool,
+    row: &crate::task_claims::TaskRow,
+    own_trees: &std::collections::BTreeSet<String>,
+) -> Result<bool, LookupError> {
+    if own_trees.is_empty() {
+        return Ok(false);
+    }
+    let Some(holder) = row.holder() else {
+        return Ok(false);
+    };
+    if holder.kind != HolderKind::Run {
+        return Ok(false);
+    }
+    let Ok(holder_run) = holder.id.parse::<i64>() else {
+        return Ok(false);
+    };
+    let trees: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT n.tree_job_id FROM work_nodes n
+          WHERE n.run_id = ?1
+             OR n.id IN (SELECT node_id FROM work_node_runs WHERE run_id = ?2)",
+    )
+    .bind(holder_run.to_string())
+    .bind(holder_run)
+    .fetch_all(pool)
+    .await?;
+    Ok(trees
         .into_iter()
-        .filter(|row| listed.contains(&row.id) && row.status != Status::Probing)
-        .filter(|row| {
-            named.contains(&row.id)
-                || row.holder().is_some_and(|holder| {
-                    holders
-                        .iter()
-                        .any(|(kind, id)| *kind == holder.kind && *id == holder.id)
-                })
-        })
-        .map(|row| row.id)
-        .collect())
+        .flatten()
+        .any(|tree| own_trees.contains(&tree)))
 }
 
 /// The tree the run is a node of, and, for a conflict resolver, the tree of the branch whose merge

@@ -714,12 +714,21 @@ pub async fn observe_run(pool: &sqlx::SqlitePool, run_id: i64) -> sqlx::Result<(
             continue;
         }
 
-        // Straight to the feed, whatever the calendar says: only mail notifications are deferred.
+        // Straight to the feed, not through `notify::deliver_or_defer`: only mail waits for the
+        // calendar (local calendar spec, D14), so this alert is immediate.
         //
         // Logged rather than propagated: a `?` here would abandon every signal after this one for
         // this run, and the streaks they were about to record with it.
-        let summary = summarise(signal, &measures, &baseline, streak);
-        if let Err(error) = crate::feed::append(pool, None, FEED_KIND, &summary, None, None).await {
+        if let Err(error) = crate::feed::append(
+            pool,
+            None,
+            FEED_KIND,
+            &summarise(signal, &measures, &baseline, streak),
+            None,
+            None,
+        )
+        .await
+        {
             tracing::warn!(%error, signal = signal.key(), "efficiency alert not delivered");
         }
     }
