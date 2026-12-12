@@ -253,6 +253,7 @@ async fn daemon_main() -> std::process::ExitCode {
     // carry DDL only). Register each with `backfill::register(name, batch_fn)` above this line.
     nucleos_core::fts_kinds::register();
     nucleos_core::governance::shadow::register_backfills();
+    nucleos_core::brain_folders::register_backfill();
     tokio::spawn(nucleos_core::backfill::run_registered(pool.clone()));
 
     startup::reconcile_after_restart(&pool).await;
