@@ -173,18 +173,20 @@ fn stamp(at: chrono::DateTime<Utc>) -> String {
 
 /// Gives the open decision `decision_id` a default: `action` after the job's deadline. Refused,
 /// writing nothing, for a decision that is answered, has one already, or belongs to no tree job.
+/// An attached default is announced in the feed with its deadline at once (spec B2, AC7), so the
+/// owner sees what will happen, and when, before it happens.
 pub async fn attach(
     pool: &SqlitePool,
     decision_id: &str,
     action: DefaultAction,
     evidence: &str,
 ) -> Result<bool, DecisionError> {
-    let tree: Option<Option<String>> =
-        sqlx::query_scalar("SELECT tree_id FROM decisions WHERE id = ?")
+    let row: Option<(Option<String>, Option<String>, String)> =
+        sqlx::query_as("SELECT tree_id, node_id, question FROM decisions WHERE id = ?")
             .bind(decision_id)
             .fetch_optional(pool)
             .await?;
-    let Some(Some(tree_id)) = tree else {
+    let Some((Some(tree_id), node_id, question)) = row else {
         return Ok(false);
     };
     let Some(job) = store::load(pool, &tree_id).await? else {
@@ -197,13 +199,52 @@ pub async fn attach(
          WHERE id = ? AND status = ? AND default_action IS NULL",
     )
     .bind(action.as_str())
-    .bind(due)
+    .bind(&due)
     .bind(evidence)
     .bind(decision_id)
     .bind(decisions::STATUS_OPEN)
     .execute(pool)
     .await?;
-    Ok(updated.rows_affected() > 0)
+    if updated.rows_affected() == 0 {
+        return Ok(false);
+    }
+    let line = declared_line(
+        &job.goal,
+        node_id.as_deref(),
+        decision_id,
+        &question,
+        action,
+        &due,
+        evidence,
+    );
+    crate::feed::append(
+        pool,
+        job.project_id.as_deref(),
+        FEED_KIND,
+        &line,
+        None,
+        None,
+    )
+    .await?;
+    Ok(true)
+}
+
+/// The feed line that announces a default when its question is asked.
+fn declared_line(
+    goal: &str,
+    node_id: Option<&str>,
+    decision_id: &str,
+    question: &str,
+    action: DefaultAction,
+    due: &str,
+    evidence: &str,
+) -> String {
+    format!(
+        "{goal}: default declared — node {}, decision {decision_id} — question: {question} — if \
+         nobody answers by {due}: {} — evidence: {evidence}",
+        node_id.unwrap_or("-"),
+        action.describe()
+    )
 }
 
 /// [`decisions::park_or_ask`] for a question whose default is `action`, backed by `evidence`.
@@ -384,9 +425,10 @@ pub(super) fn decision_prompt(
 ) -> String {
     let spec = super::autonomy_rules::spec_line(spec_path);
     let question = super::decision_kind::strip_tag(question);
+    let preamble = super::node_run::HEADLESS_PREAMBLE;
     format!(
-        "You are the orchestrator of a NucleOS tree, deciding for the owner. Standing mandate: \
-         {MANDATE}.\n\nTree goal: {goal}\n{spec}\nNode: {node_id}\nBranch state: {branch_state}\n\n\
+        "{preamble}\n\nYou are the orchestrator of a NucleOS tree, deciding for the owner. \
+         Standing mandate: {MANDATE}.\n\nTree goal: {goal}\n{spec}\nNode: {node_id}\nBranch state: {branch_state}\n\n\
          Question the tree is stuck on:\n{question}\n\n\
          Answer from the spec and repo state. Do not edit anything. Reply with the answer only: a \
          short, concrete instruction for the node, no preamble. Only reply OWNER (the single word, \
@@ -730,6 +772,14 @@ mod decision_run_tests {
             assert!(text.contains(part), "{part}");
         }
         assert!(text.contains("Spec: none"), "{text}");
+    }
+
+    #[test]
+    fn the_prompt_opens_with_the_headless_preamble_once() {
+        use crate::tree_job::node_run::HEADLESS_PREAMBLE;
+        let text = decision_prompt("Ship B", "n7", "b1 is parked", "which way?", None);
+        assert!(text.starts_with(HEADLESS_PREAMBLE), "{text}");
+        assert_eq!(text.matches(HEADLESS_PREAMBLE).count(), 1, "{text}");
     }
 
     #[test]
@@ -1386,6 +1436,48 @@ mod tests {
         let due = chrono::DateTime::parse_from_rfc3339(&due).unwrap();
         let wait = (due.with_timezone(&Utc) - Utc::now()).num_seconds();
         assert!((7100..=7200).contains(&wait), "two hours ahead, got {wait}");
+    }
+
+    #[tokio::test]
+    async fn attach_announces_the_default_and_its_deadline_in_the_feed_once() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_job(&pool).await;
+        seed_open(&pool, "d-1", NODE, None, RELAUNCH).await;
+
+        attach(
+            &pool,
+            "d-1",
+            DefaultAction::RelaunchFreshWithDiagnosis,
+            "two crashes",
+        )
+        .await
+        .unwrap();
+        attach(
+            &pool,
+            "d-1",
+            DefaultAction::SplitRemainingIntoNewNodes,
+            "other",
+        )
+        .await
+        .unwrap();
+
+        let due: String = sqlx::query_scalar("SELECT default_due FROM decisions WHERE id = 'd-1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let lines = auto_default_lines(&pool).await;
+        assert_eq!(
+            lines.len(),
+            1,
+            "a refused attach announces nothing: {lines:?}"
+        );
+        let line = &lines[0];
+        assert!(line.contains("default declared"), "{line}");
+        assert!(line.contains("which way?"), "{line}");
+        assert!(line.contains(NODE), "{line}");
+        assert!(line.contains(&due), "the deadline is shown: {line}");
+        assert!(line.contains("fresh context"), "{line}");
+        assert!(line.contains("two crashes"), "{line}");
     }
 
     #[tokio::test]
