@@ -127,6 +127,8 @@ impl TelemetryWriter {
     /// Queues a decision insert. With `want_id` the call waits (bounded) for the batch that carries
     /// it and returns the row id; without, it returns as soon as the item is queued.
     pub(crate) async fn decision(&self, row: DecisionRow, want_id: bool) -> Option<i64> {
+        // `Handle::Direct` exists only under cfg(test), so a non-test build sees one variant.
+        #[allow(clippy::infallible_destructuring_match)]
         let inner = match &self.0 {
             Handle::Queued(inner) => inner,
             #[cfg(test)]
@@ -148,6 +150,7 @@ impl TelemetryWriter {
 
     /// Queues an outcome update, applied after every insert queued before it.
     pub(crate) async fn outcome(&self, row: OutcomeRow) {
+        #[allow(clippy::infallible_destructuring_match)]
         let inner = match &self.0 {
             Handle::Queued(inner) => inner,
             #[cfg(test)]
@@ -163,6 +166,7 @@ impl TelemetryWriter {
     /// Records the run's latest fill/peak; the last call per run before a commit wins. Never
     /// blocks. `final_flush` (the run's end) commits at once instead of at the next tick.
     pub fn fill(&self, run_id: i64, pair: FillPair, final_flush: bool) {
+        #[allow(clippy::infallible_destructuring_match)]
         let inner = match &self.0 {
             Handle::Queued(inner) => inner,
             #[cfg(test)]
@@ -186,6 +190,7 @@ impl TelemetryWriter {
 
     /// Commits everything queued so far and waits for it (bounded). Used at shutdown.
     pub async fn flush(&self) {
+        #[allow(clippy::infallible_destructuring_match)]
         let inner = match &self.0 {
             Handle::Queued(inner) => inner,
             #[cfg(test)]
