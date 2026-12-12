@@ -183,7 +183,8 @@ pub(super) enum Hold<'a> {
 
 /// PURE: writes `hold` on one record; false when it already said so. The detail of a capacity
 /// refusal carries counts that move between sweeps, so only a change of kind rewrites the reason.
-/// Waiting for room ends the yield: its clock starts again at the next one.
+/// Waiting for room keeps the yield clock running: it counts from the first yield, so slots that
+/// flap between free and full cannot restart it for ever.
 fn mark_hold(record: &mut Map<String, Value>, hold: &Hold<'_>) -> bool {
     let current = record.get("reason").and_then(Value::as_str);
     match hold {
@@ -216,7 +217,9 @@ fn mark_hold(record: &mut Map<String, Value>, hold: &Hold<'_>) -> bool {
                     json!(format!("{CAPACITY_PREFIX} {detail}")),
                 );
             }
-            record.remove(YIELDING_SINCE).is_some() || !said
+            // The yield clock is kept: while slots flap between free and full, a reset at every full
+            // moment let an older start that never runs hold the younger ones back for hours.
+            !said
         }
     }
 }
@@ -627,7 +630,7 @@ mod tests {
     }
 
     #[test]
-    fn waiting_for_room_restarts_the_yield_clock() {
+    fn waiting_for_room_keeps_the_yield_clock_running() {
         let mut record = Map::new();
         let refusal = json!(["no slot", "disk"]);
 
@@ -636,8 +639,12 @@ mod tests {
         assert!(mark_hold(&mut record, &Hold::Capacity(&refusal)));
 
         assert_eq!(record["reason"], json!("capacity: no slot; disk"));
-        assert!(!record.contains_key(YIELDING_SINCE));
+        assert!(record[YIELDING_SINCE].is_string());
         assert!(!mark_hold(&mut record, &Hold::Capacity(&json!("other"))));
+        // Yielding again after the capacity wait does not start a new clock.
+        let since = record[YIELDING_SINCE].clone();
+        mark_hold(&mut record, &Hold::Order);
+        assert_eq!(record[YIELDING_SINCE], since);
     }
 
     #[tokio::test]
