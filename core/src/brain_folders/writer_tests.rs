@@ -16,6 +16,37 @@ use crate::testdb::fresh_pool;
 
 // ---- the sweep ----
 
+/// `source` without its `#[cfg(test)] mod ... { }` blocks, whatever the module is called.
+/// A block ends at the first line that is just `}` at the indent of its `mod` line.
+fn without_test_modules(source: &str) -> String {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut kept = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let next = lines.get(i + 1).map(|line| line.trim_start());
+        let opens_module = lines[i].trim() == "#[cfg(test)]"
+            && next.is_some_and(|line| {
+                let line = line.strip_prefix("pub ").unwrap_or(line);
+                let line = line.strip_prefix("pub(crate) ").unwrap_or(line);
+                line.starts_with("mod ") && line.trim_end().ends_with('{')
+            });
+        if !opens_module {
+            kept.push(lines[i]);
+            i += 1;
+            continue;
+        }
+        let mod_line = lines[i + 1];
+        let indent = &mod_line[..mod_line.len() - mod_line.trim_start().len()];
+        let closing = format!("{indent}}}");
+        i += 2;
+        while i < lines.len() && lines[i].trim_end() != closing {
+            i += 1;
+        }
+        i += 1;
+    }
+    kept.join("\n")
+}
+
 /// The statements in `source` that insert into exactly `table` and never name `folder_id`.
 ///
 /// A statement is the text from `INSERT` to the closing quote of its string literal. The table name
@@ -91,14 +122,16 @@ fn every_non_test_writer_of_knowledge_and_owner_notes_names_folder_id() {
     let mut scanned = 0;
     let mut offenders = Vec::new();
     for path in source_scan::rust_files() {
-        if source_scan::is_test_only_module(&path) {
+        if source_scan::is_test_only_module(&path)
+            || path.components().any(|part| part.as_os_str() == "tests")
+        {
             continue;
         }
         let Ok(source) = std::fs::read_to_string(&path) else {
             continue;
         };
         scanned += 1;
-        let production = source_scan::production_code(&source);
+        let production = without_test_modules(&source_scan::production_code(&source));
         for table in ["knowledge", "owner_notes"] {
             for statement in inserts_without_folder(&production, table) {
                 offenders.push(format!(
