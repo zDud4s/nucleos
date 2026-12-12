@@ -163,7 +163,7 @@ pub async fn propose_in_with(
 
     let now = chrono::Utc::now().to_rfc3339();
 
-    let folder_id = crate::brain_folders::default_for(&mut **tx, scope_kind, scope_id.as_deref())
+    let folder_id = crate::brain_folders::default_for(tx, scope_kind, scope_id.as_deref())
         .await
         .map_err(sqlx::Error::from)?;
     let knowledge_id = sqlx::query(

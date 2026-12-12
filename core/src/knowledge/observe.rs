@@ -19,8 +19,7 @@ pub async fn record_observation_in(
     provenance: &Provenance<'_>,
 ) -> sqlx::Result<i64> {
     let now = Utc::now().to_rfc3339();
-    let folder_id =
-        crate::brain_folders::default_for(&mut **tx, "observation", Some(scope_id)).await?;
+    let folder_id = crate::brain_folders::default_for(tx, "observation", Some(scope_id)).await?;
     let id = sqlx::query(
         "INSERT INTO knowledge
            (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, evidence,

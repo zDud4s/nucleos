@@ -425,7 +425,7 @@ async fn insert_row_in(
 ) -> sqlx::Result<Option<i64>> {
     let at = now.to_rfc3339();
     let fingerprint = super::title_fingerprint(&candidate.title);
-    let folder_id = crate::brain_folders::default_for(&mut **tx, "project", Some(project)).await?;
+    let folder_id = crate::brain_folders::default_for(tx, "project", Some(project)).await?;
     let result = sqlx::query(
         "INSERT INTO knowledge
            (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, evidence,
