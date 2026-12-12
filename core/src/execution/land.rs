@@ -423,8 +423,8 @@ pub async fn submit_with(
         Ok(id) => id,
         Err(error) => {
             // A resolver agent's own session is not a person watching for the answer, so a
-            // resolution that could not be admitted has to say so on its own — straight to the
-            // feed, whatever the calendar says, since only mail notifications are deferred.
+            // resolution that could not be admitted has to say so on its own. Written straight to
+            // the feed, not held: only mail waits for the calendar (local calendar spec, D14).
             // An ordinary landing's caller sees the refusal in its own response.
             if from_resolution {
                 let summary = format!(
