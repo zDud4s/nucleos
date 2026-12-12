@@ -76,7 +76,8 @@ pub async fn root_run_totals(
     let Some(root) = root else {
         return Ok(None);
     };
-    let row: Option<(i64, Option<f64>, i64, i64, i64, i64, i64)> =
+    type RunCostsRow = (i64, Option<f64>, i64, i64, i64, i64, i64);
+    let row: Option<RunCostsRow> =
         sqlx::query_as(TREE_RUN_COSTS_BY_ROOT_SQL)
             .bind(root)
             .fetch_optional(pool)
