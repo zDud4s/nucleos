@@ -2882,15 +2882,15 @@ mod tests {
     #[test]
     fn a_sed_script_is_read_only_or_the_line_is_pending() {
         assert_classification(
-            classify(
-                "Bash",
-                &json!({ "command": "sed 's/a/b/' f | head" }),
-                None,
-            ),
+            classify("Bash", &json!({ "command": "sed 's/a/b/' f | head" }), None),
             "allow",
             "read-local",
         );
-        for command in ["sed 's/a/b/w o' f", "sed 's/a/b/e' f", "sed 'r /etc/passwd' f"] {
+        for command in [
+            "sed 's/a/b/w o' f",
+            "sed 's/a/b/e' f",
+            "sed 'r /etc/passwd' f",
+        ] {
             assert_classification(
                 classify("Bash", &json!({ "command": command }), None),
                 "pending_approval",
