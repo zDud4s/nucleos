@@ -47,6 +47,7 @@
 3 core/src/execution/worktree.rs
 3 core/src/files.rs
 2 core/src/governance/autopilot.rs
+2 core/src/governance/classifier/approved_scripts/tests.rs
 1 core/src/governance/classifier/leaf_self_check/tests.rs
 2 core/src/governance/triage/sandbox.rs
 3 core/src/http/accounts/tests.rs
