@@ -2862,6 +2862,34 @@ mod tests {
         }
     }
 
+    /// A run's read-only `sed` print, chained with `;` and `|` to other read-only commands, is
+    /// allowed as a whole; the writing spellings of `sed` are not.
+    #[test]
+    fn a_read_only_sed_and_grep_chain_in_a_run_is_allowed() {
+        let worktree = Some(Path::new("C:/Projects/nucleos/.nucleos/worktrees/job-27"));
+        for command in [
+            r#"sed -n 315,335p scripts/check_invariants.py; grep -n "events.rs" scripts/check_invariants.py | head"#,
+            "grep x f | head",
+        ] {
+            for cwd in [None, worktree] {
+                assert_classification(
+                    classify("Bash", &json!({ "command": command }), cwd),
+                    "allow",
+                    "read-local",
+                );
+            }
+        }
+        // Asked with no workspace: inside one, `sed -i` of a plain substitution is an in-workspace
+        // edit, which `shell_edit_verdict` allows on purpose.
+        for command in ["sed -i s/a/b/ f", "sed -n 1p f > out"] {
+            assert_classification(
+                classify("Bash", &json!({ "command": command }), None),
+                "pending_approval",
+                "unrecognized",
+            );
+        }
+    }
+
     /// The writing twins of commands allowed elsewhere: the same program, a spelling that changes
     /// something. Asked with no workspace, so a writing `cargo fmt` has no inside to land in.
     #[test]
