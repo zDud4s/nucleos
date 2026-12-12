@@ -125,6 +125,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tree_run_costs_by_root_searches_work_nodes_by_root_index() {
+        let pool = crate::testdb::fresh_pool().await;
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {}",
+            super::ledger::TREE_RUN_COSTS_BY_ROOT_SQL
+        )))
+        .bind("root-1")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let details: Vec<&str> = plan.iter().map(|step| step.3.as_str()).collect();
+        // The view aliases `work_nodes` as `n`, and EXPLAIN prints the alias.
+        assert!(
+            details
+                .iter()
+                .any(|d| d.starts_with("SEARCH n USING") && d.contains("(root_id=?)")),
+            "work_nodes is not searched by root_id: {details:?}"
+        );
+        assert!(
+            !details
+                .iter()
+                .any(|d| d.starts_with("SCAN n") || d.starts_with("SCAN work_nodes")),
+            "work_nodes is scanned: {details:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn root_run_totals_resolves_the_root_then_filters_the_view() {
         let pool = crate::testdb::fresh_pool().await;
         let a = insert_run(&pool, Some(1.5), 1, 1).await;

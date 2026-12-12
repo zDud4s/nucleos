@@ -1120,6 +1120,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_running_reads_search_the_partial_running_index() {
+        let pool = test_pool().await;
+        for sql in [
+            "SELECT id, started_at, timeout_ms FROM verify_runs WHERE status = 'running'",
+            "SELECT COUNT(*) FROM verify_runs WHERE status = 'running'",
+        ] {
+            let plan: Vec<(i64, i64, i64, String)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert!(
+                plan.iter().any(|step| step.3.starts_with("SEARCH")
+                    && step.3.contains("INDEX verify_runs_running")),
+                "{sql}: {plan:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn get_many_reads_every_unit_in_one_call_and_skips_missing_ids() {
         let pool = test_pool().await;
         let mut ids = Vec::new();
