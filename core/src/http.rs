@@ -3,7 +3,7 @@ use axum::Router;
 use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tower_http::cors::{Any, CorsLayer};
@@ -2153,6 +2153,70 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::OK);
         db.close().await;
+    }
+
+    /// `PUT /concurrency/capacity/{key}` sets a number's mode over the real router: auto then fixed
+    /// again for a global number and for a project override (the project key's colon URL-encoded),
+    /// and every bad request is a 422 or 404 that writes nothing.
+    #[tokio::test]
+    async fn the_capacity_mode_is_set_over_http() {
+        let state = test_state().await;
+        sqlx::query(
+            "INSERT INTO autopilot_state (project_id, mode, max_concurrent_slots)
+             VALUES ('p1', 'off', 2)",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let put = |key: &'static str, body: serde_json::Value| {
+            let state = state.clone();
+            async move {
+                api_token_request(
+                    state,
+                    "PUT",
+                    &format!("/concurrency/capacity/{key}"),
+                    "test-token",
+                    Some(body),
+                )
+                .await
+                .status()
+            }
+        };
+        let auto = serde_json::json!({ "mode": "auto" });
+        let fixed = serde_json::json!({ "mode": "fixed" });
+
+        assert_eq!(put("total", auto.clone()).await, StatusCode::NO_CONTENT);
+        let column: String =
+            sqlx::query_scalar("SELECT max_concurrent_total_mode FROM autopilot_global")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(column, "auto");
+        assert_eq!(put("total", fixed.clone()).await, StatusCode::NO_CONTENT);
+
+        assert_eq!(put("slots%3Ap1", auto).await, StatusCode::NO_CONTENT);
+        let column: String = sqlx::query_scalar(
+            "SELECT max_concurrent_slots_mode FROM autopilot_state WHERE project_id = 'p1'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(column, "auto");
+        assert_eq!(
+            put("slots%3Ap1", fixed.clone()).await,
+            StatusCode::NO_CONTENT
+        );
+
+        let bad_mode = serde_json::json!({ "mode": "turbo" });
+        assert_eq!(
+            put("slots", bad_mode).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            put("bogus", fixed.clone()).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(put("slots%3Anobody", fixed).await, StatusCode::NOT_FOUND);
     }
 
     /// The state machines come back grouped by (table, column), with the absolute folder the shell

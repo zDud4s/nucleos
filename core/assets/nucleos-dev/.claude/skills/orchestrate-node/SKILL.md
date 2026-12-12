@@ -10,7 +10,7 @@ never implements (see the `conduct` skill for the size routing). You control one
 daemon's node tree, and close with a summary and a handoff file. You never implement. Limits
 (`max_depth`, `max_width`, `leaf_budget`, `orchestrator_budget`, `ceiling`, `subtree_verify`)
 are the `nodes:` block of the resolved speed table; the daemon refuses what breaks them.
-Routing and the "One controller per node" rules live in `dispatch.md`; read it once.
+Routing and the "One controller per node" rules live in `dispatch.md`; read only its "One controller per node" section, once.
 
 ## Procedure
 
@@ -53,8 +53,8 @@ Routing and the "One controller per node" rules live in `dispatch.md`; read it o
    stop opening children: write your handoff file, `node_close` with status `handoff`.
 10. **Close.** `node_close` with `status` (`done`, `blocked`, `handoff`, `failed`), `summary`
     (at most 1500 characters: what landed, what is open, decisions) and `handoff_path`. The
-    handoff file is the path your prompt names (normally
-    `<state_dir>/nodes/<root_id>/<node_id>.md`), shaped by `packets/handoff.md`: the one handoff format. For the root's
+    handoff file is the path your prompt names (in a daemon-run tree, the path the prompt
+    names; in a `tree.py` tree only, `<state_dir>/nodes/<root_id>/<node_id>.md`), shaped by `packets/handoff.md`: the one handoff format. For the root's
     verification, list the test and build commands for your branch under `## Commands for the
     root`, the one validation field the `node_close` parser accepts; do not run them.
     Always fill `purpose`, `what_it_did` and `what_changes_for_you` (plain language, at most 300
@@ -97,7 +97,7 @@ prompt block is the single source; if they differ, the prompt wins.
   file belongs to the piece that declares it.
 - **Only leaves edit, and only in their own files.** An orchestrator that touches a file is reverted
   and its node fails.
-- **No commit, no merge, no stash, no push; cargo only as follows.** A leaf runs only `cargo fmt -p <crate>` and `python scripts/check_invariants.py` before closing, via `python scripts/heavy.py --agent leaf-<node id> ...`. It fails open only when the check cannot run (broker/spawn/timeout/infra error); when `check_invariants.py` runs and reports a MODULE_MAP.md row missing or misplaced, or a file past its size ceiling, fix it before `node_close` (missing rows: `python scripts/fix_module_map.py`; size overrun: split the file, never raise the baseline silently) and re-run until clean. Never `cargo check`, `test`, `build`, `clippy` or `--workspace`. The rest is the gate's. With `autonomy.leaf_self_check: true` it may add one `cargo check -p <crate> --tests`. Orchestrators run no cargo at all. List the exact commands you would have run
+- **No commit, no merge, no stash, no push; cargo only as follows.** A leaf runs only `cargo fmt -p <crate>` and `python scripts/check_invariants.py` before closing, via `python scripts/heavy.py --agent leaf-<node id> ...`. It fails open only when the check cannot run (broker/spawn/timeout/infra error); when `check_invariants.py` runs and reports a MODULE_MAP.md row missing or misplaced, or a file past its size ceiling, fix it before `node_close` (missing rows: `python scripts/fix_module_map.py`; size overrun: split the file, never raise the baseline silently) and re-run until clean. Never `cargo check`, `test`, `build`, `clippy` or `--workspace`. The rest is the gate's. With `autonomy.leaf_self_check: true` it may add one `cargo check -p <crate> --tests`. When you touched Go files, run `gofmt -l <dir>` and fix what it lists with Edit (the gate runs gofmt on sidecars; `gofmt -w` is refused by the classifier). Orchestrators run no cargo at all. List the exact commands you would have run
   under `## Commands for the root`; the controller runs them. The controller commits for you.
 - **Partition by report.** If your prompt says you do not launch children, return `Outcome: split`
   with each child's piece (goal, files, line hints, contract sections, budget, and its kind) in
