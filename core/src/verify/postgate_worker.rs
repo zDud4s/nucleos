@@ -65,6 +65,7 @@ mod correction_backoff;
 mod incident;
 mod promotion;
 mod revert;
+pub(crate) mod watchdog;
 
 pub use self::correction::*;
 use self::revert::*;
@@ -473,7 +474,8 @@ const IDLE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// The two calm rules for a NEW batch gate, both off by default: the
 /// minimum interval since the last start, then the owner's idle command. `Some` is the step to
 /// return (a hold, or a failure to read the state); `None` lets the gate start. Each reason is
-/// written to the feed once per episode by `verify_postgate::hold`.
+/// written to the feed once per episode by `verify_postgate::hold` and logged on every tick. The
+/// idle hold is capped (`watchdog::hold_cap`, 30 min by default): past it the gate starts anyway.
 async fn batch_hold(
     pool: &sqlx::SqlitePool,
     project_id: &str,
@@ -498,7 +500,16 @@ async fn batch_hold(
                 rules.postgate_min_interval_mins,
                 remaining_secs.div_ceil(60),
             );
-            return match verify_postgate::hold(pool, project_id, target, "interval", &summary).await
+            tracing::info!(
+                project = project_id,
+                target,
+                remaining_secs,
+                "postgate: held, minimum interval since the last gate"
+            );
+            return match crate::storage::retry_write(|| {
+                verify_postgate::hold(pool, project_id, target, "interval", &summary)
+            })
+            .await
             {
                 Ok(_) => Some(Step::Held {
                     sha: tip.to_owned(),
@@ -508,22 +519,53 @@ async fn batch_hold(
             };
         }
     }
-    if let Some(command) = rules.postgate_idle_command.as_deref()
-        && let Err(why) = machine_idle(command, project_root).await
-    {
-        let summary = format!(
-            "post-merge gate on {target}: the next gate waits for an idle machine (`{command}`: \
-             {why}); merges that land meanwhile join the same gate."
-        );
-        return match verify_postgate::hold(pool, project_id, target, "busy", &summary).await {
-            Ok(_) => Some(Step::Held {
-                sha: tip.to_owned(),
-                hold: verify_batch::Hold::Busy,
-            }),
-            Err(error) => Some(Step::Failed(format!("cannot record the hold: {error}"))),
-        };
+    if let Some(command) = rules.postgate_idle_command.as_deref() {
+        let idle = machine_idle(command, project_root).await;
+        let blocked = idle.is_err();
+        // The hold is capped: past the cap the gate starts anyway, whatever the probe says.
+        let capped = watchdog::idle_hold_exceeded(project_id, blocked);
+        if let (true, Err(why)) = (capped, &idle) {
+            tracing::warn!(
+                project = project_id,
+                target,
+                command,
+                reason = %why,
+                cap_mins = watchdog::hold_cap().as_secs() / 60,
+                "postgate: idle hold reached its cap, starting the gate anyway"
+            );
+        }
+        if let (false, Err(why)) = (capped, idle) {
+            return Some(idle_hold(pool, project_id, target, tip, command, &why).await);
+        }
     }
     None
+}
+
+/// Records one idle hold (logged, and once per episode in the feed) and returns its step.
+async fn idle_hold(
+    pool: &sqlx::SqlitePool,
+    project_id: &str,
+    target: &str,
+    tip: &str,
+    command: &str,
+    why: &str,
+) -> Step {
+    tracing::info!(project = project_id, target, command, reason = why, "postgate: held, machine busy");
+    let summary = format!(
+        "post-merge gate on {target}: the next gate waits for an idle machine (`{command}`: \
+         {why}); merges that land meanwhile join the same gate."
+    );
+    match crate::storage::retry_write(|| {
+        verify_postgate::hold(pool, project_id, target, "busy", &summary)
+    })
+    .await
+    {
+        Ok(_) => Step::Held {
+            sha: tip.to_owned(),
+            hold: verify_batch::Hold::Busy,
+        },
+        Err(error) => Step::Failed(format!("cannot record the hold: {error}")),
+    }
 }
 
 /// Runs the owner's idle command in `root`: `Ok` only when it exits 0 within the probe timeout.
@@ -3573,6 +3615,21 @@ gate_after_land: true
         };
         assert_eq!(sha, f.tip);
         assert_eq!(count(&f.pool, "verify_requests").await, 1);
+    }
+
+    #[tokio::test]
+    async fn an_idle_hold_older_than_the_cap_lets_the_gate_start_anyway() {
+        let f = fixture(Some("gate_command: \"git --version\"\ngate_after_land: true\n")).await;
+        let rules = crate::config::AutopilotRules {
+            postgate_idle_command: Some("git no-such-subcommand".to_owned()),
+            ..Default::default()
+        };
+        // A project id of its own: the episode clocks are process-wide.
+        let project = "alpha-hold-cap";
+        watchdog::backdate_idle_episode(project, watchdog::hold_cap() + Duration::from_secs(60));
+        let step = batch_hold(&f.pool, project, &f.root, "main", &f.tip, &rules).await;
+        assert!(step.is_none(), "past the cap the busy answer no longer holds: {step:?}");
+        assert_eq!(held_lines(&f.pool).await, 0, "nothing was held");
     }
 
     // ---- Promotion of the integration branch to the release branch -------
