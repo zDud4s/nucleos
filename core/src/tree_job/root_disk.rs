@@ -1,12 +1,13 @@
 //! What the root start does with a refusal the disk alone caused.
 //!
 //! The root branch is a code layer, so it is charged the seed cost against the free disk like any
-//! branch (`budget::check_admission`). A refusal of that kind is the one a freed disk undoes, and the
-//! owner is the one who frees it: so the sweep retries it, and after `DISK_START_CAP` refusals the
-//! owner is asked once, with the figure of room the start needs, instead of the generic five tries.
+//! branch (`budget::check_admission`). A refusal of that kind is the one a freed disk undoes by
+//! itself, so it only defers the start (spec A5, criterion 20: low disk defers, never parks): the
+//! sweep retries it with the watchdog's backoff for as long as it takes, and the owner is never
+//! asked nor the root parked for it. Another error keeps the generic allowance of tries.
 
-/// Refused starts of a root, for a disk refusal, before the owner is asked.
-pub(super) const DISK_START_CAP: u64 = 2;
+/// Refused starts of a root, for a disk refusal, before the owner is asked: never.
+pub(super) const DISK_START_CAP: u64 = u64::MAX;
 
 /// The figures in a disk refusal (`budget::check_admission`'s reason), in GB.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -45,7 +46,8 @@ pub(super) fn start_cap(error: &str, default_cap: u64) -> u64 {
     if super::retry::is_permanent_spawn_error(error) {
         1
     } else if parse_disk_refusal(error).is_some() {
-        DISK_START_CAP.min(default_cap)
+        // Deferred, not capped: the disk frees by itself and the start then goes on.
+        DISK_START_CAP
     } else {
         default_cap
     }
@@ -100,10 +102,11 @@ mod tests {
     }
 
     #[test]
-    fn a_disk_refusal_asks_the_owner_sooner_than_other_errors() {
-        assert_eq!(start_cap(REFUSAL, 5), 2);
+    fn a_disk_refusal_defers_and_never_asks_the_owner() {
+        for default_cap in [1, 5] {
+            assert_eq!(start_cap(REFUSAL, default_cap), u64::MAX, "never exhausted");
+        }
         assert_eq!(start_cap("no such repository", 5), 5);
-        assert_eq!(start_cap(REFUSAL, 1), 1);
     }
 
     #[test]
