@@ -6,7 +6,6 @@
 use crate::engines::adapters::ExecutionAdapter as _;
 use crate::execution::runner::claude::{RunTokenFile, split_daemon_token};
 use crate::execution::runner::request::start_cli;
-use crate::execution::runner::stream::KEPT_ALIVE;
 use crate::execution::runner::*;
 use crate::process_tree::TreeKiller;
 use async_trait::async_trait;
@@ -813,13 +812,7 @@ impl CommandRunner for CodexCliRunner {
         // a build still holding locks inside the worktree the run was supposed to release.
         let mut tree_killer: Option<TreeKiller> = killer;
         let _cli_pid = crate::execution::runner::cli_pids::register(&request.env, child.id());
-        // Held by the kernel so a hard-killed daemon takes the CLI's whole tree with it.
-        // Adopted after the door's `TreeKiller`, so Windows may refuse; surface it, never silent.
-        if let Some(pid) = child.id()
-            && !KEPT_ALIVE.adopt(pid)
-        {
-            tracing::warn!(pid, "CLI not held by the kill-on-close litter");
-        }
+        // `start_cli` already enrolled the child in `KEPT_ALIVE`, before its `TreeKiller` existed.
 
         // The prompt, then EOF, from its own task so a large one cannot block the stdout loop. The
         // writer drops at the end of the task, which is the EOF `codex exec` waits for.
