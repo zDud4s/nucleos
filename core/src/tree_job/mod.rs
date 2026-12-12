@@ -71,7 +71,6 @@ mod path_fence;
 mod pending_deletions;
 mod pending_order;
 mod pending_start;
-mod red_declared;
 mod registry_wait;
 mod relaunch;
 pub(crate) use relaunch::{fits_for_resume, session_resumes_here};

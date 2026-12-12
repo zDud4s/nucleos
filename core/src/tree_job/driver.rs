@@ -361,7 +361,7 @@ async fn branch_step(
 
 /// The report of a node's latest run.
 pub(super) struct NodeReport {
-    pub(super) run_id: Option<String>,
+    run_id: Option<String>,
     pub(super) live: bool,
     /// The result of the `report` transition keyed by the run, when there is one.
     result: Option<String>,
