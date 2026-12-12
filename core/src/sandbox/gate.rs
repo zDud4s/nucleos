@@ -2,8 +2,8 @@
 //!
 //! The gate runner lives in `nucleos-base`, below this crate, so it cannot name the door; it takes
 //! a launcher instead (`nucleos_base::gate::Launch`). This module is the launcher every caller in
-//! the daemon passes: it derives a [`Profile`] from the run's mode and starts the child with
-//! [`spawn_prepared`].
+//! the daemon passes: it derives a [`Profile`] from the run's mode and starts the child through
+//! the door, held in [`GATE_LITTER`] so a killed daemon takes the gate's whole tree with it.
 //!
 //! Two modes, two scopes:
 //! - [`RunMode::RunGate`] measures a run's own worktree, so that worktree is the unit folder and the
@@ -18,12 +18,22 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use tokio::process::Command;
 
-use super::{Profile, RunMode, RunScope, profile_for, spawn_prepared};
+use super::{Profile, RunMode, RunScope, launch_into, profile_for};
 use crate::gate::{ArgvOutcome, GateOutcome, Launched};
+use crate::process_tree::Litter;
+
+/// Every gate child of this daemon, so the kernel kills them however the daemon dies.
+///
+/// The gate's own and not the CLI runners' `KEPT_ALIVE`: they adopt after the [`TreeKiller`] has
+/// taken the child, which can nest that litter under one child's job and make it refuse the rest.
+///
+/// [`TreeKiller`]: crate::process_tree::TreeKiller
+static GATE_LITTER: LazyLock<Litter> = LazyLock::new(Litter::new);
 
 /// The scope of a gate process that runs in `dir`.
 fn gate_scope(mode: RunMode, dir: &Path) -> RunScope {
@@ -48,9 +58,10 @@ pub fn gate_profile(mode: RunMode, dir: &Path) -> Profile {
     profile_for(&gate_scope(mode, dir))
 }
 
-/// Starts `command` through the door under `profile`, in the shape the gate runner expects.
-fn start(command: Command, profile: &Profile) -> io::Result<Launched> {
-    let contained = spawn_prepared(command, profile)?;
+/// Starts `command` through the door under `profile`, held in `litter`, in the shape the gate
+/// runner expects.
+fn start(command: Command, profile: &Profile, litter: &Litter) -> io::Result<Launched> {
+    let contained = launch_into(command, profile, Some(litter))?;
     let super::Contained { killer, child } = contained;
     #[cfg(windows)]
     let child = match child {
@@ -75,7 +86,7 @@ pub async fn run_argv(
     timeout: Duration,
 ) -> ArgvOutcome {
     let profile = gate_profile(mode, cwd);
-    let launch = move |command: Command| start(command, &profile);
+    let launch = move |command: Command| start(command, &profile, &GATE_LITTER);
     crate::gate::run_argv(&launch, argv, cwd, env, timeout).await
 }
 
@@ -88,7 +99,7 @@ pub async fn run_gate(
     timeout: Duration,
 ) -> GateOutcome {
     let profile = gate_profile(mode, worktree);
-    let launch = move |command: Command| start(command, &profile);
+    let launch = move |command: Command| start(command, &profile, &GATE_LITTER);
     crate::gate::run_gate(&launch, worktree, project_root, command, timeout).await
 }
 
@@ -99,6 +110,45 @@ mod tests {
 
     fn argv(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    /// A daemon killed outright runs no destructor, so only the litter's closing handle is left to
+    /// end a gate. Two children alive at once, because a litter that took each one after its
+    /// `TreeKiller` would hold the first and silently refuse the second.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn every_gate_child_dies_with_the_litter_that_holds_it() {
+        let worktree = tempfile::tempdir().expect("create temporary worktree");
+        let profile = gate_profile(RunMode::RunGate, worktree.path());
+        let litter = Litter::new();
+        let sleeper = || {
+            let mut command = Command::new("sleep");
+            command
+                .arg("30")
+                .current_dir(worktree.path())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            start(command, &profile, &litter).expect("`sleep` must be on PATH")
+        };
+        // The killers stay armed and alive to the end, so only the litter can explain a death.
+        let mut first = sleeper();
+        let mut second = sleeper();
+        for gate in [&mut first, &mut second] {
+            assert!(
+                gate.child.try_wait().expect("try_wait").is_none(),
+                "both children must be alive when the litter is dropped"
+            );
+        }
+
+        drop(litter);
+
+        for (name, gate) in [("first", &mut first), ("second", &mut second)] {
+            tokio::time::timeout(Duration::from_secs(10), gate.child.wait())
+                .await
+                .unwrap_or_else(|_| panic!("the {name} gate child outlived the litter"))
+                .expect("waiting on the child must succeed");
+        }
     }
 
     #[tokio::test]
