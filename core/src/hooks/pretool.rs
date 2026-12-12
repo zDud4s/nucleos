@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod additive_claims;
 mod approved_ticket;
 mod filter_rewrite;
 mod generated_context;
@@ -1366,6 +1367,7 @@ pub(super) async fn pretooluse_decision_from(
 
 #[cfg(test)]
 mod tests {
+    mod additive_claims;
     mod approved_scope;
 
     use super::*;

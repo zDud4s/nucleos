@@ -63,13 +63,19 @@ pub(super) async fn gate(
     project_id: Option<&str>,
     reason: &str,
 ) -> Option<Decision> {
-    let sentence = if node_context::is_tree_run(state, run_id).await {
+    let is_tree = node_context::is_tree_run(state, run_id).await;
+    let sentence = if is_tree {
         node_context::TREE_RUN_CANNOT_WAIT_FOR_APPROVAL
     } else if node_context::is_resolution_run(state, run_id).await {
         node_context::RESOLVER_RUN_CANNOT_WAIT_FOR_APPROVAL
     } else {
         return None;
     };
+    if is_tree
+        && let Some(decision) = additive_claims_allow(state, payload, run_id, cwd, project_id).await
+    {
+        return Some(decision);
+    }
     match judge(state, payload, run_id, cwd, project_id).await {
         Ok((target, ticket)) => Some(allow(state, payload, run_id, &target, ticket).await),
         Err(failed) => {
@@ -86,6 +92,66 @@ pub(super) async fn gate(
             })
         }
     }
+}
+
+/// An `allow` for an edit of `nucleos.tests.yaml` that only adds claims inside the run's own
+/// paths (see `additive_claims`); `None` for anything else, which then needs a ticket as before.
+async fn additive_claims_allow(
+    state: &AppState,
+    payload: &PreToolUsePayload,
+    run_id: i64,
+    cwd: Option<&str>,
+    project_id: Option<&str>,
+) -> Option<Decision> {
+    let file_path = payload.tool_input.get("file_path")?.as_str()?;
+    let (cwd, project_id) = (cwd?, project_id?);
+    let target = classifier::approvable_target(file_path, Path::new(cwd))?;
+    if !target.eq_ignore_ascii_case(additive_claims::TEST_MAP) {
+        return None;
+    }
+    let current = std::fs::read_to_string(Path::new(cwd).join(additive_claims::TEST_MAP)).ok()?;
+    let owned = declared_paths(&state.pool, run_id).await.ok()?;
+    let shared = crate::node_scope::project_limits(&state.pool, Some(project_id))
+        .await
+        .shared_files;
+    let claimed = match additive_claims::new_claims(
+        &payload.tool_name,
+        &payload.tool_input,
+        &current,
+        Path::new(cwd),
+        &owned,
+        &shared,
+    ) {
+        Ok(claimed) => claimed,
+        Err(why) => {
+            tracing::info!(run_id, %why, "tests.yaml edit is not purely additive: needs a ticket");
+            return None;
+        }
+    };
+    let list = claimed.join(", ");
+    tracing::info!(
+        run_id,
+        tool = %payload.tool_name,
+        action_class = "self-governing-file",
+        claimed = %list,
+        "pretooluse-decision: purely additive claims in nucleos.tests.yaml"
+    );
+    let _ = crate::feed::append(
+        &state.pool,
+        None,
+        "action_authorized",
+        &format!(
+            "authorized {} of {target} for run {run_id}: additive claims only ({list})",
+            payload.tool_name
+        ),
+        Some(run_id),
+        Some(&crate::feed::run_subject(&state.pool, run_id).await),
+    )
+    .await;
+    Some(Decision {
+        decision: "allow".to_owned(),
+        reason: format!("{target} only gains claims for {list}, inside this run's own paths"),
+    })
 }
 
 /// The approved target and its ticket, or the first condition that does not hold.
