@@ -79,11 +79,10 @@ pub async fn root_run_totals(
     let Some(root) = root else {
         return Ok(None);
     };
-    let row: Option<RootCostRow> =
-        sqlx::query_as(TREE_RUN_COSTS_BY_ROOT_SQL)
-            .bind(root)
-            .fetch_optional(pool)
-            .await?;
+    let row: Option<RootCostRow> = sqlx::query_as(TREE_RUN_COSTS_BY_ROOT_SQL)
+        .bind(root)
+        .fetch_optional(pool)
+        .await?;
     Ok(row.map(|(runs, measured, unmeasured, ..)| (runs, measured, unmeasured)))
 }
 
