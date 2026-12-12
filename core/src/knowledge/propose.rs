@@ -440,12 +440,15 @@ pub async fn record_distilled(
     let (scope_kind, scope_id) = scope.columns();
     let now = chrono::Utc::now().to_rfc3339();
 
+    let folder_id = crate::brain_folders::default_for(tx, scope_kind, scope_id.as_deref())
+        .await
+        .map_err(sqlx::Error::from)?;
     let id = sqlx::query(
         "INSERT INTO knowledge
            (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, evidence,
             points_at, distill_cause, expires_after_runs, last_confirmed_at, status,
-            created_at, activated_at, observations)
-         VALUES ('episodic', ?, ?, 'distiller', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, 1)",
+            created_at, activated_at, observations, folder_id)
+         VALUES ('episodic', ?, ?, 'distiller', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, 1, ?)",
     )
     .bind(scope_kind)
     .bind(scope_id.as_deref())
@@ -460,6 +463,7 @@ pub async fn record_distilled(
     .bind(&now)
     .bind(&now)
     .bind(&now)
+    .bind(folder_id)
     .execute(&mut **tx)
     .await?
     .last_insert_rowid();
@@ -491,12 +495,15 @@ pub async fn record_distilled_trial(
     let layer = provenance.layer.unwrap_or(Layer::Semantic);
     let now = chrono::Utc::now().to_rfc3339();
 
+    let folder_id = crate::brain_folders::default_for(tx, scope_kind, scope_id.as_deref())
+        .await
+        .map_err(sqlx::Error::from)?;
     let id = sqlx::query(
         "INSERT INTO knowledge
            (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, evidence,
             points_at, distill_cause, status, trial, trial_started_at, created_at, activated_at,
-            observations)
-         VALUES (?, ?, ?, 'distiller', ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, 1)",
+            observations, folder_id)
+         VALUES (?, ?, ?, 'distiller', ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, 1, ?)",
     )
     .bind(layer.as_str())
     .bind(scope_kind)
@@ -511,6 +518,7 @@ pub async fn record_distilled_trial(
     .bind(&now)
     .bind(&now)
     .bind(&now)
+    .bind(folder_id)
     .execute(&mut **tx)
     .await?
     .last_insert_rowid();
@@ -562,12 +570,15 @@ pub async fn record_area_trial(
     let layer = c.layer.unwrap_or(Layer::Procedural);
     let now = chrono::Utc::now().to_rfc3339();
 
+    let folder_id = crate::brain_folders::default_for(tx, scope_kind, scope_id.as_deref())
+        .await
+        .map_err(sqlx::Error::from)?;
     let id = sqlx::query(
         "INSERT INTO knowledge
            (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, evidence,
             distill_cause, status, trial, trial_started_at, created_at, activated_at,
-            observations)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, 1)",
+            observations, folder_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, 1, ?)",
     )
     .bind(layer.as_str())
     .bind(scope_kind)
@@ -582,6 +593,7 @@ pub async fn record_area_trial(
     .bind(&now)
     .bind(&now)
     .bind(&now)
+    .bind(folder_id)
     .execute(&mut **tx)
     .await?
     .last_insert_rowid();

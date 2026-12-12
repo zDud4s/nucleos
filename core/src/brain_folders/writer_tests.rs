@@ -149,7 +149,7 @@ async fn writer_operations_leave_no_item_without_a_folder() {
 
     // A lesson proposed for a project, one observation, and one finding-style row, through the
     // transactional doors the runs use.
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::storage::begin_write(&pool).await.unwrap();
     let (lesson_id, _proposal) = knowledge::propose_in_with(
         &mut tx,
         knowledge::Declaration {
