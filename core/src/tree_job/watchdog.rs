@@ -864,7 +864,7 @@ mod tests {
         seed_node(&state, Some(53)).await;
         let mut job = store::load(&state.pool, JOB).await.unwrap().unwrap();
         job.manifest.project_root = project.path().to_string_lossy().into_owned();
-        store::save(&state.pool, &job).await.unwrap();
+        store::update(&state.pool, &job).await.unwrap();
         sqlx::query(
             "INSERT INTO runs (id, prompt, status, created_at) VALUES (53, 'p', 'running', ?)",
         )
