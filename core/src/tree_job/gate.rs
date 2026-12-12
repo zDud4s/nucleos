@@ -586,6 +586,24 @@ impl GateIo for VerifyIo<'_> {
         super::gate_preexisting::preexisting_note(ticket, &diff)
     }
 
+    async fn red_as_expected(&self, ticket: &Ticket, head: &str) -> Result<bool, String> {
+        let job = store::load(self.pool, self.job_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let names = job
+            .and_then(|job| {
+                let held = job.manifest.branches.get(self.branch)?;
+                Some(super::red_declared::names_for(held, head))
+            })
+            .unwrap_or_default();
+        if names.is_empty() {
+            return Ok(false);
+        }
+        crate::verify::red_expected::red_on_exactly(self.pool, ticket.ticket, &names)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     async fn afresh_head(&self) -> Result<Option<String>, String> {
         let job = store::load(self.pool, self.job_id)
             .await
@@ -679,6 +697,7 @@ pub(super) async fn gate_branch(
         super::worktree_heal::restore_links(&job.manifest.project_root, Path::new(worktree)).await;
     }
     let head = head_of(worktree, ctx).await?;
+    keep_declared_red(pool, job_id, branch, &head).await;
     let io = |key, kind, recheck| VerifyIo {
         key,
         kind,
@@ -712,6 +731,46 @@ pub(super) async fn gate_branch(
         wait,
     )
     .await
+}
+
+/// Keeps on the branch what its node's report declared as `red_expected`, for `head`. The gate runs
+/// outside the job's lock, so the record is written under it. A report that cannot be read declares
+/// nothing; an error is logged and the gate goes on.
+async fn keep_declared_red(pool: &sqlx::SqlitePool, job_id: &str, branch: &str, head: &str) {
+    let Ok(Some(job)) = store::load(pool, job_id).await else {
+        return;
+    };
+    let Some(node) = job
+        .manifest
+        .branches
+        .get(branch)
+        .and_then(|held| held.node_id.clone())
+    else {
+        return;
+    };
+    let Ok(report) = super::driver::node_report(pool, &node).await else {
+        return;
+    };
+    let Some(run) = report.run_id else {
+        return;
+    };
+    let text = super::rescue::handoff_text(pool, &node)
+        .await
+        .unwrap_or_default();
+    let names = crate::verify::red_expected::parse(&text);
+    let lock = job_lock(job_id);
+    let _guard = lock.lock().await;
+    let Ok(Some(mut job)) = store::load(pool, job_id).await else {
+        return;
+    };
+    let Some(held) = job.manifest.branches.get_mut(branch) else {
+        return;
+    };
+    if super::red_declared::declare(held, &run, &names, head)
+        && let Err(error) = store::update(pool, &job).await
+    {
+        tracing::warn!(%error, job = job_id, branch, "gate: cannot record the declared red tests");
+    }
 }
 
 /// Whether the branch declared tests it expects red at `head`; no when the branch cannot be read.

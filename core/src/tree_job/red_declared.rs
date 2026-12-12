@@ -11,7 +11,6 @@ const KEY: &str = "gate_red_expected";
 /// Keeps what the report of node run `run` declared for `head`. A run declares once: the same run
 /// seen again at another HEAD keeps the HEAD it was first kept for. A later run replaces the record,
 /// and removes it when it declares no name. Answers whether the branch changed.
-#[allow(dead_code)] // Its caller needs `verify::red_expected::parse`, which is not in yet (ticket #826).
 pub(super) fn declare(branch: &mut Branch, run: &str, names: &[String], head: &str) -> bool {
     let held = branch.extra.get(KEY);
     if held
