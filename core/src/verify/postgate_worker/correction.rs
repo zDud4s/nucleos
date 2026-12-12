@@ -376,6 +376,7 @@ pub async fn run_correction_loop(state: crate::state::AppState) {
         for run_id in open_corrections(&state).await {
             tracing::info!(run_id, "postgate: correction run opened");
         }
+        super::watchdog::watchdog_pass(&state).await;
     }
 }
 

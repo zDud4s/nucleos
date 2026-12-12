@@ -3884,6 +3884,25 @@ def ensure_sccache_server(env: dict, timeout: float = 15.0) -> None:
         pass
 
 
+def _ensure_sccache_wmi_fallback(env: dict) -> None:
+    """#805: start the shared sccache server outside our jobs (heavy_sccache_server.py). Fails
+    open: a missing module or any error changes nothing."""
+    try:
+        exe = _sccache_exe(env)
+        if not exe or os.name != "nt":
+            return
+        if os.environ.get("NUCLEOS_HEAVY_LOCAL") or os.environ.get("NUCLEOS_HEAVY_DIR"):
+            return  # the broker's tests / an isolated broker: never start a real server
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import heavy_sccache_server  # type: ignore
+
+        heavy_sccache_server.ensure_server(env, exe)
+    except Exception:
+        pass
+
+
 def sccache_counters(env: dict, timeout: float = 5.0) -> dict | None:
     """Server-wide hit/miss/non-cacheable totals from `sccache --show-stats`, or None on any
     failure (no sccache, timeout, bad JSON). Best effort: it must never fail a job."""
@@ -5667,10 +5686,12 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                     stripped[k] = env.pop(k)
         if env is not None:
             pin_sccache_env(env)  # one server, one cache for every job (also a wrapper's cargo)
+            _ensure_sccache_server(argv, env)  # before the job below, so it outlives this run
         if env is not None and _is_cargo(argv):
             env.update(foreign_profile_env(env))  # #112: another user's profile in the cargo config
         if env is not None and (held or kind == "cargo" or cargo_argv):
             ensure_sccache_server(env)  # #802: before the child joins the kill-on-close job
+            _ensure_sccache_wmi_fallback(env)  # #805: WMI fallback when the job forbids breakaway
         ff = _failfirst_plan(argv, run_argv, directory)
         run_argv = ff.run_argv
         facts = _test_facts(argv)
@@ -5788,13 +5809,12 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             ensure_sccache_server(env)  # before the child, so it is not born inside `job`
         sc_before = sccache_counters(env) if env is not None and _is_cargo(argv) else None
         tail = OutputTail()
-        code, stats = run_child(run_argv, env, job, low=warm,
-                                progress=directory / "progress" / str(os.getpid()),
-                                yield_check=yield_check, on_test_phase=on_test_phase,
-                                tap=_join_taps(row_tap, tail.feed),
-                                facts=facts,
-                                held_dir=directory if own_held else None,
-                                held_extra=held_extra)
+        code, stats = _run_brokered(argv, run_argv, env, job, row, low=warm,
+                                    progress=directory / "progress" / str(os.getpid()),
+                                    yield_check=yield_check, on_test_phase=on_test_phase,
+                                    tap=_join_taps(row_tap, tail.feed), facts=facts,
+                                    held_dir=directory if own_held else None,
+                                    held_extra=held_extra)
     except OSError as exc:
         code, stats = _spawn_failed(argv, exc), _new_stats()
         row["broker_error"] = f"spawn: {exc}"
@@ -5903,6 +5923,34 @@ class _InertCache:
 
     def log_fields(self) -> dict:
         return {}
+
+
+def _sccache_retry_mod():
+    """scripts/heavy_tests/heavy_sccache_retry.py, or None: without it a run is untouched
+    (fail-open). It sits in that directory because the tests map claims all of it for `broker`."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from heavy_tests import heavy_sccache_retry  # type: ignore
+
+        return heavy_sccache_retry
+    except Exception:
+        return None
+
+
+def _ensure_sccache_server(argv: list[str], env: dict) -> None:
+    mod = _sccache_retry_mod()
+    if mod is not None and (_is_cargo(argv) or any(a.endswith("gates.sh") for a in argv)):
+        mod.ensure_server(_sccache_exe(env), env)
+
+
+def _run_brokered(argv: list[str], run_argv: list[str], env: dict | None, job, row: dict,
+                  **kw) -> tuple[int, dict]:
+    """run_child; a cargo run that lost the sccache server runs once more without it (#799). A
+    wrapper is never repeated whole: its inner cargo calls come through the broker themselves."""
+    mod = _sccache_retry_mod() if _is_cargo(argv) else None
+    if mod is None:
+        return run_child(run_argv, env, job, **kw)
+    return mod.run(run_child, run_argv, env, job, row, **kw)
 
 
 def _join_taps(*taps):

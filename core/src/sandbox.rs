@@ -702,6 +702,16 @@ pub fn spawn_prepared(command: Command, profile: &Profile) -> io::Result<Contain
     launch(command, profile)
 }
 
+/// [`spawn_prepared`], with the child put in `litter` BEFORE its [`TreeKiller`] is built (see
+/// [`launch_into`]).
+pub fn spawn_prepared_into(
+    command: Command,
+    profile: &Profile,
+    litter: &Litter,
+) -> io::Result<Contained> {
+    launch_into(command, profile, Some(litter))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
