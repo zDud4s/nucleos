@@ -252,6 +252,7 @@ async fn daemon_main() -> std::process::ExitCode {
     // Data backfills run here, in bounded batches after startup, never in a migration (migrations
     // carry DDL only). Register each with `backfill::register(name, batch_fn)` above this line.
     nucleos_core::fts_kinds::register();
+    nucleos_core::governance::shadow::register_backfills();
     tokio::spawn(nucleos_core::backfill::run_registered(pool.clone()));
 
     startup::reconcile_after_restart(&pool).await;
@@ -1375,6 +1376,8 @@ async fn daemon_main() -> std::process::ExitCode {
         .with_graceful_shutdown(http::shutdown_requested())
         .await
         .unwrap();
+    // Telemetry still queued for the batched writer is committed before the runtime goes away.
+    nucleos_core::telemetry_writer::flush_all().await;
     // Returned, not `exit`ed, so a restart (21) unwinds like a plain stop (0): locals drop, the
     // runtime drops and its `kill_on_drop` sidecars are killed, the log guard flushes.
     std::process::ExitCode::from(u8::try_from(relaunch::exit_code_for_stop()).unwrap_or(1))
