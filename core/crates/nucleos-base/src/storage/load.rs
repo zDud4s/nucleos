@@ -2,7 +2,7 @@
 //! for how long, how long callers wait for a connection, and which call sites hit "database is
 //! locked" or a pool timeout.
 //!
-//! Spec `2026-12-12-bd-forma-da-carga-design`, Fase 0 (M1, M3, M4, M5). Everything here is
+//! Spec `bd-forma-da-carga-design`, Fase 0 (M1, M3, M4, M5). Everything here is
 //! best-effort bookkeeping: a failure to measure never fails the write it measures, and nothing
 //! here holds a lock across an `.await`.
 //!
