@@ -108,6 +108,7 @@ fn names_standalone(source: &str, needle: &str) -> bool {
 #[test]
 fn every_module_that_starts_a_cli_holds_it_in_the_litter() {
     let mut callers = Vec::new();
+    let mut door_adopts = false;
     for path in source_scan::rust_files() {
         let module = source_scan::module_path(&path);
         if is_door_or_primitive(&module) || source_scan::is_test_only_module(&path) {
@@ -119,14 +120,17 @@ fn every_module_that_starts_a_cli_holds_it_in_the_litter() {
             .filter(|line| !line.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
             .join("\n");
-        if names_standalone(&source, "start_cli(") && !source.contains("fn start_cli(") {
-            callers.push((module, source.contains("KEPT_ALIVE.adopt(")));
+        if source.contains("fn start_cli(") {
+            // The one launch enrols the child BEFORE its tree killer exists.
+            door_adopts = source.contains("spawn_prepared_into(") && source.contains("KEPT_ALIVE");
+        } else if names_standalone(&source, "start_cli(") {
+            callers.push(module);
         }
     }
     assert!(callers.len() >= 3, "claude, agy and codex: {callers:?}");
     assert!(
-        callers.iter().all(|(_, held)| *held),
-        "a CLI started without KEPT_ALIVE.adopt outlives the daemon: {callers:?}"
+        door_adopts,
+        "start_cli must put the child in KEPT_ALIVE through the door, or a CLI outlives the daemon"
     );
 }
 
