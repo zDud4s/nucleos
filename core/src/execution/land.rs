@@ -424,8 +424,8 @@ pub async fn submit_with(
         Err(error) => {
             // A resolver agent's own session is not a person watching for the answer, so a
             // resolution that could not be admitted has to say so on its own. Written straight to
-            // the feed, not held: only mail waits for the calendar (spec 2026-08-01-calendario-local-design
-            // D14). An ordinary landing's caller sees the refusal in its own response.
+            // the feed, not held: only mail waits for the calendar (local calendar spec, D14).
+            // An ordinary landing's caller sees the refusal in its own response.
             if from_resolution {
                 let summary = format!(
                     "{}'s conflict resolution on {} could not be admitted: {error}",

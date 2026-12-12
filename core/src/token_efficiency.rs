@@ -715,7 +715,7 @@ pub async fn observe_run(pool: &sqlx::SqlitePool, run_id: i64) -> sqlx::Result<(
         }
 
         // Straight to the feed, not through `notify::deliver_or_defer`: only mail waits for the
-        // calendar (spec 2026-08-01-calendario-local-design D14), so this alert is immediate.
+        // calendar (local calendar spec, D14), so this alert is immediate.
         //
         // Logged rather than propagated: a `?` here would abandon every signal after this one for
         // this run, and the streaks they were about to record with it.

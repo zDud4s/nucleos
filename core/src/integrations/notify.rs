@@ -11,7 +11,7 @@
 //! `feed.rs` is purely observational and `calendar.rs` knows nothing about notifications; this
 //! module is the only place the two meet.
 //!
-//! NOT deferred: everything that is not mail (spec 2026-08-01-calendario-local-design D14) —
+//! NOT deferred: everything that is not mail (local calendar spec, D14) —
 //! proposals, kill-switch and budget alerts, tree-parked notices, failed-resolution notices and
 //! efficiency alerts all write the feed row directly. The choice is made per call site, not by a list of
 //! kinds here, so "does this wait?" is visible where the notification is written.

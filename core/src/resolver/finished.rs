@@ -12,8 +12,8 @@ pub(super) fn short_head(head: &str) -> &str {
 
 /// Announces `summary` as a failed resolution unless the very same line was announced before.
 ///
-/// The feed row is written at once, whatever the calendar says: only mail waits for it (spec
-/// 2026-08-01-calendario-local-design D14).
+/// The feed row is written at once, whatever the calendar says: only mail waits for it (local
+/// calendar spec, D14).
 ///
 /// "Before" is read from the `feed` (never pruned) and `pending_notifications` (delivered or not;
 /// rows queued before this notice became immediate must not be announced again), so it survives a
@@ -35,7 +35,7 @@ pub(super) async fn announce_once(pool: &sqlx::SqlitePool, summary: &str) {
             tracing::warn!(%error, "resolver: could not check whether a resolution was announced");
         }
     }
-    // Immediate: only mail waits for the calendar (spec 2026-08-01-calendario-local-design D14).
+    // Immediate: only mail waits for the calendar (local calendar spec, D14).
     if let Err(error) =
         crate::feed::append(pool, None, RESOLUTION_FAILED_KIND, summary, None, None).await
     {
