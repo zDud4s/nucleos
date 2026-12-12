@@ -393,3 +393,5 @@ pub(crate) async fn record_event(
 mod rule_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod writer_tests;

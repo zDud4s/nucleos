@@ -163,11 +163,15 @@ pub async fn propose_in_with(
 
     let now = chrono::Utc::now().to_rfc3339();
 
+    let folder_id =
+        crate::brain_folders::default_for(&mut **tx, scope_kind, scope_id.as_deref())
+            .await
+            .map_err(sqlx::Error::from)?;
     let knowledge_id = sqlx::query(
         "INSERT INTO knowledge
            (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status, supersedes,
-            origin_run_id, created_at, evidence, points_at, distill_cause, about)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'proposed', ?, ?, ?, ?, ?, ?, ?)",
+            origin_run_id, created_at, evidence, points_at, distill_cause, about, folder_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'proposed', ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(provenance.layer.unwrap_or_else(|| kind.layer()).as_str())
     .bind(scope_kind)
@@ -190,6 +194,7 @@ pub async fn propose_in_with(
     .bind(provenance.points_at)
     .bind(provenance.distill_cause)
     .bind(provenance.about)
+    .bind(folder_id)
     .execute(&mut **tx)
     .await?
     .last_insert_rowid();

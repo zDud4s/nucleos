@@ -103,9 +103,17 @@ pub async fn default_for(
     }
 }
 
-/// The folder a new note goes to: the Inbox.
+/// The folder a new note goes to: the Inbox. Not a second rule: it is [`default_for`] with the
+/// `note` scope, which falls through to the Inbox.
 pub async fn default_for_note(conn: &mut SqliteConnection) -> Result<i64, FolderError> {
-    ensure_fixed(conn, INBOX_NAME, KIND_INBOX).await
+    default_for(conn, "note", None).await
+}
+
+/// Lets a writer `?` a [`FolderError`] inside a function that returns `sqlx::Result`.
+impl From<FolderError> for sqlx::Error {
+    fn from(error: FolderError) -> Self {
+        to_sqlx(error)
+    }
 }
 
 /// The top-level fixed folder of that name, recreated if it is somehow missing.

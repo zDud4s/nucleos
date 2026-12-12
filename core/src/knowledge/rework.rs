@@ -425,13 +425,14 @@ async fn insert_row_in(
 ) -> sqlx::Result<Option<i64>> {
     let at = now.to_rfc3339();
     let fingerprint = super::title_fingerprint(&candidate.title);
+    let folder_id = crate::brain_folders::default_for(&mut **tx, "project", Some(project)).await?;
     let result = sqlx::query(
         "INSERT INTO knowledge
            (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, evidence,
             distill_cause, cause_key, observations, status, trial, trial_started_at,
-            created_at, activated_at, last_confirmed_at)
+            created_at, activated_at, last_confirmed_at, folder_id)
          VALUES ('episodic', 'project', ?, 'distiller', 'memory', ?, ?, ?, ?, 'rework', ?, 1,
-                 'active', 1, ?, ?, ?, ?)
+                 'active', 1, ?, ?, ?, ?, ?)
          ON CONFLICT DO NOTHING",
     )
     .bind(project)
@@ -444,6 +445,7 @@ async fn insert_row_in(
     .bind(&at)
     .bind(&at)
     .bind(&at)
+    .bind(folder_id)
     .execute(&mut **tx)
     .await?;
     if result.rows_affected() == 0 {
