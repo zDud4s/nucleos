@@ -2,13 +2,15 @@
 //! `sidecars/telegram/pipe` (`feedDestination`, `formatFeed`), moved into the daemon: the cursor
 //! is a column, the policy is the channel's own, and the send is an outbox row.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use nucleos_base::notify_policy::Policy;
 use sqlx::SqlitePool;
 
 use super::category::category_of;
-use super::digest;
 use super::policy::{passes, resolved_policy};
+use super::{dedup, digest, render};
 use crate::channels::outbox::{self, Class, NewAction, Subject};
 use crate::channels::strings::{self, Text};
 use crate::channels::topics::TopicMap;
@@ -20,17 +22,31 @@ const BATCH: i64 = 200;
 
 type FeedRow = (i64, Option<String>, String, String, Option<String>);
 
-/// The text of a feed line. The capture request is a question: the raw kind prefix would only
-/// stand in front of it, so it goes out as its summary alone.
-fn feed_text(kind: &str, summary: &str) -> String {
+/// The text of a feed line, after the project prefix. A capture request is a question the owner
+/// answers, so it goes out as its summary alone; every other kind is rendered (see [`render`]).
+fn feed_text(kind: &str, summary: &str, node: Option<&str>, prefix: &str) -> String {
     if kind == crate::capture::FEED_KIND || kind == crate::capture::digest::FEED_KIND {
-        summary.to_owned()
+        format!("{prefix}{summary}")
     } else {
-        strings::render(&Text::Feed {
-            kind: kind.to_owned(),
-            summary: summary.to_owned(),
-        })
+        render::line(kind, summary, node, prefix)
     }
+}
+
+/// The title of the node a `node_*` line is about, read in place of the line's generic summary.
+/// A failed read leaves the node unnamed rather than holding the line back.
+async fn node_title(conn: &mut sqlx::SqliteConnection, row: &FeedRow) -> Option<String> {
+    if !row.2.starts_with("node_") {
+        return None;
+    }
+    let id = row.4.as_deref()?.strip_prefix("node:")?;
+    sqlx::query_scalar("SELECT title FROM work_nodes WHERE id = ?")
+        .bind(id)
+        .fetch_optional(conn)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, node = id, "node title unreadable");
+            None
+        })
 }
 
 /// `job:7` on a capture request names the job whose answer the owner is being asked for.
@@ -50,16 +66,24 @@ fn capture_subject(kind: &str, subject: Option<&str>) -> Option<Subject> {
 /// Where one feed line goes: the topic of its category (see [`TopicMap::destination`]), the home
 /// conversation for Geral or with no topic. The project is named in front wherever it lands.
 /// Returns the conversation and the text.
-fn destination(row: &FeedRow, home: &str, topics: &TopicMap) -> (String, String) {
+fn destination(
+    row: &FeedRow,
+    node: Option<&str>,
+    home: &str,
+    topics: &TopicMap,
+) -> (String, String) {
     let conversation = topics.destination(category_of(&row.2), home).to_owned();
-    let text = feed_text(&row.2, &row.3);
-    let Some(project) = row.1.as_deref().filter(|p| !p.is_empty()) else {
-        return (conversation, text);
-    };
-    let prefix = strings::render(&Text::ProjectPrefix {
-        project: project.to_owned(),
-    });
-    (conversation, format!("{prefix}{text}"))
+    let prefix = row
+        .1
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .map(|project| {
+            strings::render(&Text::ProjectPrefix {
+                project: project.to_owned(),
+            })
+        })
+        .unwrap_or_default();
+    (conversation, feed_text(&row.2, &row.3, node, &prefix))
 }
 
 /// Advances the feed cursor of `channel` to at least `to`.
@@ -172,9 +196,15 @@ pub(super) async fn announce_feed(
         let topics = topics.as_ref().expect("topics were just loaded");
 
         let mut tx = pool.begin().await?;
-        let mut batch = 0u32;
+        let mut batch = HashSet::new();
         for row in rows.iter().filter(|row| passes(policy, &row.2)) {
-            let (conversation, text) = destination(row, &home, topics);
+            let node = node_title(&mut tx, row).await;
+            let (conversation, text) = destination(row, node.as_deref(), &home, topics);
+            // A repeat is consumed unsent: the cursor passes it with the rest of the batch.
+            let key = dedup::key(&row.2, row.4.as_deref(), &text);
+            if state.channels.recent.contains(primary, &key, now) || !batch.insert(key) {
+                continue;
+            }
             outbox::enqueue(
                 &mut tx,
                 &contract::ConversationKey::new(primary, conversation),
@@ -189,14 +219,14 @@ pub(super) async fn announce_feed(
                 now,
             )
             .await?;
-            batch += 1;
         }
         advance_feed_cursor(&mut tx, primary, last).await?;
         tx.commit().await?;
-        if batch > 0 {
+        if !batch.is_empty() {
             outbox::wake(state, primary);
         }
-        announced += batch;
+        announced += batch.len() as u32;
+        state.channels.recent.record(primary, batch, now);
         if (rows.len() as i64) < BATCH {
             break;
         }
@@ -594,7 +624,7 @@ mod tests {
         let rows = sent(&state).await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, HOME);
-        assert_eq!(rows[0].1, "job_done: built");
+        assert_eq!(rows[0].1, "\u{2705} Job done: built");
         assert_eq!(rows[0].2, "notification");
         assert_eq!(feed_cursor(&state).await, id);
 
@@ -671,13 +701,16 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                pair("-100:3", "worktree_removed: a"),
-                pair("-100:4", "session_wake_failed: b"),
-                pair("-100:2", "verify_wake_refused: c"),
-                pair("-100:1", "[alpha] node_done: d"),
-                pair("-100:5", "never_heard_of_it: e"),
+                pair("-100:3", "\u{1F9F9} A"),
+                pair(
+                    "-100:4",
+                    "\u{26A0}\u{FE0F} Could not wake the session that launched a tree"
+                ),
+                pair("-100:2", "\u{1F50E} Verify wake refused: c"),
+                pair("-100:1", "\u{2705} [alpha] Node done"),
+                pair("-100:5", "\u{2139}\u{FE0F} Never heard of it: e"),
                 pair("-100:5", "f"),
-                pair(HOME, "[alpha] tree_needs_owner: g"),
+                pair(HOME, "\u{2753} [alpha] G"),
             ]
         );
     }
@@ -689,14 +722,14 @@ mod tests {
         line(&state, Some("alpha"), "node_done", "a", None).await;
         assert_eq!(
             routed(&state).await,
-            vec![pair("-100:5", "[alpha] node_done: a")]
+            vec![pair("-100:5", "\u{2705} [alpha] Node done")]
         );
 
         let state = ready(true, &[], true).await;
         line(&state, Some("alpha"), "node_done", "a", None).await;
         assert_eq!(
             routed(&state).await,
-            vec![pair(HOME, "[alpha] node_done: a")]
+            vec![pair(HOME, "\u{2705} [alpha] Node done")]
         );
     }
 
@@ -707,7 +740,7 @@ mod tests {
         line(&state, Some("alpha"), "node_done", "a", None).await;
         assert_eq!(
             routed(&state).await,
-            vec![pair(HOME, "[alpha] node_done: a")]
+            vec![pair(HOME, "\u{2705} [alpha] Node done")]
         );
     }
 
@@ -717,7 +750,7 @@ mod tests {
         line(&state, Some("alpha"), "job_done", "a", None).await;
         assert_eq!(
             routed(&state).await,
-            vec![pair(HOME, "[alpha] job_done: a")]
+            vec![pair(HOME, "\u{2705} [alpha] Job done: a")]
         );
     }
 
@@ -820,7 +853,7 @@ mod tests {
         assert_eq!(report.feed, 1);
         let rows = sent(&state).await;
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].1, "job_failed: loud");
+        assert_eq!(rows[0].1, "\u{26A0}\u{FE0F} Job failed: loud");
         // The muted line still moved the cursor.
         assert_eq!(feed_cursor(&state).await, last);
     }
@@ -839,7 +872,7 @@ mod tests {
         assert_eq!(report.feed, 1);
         let rows = sent(&state).await;
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].1, "job_done: still sent");
+        assert_eq!(rows[0].1, "\u{2705} Job done: still sent");
     }
 
     #[tokio::test]
@@ -863,6 +896,76 @@ mod tests {
             .await
             .unwrap();
         assert!(sent(&state).await.is_empty());
+    }
+
+    /// One feed pass `minutes` after [`now`]; returns how many lines it enqueued.
+    async fn pass(state: &AppState, minutes: i64) -> u32 {
+        let at = now() + chrono::TimeDelta::minutes(minutes);
+        routing::route_once(state, at, feed_only())
+            .await
+            .unwrap()
+            .feed
+    }
+
+    #[tokio::test]
+    async fn a_repeat_within_ten_minutes_is_consumed_unsent() {
+        let state = ready(false, &[], true).await;
+        let job = nucleos_base::feed::Subject::Job(7);
+        line(&state, None, "job_done", "built", Some(&job)).await;
+        // The same kind and subject in the same batch, in other words.
+        line(&state, None, "job_done", "built again", Some(&job)).await;
+        assert_eq!(pass(&state, 0).await, 1);
+
+        let last = line(&state, None, "job_done", "built", Some(&job)).await;
+        assert_eq!(pass(&state, 9).await, 0);
+        assert_eq!(feed_cursor(&state).await, last);
+        assert_eq!(sent(&state).await.len(), 1);
+
+        // Past the window of the one that was sent.
+        line(&state, None, "job_done", "built", Some(&job)).await;
+        assert_eq!(pass(&state, 10).await, 1);
+        assert_eq!(sent(&state).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn another_subject_or_another_text_is_not_a_repeat() {
+        let state = ready(false, &[], true).await;
+        for job in [7, 8] {
+            let job = nucleos_base::feed::Subject::Job(job);
+            line(&state, None, "job_done", "built", Some(&job)).await;
+        }
+        assert_eq!(pass(&state, 0).await, 2);
+
+        // With no subject the rendered text decides, project included.
+        line(&state, None, "job_done", "built", None).await;
+        line(&state, None, "job_done", "shipped", None).await;
+        line(&state, Some("alpha"), "job_done", "built", None).await;
+        line(&state, None, "job_done", "built", None).await;
+        assert_eq!(pass(&state, 1).await, 3);
+    }
+
+    #[tokio::test]
+    async fn a_node_line_is_named_from_its_node() {
+        let state = ready(false, &[], true).await;
+        sqlx::query(
+            "INSERT INTO work_nodes (id, root_id, depth, kind, title, goal, status, created_at, \
+             updated_at) VALUES ('n1', 'n1', 0, 'root', 'fix-test-map', 'g', 'done', 't', 't')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO feed (project_id, kind, summary, subject, created_at) \
+             VALUES ('nucleos', 'node_done', 'Node done.', 'node:n1', 't')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(pass(&state, 0).await, 1);
+        assert_eq!(
+            sent(&state).await[0].1,
+            "\u{2705} [nucleos] Node \u{ab}fix-test-map\u{bb} done"
+        );
     }
 
     #[tokio::test]

@@ -12,9 +12,13 @@ pub(super) fn short_head(head: &str) -> &str {
 
 /// Announces `summary` as a failed resolution unless the very same line was announced before.
 ///
-/// "Before" is read from the `feed` (never pruned) and `pending_notifications` (delivered or not),
-/// so it survives a daemon restart, which empties the in-memory brake in `land_finished`. A failed
-/// lookup announces anyway: a repeated line costs less than a silent one.
+/// The feed row is written at once, whatever the calendar says: only mail waits for it (local
+/// calendar spec, D14).
+///
+/// "Before" is read from the `feed` (never pruned) and `pending_notifications` (delivered or not;
+/// rows queued before this notice became immediate must not be announced again), so it survives a
+/// daemon restart, which empties the in-memory brake in `land_finished`. A failed lookup announces
+/// anyway: a repeated line costs less than a silent one.
 pub(super) async fn announce_once(pool: &sqlx::SqlitePool, summary: &str) {
     let already: Result<bool, sqlx::Error> = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM feed WHERE kind = ?1 AND summary = ?2)
@@ -31,8 +35,9 @@ pub(super) async fn announce_once(pool: &sqlx::SqlitePool, summary: &str) {
             tracing::warn!(%error, "resolver: could not check whether a resolution was announced");
         }
     }
+    // Immediate: only mail waits for the calendar (local calendar spec, D14).
     if let Err(error) =
-        crate::integrations::notify::deliver_or_defer(pool, RESOLUTION_FAILED_KIND, summary).await
+        crate::feed::append(pool, None, RESOLUTION_FAILED_KIND, summary, None, None).await
     {
         tracing::warn!(%error, "resolver: could not notify about a failed resolution");
     }
@@ -122,4 +127,72 @@ pub(super) async fn finished_merge_head(
         return None;
     }
     Some(head)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, NaiveDateTime, Utc};
+
+    async fn count(pool: &sqlx::SqlitePool, sql: &'static str) -> i64 {
+        sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+    }
+
+    async fn book_around_now(pool: &sqlx::SqlitePool) {
+        let lisbon = chrono_tz::Europe::Lisbon;
+        let local: NaiveDateTime = Utc::now()
+            .with_timezone(&lisbon)
+            .naive_local()
+            .checked_sub_signed(Duration::minutes(30))
+            .expect("half an hour ago");
+        crate::integrations::calendar::insert_event(
+            pool,
+            "in a meeting",
+            local,
+            120,
+            lisbon,
+            "human",
+            None,
+            None,
+        )
+        .await
+        .expect("the event to insert");
+    }
+
+    #[tokio::test]
+    async fn a_busy_calendar_does_not_hold_the_announcement() {
+        let pool = crate::testdb::fresh_pool().await;
+        book_around_now(&pool).await;
+
+        announce_once(&pool, "p's conflict resolution failed").await;
+
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT COUNT(*) FROM feed WHERE kind = 'land_resolution_failed'"
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM pending_notifications").await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn a_line_queued_before_is_not_announced_again() {
+        let pool = crate::testdb::fresh_pool().await;
+        sqlx::query(
+            "INSERT INTO pending_notifications (kind, summary, queued_at) VALUES (?, 'old', 'x')",
+        )
+        .bind(RESOLUTION_FAILED_KIND)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        announce_once(&pool, "old").await;
+
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM feed").await, 0);
+    }
 }

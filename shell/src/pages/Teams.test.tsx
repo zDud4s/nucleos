@@ -418,6 +418,21 @@ describe("Teams - the table", () => {
     expect(within(table).getByText("Calendar: asks you")).toBeDefined();
   });
 
+  it("reads a calendar `allow` as asks first, because the daemon always asks", async () => {
+    const team = teamView({
+      id: "financas",
+      name: "Finanças",
+      grants: [{ kind: "calendar_event", mode: "allow" }],
+    });
+    daemon.apiFetch.mockImplementation(teamsFetch({ teams: [team] }));
+
+    await renderTeams();
+
+    const table = await departments();
+    expect(within(table).getByText("Calendar: asks first")).toBeDefined();
+    expect(within(table).queryByText("Calendar: does it")).toBeNull();
+  });
+
   it("the glyph column says what its glyphs mean", async () => {
     daemon.apiFetch.mockImplementation(teamsFetch({ teams: [teamView()] }));
 

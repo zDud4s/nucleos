@@ -44,6 +44,8 @@ pub struct ChannelsRuntime {
     pub configs: RwLock<HashMap<&'static str, registry::ChannelConfig>>,
     /// The topic settings last seen, so a change retries the unavailable topics once.
     pub topics_seen: topics::lifecycle::SeenConfigs,
+    /// The feed messages sent in the last few minutes, so a repeat is not sent.
+    pub recent: routing::Recent,
 }
 
 impl ChannelsRuntime {

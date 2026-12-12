@@ -754,6 +754,15 @@ async fn post_branch(
             format!("{path} is not a path a docs branch may write"),
         ));
     }
+    // A holder whose node is dead releases its paths, so a live start is not refused for ever.
+    super::claim_release::release_dead_holders(
+        &state.pool,
+        &mut job.manifest,
+        &paths,
+        base.as_deref(),
+        parent.as_deref(),
+    )
+    .await;
     if let Some(other) =
         overlap_outside_base_chain(&job.manifest, &paths, base.as_deref(), parent.as_deref())
     {
@@ -761,6 +770,11 @@ async fn post_branch(
             StatusCode::CONFLICT,
             format!("paths overlap branch {other}"),
         ));
+    }
+    // A start still waiting holds its paths too. Not asked of a replay of an accepted one: two that
+    // already overlap would block each other for ever.
+    if !queued && let Some(error) = super::slots::pending_overlap(&job.manifest, &name, &paths) {
+        return Err(refuse(StatusCode::CONFLICT, error));
     }
 
     let (floor_gb, max_live) = tree_limits(&job.manifest.project_root);

@@ -97,7 +97,7 @@ pub const POOL_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// Stated rather than inherited: every fail-closed gate turns a database error into a refusal, so
 /// how long a writer waits before becoming one is decided here. Short, because a writer waiting on
 /// the lock pins a pool connection and long waits starve the pool.
-pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 
 /// The busy_timeout of the background pool ([`open_background`]). Longer than [`BUSY_TIMEOUT`]
 /// because nobody waits on that pool: a slow lock there delays a background ingest, not a hook.
@@ -249,11 +249,23 @@ pub fn is_busy(error: &sqlx::Error) -> bool {
     if matches!(error, sqlx::Error::PoolTimedOut) {
         return true;
     }
-    error
-        .as_database_error()
-        .and_then(|db| db.code())
-        .and_then(|code| code.parse::<i32>().ok())
-        .is_some_and(|code| code & 0xff == 5)
+    let Some(db) = error.as_database_error() else {
+        return false;
+    };
+    match db.code().and_then(|code| code.parse::<i32>().ok()) {
+        Some(code) => code & 0xff == 5,
+        None => db.message().contains("database is locked"),
+    }
+}
+
+/// A pause of `pause` plus up to half of it again, so writers that lost the lock together do not
+/// retry together. Clock-derived: no RNG dependency for a spread that need not be uniform.
+pub fn jittered(pause: std::time::Duration) -> std::time::Duration {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let span = (pause.as_millis() as u64 / 2).max(1);
+    pause + std::time::Duration::from_millis(u64::from(nanos / 1_000) % span)
 }
 
 /// Run `op` up to `attempts` times, pausing `pause` between tries, while `busy` says its error is a
@@ -273,7 +285,7 @@ where
             Err(error) if attempt < attempts && busy(&error) => {
                 tracing::info!(attempt, "storage: database busy, retrying the write");
                 attempt += 1;
-                tokio::time::sleep(pause).await;
+                tokio::time::sleep(jittered(pause)).await;
             }
             done => return done,
         }
@@ -731,6 +743,35 @@ mod tests {
         );
         // Closed before the directory drops: SQLite holds the file open on Windows.
         pool.close().await;
+    }
+
+    #[test]
+    fn the_jitter_stays_within_half_again_of_the_pause() {
+        let pause = std::time::Duration::from_millis(200);
+        for _ in 0..50 {
+            let j = jittered(pause);
+            assert!(j >= pause && j < pause + std::time::Duration::from_millis(100));
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_write_retries_a_busy_error_and_then_succeeds() {
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let out = retry_write(|| async {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                Err(sqlx::Error::PoolTimedOut)
+            } else {
+                Ok(7)
+            }
+        })
+        .await;
+        assert_eq!(out.unwrap(), 7);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn the_shared_busy_timeout_is_longer_than_the_old_three_seconds() {
+        assert!(BUSY_TIMEOUT > std::time::Duration::from_secs(3));
     }
 
     #[tokio::test]
