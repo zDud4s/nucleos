@@ -2544,6 +2544,7 @@ mod tests {
             weight: 0,
             brokered: true,
             dirs: Vec::new(),
+            queued: Vec::new(),
             _admission: None,
         }
     }
