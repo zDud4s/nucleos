@@ -12,12 +12,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 GATE = ROOT / "scripts" / "route_index_gate.py"
+# Generous: the gate subprocess is slow under verification load. Override with ROUTE_GATE_TEST_TIMEOUT.
+GATE_TIMEOUT_S = int(os.environ.get("ROUTE_GATE_TEST_TIMEOUT", "600"))
 
 
 def run_gate(*args):
     return subprocess.run(
         [sys.executable, str(GATE), *args],
-        cwd=ROOT, capture_output=True, text=True, timeout=int(os.environ.get("ROUTE_GATE_TEST_TIMEOUT", "600")),
+        cwd=ROOT, capture_output=True, text=True, timeout=GATE_TIMEOUT_S,
     )
 
 

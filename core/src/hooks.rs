@@ -5425,11 +5425,12 @@ mod tests {
     /// is `deny(... daemon unreachable or errored ...)`: the judge would have refused everything,
     /// with a message that reads as the daemon being down rather than as a decision.
     ///
-    /// A three-second judge against a one-second assertion: if the model were awaited here, this
-    /// cannot pass.
+    /// A thirty-second judge against a ten-second assertion: if the model were awaited here, this
+    /// cannot pass, and the wide margin keeps it green when the machine is under heavy load (the
+    /// real ceiling is five seconds; the assertion only has to prove the judge was not awaited).
     #[tokio::test]
     async fn the_decision_returns_without_waiting_for_the_judge() {
-        let (state, _) = state_with_judge(Ok("YES"), std::time::Duration::from_secs(3)).await;
+        let (state, _) = state_with_judge(Ok("YES"), std::time::Duration::from_secs(30)).await;
         let app = test_router(state.clone());
         let run_id = rooted_turn_on(
             &state,
@@ -5452,7 +5453,7 @@ mod tests {
 
         assert_eq!(decision.decision, "asking");
         assert!(
-            took < std::time::Duration::from_secs(1),
+            took < std::time::Duration::from_secs(10),
             "the fast path waited on the judge: {took:?}"
         );
     }
