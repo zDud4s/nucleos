@@ -40,6 +40,9 @@ pub fn run_env(
         ));
     }
     env.extend(capacity.env());
+    // Every child shares the relocated tool caches; a project that opted out strips them again at
+    // its launch site (`caches::apply_project_opt_out`).
+    env.extend(crate::resources::caches::process_relocation_env());
     if vip {
         env.push((HEAVY_PRIO_ENV.to_string(), "-1".to_string()));
     }
@@ -447,6 +450,29 @@ pub fn progress_timeout_for_mode(base: std::time::Duration, mode: &str) -> std::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_env_carries_sccache_dir_for_every_child() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let previous = std::env::var_os("NUCLEOS_RESOURCES_CACHES_RELOCATE");
+        unsafe { std::env::remove_var("NUCLEOS_RESOURCES_CACHES_RELOCATE") };
+        let env = run_env("tok", 1, None, crate::speed::Capacity::solo(), false);
+        if let Some(value) = previous {
+            unsafe { std::env::set_var("NUCLEOS_RESOURCES_CACHES_RELOCATE", value) };
+        }
+        let sccache = env.iter().find(|(key, _)| key == "SCCACHE_DIR");
+        let expected = crate::tree_job::open::dev_home()
+            .join("caches")
+            .join("sccache");
+        assert_eq!(
+            sccache.map(|(_, value)| value.as_str()),
+            Some(expected.to_string_lossy().as_ref())
+        );
+        assert!(
+            env.iter()
+                .any(|(key, value)| key == "NUCLEOS_CACHES_RELOCATE" && value == "1")
+        );
+    }
 
     #[test]
     fn a_root_that_wires_the_hook_hands_it_to_the_tree_and_the_start_goes_on() {
