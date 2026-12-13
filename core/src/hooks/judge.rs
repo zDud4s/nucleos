@@ -199,26 +199,27 @@ async fn load_request(pool: &sqlx::SqlitePool, run_id: i64) -> Option<String> {
             .await
             .ok()
             .flatten()?;
-    let mut earlier: Vec<(String, Option<String>)> = match chat_id {
-        Some(chat_id) => sqlx::query_as::<_, (String, Option<String>)>(
-            "SELECT prompt, stdout FROM runs WHERE chat_id = ? AND id < ? ORDER BY id DESC LIMIT ?",
+    let mut earlier: Vec<(String, Option<String>)> = Vec::new();
+    if let Some(chat_id) = chat_id {
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT id, prompt FROM runs WHERE chat_id = ? AND id < ? ORDER BY id DESC LIMIT ?",
         )
         .bind(chat_id)
         .bind(run_id)
         .bind(EARLIER_TURNS)
         .fetch_all(pool)
         .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(prompt, stdout)| {
+        .unwrap_or_default();
+        for (id, prompt) in rows {
+            let stdout = crate::execution::runs::run_output::stdout(pool, id)
+                .await
+                .unwrap_or_default();
             let reply = stdout
                 .as_deref()
                 .and_then(crate::execution::runner::extract_reply);
-            (prompt, reply)
-        })
-        .collect(),
-        None => Vec::new(),
-    };
+            earlier.push((prompt, reply));
+        }
+    }
     earlier.reverse();
     Some(conversation_request(&latest, &earlier))
 }
