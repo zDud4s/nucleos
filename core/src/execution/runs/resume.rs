@@ -327,6 +327,18 @@ pub async fn resume_for_correction(
         crate::execution::runner::ToolPolicy::Unrestricted,
         Some(std::path::Path::new(&wt_path)),
     );
+    let mut child_env = run_env(
+        &daemon_token,
+        correction,
+        None,
+        crate::speed::Capacity::solo(),
+        // A correction runs in a worktree of its own, outside any tree.
+        false,
+    );
+    crate::resources::caches::apply_project_opt_out(
+        &mut child_env,
+        std::path::Path::new(&project_root),
+    );
     spawn_run(
         state,
         state.runner.clone(),
@@ -349,14 +361,7 @@ pub async fn resume_for_correction(
         gate_config,
         1,
         crate::execution::runner::ToolPolicy::Unrestricted,
-        run_env(
-            &daemon_token,
-            correction,
-            None,
-            crate::speed::Capacity::solo(),
-            // A correction runs in a worktree of its own, outside any tree.
-            false,
-        ),
+        child_env,
         steerable != 0,
         run_timeout_for_mode(state.run_timeout, "worktree"),
         progress_timeout_for_mode(state.progress_timeout, "worktree"),
@@ -851,10 +856,27 @@ pub(super) async fn continue_paused_run(
         crate::execution::runner::ToolPolicy::Unrestricted,
         Some(std::path::Path::new(&wt_path)),
     );
-    // Taken before `prompt` moves into the launch.
-    let prompt_for_route = prompt.clone();
     // Read before the launch closure, which is sync.
     let vip = job_id.is_some() && super::run_is_vip(&state.pool, resume_id).await;
+    // A resumed job node keeps its handoff directory: it is the same node, in the same tree,
+    // finishing the same item, and the review node after it still reads `plan.json` from there.
+    let mut child_env = run_env(
+        &daemon_token,
+        resume_id,
+        job_id
+            .map(|_| {
+                std::path::PathBuf::from(&wt_path).join(crate::execution::worktree::ARTIFACTS_DIR)
+            })
+            .as_deref(),
+        crate::speed::Capacity::solo(),
+        vip,
+    );
+    crate::resources::caches::apply_project_opt_out(
+        &mut child_env,
+        std::path::Path::new(&project_root),
+    );
+    // Taken before `prompt` moves into the launch.
+    let prompt_for_route = prompt.clone();
     // This launch is the owner's answer, so the exec gate holds it to a pause and not to the caps.
     super::limit_brake::in_owner_approval(|| {
         spawn_run(
@@ -883,20 +905,7 @@ pub(super) async fn continue_paused_run(
             // A resume continues an approved worktree run, which is autopilot work: the hook and the
             // classifier govern it, exactly as they governed the run being resumed.
             crate::execution::runner::ToolPolicy::Unrestricted,
-            // A resumed job node keeps its handoff directory: it is the same node, in the same tree,
-            // finishing the same item, and the review node after it still reads `plan.json` from there.
-            run_env(
-                &daemon_token,
-                resume_id,
-                job_id
-                    .map(|_| {
-                        std::path::PathBuf::from(&wt_path)
-                            .join(crate::execution::worktree::ARTIFACTS_DIR)
-                    })
-                    .as_deref(),
-                crate::speed::Capacity::solo(),
-                vip,
-            ),
+            child_env,
             // Inherited from the run being resumed, like the handoff successor's. The row above carries
             // the same value, so the launch listens exactly when `post_run_message` will admit a turn.
             steerable != 0,
