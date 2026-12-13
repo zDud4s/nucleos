@@ -419,6 +419,27 @@ pub(super) async fn record_verdict(
     row
 }
 
+/// Marks the incident as an unattributed red: no culprit is named and nothing is reverted, for
+/// `reason`. Visible in the ticket detail (`unattributed`).
+pub(super) async fn record_unattributed(
+    pool: &sqlx::SqlitePool,
+    mut row: TaskRow,
+    reason: &str,
+) -> TaskRow {
+    store_detail(pool, &mut row, &json!({"unattributed": reason}), None, None).await;
+    row
+}
+
+/// Marks the incident: the failing step did not fail again at the culprit, so it was not reverted.
+pub(super) async fn record_not_reproduced(
+    pool: &sqlx::SqlitePool,
+    mut row: TaskRow,
+    note: &str,
+) -> TaskRow {
+    store_detail(pool, &mut row, &json!({"not_reproduced": note}), None, None).await;
+    row
+}
+
 /// The answer to "may the daemon revert now?".
 pub(super) enum RevertRight {
     /// The incident is the gate's (just claimed, or already its own).
