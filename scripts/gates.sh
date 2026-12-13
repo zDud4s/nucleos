@@ -674,15 +674,30 @@ fi
 if [ -z "${NUCLEOS_HEAVY_FULL+x}" ]; then
   gate_top="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
   case "$gate_top" in
-    */.nucleos/worktrees/postgate-*|*/.nucleos/worktrees/integration-*) export NUCLEOS_HEAVY_FULL=1 ;;
+    */.nucleos/worktrees/postgate-*|*/.nucleos/worktrees/integration-*|*/.nucleos-trees/*/postgate-*|*/.nucleos-trees/*/integration-*) export NUCLEOS_HEAVY_FULL=1 ;;
   esac
 fi
 
 target="${1:-all}"
 case "$target" in
   core|sidecars|shell|tauri|hooks|security|broker|sandbox|all) ;;
-  *) echo "usage: $0 [core|sidecars|shell|tauri|hooks|security|broker|sandbox|all]" >&2; exit 2 ;;
+  *) echo "usage: $0 [core|sidecars|shell|tauri|hooks|security|broker|sandbox|all] [--filter <nextest expr>]" >&2; exit 2 ;;
 esac
+
+# `core --filter <expr>`: a branch gate whose changes all sit in a module the test map filters
+# (nucleos.tests.yaml `filters`). fmt, clippy and the invariants run exactly as for a whole core
+# gate; only the test step is narrowed, to nextest's `-E <expr>` over the selected crates. It is
+# never a measurement of the whole suite, which is why the daemon records no tree for it. Any other
+# target refuses it rather than ignoring it, so a filtered run can not be mistaken for a whole one.
+gate_filter=""
+if [ "${2:-}" = --filter ]; then
+  gate_filter="${3:-}"
+  if [ "$target" != core ] || [ -z "$gate_filter" ] || [ $# -gt 3 ]; then
+    echo "usage: $0 core --filter <nextest expr>" >&2; exit 2
+  fi
+elif [ $# -gt 1 ]; then
+  echo "usage: $0 [core|sidecars|shell|tauri|hooks|security|broker|sandbox|all] [--filter <nextest expr>]" >&2; exit 2
+fi
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$repo_root"
@@ -701,7 +716,7 @@ if [ -z "${NUCLEOS_HEAVY_HELD:-}" ] && [ "${NUCLEOS_HEAVY:-}" != 0 ] && gate_hol
     # The broker is a native program: under Git bash `$BASH` is `/usr/bin/bash`, which it cannot open.
     heavy_bash="$BASH"
     command -v cygpath >/dev/null 2>&1 && heavy_bash="$(cygpath -m "$BASH")"
-    exec "$heavy_py" "$(heavy_entry "$heavy_main")" hold-worktree -- "$heavy_bash" "$repo_root/scripts/gates.sh" "$target"
+    exec "$heavy_py" "$(heavy_entry "$heavy_main")" hold-worktree -- "$heavy_bash" "$repo_root/scripts/gates.sh" "$target" ${gate_filter:+--filter "$gate_filter"}
   fi
 fi
 
@@ -810,9 +825,15 @@ if [ "$target" = core ] || [ "$target" = all ]; then
     gate_threads nextest
     if [ "${NUCLEOS_GATE_NO_FAIL_FAST:-}" = 1 ]; then gate_ff=--no-fail-fast; else gate_ff=--max-fail=1; fi
     run "core: invariants" . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} -p nucleos-daemon "$gate_ff" -E 'test(/^test_wiring::/)' ${gate_tt[@]+"${gate_tt[@]}"}
-    run "core: test"   . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} ${gate_pkgs[@]+"${gate_pkgs[@]}"} "$gate_ff" ${gate_tt[@]+"${gate_tt[@]}"}
+    # A filter that matches no test in the selected crates leaves nextest with "no tests to run" and a
+    # non-zero exit, on purpose: a filtered gate must not pass by running nothing.
+    gate_expr=()
+    [ -n "$gate_filter" ] && gate_expr=(-E "$gate_filter")
+    run "core: test"   . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} ${gate_pkgs[@]+"${gate_pkgs[@]}"} "$gate_ff" ${gate_expr[@]+"${gate_expr[@]}"} ${gate_tt[@]+"${gate_tt[@]}"}
   else
     gate_threads libtest
+    # libtest has no filter expressions: the selected crates run whole, a superset of the filter.
+    [ -n "$gate_filter" ] && echo "core: no cargo-nextest, so the filter is ignored and the selected crates run whole"
     run "core: invariants" . cargo test ${gate_args[@]+"${gate_args[@]}"} -p nucleos-daemon test_wiring:: ${gate_tt[@]+"${gate_tt[@]}"}
     run "core: test"   . cargo test ${gate_args[@]+"${gate_args[@]}"} ${gate_pkgs[@]+"${gate_pkgs[@]}"} ${gate_tt[@]+"${gate_tt[@]}"}
   fi
@@ -1017,6 +1038,7 @@ if [ "$target" = hooks ] || [ "$target" = all ]; then
     fi
     run "repo: begin guard" . "$py" scripts/test_begin_invariants.py
     run "db: measure" . "$py" scripts/tests/test_db_measure.py
+    run "repo: db health" . "$py" -m unittest discover -s scripts/db_health_tests -p 'test_*.py'
     # The scripts of the bundled `nucleos-dev` workflow, which the daemon packages and every
     # project's controller runs from its library copy. Their tests used to run only from the
     # gitignored `.ai/` catalog, which a fresh clone does not have.

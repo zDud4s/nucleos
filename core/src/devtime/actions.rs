@@ -5,6 +5,7 @@
 #![allow(dead_code)] // the wiring step (2.4) is the caller
 
 pub mod deliver;
+pub mod fit_report;
 pub mod holdout;
 pub mod inject;
 pub mod outcome;
@@ -420,7 +421,7 @@ async fn write_decision(
         _ => return Ok(false),
     };
     st::insert_decision(
-        pool,
+        &st::writer(pool),
         &st::ShadowRow {
             action: d.action.clone(),
             rule_id: d.rule_id.clone(),

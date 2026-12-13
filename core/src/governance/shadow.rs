@@ -115,23 +115,68 @@ pub async fn record_decision(
     classification: &Classification,
     policy_digest: &str,
 ) -> sqlx::Result<i64> {
-    let created_at = chrono::Utc::now().to_rfc3339();
+    let row = DecisionRow::new(run_id, tool_name, tool_input, classification, policy_digest);
+    insert_decision_row(pool, &row).await
+}
+
+/// A `shadow_decisions` row ready to insert: every text already redacted and cut, so the writer
+/// that applies it (`record_decision` now, the telemetry writer's batch later) does only SQL.
+#[derive(Debug, Clone)]
+pub struct DecisionRow {
+    pub run_id: i64,
+    pub tool_name: String,
+    pub tool_input: String,
+    pub decision: String,
+    pub reason: String,
+    pub action_class: &'static str,
+    pub classifier_version: i64,
+    pub policy_digest: String,
+    pub created_at: String,
+}
+
+impl DecisionRow {
+    pub fn new(
+        run_id: i64,
+        tool_name: &str,
+        tool_input: &Value,
+        classification: &Classification,
+        policy_digest: &str,
+    ) -> Self {
+        Self {
+            run_id,
+            tool_name: tool_name.to_owned(),
+            tool_input: stored_tool_input(tool_input),
+            decision: classification.decision.decision.clone(),
+            reason: classification.reason.clone(),
+            action_class: classification.action_class,
+            classifier_version: classifier::CLASSIFIER_VERSION as i64,
+            policy_digest: policy_digest.to_owned(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        }
+    }
+}
+
+/// The INSERT of one decision, on a pool or on the connection of a transaction.
+pub(crate) async fn insert_decision_row<'e, E>(executor: E, row: &DecisionRow) -> sqlx::Result<i64>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     let result = sqlx::query(
         "INSERT INTO shadow_decisions
          (run_id, tool_name, tool_input, decision, reason, action_class,
           classifier_version, policy_digest, human_verdict, reviewed_at, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)",
     )
-    .bind(run_id)
-    .bind(tool_name)
-    .bind(stored_tool_input(tool_input))
-    .bind(&classification.decision.decision)
-    .bind(&classification.reason)
-    .bind(classification.action_class)
-    .bind(classifier::CLASSIFIER_VERSION as i64)
-    .bind(policy_digest)
-    .bind(created_at)
-    .execute(pool)
+    .bind(row.run_id)
+    .bind(&row.tool_name)
+    .bind(&row.tool_input)
+    .bind(&row.decision)
+    .bind(&row.reason)
+    .bind(row.action_class)
+    .bind(row.classifier_version)
+    .bind(&row.policy_digest)
+    .bind(&row.created_at)
+    .execute(executor)
     .await?;
 
     Ok(result.last_insert_rowid())
@@ -154,7 +199,45 @@ pub async fn record_outcome(
     tool_response: &Value,
     outcome_event: &str,
 ) -> sqlx::Result<()> {
-    let outcome_at = chrono::Utc::now().to_rfc3339();
+    let row = OutcomeRow::new(run_id, tool_name, tool_input, tool_response, outcome_event);
+    apply_outcome_row(pool, &row).await
+}
+
+/// An outcome ready to apply, texts already redacted and cut (see [`DecisionRow`]).
+#[derive(Debug, Clone)]
+pub struct OutcomeRow {
+    pub run_id: i64,
+    pub tool_name: String,
+    pub tool_input: String,
+    pub outcome: String,
+    pub outcome_at: String,
+    pub outcome_event: String,
+}
+
+impl OutcomeRow {
+    pub fn new(
+        run_id: i64,
+        tool_name: &str,
+        tool_input: &Value,
+        tool_response: &Value,
+        outcome_event: &str,
+    ) -> Self {
+        Self {
+            run_id,
+            tool_name: tool_name.to_owned(),
+            tool_input: stored_tool_input(tool_input),
+            outcome: stored_tool_response(tool_response),
+            outcome_at: chrono::Utc::now().to_rfc3339(),
+            outcome_event: outcome_event.to_owned(),
+        }
+    }
+}
+
+/// The UPDATE of one outcome, on a pool or on the connection of a transaction.
+pub(crate) async fn apply_outcome_row<'e, E>(executor: E, row: &OutcomeRow) -> sqlx::Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     sqlx::query(
         "UPDATE shadow_decisions SET outcome = ?, outcome_at = ?, outcome_event = ?
          WHERE id = (
@@ -163,13 +246,13 @@ pub async fn record_outcome(
              ORDER BY id ASC LIMIT 1
          )",
     )
-    .bind(stored_tool_response(tool_response))
-    .bind(outcome_at)
-    .bind(outcome_event)
-    .bind(run_id)
-    .bind(tool_name)
-    .bind(stored_tool_input(tool_input))
-    .execute(pool)
+    .bind(&row.outcome)
+    .bind(&row.outcome_at)
+    .bind(&row.outcome_event)
+    .bind(row.run_id)
+    .bind(&row.tool_name)
+    .bind(&row.tool_input)
+    .execute(executor)
     .await?;
 
     Ok(())
@@ -428,7 +511,25 @@ pub fn promotable(classes_ready: i64, classes_total: i64, withheld_classes_ready
 /// `shadow_decision_days`, hashed reviewed actions in `shadow_reviewed_actions`). Distinct counts
 /// are taken over the UNION of live and kept keys, never added, so an action reviewed on both sides
 /// of the retention window is one action.
+///
+/// Incremental once `readiness_summary_seed` has run: the rollup half is read from
+/// `shadow_readiness_summary` (maintained by triggers on the rollup tables, migration 0405), so a call
+/// reads that summary, the LIVE rows, and one point lookup per live reviewed action, instead of
+/// every rollup row ever written. Before the seed it falls back to [`shadow_readiness_full`]; both
+/// give the same answer (`readiness_incremental_equals_full_*` tests). NEVER windowed.
 pub async fn shadow_readiness(
+    pool: &SqlitePool,
+) -> sqlx::Result<std::collections::HashMap<String, (i64, i64, i64)>> {
+    if readiness_summary_seeded(pool).await? {
+        shadow_readiness_incremental(pool).await
+    } else {
+        shadow_readiness_full(pool).await
+    }
+}
+
+/// The whole-history computation, straight from the live and rollup tables. The fallback while the
+/// summary is unseeded, and the reference the incremental path is tested against.
+pub(crate) async fn shadow_readiness_full(
     pool: &SqlitePool,
 ) -> sqlx::Result<std::collections::HashMap<String, (i64, i64, i64)>> {
     const SQL: &str = "WITH counted AS (
@@ -532,6 +633,26 @@ pub async fn shadow_readiness(
         *slot |= disagreed != 0;
     }
 
+    let counts = actions
+        .into_iter()
+        .map(|(key, keys)| {
+            let reviewed = keys.len() as i64;
+            let disagreed = keys.values().filter(|&&d| d).count() as i64;
+            (key, (reviewed, reviewed - disagreed))
+        })
+        .collect();
+    Ok(assemble_readiness(rows, &counts))
+}
+
+/// One row per (project, class): `(project, class, withheld, policies, would_pend, reviewed_pend)`.
+type ClassRow = (String, String, i64, i64, i64, i64);
+
+/// Turns per-class rows plus per-class distinct `(reviewed, agree)` counts into the readiness map.
+/// Shared by the full and the incremental path, so the arithmetic cannot drift between them.
+fn assemble_readiness(
+    rows: Vec<ClassRow>,
+    counts: &std::collections::HashMap<(String, String), (i64, i64)>,
+) -> std::collections::HashMap<String, (i64, i64, i64)> {
     let mut readiness: std::collections::HashMap<String, (i64, i64, i64)> =
         std::collections::HashMap::new();
     for (project_id, action_class, withheld, policies, would_pend, reviewed_pend) in rows {
@@ -548,13 +669,10 @@ pub async fn shadow_readiness(
         }
         // Distinct actions over the UNION of live and kept keys; one disagreement anywhere makes the
         // action a disagreement.
-        let (reviewed, agree) = actions
+        let (reviewed, agree) = counts
             .get(&(project_id.clone(), action_class.clone()))
-            .map_or((0, 0), |keys| {
-                let reviewed = keys.len() as i64;
-                let disagreed = keys.values().filter(|&&d| d).count() as i64;
-                (reviewed, reviewed - disagreed)
-            });
+            .copied()
+            .unwrap_or((0, 0));
         let entry = readiness.entry(project_id).or_insert((0, 0, 0));
         entry.1 += 1;
         // Not inside `class_ready`, which the judge also reads. `deny` is left out on purpose.
@@ -566,7 +684,202 @@ pub async fn shadow_readiness(
             }
         }
     }
-    Ok(readiness)
+    readiness
+}
+
+/// Marker row written by the seed in the same transaction that fills the summary.
+async fn readiness_summary_seeded(pool: &SqlitePool) -> sqlx::Result<bool> {
+    let found: Option<i64> = sqlx::query_scalar("SELECT 1 FROM shadow_readiness_seed LIMIT 1")
+        .fetch_optional(pool)
+        .await?;
+    Ok(found.is_some())
+}
+
+/// Name of the backfill that seeds `shadow_readiness_summary` (see `backfill::register`).
+pub const READINESS_SEED_BACKFILL: &str = "shadow_readiness_summary_seed";
+
+/// Registers the seed with the background backfill runner (call before `run_registered`).
+pub fn register_backfills() {
+    crate::backfill::register(READINESS_SEED_BACKFILL, |pool| async move {
+        readiness_summary_seed(&pool).await
+    });
+}
+
+/// One backfill batch: rebuilds `shadow_readiness_summary` from the rollup tables and writes the seed
+/// marker, in ONE transaction (the triggers keep it exact from then on). `Ok(1)` the batch that
+/// seeded, `Ok(0)` once the marker exists. Idempotent and resumable: a crash rolls the whole
+/// transaction back.
+pub async fn readiness_summary_seed(pool: &SqlitePool) -> sqlx::Result<u64> {
+    let mut tx = crate::storage::begin_write(pool).await?;
+    let marked =
+        sqlx::query("INSERT OR IGNORE INTO shadow_readiness_seed (id, seeded_at) VALUES (1, ?)")
+            .bind(chrono::Utc::now().to_rfc3339())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+    if marked == 0 {
+        return Ok(0);
+    }
+    sqlx::query("DELETE FROM shadow_readiness_summary")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO shadow_readiness_summary
+             (project_id, action_class, day_rows, total, withheld_total, would_pend, reviewed_pend)
+         SELECT project_id, action_class, COUNT(*), SUM(total), SUM(would_pend + would_deny),
+                SUM(would_pend), SUM(reviewed_pend)
+         FROM shadow_decision_days
+         WHERE mode = 'shadow'
+         GROUP BY project_id, action_class",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO shadow_readiness_summary (project_id, action_class, kept_reviewed, kept_disagreed)
+         SELECT project_id, action_class, COUNT(*), SUM(disagreed)
+         FROM shadow_reviewed_actions
+         GROUP BY project_id, action_class
+         ON CONFLICT (project_id, action_class) DO UPDATE SET
+             kept_reviewed = excluded.kept_reviewed, kept_disagreed = excluded.kept_disagreed",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(1)
+}
+
+/// One summary row: `(project_id, action_class, day_rows, total, withheld_total, would_pend,
+/// reviewed_pend, kept_reviewed, kept_disagreed)`.
+type SummaryRow = (String, String, i64, i64, i64, i64, i64, i64, i64);
+
+/// `shadow_readiness` from the maintained summary plus the live rows. Same result as
+/// [`shadow_readiness_full`]: per class, counts are summary + live; distinct reviewed actions are
+/// the kept ones (summary) plus the live ones NOT already kept, and a live disagreement about an
+/// action kept as agreed flips it (one point lookup per live reviewed action).
+async fn shadow_readiness_incremental(
+    pool: &SqlitePool,
+) -> sqlx::Result<std::collections::HashMap<String, (i64, i64, i64)>> {
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct Acc {
+        total: i64,
+        withheld_total: i64,
+        would_pend: i64,
+        reviewed_pend: i64,
+        reviewed: i64,
+        disagreed: i64,
+    }
+    let mut classes: HashMap<(String, String), Acc> = HashMap::new();
+
+    // The rollup half. Only classes with a rollup row count as classes; a summary row holding just
+    // kept reviewed actions (`day_rows = 0`) contributes to a class only if live rows create it.
+    let summary: Vec<SummaryRow> = sqlx::query_as(
+        "SELECT project_id, action_class, day_rows, total, withheld_total, would_pend,
+                reviewed_pend, kept_reviewed, kept_disagreed
+         FROM shadow_readiness_summary",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut has_days: std::collections::HashSet<(String, String)> = Default::default();
+    for (project, class, day_rows, total, withheld, pend, rpend, kept, kept_dis) in summary {
+        if day_rows > 0 {
+            has_days.insert((project.clone(), class.clone()));
+        }
+        let acc = classes.entry((project, class)).or_default();
+        acc.total += total;
+        acc.withheld_total += withheld;
+        acc.would_pend += pend;
+        acc.reviewed_pend += rpend;
+        acc.reviewed += kept;
+        acc.disagreed += kept_dis;
+    }
+
+    // The live half: the same grouping the full query runs on `shadow_decisions`.
+    let live_rows: Vec<(String, String, i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT runs.project_id, shadow_decisions.action_class, COUNT(*),
+                SUM(CASE WHEN shadow_decisions.decision IN ('pending_approval', 'deny')
+                         THEN 1 ELSE 0 END),
+                SUM(CASE WHEN shadow_decisions.decision = 'pending_approval' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN shadow_decisions.human_verdict IS NOT NULL
+                          AND shadow_decisions.decision = 'pending_approval' THEN 1 ELSE 0 END)
+         FROM shadow_decisions
+         JOIN runs ON runs.id = shadow_decisions.run_id
+         WHERE runs.mode = 'shadow'
+         GROUP BY runs.project_id, shadow_decisions.action_class",
+    )
+    .fetch_all(pool)
+    .await?;
+    for (project, class, total, withheld, pend, rpend) in live_rows {
+        has_days.insert((project.clone(), class.clone()));
+        let acc = classes.entry((project, class)).or_default();
+        acc.total += total;
+        acc.withheld_total += withheld;
+        acc.would_pend += pend;
+        acc.reviewed_pend += rpend;
+    }
+
+    // Live reviewed actions, hashed and de-duplicated by hash exactly as the full path does.
+    let live: Vec<ReviewedActionRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT runs.project_id, shadow_decisions.action_class, shadow_decisions.tool_name,
+                COALESCE(shadow_decisions.tool_input, ''),
+                MAX(CASE WHEN ({AGREE_CASE}) = 0 THEN 1 ELSE 0 END)
+         FROM shadow_decisions
+         JOIN runs ON runs.id = shadow_decisions.run_id
+         WHERE runs.mode = 'shadow' AND shadow_decisions.human_verdict IS NOT NULL
+         GROUP BY runs.project_id, shadow_decisions.action_class, shadow_decisions.tool_name,
+                  COALESCE(shadow_decisions.tool_input, '')"
+    )))
+    .fetch_all(pool)
+    .await?;
+    let mut live_actions: HashMap<(String, String, String), bool> = HashMap::new();
+    for (project, class, name, input, disagreed) in live {
+        *live_actions
+            .entry((project, class, action_hash(&name, &input)))
+            .or_insert(false) |= disagreed != 0;
+    }
+    for ((project, class, hash), disagreed) in live_actions {
+        let kept: Option<i64> = sqlx::query_scalar(
+            "SELECT disagreed FROM shadow_reviewed_actions
+             WHERE project_id = ? AND action_class = ? AND action_hash = ?",
+        )
+        .bind(&project)
+        .bind(&class)
+        .bind(&hash)
+        .fetch_optional(pool)
+        .await?;
+        let acc = classes.entry((project, class)).or_default();
+        match kept {
+            None => {
+                acc.reviewed += 1;
+                acc.disagreed += i64::from(disagreed);
+            }
+            Some(0) if disagreed => acc.disagreed += 1,
+            Some(_) => {}
+        }
+    }
+
+    let mut rows: Vec<ClassRow> = Vec::new();
+    let mut counts: HashMap<(String, String), (i64, i64)> = HashMap::new();
+    for ((project, class), acc) in classes {
+        if !has_days.contains(&(project.clone(), class.clone())) {
+            continue;
+        }
+        let withheld = i64::from(acc.withheld_total == acc.total);
+        rows.push((
+            project.clone(),
+            class.clone(),
+            withheld,
+            0,
+            acc.would_pend,
+            acc.reviewed_pend,
+        ));
+        counts.insert(
+            (project, class),
+            (acc.reviewed, acc.reviewed - acc.disagreed),
+        );
+    }
+    Ok(assemble_readiness(rows, &counts))
 }
 
 /// `shadow_readiness` for one project, used by the promotion nudge to spot the bar being crossed.
@@ -1818,5 +2131,184 @@ mod tests {
             Some("project-a")
         );
         assert_eq!(project_of_decision(&pool, id + 999).await.unwrap(), None);
+    }
+
+    /// Fills a mix of live and old (prunable) decisions for readiness equivalence checks.
+    async fn readiness_fixture(pool: &sqlx::SqlitePool) {
+        let p = insert_run_with_mode(pool, "p", "shadow").await;
+        let q = insert_run_with_mode(pool, "q", "shadow").await;
+        let wt = insert_run_with_mode(pool, "p", "worktree").await;
+        let mut old = Vec::new();
+        for _ in 0..12 {
+            old.push(insert_shadow(pool, p, "net", "allow", Some("approve")).await);
+        }
+        for _ in 0..11 {
+            old.push(
+                insert_shadow(pool, p, "destructive", "pending_approval", Some("reject")).await,
+            );
+        }
+        old.push(insert_shadow(pool, p, "destructive", "pending_approval", Some("approve")).await);
+        // The same action three times: one distinct action, however often it ran.
+        for _ in 0..3 {
+            old.push(
+                insert_shadow_with_input(pool, q, "net", "allow", Some("approve"), "dup-input")
+                    .await,
+            );
+        }
+        old.push(insert_shadow(pool, q, "net", "deny", Some("reject")).await);
+        // Worktree-mode decisions never count.
+        old.push(insert_shadow(pool, wt, "net", "allow", Some("approve")).await);
+        for id in old {
+            set_created_at(pool, id, "2026-07-18T00:00:00Z").await;
+        }
+        // Live rows: unreviewed, reviewed, and a class only live rows know.
+        insert_shadow(pool, p, "net", "allow", None).await;
+        insert_shadow(pool, p, "net", "allow", Some("approve")).await;
+        insert_shadow(pool, p, "secrets", "deny", Some("reject")).await;
+    }
+
+    async fn assert_readiness_equivalent(pool: &sqlx::SqlitePool, step: &str) {
+        let full = shadow_readiness_full(pool).await.unwrap();
+        let incremental = shadow_readiness_incremental(pool).await.unwrap();
+        assert_eq!(incremental, full, "{step}: incremental differs from full");
+        assert_eq!(
+            shadow_readiness(pool).await.unwrap(),
+            full,
+            "{step}: dispatcher differs from full"
+        );
+    }
+
+    #[tokio::test]
+    async fn readiness_is_unseeded_until_the_backfill_and_still_correct() {
+        let pool = test_pool().await;
+        readiness_fixture(&pool).await;
+        assert!(!readiness_summary_seeded(&pool).await.unwrap());
+        assert_eq!(
+            shadow_readiness(&pool).await.unwrap(),
+            shadow_readiness_full(&pool).await.unwrap()
+        );
+        assert_eq!(readiness_summary_seed(&pool).await.unwrap(), 1);
+        assert_eq!(readiness_summary_seed(&pool).await.unwrap(), 0);
+        assert!(readiness_summary_seeded(&pool).await.unwrap());
+    }
+
+    /// Same inputs, same readiness: the full computation (reference) and the summary-backed one,
+    /// seeded before and after the rollup, with live rows added on either side of a prune.
+    #[tokio::test]
+    async fn readiness_incremental_equals_full_across_prune_and_new_rows() {
+        let pool = test_pool().await;
+        readiness_fixture(&pool).await;
+        let before = shadow_readiness_full(&pool).await.unwrap();
+        assert!(before.get("p").is_some_and(|r| r.1 > 0), "{before:?}");
+
+        // Seeded while everything is still live: the summary is empty, live rows carry it all.
+        readiness_summary_seed(&pool).await.unwrap();
+        assert_readiness_equivalent(&pool, "seeded before prune").await;
+
+        // Fold the old reviewed rows into the rollup; the triggers move them into the summary.
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let pruned = rollup::prune(&pool, rollup::RAW_RETENTION_DAYS, now)
+            .await
+            .unwrap();
+        assert!(pruned.rows > 0, "{pruned:?}");
+        assert_readiness_equivalent(&pool, "after prune").await;
+        assert_eq!(shadow_readiness(&pool).await.unwrap(), before);
+
+        // A live row about an action already kept (same input) with the opposite verdict, plus
+        // fresh classes and a second project.
+        let p = insert_run_with_mode(&pool, "p", "shadow").await;
+        let r = insert_run_with_mode(&pool, "r", "shadow").await;
+        insert_shadow_with_input(&pool, p, "net", "allow", Some("reject"), "dup-input").await;
+        let q = insert_run_with_mode(&pool, "q", "shadow").await;
+        insert_shadow_with_input(&pool, q, "net", "allow", Some("reject"), "dup-input").await;
+        for _ in 0..10 {
+            insert_shadow(&pool, r, "net", "pending_approval", Some("reject")).await;
+        }
+        assert_readiness_equivalent(&pool, "live rows after prune").await;
+
+        // A second prune of the newly old rows folds into days that already exist.
+        let live_old = insert_shadow(&pool, r, "net", "allow", Some("approve")).await;
+        set_created_at(&pool, live_old, "2026-07-18T00:00:00Z").await;
+        rollup::prune(&pool, rollup::RAW_RETENTION_DAYS, now)
+            .await
+            .unwrap();
+        assert_readiness_equivalent(&pool, "second prune").await;
+    }
+
+    /// The summary survives rows written directly into the rollup tables (any writer), including
+    /// the upsert that adds to an existing day and a delete.
+    #[tokio::test]
+    async fn readiness_summary_triggers_follow_direct_rollup_writes() {
+        let pool = test_pool().await;
+        readiness_summary_seed(&pool).await.unwrap();
+        for (day, total) in [("2026-07-01", 5), ("2026-07-02", 7)] {
+            sqlx::query(
+                "INSERT INTO shadow_decision_days
+                 (day, project_id, mode, action_class, policy_digest, total, would_pend,
+                  reviewed_pend)
+                 VALUES (?, 'p', 'shadow', 'net', '', ?, 2, 1)",
+            )
+            .bind(day)
+            .bind(total)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query("UPDATE shadow_decision_days SET total = total + 3, would_deny = 1 WHERE day = '2026-07-01'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (hash, disagreed) in [("h1", 0), ("h2", 1), ("h3", 0)] {
+            sqlx::query(
+                "INSERT INTO shadow_reviewed_actions (project_id, action_class, action_hash, disagreed)
+                 VALUES ('p', 'net', ?, ?)",
+            )
+            .bind(hash)
+            .bind(disagreed)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query("UPDATE shadow_reviewed_actions SET disagreed = 1 WHERE action_hash = 'h3'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_readiness_equivalent(&pool, "direct writes").await;
+        sqlx::query("DELETE FROM shadow_decision_days WHERE day = '2026-07-02'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM shadow_reviewed_actions WHERE action_hash = 'h1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_readiness_equivalent(&pool, "after deletes").await;
+    }
+
+    /// Rows read outside the summary do not grow with old history: a project with a pruned history
+    /// of any size is answered from one summary row plus its live rows.
+    #[tokio::test]
+    async fn readiness_summary_stays_one_row_per_class_however_long_the_history() {
+        let pool = test_pool().await;
+        readiness_summary_seed(&pool).await.unwrap();
+        for day in 1..=28 {
+            sqlx::query(
+                "INSERT INTO shadow_decision_days
+                 (day, project_id, mode, action_class, policy_digest, total)
+                 VALUES (?, 'p', 'shadow', 'net', '', 4)",
+            )
+            .bind(format!("2026-06-{day:02}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM shadow_readiness_summary")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert_readiness_equivalent(&pool, "long history").await;
     }
 }

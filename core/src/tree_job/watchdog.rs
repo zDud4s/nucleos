@@ -843,10 +843,58 @@ mod tests {
         assert_eq!(lease_ttl("Z:/no/such/project"), default);
     }
 
+    #[test]
+    fn the_shipped_speed_yaml_gives_half_an_hour() {
+        let text = include_str!("../../assets/nucleos-dev/.nucleos/workflow/speed.yaml");
+        assert_eq!(lease_ttl_from_yaml(text), Duration::minutes(30));
+        assert!(text.contains("lease_ttl_minutes: 30"));
+    }
+
+    #[tokio::test]
+    async fn a_project_speed_yaml_changes_what_the_sweep_expires() {
+        let project = tempfile::tempdir().unwrap();
+        let workflow = project.path().join(".nucleos/workflow");
+        std::fs::create_dir_all(&workflow).unwrap();
+        std::fs::write(
+            workflow.join("speed.yaml"),
+            "autonomy:\n  lease_ttl_minutes: 120\n",
+        )
+        .unwrap();
+        let state = state().await;
+        seed_node(&state, Some(53)).await;
+        let mut job = store::load(&state.pool, JOB).await.unwrap().unwrap();
+        job.manifest.project_root = project.path().to_string_lossy().into_owned();
+        store::update(&state.pool, &job).await.unwrap();
+        sqlx::query(
+            "INSERT INTO runs (id, prompt, status, created_at) VALUES (53, 'p', 'running', ?)",
+        )
+        .bind(OLD)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        beat(&state.pool, NODE).await.unwrap();
+        let beat_ago = |minutes: i64| (Utc::now() - Duration::minutes(minutes)).to_rfc3339();
+
+        for (minutes, ended) in [(90, false), (150, true)] {
+            sqlx::query("UPDATE node_watchdog SET beat_at = ? WHERE node_id = ?")
+                .bind(beat_ago(minutes))
+                .bind(NODE)
+                .execute(&state.pool)
+                .await
+                .unwrap();
+            sweep(&state).await;
+            assert_eq!(
+                ended_by_watchdog(&state.pool, NODE, "53").await,
+                ended,
+                "{minutes} minutes with a 120 minute lease"
+            );
+        }
+    }
+
     /// The lease is half an hour.
     #[tokio::test]
     async fn the_lease_is_half_an_hour_and_the_end_it_causes_is_marked_as_the_watchdogs() {
-        assert_eq!(LEASE_TTL_SECS, 30 * 60);
+        assert_eq!(lease_ttl("C:/nowhere"), Duration::minutes(30));
         let state = state().await;
         seed_node(&state, Some(53)).await;
         sqlx::query(

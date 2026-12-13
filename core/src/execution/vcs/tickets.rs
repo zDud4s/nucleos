@@ -347,6 +347,7 @@ pub async fn refuse_for_owner(pool: &sqlx::SqlitePool, id: i64) -> Result<(), Di
     .bind(id)
     .execute(pool)
     .await?;
+    wake_ticket_waiters();
     owner_decided(pool, id, refused.rows_affected()).await
 }
 /// The `failure_reason` `cancel_request` records.
@@ -393,6 +394,7 @@ pub async fn cancel_request(pool: &sqlx::SqlitePool, id: i64) -> Result<(), Dism
         )
         .await;
         wake_worker();
+        wake_ticket_waiters();
     }
     owner_decided(pool, id, changed).await
 }
@@ -417,8 +419,22 @@ pub(super) async fn owner_decided(
 /// under `state.rs`'s `DEFAULT_PROGRESS_TIMEOUT` (300s): a blocked CLI streams no events, and that
 /// timeout would kill the waiting run first.
 pub const DEFAULT_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
-/// How often `wait_for` re-checks a row that has not reached a terminal status yet.
-pub(super) const WAIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+/// The safety net of `wait_for`: how long it sleeps when nothing wakes it. Every writer that settles
+/// a request calls [`wake_ticket_waiters`]; this interval only catches a write that bypassed it (or
+/// one signalled before its transaction committed), so a missed signal costs latency, not a hang.
+pub(super) const WAIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Process-level wake for [`wait_for`]: a counter every waiter watches. A `watch`, not a `Notify`:
+/// a wake fired between a waiter's marking the counter seen and its next `changed()` is remembered,
+/// so there is no lost-wakeup window around the database read.
+static TICKET_WAKE: std::sync::LazyLock<tokio::sync::watch::Sender<u64>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(0).0);
+
+/// Tells every `wait_for` that some request just changed state (terminal status, `resolved_by`).
+/// Cheap and idempotent; call it after the write is committed.
+pub(crate) fn wake_ticket_waiters() {
+    TICKET_WAKE.send_modify(|count| *count = count.wrapping_add(1));
+}
 /// The four columns every read of `vcs_requests` in [`wait_for`] selects, named once for the
 /// reason the other `*Row` aliases in this crate give: three of the four are `Option` and two of
 /// those are `Option<String>`, so a `SELECT` that swapped the resulting sha for the failure
@@ -439,7 +455,12 @@ pub async fn wait_for(
 ) -> sqlx::Result<Ticket> {
     let started = std::time::Instant::now();
     let mut current = id;
+    let mut wake = TICKET_WAKE.subscribe();
     loop {
+        // Mark every wake so far as seen BEFORE reading the row: a settle that lands after this
+        // line makes `changed()` below return at once, so the read cannot miss it. Dropping the
+        // future at any await point is safe: no state outlives the loop.
+        wake.borrow_and_update();
         let row: Option<TicketRow> = sqlx::query_as(
             "SELECT status, result_sha, failure_reason, resolved_by FROM vcs_requests WHERE id = ?",
         )
@@ -472,6 +493,11 @@ pub async fn wait_for(
             });
         }
 
-        tokio::time::sleep(WAIT_POLL_INTERVAL).await;
+        // Wake on a signal, else on the fallback tick, never past the deadline.
+        let nap = WAIT_POLL_INTERVAL.min(deadline.saturating_sub(started.elapsed()));
+        tokio::select! {
+            _ = wake.changed() => {}
+            _ = tokio::time::sleep(nap) => {}
+        }
     }
 }

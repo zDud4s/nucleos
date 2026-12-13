@@ -67,7 +67,7 @@ pub(super) struct RosterEntry {
 pub(super) async fn get_projects(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<RosterEntry>>, StatusCode> {
-    let summaries = autopilot::project_roster(&state.pool)
+    let summaries = autopilot::project_roster_cached(&state.pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
