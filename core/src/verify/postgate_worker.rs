@@ -2193,6 +2193,11 @@ mod tests {
         let named = incident::RedFailures {
             tests: vec!["core::a::boom".to_owned()],
             files: vec!["core/src/a.rs".to_owned()],
+            output: vec![incident::RedUnitOutput {
+                step: "core: cargo nextest run".to_owned(),
+                exit_code: Some(101),
+                tail: "test result: FAILED".to_owned(),
+            }],
         };
         let row = incident::ensure_incident(&f.pool, "alpha", &f.root, &state, Some(&named))
             .await
@@ -2202,6 +2207,10 @@ mod tests {
             serde_json::json!(["core::a::boom"])
         );
         assert_eq!(row.guard_paths, vec!["core/src/a.rs".to_owned()]);
+        assert_eq!(
+            row.detail["red_output"][0]["tail"],
+            serde_json::json!("test result: FAILED")
+        );
         assert!(state.red_sha.is_some());
         assert_eq!(row.checked_sha, state.red_sha, "returned with the red sha");
         assert_eq!(
@@ -2219,6 +2228,7 @@ mod tests {
             again.detail["red_tests"],
             serde_json::json!(["core::a::boom"])
         );
+        assert_eq!(again.detail["red_output"], row.detail["red_output"]);
         assert_eq!(again.guard_paths, vec!["core/src/a.rs".to_owned()]);
         let stored = incident(&f).await.unwrap();
         assert_eq!(
