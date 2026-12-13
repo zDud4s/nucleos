@@ -115,7 +115,7 @@ pub async fn sweep_orphans(
                         "SELECT stdout_ref FROM runs WHERE stdout_ref IN ({marks}) \
                          UNION SELECT stderr_ref FROM runs WHERE stderr_ref IN ({marks})"
                     );
-                    let mut q = sqlx::query_scalar::<_, String>(&sql);
+                    let mut q = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql));
                     for r in chunk.iter().chain(chunk.iter()) {
                         q = q.bind(r);
                     }
