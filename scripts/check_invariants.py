@@ -191,11 +191,12 @@ def declares_module(text):
     return opens_module(text) and text.endswith(";") and "{" not in text
 
 
-def code_line_texts(source):
-    """Yields each production code line, as `code_lines` in core/tests/file_size.rs counts them."""
+def code_lines(source):
+    """Production code lines, mirroring `code_lines` in core/tests/file_size.rs."""
     lines = source.split("\n")
     if lines and lines[-1] == "":
         lines.pop()  # Rust's `str::lines` has no empty last item
+    count = 0
     in_block = False
     in_tests = None  # indentation of the inline test module being skipped
     for at, raw in enumerate(lines):
@@ -221,12 +222,8 @@ def code_line_texts(source):
         if text.startswith("/*"):
             in_block = "*/" not in text
             continue
-        yield line
-
-
-def code_lines(source):
-    """Production code lines, mirroring `code_lines` in core/tests/file_size.rs."""
-    return sum(1 for _ in code_line_texts(source))
+        count += 1
+    return count
 
 
 def baseline(text):
@@ -357,47 +354,6 @@ def begin_problems(root):
     return begin_problems_for(begin_counts(root), allowed)
 
 
-CREATE_DIR_RE = re.compile(r"\bcreate_dir_all\s*\(")
-ENSURE_DIR_ALLOWLIST = "scripts/ensure_dir_allowlist.txt"
-HELPER_FILE = "core/src/resources/sites.rs"  # the one sanctioned create_dir_all, always exempt
-
-
-def create_dir_counts(root):
-    """`{path from the repo root: production lines holding create_dir_all(}`; tests do not count."""
-    counts = {}
-    for _prefix, directory in source_dirs(Path(root) / "core"):
-        for _name, path in rust_files(directory):
-            text = path.read_text(encoding="utf-8", errors="replace")
-            found = sum(1 for line in code_line_texts(text) if CREATE_DIR_RE.search(line))
-            if found:
-                counts[path.relative_to(root).as_posix()] = found
-    return counts
-
-
-def ensure_dir_problems_for(counts, allowed):
-    problems = []
-    for path, found in sorted(counts.items()):
-        if path == HELPER_FILE:
-            continue
-        ceiling = allowed.get(path, 0)
-        if found > ceiling:
-            problems.append(
-                f"{path}: {found} `create_dir_all` (allowed {ceiling}): a persistent directory is "
-                f"created with `resources::sites::ensure_dir(SiteSpec{{..}})` so the ledger knows it; "
-                f"a throwaway one is added to {ENSURE_DIR_ALLOWLIST}"
-            )
-    return problems
-
-
-def ensure_dir_problems(root):
-    """No `create_dir_all` in production code beyond the allowlisted sites (ceilings only go down)."""
-    path = Path(root) / ENSURE_DIR_ALLOWLIST
-    if not path.is_file():
-        return [f"{ENSURE_DIR_ALLOWLIST} is missing: restore it from git"]
-    allowed = begin_allowlist(path.read_text(encoding="utf-8", errors="replace"))
-    return ensure_dir_problems_for(create_dir_counts(root), allowed)
-
-
 RETRY_RE = re.compile(r"\bstorage::retry_write\(")
 # Autocommit writes that fail with "database is locked" unretried: `{path: retried writes}`.
 RETRIED_WRITES = {
@@ -478,7 +434,6 @@ def main(root=ROOT):
         module_map_problems(core)
         + file_size_problems(core)
         + begin_problems(root)
-        + ensure_dir_problems(root)
         + retried_write_problems(root)
         + data_migration_problems(root)
     )

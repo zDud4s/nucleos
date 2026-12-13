@@ -847,17 +847,6 @@ pub(super) async fn spawn_handoff_if_needed(
         .job_id
         .and(spawn_cwd.as_ref())
         .map(|cwd| cwd.join(crate::execution::worktree::ARTIFACTS_DIR));
-    let mut child_env = run_env(
-        &daemon_token,
-        successor.id,
-        node_artifacts.as_deref(),
-        crate::speed::Capacity::solo(),
-        super::run_is_vip(&state.pool, successor.id).await,
-    );
-    // A worktree checks out the same tracked `.nucleos/workflow/project.json` as its project root.
-    if let Some(cwd) = spawn_cwd.as_deref() {
-        crate::resources::caches::apply_project_opt_out(&mut child_env, cwd);
-    }
     spawn_run(
         &state,
         runner,
@@ -875,7 +864,13 @@ pub(super) async fn spawn_handoff_if_needed(
         gate_config,
         max_attempts,
         tool_policy,
-        child_env,
+        run_env(
+            &daemon_token,
+            successor.id,
+            node_artifacts.as_deref(),
+            crate::speed::Capacity::solo(),
+            super::run_is_vip(&state.pool, successor.id).await,
+        ),
         successor.steerable,
         // What is LEFT of the chain's clock, not the whole span again: a successor continues one
         // task, and a handoff that reset the clock would let a run outlive its deadline by handing
