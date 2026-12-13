@@ -139,6 +139,96 @@ pub async fn sweep_batch(
     sweep_orphans(pool, after, ORPHAN_GRACE).await
 }
 
+/// Name of the lazy backfill's done marker.
+pub const BACKFILL_NAME: &str = "runs_output_to_blobs";
+/// Runs examined per batch (the runner pauses between batches).
+const BACKFILL_BATCH: i64 = 50;
+/// How long a batch waits before asking again when the pool is busy or another maintenance task runs.
+const BACKFILL_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Registers the lazy move of old large `runs.stdout` / `runs.stderr` to blobs with the background
+/// backfill runner (never a migration). Each batch runs only under the process-wide maintenance
+/// lock and while the shared pool is idle.
+pub fn register_backfill() {
+    let cursor = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
+    crate::backfill::register(BACKFILL_NAME, move |pool| {
+        let cursor = cursor.clone();
+        async move {
+            let _guard = loop {
+                if let Some(g) = nucleos_base::maintenance::global().try_acquire_when_idle(&pool) {
+                    break g;
+                }
+                tokio::time::sleep(BACKFILL_RETRY).await;
+            };
+            backfill_batch(&pool, &cursor, BACKFILL_BATCH).await
+        }
+    });
+}
+
+/// One bounded batch: looks at up to `limit` runs after `cursor` (by id) whose column still holds
+/// at least [`BLOB_THRESHOLD_BYTES`] of text, and moves each such stream to a blob. The file is
+/// written first and read back; only then does the row become `column = NULL, ref = file`, and
+/// only if the column still holds the same text. A crash between the two leaves an orphan file
+/// (same deterministic ref) that the next pass rewrites and links, so the reader returns the same
+/// text throughout. Returns the runs examined (`0` = finished); the cursor makes it terminate even
+/// when a stream could not be moved (it then stays in the column, unchanged).
+pub async fn backfill_batch(
+    pool: &SqlitePool,
+    cursor: &std::sync::atomic::AtomicI64,
+    limit: i64,
+) -> Result<u64, sqlx::Error> {
+    use std::sync::atomic::Ordering;
+    let Some(store) = store_for(pool).await else {
+        return Ok(0);
+    };
+    let min = BLOB_THRESHOLD_BYTES as i64;
+    let rows: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, \
+                CASE WHEN stdout_ref IS NULL AND length(CAST(stdout AS BLOB)) >= ?1 \
+                     THEN stdout END, \
+                CASE WHEN stderr_ref IS NULL AND length(CAST(stderr AS BLOB)) >= ?1 \
+                     THEN stderr END \
+         FROM runs \
+         WHERE id > ?2 \
+           AND ((stdout_ref IS NULL AND length(CAST(stdout AS BLOB)) >= ?1) \
+             OR (stderr_ref IS NULL AND length(CAST(stderr AS BLOB)) >= ?1)) \
+         ORDER BY id LIMIT ?3",
+    )
+    .bind(min)
+    .bind(cursor.load(Ordering::Relaxed))
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    for (id, stdout, stderr) in &rows {
+        for (kind, text) in [("stdout", stdout), ("stderr", stderr)] {
+            let Some(text) = text else { continue };
+            let (None, Some(blob_ref)) = prepare(Some(&store), *id, kind, text) else {
+                continue; // could not write: the column keeps the text
+            };
+            if store.read(&blob_ref).ok().as_deref() != Some(text.as_bytes()) {
+                continue; // not verified on disk: the column keeps the text
+            }
+            let sql = format!(
+                "UPDATE runs SET {kind} = NULL, {kind}_ref = ? \
+                 WHERE id = ? AND {kind} = ? AND {kind}_ref IS NULL"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(&blob_ref)
+                .bind(id)
+                .bind(text)
+                .execute(pool)
+                .await?;
+        }
+    }
+    match rows.last() {
+        Some((last, _, _)) => {
+            cursor.store(*last, Ordering::Relaxed);
+            Ok(rows.len() as u64)
+        }
+        None => Ok(0),
+    }
+}
+
 /// Both streams of run `run_id`. `Ok(None)` when no such run exists.
 pub async fn get(pool: &SqlitePool, run_id: i64) -> Result<Option<RunOutput>, sqlx::Error> {
     type Row = (
@@ -439,6 +529,103 @@ mod tests {
         sweep_orphans(&db.pool, None, Duration::ZERO).await.unwrap();
         assert!(store.read(&ref_two).is_err(), "the unreferenced file goes");
         assert_eq!(stdout(&db.pool, id).await.unwrap().as_deref(), Some("tiny"));
+        db.close().await;
+    }
+
+    async fn old_row(pool: &SqlitePool, stdout: &str, stderr: &str) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO runs (prompt, status, created_at, stdout, stderr)
+             VALUES ('p', 'completed', 't', ?, ?) RETURNING id",
+        )
+        .bind(stdout)
+        .bind(stderr)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn raw(pool: &SqlitePool, id: i64) -> (Option<String>, Option<String>, Option<String>) {
+        sqlx::query_as("SELECT stdout, stdout_ref, stderr_ref FROM runs WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// Old rows move to blobs in bounded batches; the reader returns the same output before and
+    /// after, small rows are untouched, and a second pass changes nothing.
+    #[tokio::test]
+    async fn backfill_moves_large_streams_and_the_reader_sees_the_same_output() {
+        use std::sync::atomic::AtomicI64;
+        let db = TempDb::new().await;
+        let big = "b".repeat(BLOB_THRESHOLD_BYTES * 2);
+        let a = old_row(&db.pool, &big, "small err").await;
+        let b = old_row(&db.pool, "small", &big).await;
+        let c = old_row(&db.pool, "tiny", "tiny").await;
+        let before: Vec<_> = {
+            let mut v = Vec::new();
+            for id in [a, b, c] {
+                v.push(get(&db.pool, id).await.unwrap().unwrap());
+            }
+            v
+        };
+
+        let cursor = AtomicI64::new(0);
+        assert_eq!(backfill_batch(&db.pool, &cursor, 1).await.unwrap(), 1);
+        assert_eq!(backfill_batch(&db.pool, &cursor, 1).await.unwrap(), 1);
+        assert_eq!(backfill_batch(&db.pool, &cursor, 1).await.unwrap(), 0);
+
+        let (col, so_ref, se_ref) = raw(&db.pool, a).await;
+        assert_eq!((col, se_ref), (None, None));
+        assert!(so_ref.is_some());
+        let (col, so_ref, se_ref) = raw(&db.pool, b).await;
+        assert_eq!((col.as_deref(), so_ref), (Some("small"), None));
+        assert!(se_ref.is_some());
+        let (col, so_ref, se_ref) = raw(&db.pool, c).await;
+        assert_eq!((col.as_deref(), so_ref, se_ref), (Some("tiny"), None, None));
+
+        for (i, id) in [a, b, c].into_iter().enumerate() {
+            assert_eq!(get(&db.pool, id).await.unwrap().unwrap(), before[i]);
+        }
+        // Idempotent: a fresh cursor finds nothing left to move.
+        assert_eq!(
+            backfill_batch(&db.pool, &AtomicI64::new(0), 50)
+                .await
+                .unwrap(),
+            0
+        );
+        db.close().await;
+    }
+
+    /// Crash after the file and before the row: the output is whole in the column, the next pass
+    /// links the file already there, and the reader never sees a difference.
+    #[tokio::test]
+    async fn backfill_resumes_after_a_crash_between_file_and_row() {
+        use std::sync::atomic::AtomicI64;
+        let db = TempDb::new().await;
+        let big = "c".repeat(BLOB_THRESHOLD_BYTES + 5);
+        let id = old_row(&db.pool, &big, "").await;
+        let store = store_for(&db.pool).await.unwrap();
+        // The pass wrote the file, then the process died before the UPDATE.
+        let orphan = store
+            .write("runs", &id.to_string(), "stdout", big.as_bytes())
+            .unwrap();
+        assert_eq!(stdout(&db.pool, id).await.unwrap(), Some(big.clone()));
+        let (col, so_ref, _) = raw(&db.pool, id).await;
+        assert_eq!((col.as_deref(), so_ref), (Some(big.as_str()), None));
+
+        assert_eq!(
+            backfill_batch(&db.pool, &AtomicI64::new(0), 50)
+                .await
+                .unwrap(),
+            1
+        );
+        let (col, so_ref, _) = raw(&db.pool, id).await;
+        assert_eq!((col, so_ref.as_deref()), (None, Some(orphan.as_str())));
+        assert_eq!(stdout(&db.pool, id).await.unwrap(), Some(big.clone()));
+        // The linked file is not an orphan any more.
+        sweep_orphans(&db.pool, None, Duration::ZERO).await.unwrap();
+        assert_eq!(stdout(&db.pool, id).await.unwrap(), Some(big));
         db.close().await;
     }
 
