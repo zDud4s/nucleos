@@ -702,7 +702,8 @@ pub fn spawn_prepared(command: Command, profile: &Profile) -> io::Result<Contain
     launch(command, profile)
 }
 
-/// [`spawn_prepared`], with the child put in `litter` before its [`TreeKiller`] is built.
+/// [`spawn_prepared`], with the child put in `litter` BEFORE its [`TreeKiller`] is built (see
+/// [`launch_into`]).
 pub fn spawn_prepared_into(
     command: Command,
     profile: &Profile,
