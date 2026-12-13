@@ -1,5 +1,5 @@
 //! Retention for the tables that had none: finished `tree_jobs`, closed `work_nodes` and
-//! `verify_runs.output_tail` (spec 2026-12-03, G9).
+//! `verify_runs.output_tail` (spec item G9).
 //!
 //! Nothing is deleted. The large JSON columns of an old row are emptied and the row, with every
 //! column a list or a summary shows (goal, title, state, summary, handoff path, status, exit code,
