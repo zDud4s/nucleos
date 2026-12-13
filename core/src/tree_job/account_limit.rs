@@ -61,16 +61,23 @@ pub(super) async fn judge(
     let Ok(number) = run_id.parse::<i64>() else {
         return Ok(Verdict::NotAccountLimit);
     };
-    type RunRow = (Option<String>, Option<String>, Option<String>, String);
+    type RunRow = (Option<String>, String);
     let row: Option<RunRow> = sqlx::query_as(
-        "SELECT stdout, stderr, account_id, COALESCE(completed_at, created_at) \
+        "SELECT account_id, COALESCE(completed_at, created_at) \
          FROM runs WHERE id = ? AND status = 'failed'",
     )
     .bind(number)
     .fetch_optional(db)
     .await
     .map_err(|e| e.to_string())?;
-    let Some((Some(stdout), stderr, Some(account_id), ended)) = row else {
+    let Some((Some(account_id), ended)) = row else {
+        return Ok(Verdict::NotAccountLimit);
+    };
+    let output = crate::execution::runs::run_output::get(db, number)
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let (Some(stdout), stderr) = (output.stdout, output.stderr) else {
         return Ok(Verdict::NotAccountLimit);
     };
     // A run under an account the pool does not hold has nothing to switch away from.
