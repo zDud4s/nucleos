@@ -108,9 +108,9 @@ pub(super) async fn run_backfill(pool: &SqlitePool) {
     panic!("the backfill never finished");
 }
 
-/// The seed statements of 0408, comment lines dropped.
+/// The seed statements of 0398, comment lines dropped.
 fn seed_statements() -> Vec<String> {
-    let sql = include_str!("../../migrations/0408_brain_folders.sql");
+    let sql = include_str!("../../migrations/0398_brain_folders.sql");
     let body: String = sql
         .lines()
         .filter(|line| !line.trim_start().starts_with("--"))

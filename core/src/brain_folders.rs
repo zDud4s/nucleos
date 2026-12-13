@@ -1,5 +1,5 @@
 //! Brain folders (spec "brain em árvore", phase F1): one folder tree the owner, the agents
-//! and the themes organise notes and lessons in. Tables from migration 0408: `brain_folders`,
+//! and the themes organise notes and lessons in. Tables from migration 0398: `brain_folders`,
 //! `brain_folder_events`, and a `folder_id` column on the notes table and on `knowledge`.
 //!
 //! What a folder is, and is not:
@@ -20,7 +20,7 @@
 //!
 //! Errors are [`FolderError`], which serialises as `{"error": "<code>", "detail": "..."}`.
 //!
-//! The fill of `folder_id` on rows that existed before 0408 is a background backfill
+//! The fill of `folder_id` on rows that existed before 0398 is a background backfill
 //! ([`register_backfill`]), because migrations above 0358 carry DDL only.
 
 use serde::{Deserialize, Serialize};
