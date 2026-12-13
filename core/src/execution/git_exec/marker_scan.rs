@@ -88,8 +88,8 @@ pub(super) async fn markers_introduced(
 mod tests {
     #![allow(clippy::await_holding_lock)]
 
-    use super::super::tests::{WorktreeRootEnv, sha_of};
     use super::super::testkit::{git_ok, init_contained_repo, space_free_tempdir};
+    use super::super::tests::{WorktreeRootEnv, sha_of};
     use super::*;
     use std::ffi::OsStr;
     use std::path::PathBuf;
@@ -145,10 +145,7 @@ mod tests {
     fn a_whole_block_in_added_lines_is_found_and_other_text_is_not() {
         let diff = format!(
             "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -0,0 +1,5 @@\n{}",
-            BLOCK
-                .lines()
-                .map(|l| format!("+{l}\n"))
-                .collect::<String>()
+            BLOCK.lines().map(|l| format!("+{l}\n")).collect::<String>()
         );
         assert_eq!(conflict_block_files(&diff), vec!["f.txt".to_owned()]);
         let lone = "diff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -0,0 +1,2 @@\n+Title\n+=======\n";
