@@ -509,7 +509,7 @@ pub(super) fn transcript_retention_days() -> i64 {
 }
 
 /// How many `run_events` rows one DELETE of the transcript prune removes.
-const PRUNE_BATCH: u64 = 500;
+pub(super) const PRUNE_BATCH: u64 = 500;
 
 /// What one retention pass removed.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -863,6 +863,17 @@ async fn run_retention_sweeps(
                 "runs: worktree and shadow transcripts past the short retention window"
             ),
             Err(error) => tracing::warn!(%error, "runs: bulk transcript retention sweep failed"),
+        }
+        // Large JSON columns of finished tree jobs, closed work nodes and old verify output.
+        match super::retention::prune_hot_rows(&state.pool, now).await {
+            Ok(pruned) if pruned == super::retention::PrunedHotRows::default() => {}
+            Ok(pruned) => tracing::info!(
+                tree_jobs = pruned.tree_jobs,
+                work_nodes = pruned.work_nodes,
+                verify_outputs = pruned.verify_outputs,
+                "runs: hot-table JSON columns past the retention window"
+            ),
+            Err(error) => tracing::warn!(%error, "runs: hot-row retention sweep failed"),
         }
         // Blob files no row refers to any more (a crash between file and row, or a row the sweep
         // above just cleared). One batch an hour, resuming from where the last one stopped.
