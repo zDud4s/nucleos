@@ -67,8 +67,10 @@ pub fn write_atomic(dest: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
 
 /// How much of the database each connection maps into memory. Mapped pages live in the OS file
 /// cache, shared by every connection, so this costs address space rather than RAM per connection
-/// — and a scan of an already-read table stops being thousands of `ReadFile` calls.
-const MMAP_SIZE_BYTES: i64 = 256 * 1024 * 1024;
+/// — and a scan of an already-read table stops being thousands of `ReadFile` calls. Sized so the
+/// whole hot database fits (under ~1 GB once blobs live outside it); SQLite maps only as much as
+/// the file holds, and the bundled build caps the map at 0x7fff0000 bytes, above this value.
+const MMAP_SIZE_BYTES: i64 = 1024 * 1024 * 1024;
 
 /// Each connection's private page cache. SQLite's default is 2 MiB, which no hot table here fits.
 /// Kept modest because it is per connection, times `max_connections`; the map above does the
@@ -78,6 +80,16 @@ const MMAP_SIZE_BYTES: i64 = 256 * 1024 * 1024;
 /// AFTER F3 (blobs out of `nucleos.db`) and the read pool's width from M3's measurements; with
 /// neither in, a new number would be a guess. The write connection (one) uses the same values.
 const CACHE_SIZE_KIB: i64 = 16 * 1024;
+
+/// Pages of WAL after which a committing connection runs a passive checkpoint. Stated rather than
+/// inherited: it is SQLite's default (1000 pages, ~4 MiB) and stays so, because the maintenance
+/// loop ([`run_maintenance_loop`]) does the truncating checkpoints and a larger value only grows
+/// the WAL that every reader has to search.
+const WAL_AUTOCHECKPOINT_PAGES: i64 = 1000;
+
+/// `PRAGMA temp_store` value: temporary tables and indices (sorts, `GROUP BY`, `DISTINCT`) live
+/// in memory instead of a temp file. They stay small on a hot database without blobs.
+const TEMP_STORE: &str = "MEMORY";
 
 /// After a checkpoint SQLite truncates the `-wal` file down to this size. Without it the file keeps
 /// the size of the largest burst it ever held (47 MB on the owner's machine) for as long as the
@@ -181,10 +193,8 @@ fn connect_options(db_path: &Path, busy_timeout: std::time::Duration) -> SqliteC
         .pragma("mmap_size", MMAP_SIZE_BYTES.to_string())
         .pragma("cache_size", (-CACHE_SIZE_KIB).to_string())
         .pragma("journal_size_limit", WAL_SIZE_LIMIT_BYTES.to_string())
-        // R3: sorts, GROUP BY and temp indexes spill to memory, not to a temp file on disk. The
-        // result sets here are small; the disk spill only cost I/O under load.
-        .pragma("temp_store", "MEMORY")
         .pragma("wal_autocheckpoint", WAL_AUTOCHECKPOINT_PAGES.to_string())
+        .pragma("temp_store", TEMP_STORE)
 }
 
 /// Opens the daemon's database and runs the migrations. Returns the shared pool; unless the
@@ -491,14 +501,25 @@ pub async fn open_split_for_test(
     .await
 }
 
-/// Opens a single-connection pool for long background writers (devtime ingest), so their
-/// transactions queue on their own connection instead of pinning the shared pool's. It runs no
-/// migrations: [`open`] must already have run on the same `db_path`.
+/// Opens a single-connection pool for long background writers (devtime ingest, the write queue)
+/// and for maintenance work (online backup, incremental vacuum, pruning, lazy blob migration), so
+/// their transactions queue on their own connection instead of taking a slot of the shared pool.
+/// Every call opens a new connection: a maintenance task opens its own rather than sharing
+/// another writer's. It runs no migrations: [`open`] must already have run on the same `db_path`.
 pub async fn open_background(db_path: &Path) -> Result<SqlitePool, sqlx::Error> {
     SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(connect_options(db_path, BACKGROUND_BUSY_TIMEOUT))
         .await
+}
+
+/// Whether no connection of `pool` is checked out right now: the cheap test a maintenance task
+/// (backup scheduling, incremental vacuum, lazy migration) makes before starting a step, so it
+/// runs while the shared pool is quiet. A snapshot, not a reservation: a caller may acquire a
+/// connection the next instant. A connection a caller drops returns to the pool on a spawned
+/// task, so the answer can lag a release by a moment. A closed pool is never idle.
+pub fn pool_is_idle(pool: &SqlitePool) -> bool {
+    !pool.is_closed() && pool.num_idle() >= pool.size() as usize
 }
 
 /// Whether `error` is transient and the same write may pass if tried again: SQLite's "database is
@@ -2488,22 +2509,128 @@ mod tests {
         }
     }
 
+    /// Reads every tuning pragma on one connection of `pool`: (mmap_size, cache_size,
+    /// wal_autocheckpoint, temp_store).
+    async fn tuning_pragmas(pool: &SqlitePool) -> (i64, i64, i64, i64) {
+        let mut conn = pool.acquire().await.unwrap();
+        let mut values = [0i64; 4];
+        for (value, pragma) in values.iter_mut().zip([
+            "PRAGMA mmap_size",
+            "PRAGMA cache_size",
+            "PRAGMA wal_autocheckpoint",
+            "PRAGMA temp_store",
+        ]) {
+            *value = sqlx::query_scalar(pragma)
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        }
+        (values[0], values[1], values[2], values[3])
+    }
+
     /// The pool reads the database through a memory map and a page cache sized for it, rather than
-    /// SQLite's 2 MiB default, so a repeated scan is served from memory instead of `ReadFile`.
+    /// SQLite's 2 MiB default, so a repeated scan is served from memory instead of `ReadFile`; it
+    /// sorts in memory and states its autocheckpoint. The background connection shares the options.
     #[tokio::test]
     async fn every_connection_maps_the_database_and_keeps_a_real_page_cache() {
+        const TEMP_STORE_MEMORY: i64 = 2;
         let db = TempDb::new().await;
-        let mmap: i64 = sqlx::query_scalar("PRAGMA mmap_size")
+        let background = open_background(&db.path().join("nucleos.db"))
+            .await
+            .unwrap();
+        let shared = tuning_pragmas(&db.pool).await;
+        let own = tuning_pragmas(&background).await;
+        let journal: String = sqlx::query_scalar("PRAGMA journal_mode")
             .fetch_one(&db.pool)
             .await
             .unwrap();
-        let cache: i64 = sqlx::query_scalar("PRAGMA cache_size")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
+        background.close().await;
         db.close().await;
-        assert_eq!(mmap, MMAP_SIZE_BYTES);
-        assert_eq!(cache, -CACHE_SIZE_KIB);
+        assert_eq!(journal, "wal");
+        let expected = (
+            MMAP_SIZE_BYTES,
+            -CACHE_SIZE_KIB,
+            WAL_AUTOCHECKPOINT_PAGES,
+            TEMP_STORE_MEMORY,
+        );
+        assert_eq!(shared, expected);
+        assert_eq!(own, expected);
+    }
+
+    /// Waits (bounded) for `pool_is_idle` to answer `want`: a released connection returns to the
+    /// pool on a spawned task, so the answer can lag the drop.
+    async fn idle_becomes(pool: &SqlitePool, want: bool) -> bool {
+        for _ in 0..200 {
+            if pool_is_idle(pool) == want {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn the_pool_is_idle_only_while_no_connection_is_checked_out() {
+        let db = TempDb::new().await;
+        sqlx::query("SELECT 1").execute(&db.pool).await.unwrap();
+        assert!(
+            idle_becomes(&db.pool, true).await,
+            "a quiet pool reads idle"
+        );
+        let held = db.pool.acquire().await.unwrap();
+        assert!(
+            !pool_is_idle(&db.pool),
+            "a checked-out connection is not idle"
+        );
+        drop(held);
+        assert!(
+            idle_becomes(&db.pool, true).await,
+            "a released connection counts idle again"
+        );
+        let pool = db.pool.clone();
+        db.close().await;
+        assert!(!pool_is_idle(&pool), "a closed pool is never idle");
+    }
+
+    /// A maintenance writer on its own connection holds a write transaction without taking a slot
+    /// of the shared pool, which stays idle and keeps reading (WAL) meanwhile.
+    #[tokio::test]
+    async fn a_maintenance_connection_writes_outside_the_shared_pool() {
+        let db = TempDb::new().await;
+        let maintenance = open_background(&db.path().join("nucleos.db"))
+            .await
+            .unwrap();
+        let mut tx = begin_write(&maintenance).await.unwrap();
+        sqlx::query("CREATE TABLE maint_scratch (v INTEGER)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO maint_scratch (v) VALUES (1)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(
+            idle_becomes(&db.pool, true).await,
+            "the shared pool lent no connection"
+        );
+        // Readers on the shared pool are not blocked by the open write transaction (WAL), and do
+        // not see its uncommitted table yet.
+        let before: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE name = 'maint_scratch'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(before, 0);
+        tx.commit().await.unwrap();
+        let seen: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM maint_scratch")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(seen, 1);
+        let wal = db.path().join("nucleos.db-wal");
+        assert!(wal.exists(), "the database runs on a real WAL file");
+        maintenance.close().await;
+        db.close().await;
     }
 
     /// R3: temp files live in memory and the WAL's autocheckpoint is stated, on every connection.
