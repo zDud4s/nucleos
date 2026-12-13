@@ -15,7 +15,7 @@ export interface BrainSearch {
  *
  * `capture` is the stamp a shortcut puts in the address to say "take a note now": a number or
  * nothing, as `validateVoiceSearch` does for `talk` — anything else is the same as not asking.
- * `view` is `list` unless it says `graph` or `areas`; `area` rides only with `areas`. `item` is kept only when `parseItem` accepts it, so a
+ * `view` is `folders` unless it says `list`, `graph` or `areas`; `area` rides only with `areas`. `item` is kept only when `parseItem` accepts it, so a
  * malformed one (`knowledge:abc`) is dropped rather than opening a panel for nothing.
  */
 export function validateBrainSearch(search: Record<string, unknown>): BrainSearch {
