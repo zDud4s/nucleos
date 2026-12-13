@@ -674,7 +674,7 @@ fi
 if [ -z "${NUCLEOS_HEAVY_FULL+x}" ]; then
   gate_top="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
   case "$gate_top" in
-    */.nucleos/worktrees/postgate-*|*/.nucleos/worktrees/integration-*) export NUCLEOS_HEAVY_FULL=1 ;;
+    */.nucleos/worktrees/postgate-*|*/.nucleos/worktrees/integration-*|*/.nucleos-trees/*/postgate-*|*/.nucleos-trees/*/integration-*) export NUCLEOS_HEAVY_FULL=1 ;;
   esac
 fi
 

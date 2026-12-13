@@ -1,23 +1,24 @@
 //! Closing the loop of the context-fit card: what the
 //! cards of past nodes say about the *next* node's context.
 //!
-//! * **Learned pointers.** Per layer, a file read outside the given set in at least
-//!   `learn_min_nodes` nodes is suggested as a pointer; a pointer never read in at least that many
-//!   nodes is suggested for removal. `owned_paths` is never touched: widening it stays the parent's
-//!   decision.
+//! * **Learned pointers.** Across the earlier nodes whose owned paths overlap the new node's, a
+//!   file read outside the given set in at least `learn_min_nodes` nodes is suggested as a pointer;
+//!   a pointer never read in at least that many nodes is suggested for removal. `owned_paths` is
+//!   never touched: widening it stays the parent's decision.
 //! * **Budget.** Per layer, the share of `split` nodes and of fits that peaked under 30% of their
 //!   ceiling suggests moving `leaf_budget` down or up. Never applied by this module.
 //!
 //! Shadow first: the two `devtime_action_state` pairs
 //! (`context_fit`, `pointers`) and (`context_fit`, `budget`) default to `shadow`, where each
-//! suggestion is only logged in `devtime_shadow` and nothing reaches a node. `live` makes the
-//! pointers join a new node's list ([`with_learned`]) and the budget a `proposals` row of kind
-//! `context-fit-budget` for the owner. The pure half ([`suggest_pointers`], [`propose_budget`])
+//! suggestion is only logged in `devtime_shadow` and nothing reaches a node. `live` applies the
+//! pointer changes to a new node's list and hands them back to whoever opens it ([`with_learned`]),
+//! and makes the budget a `proposals` row of kind `context-fit-budget` for the owner. The pure half ([`suggest_pointers`], [`propose_budget`])
 //! reads [`Sample`]s; the IO half reads `node_context_fit` and is fail-open: [`run`] is called
 //! from `store::record_close` and never errors the close.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
@@ -42,7 +43,7 @@ pub const BUDGET_KIND: &str = "context-fit-budget";
 // Pure half
 // ---------------------------------------------------------------------------------------------
 
-/// What one stored card says, for one layer's worth of grouping.
+/// What one stored card says, as far as the two learners care.
 #[derive(Debug, Clone, Default)]
 pub struct Sample {
     pub verdicts: Vec<String>,
@@ -55,7 +56,8 @@ pub struct Sample {
     pub ceiling: Option<i64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Change {
     Add,
     Remove,
@@ -70,8 +72,8 @@ impl Change {
     }
 }
 
-/// One pointer to add to, or retire from, the nodes of a layer, and how many nodes back it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One pointer to add to, or retire from, a node, and how many earlier nodes back it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Suggestion {
     pub change: Change,
     pub path: String,
@@ -82,7 +84,8 @@ fn distinct(paths: &[String]) -> BTreeSet<&str> {
     paths.iter().map(String::as_str).collect()
 }
 
-/// The pointer changes the samples of one layer support. Pure; never mentions `owned_paths`.
+/// The pointer changes the samples support. A file read outside the given set counts as read, so
+/// one path is never both added and removed. Pure; never mentions `owned_paths`.
 pub fn suggest_pointers(samples: &[Sample], cfg: &Thresholds) -> Vec<Suggestion> {
     let min_nodes = cfg.learn_min_nodes as usize;
     let mut outside: BTreeMap<&str, usize> = BTreeMap::new();
@@ -95,7 +98,13 @@ pub fn suggest_pointers(samples: &[Sample], cfg: &Thresholds) -> Vec<Suggestion>
         for path in distinct(&sample.unread) {
             *unread.entry(path).or_default() += 1;
         }
-        ever_read.extend(sample.read.iter().map(String::as_str));
+        ever_read.extend(
+            sample
+                .read
+                .iter()
+                .chain(&sample.outside)
+                .map(String::as_str),
+        );
     }
     let mut out: Vec<Suggestion> = outside
         .into_iter()
@@ -235,33 +244,66 @@ fn strings(value: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The recent cards of `layer`, newest first.
+fn since(cfg: &Thresholds) -> String {
+    (chrono::Utc::now() - chrono::Duration::days(i64::from(cfg.learn_window_days))).to_rfc3339()
+}
+
+fn sample(verdicts: &str, given: &str, used: &str) -> Sample {
+    let given: Value = serde_json::from_str(given).unwrap_or(Value::Null);
+    let used: Value = serde_json::from_str(used).unwrap_or(Value::Null);
+    Sample {
+        verdicts: serde_json::from_str(verdicts).unwrap_or_default(),
+        outside: strings(&used["outside_paths"]),
+        read: strings(&used["pointers_read_paths"]),
+        unread: strings(&used["pointers_unread_paths"]),
+        peak: used["peak"].as_i64(),
+        ceiling: given["ceiling"].as_i64(),
+    }
+}
+
+/// The recent cards of the nodes whose owned paths overlap `owned_paths`, newest first: what the
+/// pointer suggestions are learned from. The layer plays no part.
+async fn samples_overlapping(
+    pool: &SqlitePool,
+    owned_paths: &[String],
+    cfg: &Thresholds,
+) -> Vec<Sample> {
+    if owned_paths.is_empty() {
+        return Vec::new();
+    }
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT f.verdicts, f.given, f.used, n.owned_paths FROM node_context_fit f \
+         JOIN work_nodes n ON n.id = f.node_id \
+         WHERE f.computed_at >= ? ORDER BY f.computed_at DESC",
+    )
+    .bind(since(cfg))
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    rows.into_iter()
+        .filter(|(.., theirs)| {
+            let theirs: Vec<String> = serde_json::from_str(theirs).unwrap_or_default();
+            work_nodes::sets_overlap(owned_paths, &theirs).is_some()
+        })
+        .take(cfg.learn_sample_limit as usize)
+        .map(|(verdicts, given, used, _)| sample(&verdicts, &given, &used))
+        .collect()
+}
+
+/// The recent cards of `layer`, newest first: what the budget is learned from.
 async fn samples_of(pool: &SqlitePool, layer: &str, cfg: &Thresholds) -> Vec<Sample> {
-    let since = (chrono::Utc::now() - chrono::Duration::days(i64::from(cfg.learn_window_days)))
-        .to_rfc3339();
     let rows: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT verdicts, given, used FROM node_context_fit \
          WHERE layer = ? AND computed_at >= ? ORDER BY computed_at DESC LIMIT ?",
     )
     .bind(layer)
-    .bind(&since)
+    .bind(since(cfg))
     .bind(i64::from(cfg.learn_sample_limit))
     .fetch_all(pool)
     .await
     .unwrap_or_default();
     rows.into_iter()
-        .map(|(verdicts, given, used)| {
-            let given: Value = serde_json::from_str(&given).unwrap_or(Value::Null);
-            let used: Value = serde_json::from_str(&used).unwrap_or(Value::Null);
-            Sample {
-                verdicts: serde_json::from_str(&verdicts).unwrap_or_default(),
-                outside: strings(&used["outside_paths"]),
-                read: strings(&used["pointers_read_paths"]),
-                unread: strings(&used["pointers_unread_paths"]),
-                peak: used["peak"].as_i64(),
-                ceiling: given["ceiling"].as_i64(),
-            }
-        })
+        .map(|(verdicts, given, used)| sample(&verdicts, &given, &used))
         .collect()
 }
 
@@ -358,35 +400,30 @@ fn budget_payload(layer: &str, budget: &Budget) -> Value {
     })
 }
 
-/// Runs both learners for the layer of the node that just closed. Fail-open: a failure is
-/// logged and never reaches the close.
+/// Runs both learners for the node that just closed. Fail-open: a failure is logged and never
+/// reaches the close.
 pub async fn run(pool: &SqlitePool, node: &Node) {
-    let layer = layer_of(&node.owned_paths);
-    if let Err(error) = run_for_layer(pool, &layer, node.project_id.as_deref()).await {
+    if let Err(error) = run_for(pool, &node.owned_paths, node.project_id.as_deref()).await {
         tracing::warn!(node = %node.id, %error, "context fit learning failed");
     }
 }
 
-/// The body of [`run`], for one layer.
-pub async fn run_for_layer(
+/// The body of [`run`]: pointers over the nodes overlapping `owned_paths`, the budget over their
+/// layer.
+pub async fn run_for(
     pool: &SqlitePool,
-    layer: &str,
+    owned_paths: &[String],
     project_id: Option<&str>,
 ) -> Result<(), sqlx::Error> {
-    if layer == "none" {
-        return Ok(());
-    }
+    let layer = layer_of(owned_paths);
     let (pointers_mode, budget_mode) = (
         mode(pool, POINTERS_RULE).await,
         mode(pool, BUDGET_RULE).await,
     );
-    if pointers_mode == Mode::Off && budget_mode == Mode::Off {
-        return Ok(());
-    }
     let cfg = thresholds();
-    let samples = samples_of(pool, layer, &cfg).await;
     // Live pointers are not recorded: they are read fresh by `with_learned` when a node opens.
     if pointers_mode == Mode::Shadow {
+        let samples = samples_overlapping(pool, owned_paths, &cfg).await;
         for suggestion in suggest_pointers(&samples, &cfg) {
             let key = format!("{layer}|{}|{}", suggestion.change.as_str(), suggestion.path);
             let params = json!({
@@ -398,51 +435,92 @@ pub async fn run_for_layer(
             log_shadow(pool, POINTERS_RULE, project_id.unwrap_or(""), &key, &params).await?;
         }
     }
-    if budget_mode == Mode::Off {
+    if budget_mode == Mode::Off || layer == "none" {
         return Ok(());
     }
-    let Some(budget) = propose_budget(&samples, &cfg) else {
+    let Some(budget) = propose_budget(&samples_of(pool, &layer, &cfg).await, &cfg) else {
         return Ok(());
     };
     if budget_mode == Mode::Live {
-        file_budget_proposal(pool, project_id, layer, &budget, &cfg).await?;
+        file_budget_proposal(pool, project_id, &layer, &budget, &cfg).await?;
     } else {
         let key = format!("{layer}|{}->{}", budget.current, budget.proposed);
-        let params = budget_payload(layer, &budget);
+        let params = budget_payload(&layer, &budget);
         log_shadow(pool, BUDGET_RULE, project_id.unwrap_or(""), &key, &params).await?;
     }
     Ok(())
 }
 
-/// The pointers a node about to open should get: `given` plus, only when the pointer pair is
-/// `live`, the learned `add` suggestions of its layer that are neither already pointers nor inside
-/// the owned paths. In shadow (the default) or off, `given` comes back unchanged. Never changes
-/// owned paths; never removes a pointer.
+/// What a node about to open gets from the learner.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Learned {
+    /// The list to store on the node.
+    pub pointers: Vec<String>,
+    /// The suggestions to hand back to whoever opens it; empty unless the pair is `live`.
+    pub suggestions: Vec<Suggestion>,
+}
+
+/// The pointers a node about to open should get. Only when the pointer pair is `live`: `given`
+/// without the pointers never read, plus up to `learn_max_pointers` files that earlier nodes with
+/// overlapping paths had to find by themselves and that the owned paths do not already cover. In
+/// shadow (the default) or off, `given` comes back unchanged and there are no suggestions. Never
+/// changes owned paths.
 pub async fn with_learned(
     pool: &SqlitePool,
     owned_paths: &[String],
     given: Vec<String>,
-) -> Vec<String> {
-    let layer = layer_of(owned_paths);
-    if layer == "none" || mode(pool, POINTERS_RULE).await != Mode::Live {
-        return given;
+) -> Learned {
+    let mut learned = Learned {
+        pointers: given,
+        suggestions: Vec::new(),
+    };
+    if mode(pool, POINTERS_RULE).await != Mode::Live {
+        return learned;
     }
-    let mut pointers = given;
     let cfg = thresholds();
-    let learned = suggest_pointers(&samples_of(pool, &layer, &cfg).await, &cfg)
-        .into_iter()
-        .filter(|s| s.change == Change::Add)
-        .filter(|s| !pointers.contains(&s.path))
-        .filter(|s| {
-            !owned_paths
-                .iter()
-                .any(|glob| work_nodes::path_contained(&s.path, glob))
-        })
-        .take(cfg.learn_max_pointers as usize)
-        .map(|s| s.path)
-        .collect::<Vec<_>>();
-    pointers.extend(learned);
-    pointers
+    let samples = samples_overlapping(pool, owned_paths, &cfg).await;
+    let mut added = 0;
+    for suggestion in suggest_pointers(&samples, &cfg) {
+        match suggestion.change {
+            Change::Remove => learned.pointers.retain(|p| *p != suggestion.path),
+            Change::Add => {
+                let owned = owned_paths
+                    .iter()
+                    .any(|glob| work_nodes::path_contained(&suggestion.path, glob));
+                if owned || added == cfg.learn_max_pointers as usize {
+                    continue;
+                }
+                added += 1;
+                if !learned.pointers.contains(&suggestion.path) {
+                    learned.pointers.push(suggestion.path.clone());
+                }
+            }
+        }
+        learned.suggestions.push(suggestion);
+    }
+    learned
+}
+
+const POINTERS_OPEN: &str = "\n\n<!-- node-pointers -->\n";
+const POINTERS_CLOSE: &str = "<!-- /node-pointers -->";
+
+/// `prompt` ending with the node's pointer list, for an agent that has no `node.md` to read it
+/// from. A list already there (a relaunch's stored prompt) is replaced; no pointers, no list.
+pub fn with_pointer_list(prompt: &str, pointers: &[String]) -> String {
+    let mut text = prompt.to_owned();
+    if let Some(start) = text.find(POINTERS_OPEN)
+        && let Some(length) = text[start..].find(POINTERS_CLOSE)
+    {
+        text.replace_range(start..start + length + POINTERS_CLOSE.len(), "");
+    }
+    if pointers.is_empty() {
+        return text;
+    }
+    let list: String = pointers.iter().map(|p| format!("- {p}\n")).collect();
+    format!(
+        "{}{POINTERS_OPEN}## Pointers\n{list}{POINTERS_CLOSE}",
+        text.trim_end()
+    )
 }
 
 #[cfg(test)]
@@ -558,20 +636,48 @@ mod tests {
         assert_eq!(propose_budget(&small, &strict), None);
     }
 
-    async fn insert_card(pool: &SqlitePool, node: &str, layer: &str, used: &Value, given: &Value) {
+    /// A stored card of the `core` layer and the node it is about, which owns `glob`.
+    async fn insert_card_owning(
+        pool: &SqlitePool,
+        node: &str,
+        glob: &str,
+        used: &Value,
+        given: &Value,
+    ) {
+        let now = chrono::Utc::now().to_rfc3339();
         sqlx::query(
-            "INSERT INTO node_context_fit \
-             (node_id, tree_id, layer, verdicts, evidence, given, used, rules_version, computed_at) \
-             VALUES (?, 't', ?, '[]', '[]', ?, ?, 2, ?)",
+            "INSERT INTO work_nodes \
+             (id, root_id, depth, kind, title, goal, status, owned_paths, created_at, updated_at) \
+             VALUES (?, ?, 0, 'leaf', 't', 'g', 'done', ?, ?, ?)",
         )
         .bind(node)
-        .bind(layer)
-        .bind(given.to_string())
-        .bind(used.to_string())
-        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(node)
+        .bind(json!([glob]).to_string())
+        .bind(&now)
+        .bind(&now)
         .execute(pool)
         .await
         .unwrap();
+        sqlx::query(
+            "INSERT INTO node_context_fit \
+             (node_id, tree_id, layer, verdicts, evidence, given, used, rules_version, computed_at) \
+             VALUES (?, 't', 'core', '[]', '[]', ?, ?, 2, ?)",
+        )
+        .bind(node)
+        .bind(given.to_string())
+        .bind(used.to_string())
+        .bind(&now)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn insert_card(pool: &SqlitePool, node: &str, used: &Value, given: &Value) {
+        insert_card_owning(pool, node, "core/src/a/**", used, given).await;
+    }
+
+    fn list(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|p| (*p).to_owned()).collect()
     }
 
     async fn count(pool: &SqlitePool, sql: &str) -> i64 {
@@ -593,20 +699,26 @@ mod tests {
         .unwrap();
     }
 
+    /// Three earlier nodes that read `core/src/x.rs` unasked and never opened `docs/stale.md`.
     async fn three_nodes_reading_x(pool: &SqlitePool) {
         for node in ["a", "b", "c"] {
-            let used = json!({"outside_paths": ["core/src/x.rs"], "peak": 10_000});
-            insert_card(pool, node, "core", &used, &json!({"ceiling": 100_000})).await;
+            let used = json!({
+                "outside_paths": ["core/src/x.rs"],
+                "pointers_unread_paths": ["docs/stale.md"],
+                "peak": 10_000,
+            });
+            insert_card(pool, node, &used, &json!({"ceiling": 100_000})).await;
         }
     }
 
     #[tokio::test]
-    async fn shadow_logs_the_suggestion_once_and_injects_nothing() {
+    async fn shadow_logs_the_suggestions_once_and_changes_nothing() {
         let pool = crate::testdb::fresh_pool().await;
         three_nodes_reading_x(&pool).await;
+        let mine = list(&["core/src/a/**"]);
 
-        run_for_layer(&pool, "core", Some("p")).await.unwrap();
-        run_for_layer(&pool, "core", Some("p")).await.unwrap();
+        run_for(&pool, &mine, Some("p")).await.unwrap();
+        run_for(&pool, &mine, Some("p")).await.unwrap();
 
         let logged = count(
             &pool,
@@ -614,32 +726,88 @@ mod tests {
              AND rule_id = 'pointers' AND mode = 'shadow'",
         )
         .await;
-        assert_eq!(logged, 1, "deduped by key");
-        let owned = vec!["core/src/a/**".to_owned()];
-        let given = vec!["docs/a.md".to_owned()];
-        assert_eq!(with_learned(&pool, &owned, given.clone()).await, given);
+        assert_eq!(logged, 2, "one add and one removal, deduped by key");
+        let given = list(&["docs/stale.md"]);
+        assert_eq!(
+            with_learned(&pool, &mine, given.clone()).await,
+            Learned {
+                pointers: given,
+                suggestions: Vec::new()
+            }
+        );
     }
 
     #[tokio::test]
-    async fn live_appends_the_learned_pointer_and_leaves_owned_paths_alone() {
+    async fn live_adds_the_learned_pointer_drops_the_unread_one_and_says_so() {
         let pool = crate::testdb::fresh_pool().await;
         three_nodes_reading_x(&pool).await;
         set_live(&pool, POINTERS_RULE).await;
+        let mine = list(&["core/src/a/**"]);
 
-        let owned = vec!["core/src/a/**".to_owned()];
-        let got = with_learned(&pool, &owned, vec!["docs/a.md".into()]).await;
-        assert_eq!(
-            got,
-            vec!["docs/a.md".to_owned(), "core/src/x.rs".to_owned()]
-        );
-        assert_eq!(owned, vec!["core/src/a/**".to_owned()]);
+        let got = with_learned(&pool, &mine, list(&["docs/a.md", "docs/stale.md"])).await;
 
-        let inside = vec!["core/src/x.rs".to_owned()];
+        assert_eq!(got.pointers, list(&["docs/a.md", "core/src/x.rs"]));
         assert_eq!(
-            with_learned(&pool, &inside, Vec::new()).await,
-            Vec::<String>::new(),
-            "a path the node already owns is not a pointer"
+            serde_json::to_value(&got.suggestions).unwrap(),
+            json!([
+                {"change": "add", "path": "core/src/x.rs", "nodes": 3},
+                {"change": "remove", "path": "docs/stale.md", "nodes": 3},
+            ])
         );
+    }
+
+    #[tokio::test]
+    async fn pointers_are_learned_only_from_nodes_with_overlapping_paths() {
+        let pool = crate::testdb::fresh_pool().await;
+        // All three are in the `core` layer; only their paths tell them apart.
+        three_nodes_reading_x(&pool).await;
+        set_live(&pool, POINTERS_RULE).await;
+
+        let elsewhere = with_learned(&pool, &list(&["core/src/b/**"]), Vec::new()).await;
+        assert_eq!(elsewhere, Learned::default());
+
+        let inside = with_learned(&pool, &list(&["core/src/a/one.rs"]), Vec::new()).await;
+        assert_eq!(inside.pointers, list(&["core/src/x.rs"]));
+    }
+
+    #[tokio::test]
+    async fn a_path_the_node_already_owns_is_not_added_as_a_pointer() {
+        let pool = crate::testdb::fresh_pool().await;
+        for node in ["a", "b", "c"] {
+            let used = json!({"outside_paths": ["core/src/x.rs"]});
+            insert_card_owning(&pool, node, "core/src/**", &used, &json!({})).await;
+        }
+        set_live(&pool, POINTERS_RULE).await;
+
+        let got = with_learned(&pool, &list(&["core/src/x.rs"]), Vec::new()).await;
+
+        assert_eq!(got, Learned::default());
+    }
+
+    #[test]
+    fn a_file_read_outside_the_given_set_is_not_suggested_for_removal() {
+        let samples = vec![
+            s(&[], &[], &["docs/a.md"]),
+            s(&[], &[], &["docs/a.md"]),
+            s(&[], &[], &["docs/a.md"]),
+            s(&["docs/a.md"], &[], &[]),
+        ];
+        assert!(suggest_pointers(&samples, &Thresholds::default()).is_empty());
+    }
+
+    #[test]
+    fn the_pointer_list_ends_the_prompt_and_is_replaced_not_repeated() {
+        assert_eq!(with_pointer_list("Do it.", &[]), "Do it.");
+        let first = with_pointer_list("Do it.", &list(&["a.rs"]));
+        assert!(first.starts_with("Do it.\n"), "{first}");
+        assert!(first.contains("## Pointers\n- a.rs\n"), "{first}");
+        let relaunched = format!("{first}\n\nContinue.");
+        let second = with_pointer_list(&relaunched, &list(&["b.rs"]));
+        assert_eq!(second.matches("## Pointers").count(), 1, "{second}");
+        assert!(second.contains("- b.rs"), "{second}");
+        assert!(!second.contains("- a.rs"), "{second}");
+        assert!(second.contains("Continue."), "{second}");
+        assert_eq!(with_pointer_list(&first, &[]), "Do it.");
     }
 
     #[tokio::test]
@@ -647,19 +815,13 @@ mod tests {
         let pool = crate::testdb::fresh_pool().await;
         for i in 0..10 {
             let used = json!({"peak": 10_000});
-            insert_card(
-                &pool,
-                &format!("n{i}"),
-                "core",
-                &used,
-                &json!({"ceiling": 100_000}),
-            )
-            .await;
+            insert_card(&pool, &format!("n{i}"), &used, &json!({"ceiling": 100_000})).await;
         }
         set_live(&pool, BUDGET_RULE).await;
+        let mine = list(&["core/src/a/**"]);
 
-        run_for_layer(&pool, "core", Some("p")).await.unwrap();
-        run_for_layer(&pool, "core", Some("p")).await.unwrap();
+        run_for(&pool, &mine, Some("p")).await.unwrap();
+        run_for(&pool, &mine, Some("p")).await.unwrap();
 
         let (kind, payload): (String, String) =
             sqlx::query_as("SELECT kind, tool_input FROM proposals")
@@ -676,6 +838,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_shadow_budget_is_only_logged() {
+        let pool = crate::testdb::fresh_pool().await;
+        for i in 0..10 {
+            let used = json!({"peak": 10_000});
+            insert_card(&pool, &format!("n{i}"), &used, &json!({"ceiling": 100_000})).await;
+        }
+
+        run_for(&pool, &list(&["core/src/a/**"]), Some("p"))
+            .await
+            .unwrap();
+
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM proposals").await, 0);
+        let logged = count(
+            &pool,
+            "SELECT COUNT(*) FROM devtime_shadow WHERE rule_id = 'budget'",
+        )
+        .await;
+        assert_eq!(logged, 1);
+    }
+
+    #[tokio::test]
     async fn an_off_pair_writes_nothing() {
         let pool = crate::testdb::fresh_pool().await;
         three_nodes_reading_x(&pool).await;
@@ -687,7 +870,9 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        run_for_layer(&pool, "core", None).await.unwrap();
+        run_for(&pool, &list(&["core/src/a/**"]), None)
+            .await
+            .unwrap();
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM devtime_shadow").await, 0);
     }
 }
