@@ -99,7 +99,7 @@ enum Handle {
     Queued(Arc<Inner>),
     /// Tests of the hooks read their rows right after the call: the "writer" applies each item at
     /// once on the caller's task, with the same SQL.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testkit"))]
     Direct(SqlitePool),
 }
 
@@ -129,9 +129,15 @@ impl TelemetryWriter {
     /// Queues a decision insert. With `want_id` the call waits (bounded) for the batch that carries
     /// it and returns the row id; without, it returns as soon as the item is queued.
     pub async fn decision(&self, row: DecisionRow, want_id: bool) -> Option<i64> {
+<<<<<<< HEAD
+=======
+        // `Handle::Direct` exists only under cfg(test) or the `testkit` feature, so a production
+        // build sees one variant.
+        #[allow(clippy::infallible_destructuring_match)]
+>>>>>>> master
         let inner = match &self.0 {
             Handle::Queued(inner) => inner,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testkit"))]
             Handle::Direct(pool) => return shadow::insert_decision_row(pool, &row).await.ok(),
         };
         let run_id = row.run_id;
@@ -150,9 +156,13 @@ impl TelemetryWriter {
 
     /// Queues an outcome update, applied after every insert queued before it.
     pub async fn outcome(&self, row: OutcomeRow) {
+<<<<<<< HEAD
+=======
+        #[allow(clippy::infallible_destructuring_match)]
+>>>>>>> master
         let inner = match &self.0 {
             Handle::Queued(inner) => inner,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testkit"))]
             Handle::Direct(pool) => {
                 let _ = shadow::apply_outcome_row(pool, &row).await;
                 return;
@@ -165,9 +175,10 @@ impl TelemetryWriter {
     /// Records the run's latest fill/peak; the last call per run before a commit wins. Never
     /// blocks. `final_flush` (the run's end) commits at once instead of at the next tick.
     pub fn fill(&self, run_id: i64, pair: FillPair, final_flush: bool) {
+        #[allow(clippy::infallible_destructuring_match)]
         let inner = match &self.0 {
             Handle::Queued(inner) => inner,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testkit"))]
             Handle::Direct(pool) => {
                 let pool = pool.clone();
                 tokio::spawn(async move {
@@ -188,9 +199,10 @@ impl TelemetryWriter {
 
     /// Commits everything queued so far and waits for it (bounded). Used at shutdown.
     pub async fn flush(&self) {
+        #[allow(clippy::infallible_destructuring_match)]
         let inner = match &self.0 {
             Handle::Queued(inner) => inner,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testkit"))]
             Handle::Direct(_) => return,
         };
         let (ack, done) = oneshot::channel();
@@ -203,7 +215,7 @@ impl TelemetryWriter {
     pub fn dropped(&self) -> u64 {
         match &self.0 {
             Handle::Queued(inner) => inner.dropped.load(Ordering::Relaxed),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testkit"))]
             Handle::Direct(_) => 0,
         }
     }
@@ -424,13 +436,14 @@ fn registry() -> &'static Mutex<HashMap<std::path::PathBuf, TelemetryWriter>> {
 }
 
 /// The writer of the database `pool` is on: one per database file for the process, started on first
-/// use (so it needs a Tokio runtime then). Under `cfg(test)` it is the direct, unbatched variant.
+/// use (so it needs a Tokio runtime then). Under `cfg(test)` or the `testkit` feature (the tests of
+/// `nucleos-app`) it is the direct, unbatched variant.
 pub fn writer_for(pool: &SqlitePool) -> TelemetryWriter {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testkit"))]
     {
         TelemetryWriter(Handle::Direct(pool.clone()))
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "testkit")))]
     {
         let key = pool.connect_options().get_filename().to_path_buf();
         registry()

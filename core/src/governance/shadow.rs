@@ -748,6 +748,10 @@ pub async fn readiness_summary_seed(pool: &SqlitePool) -> sqlx::Result<u64> {
     Ok(1)
 }
 
+/// One summary row: `(project_id, action_class, day_rows, total, withheld_total, would_pend,
+/// reviewed_pend, kept_reviewed, kept_disagreed)`.
+type SummaryRow = (String, String, i64, i64, i64, i64, i64, i64, i64);
+
 /// `shadow_readiness` from the maintained summary plus the live rows. Same result as
 /// [`shadow_readiness_full`]: per class, counts are summary + live; distinct reviewed actions are
 /// the kept ones (summary) plus the live ones NOT already kept, and a live disagreement about an
@@ -770,7 +774,10 @@ async fn shadow_readiness_incremental(
 
     // The rollup half. Only classes with a rollup row count as classes; a summary row holding just
     // kept reviewed actions (`day_rows = 0`) contributes to a class only if live rows create it.
+<<<<<<< HEAD
     type SummaryRow = (String, String, i64, i64, i64, i64, i64, i64, i64);
+=======
+>>>>>>> master
     let summary: Vec<SummaryRow> = sqlx::query_as(
         "SELECT project_id, action_class, day_rows, total, withheld_total, would_pend,
                 reviewed_pend, kept_reviewed, kept_disagreed
