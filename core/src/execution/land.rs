@@ -461,6 +461,8 @@ pub async fn submit_with(
             "land: admitted a resolution but could not link it back to the escalation it answers"
         );
     }
+    // A waiter parked on the escalation now has a successor to follow.
+    crate::execution::vcs::wake_ticket_waiters();
 
     Ok(id)
 }

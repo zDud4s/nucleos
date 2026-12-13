@@ -244,6 +244,83 @@ pub(super) async fn resolve_in_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tree_job::driver::tests::{Fixture, code_branch};
+
+    const JOB: &str = "job-merge";
+    const NODE: &str = "merge-api";
+    const LOCKED: &str = "fatal: Unable to create '.git/index.lock': File exists";
+
+    async fn green_branch() -> Fixture {
+        let fx = Fixture::new().await;
+        fx.seed_job(JOB, vec![code_branch("api", "green", Some(NODE))], None)
+            .await;
+        fx
+    }
+
+    /// One refusal of `api`, applied to the stored job; returns the parks it pushed.
+    async fn refused(fx: &Fixture, claimed: bool) -> Vec<Park> {
+        let mut job = fx.job(JOB).await;
+        let mut parks = Vec::new();
+        on_not_merged(
+            &fx.state.pool,
+            &mut job,
+            "api",
+            Some(NODE.to_owned()),
+            LOCKED,
+            claimed,
+            &mut parks,
+        )
+        .await
+        .unwrap();
+        parks
+    }
+
+    #[tokio::test]
+    async fn a_transient_refusal_backs_off_and_parks_only_past_the_cap() {
+        let fx = green_branch().await;
+
+        assert!(refused(&fx, false).await.is_empty());
+        let extra = fx.branch(JOB, "api").await.extra;
+        assert_eq!(extra.get(MERGE_RETRIES), Some(&json!(1)));
+        assert!(backing_off(&extra));
+
+        let mut retries = 1;
+        while matches!(
+            ladder::next_step(
+                Kind::Merge,
+                Spent {
+                    retries,
+                    ..Spent::default()
+                }
+            ),
+            Step::Retry { .. }
+        ) {
+            assert!(refused(&fx, false).await.is_empty(), "retry {retries}");
+            retries += 1;
+            let extra = fx.branch(JOB, "api").await.extra;
+            assert_eq!(extra.get(MERGE_RETRIES), Some(&json!(retries)));
+            assert!(backing_off(&extra));
+        }
+
+        let parks = refused(&fx, false).await;
+        assert_eq!(parks.len(), 1, "{parks:?}");
+        assert_eq!(parks[0].0, NODE);
+        let extra = fx.branch(JOB, "api").await.extra;
+        assert!(!extra.contains_key(MERGE_RETRIES));
+        assert!(!extra.contains_key(MERGE_BACKOFF_UNTIL));
+    }
+
+    #[tokio::test]
+    async fn a_claimed_conflict_parks_at_once() {
+        let fx = green_branch().await;
+
+        let parks = refused(&fx, true).await;
+        assert_eq!(parks.len(), 1, "{parks:?}");
+        assert_eq!(parks[0].0, NODE);
+        let extra = fx.branch(JOB, "api").await.extra;
+        assert!(!extra.contains_key(MERGE_RETRIES));
+        assert!(!extra.contains_key(MERGE_BACKOFF_UNTIL));
+    }
 
     #[test]
     fn locks_fetches_and_the_queue_are_transient() {

@@ -421,7 +421,7 @@ async fn write_decision(
         _ => return Ok(false),
     };
     st::insert_decision(
-        pool,
+        &st::writer(pool),
         &st::ShadowRow {
             action: d.action.clone(),
             rule_id: d.rule_id.clone(),
