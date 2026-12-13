@@ -6,8 +6,8 @@
 //! recorded before it, then drops the old external-content index (`run_events_fts_old`). A
 //! background backfill, never a migration.
 
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use sqlx::SqlitePool;
 
