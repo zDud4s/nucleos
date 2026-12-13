@@ -29,7 +29,7 @@ tests:
       command: bash scripts/gates.sh core
       # An iteration run whose changes all sit in one module below: the same nextest invocation as
       # the gate, narrowed to that module's tests (their names start with the module path).
-      select: cargo nextest run -p nucleos-base -p nucleos-core -p nucleos-app -p nucleos-daemon --no-fail-fast -E {filter}
+      select: bash scripts/gates.sh core --filter {filter}
       filters:
         - paths: [sidecars/lib/channelkit/contract/**]
           expr: 'test(/^channels::contract::conformance::/) | test(/^channels::conformance::/)'
@@ -127,7 +127,11 @@ tests:
         - scripts/merge_module_map.py
         - scripts/test-fix-module-map.py
         - scripts/begin_allowlist.txt
+        - scripts/ensure_dir_allowlist.txt
         - scripts/test_begin_invariants.py
+        - scripts/tx_io_allowlist.txt
+        - scripts/db_health.py
+        - scripts/db_health_tests/
         - scripts/check-landing-branch-literal.py
         - scripts/test-check-landing-branch-literal.py
       reads:
@@ -194,7 +198,11 @@ tests:
         - scripts/merge_module_map.py
         - scripts/test-fix-module-map.py
         - scripts/begin_allowlist.txt
+        - scripts/ensure_dir_allowlist.txt
         - scripts/test_begin_invariants.py
+        - scripts/tx_io_allowlist.txt
+        - scripts/db_health.py
+        - scripts/db_health_tests/
         - scripts/check-landing-branch-literal.py
         - scripts/test-check-landing-branch-literal.py
       command: bash scripts/gates.sh hooks
@@ -211,6 +219,7 @@ tests:
         - scripts/heavy_reuse_report.py
         - scripts/heavy_failfirst.py
         - scripts/heavy_sccache_server.py
+        - scripts/heavy_event.py
         # Its test, heavy_tests/test_heavy_watch.py, is picked up by the same unittest discovery.
         - scripts/heavy_watch.py
         - scripts/heavy_warm_evict.py
@@ -235,6 +244,7 @@ tests:
         - scripts/heavy_reuse_report.py
         - scripts/heavy_failfirst.py
         - scripts/heavy_sccache_server.py
+        - scripts/heavy_event.py
         - scripts/heavy_watch.py
         - scripts/heavy_warm_evict.py
         - scripts/heavy_disk.py
@@ -273,6 +283,11 @@ tests:
     - scripts/leaf_initial_context.py
     - scripts/tree_autonomy_rate.py
     - scripts/metrics_tests/test_metrics_scripts.py
+    - scripts/metrics_tests/fixtures/leaf_initial_context_expected.txt
+    - scripts/metrics_tests/fixtures/leaf_initial_context_stream.jsonl
+    # Context-fit verdict measurement, run by hand; no gate calls it or its test.
+    - scripts/context_fit_measure.py
+    - scripts/metrics_tests/test_context_fit_measure.py
     - scripts/stage-bundle-bins.sh
     # Ticket queue helper run by hand; no gate calls it.
     - scripts/queues.py

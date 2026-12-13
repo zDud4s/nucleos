@@ -62,6 +62,33 @@ describe("ContextFitSection", () => {
     expect(within(recent).getByText("o2 0.55 vs 0.4")).toBeTruthy();
   });
 
+  it("shows the initial-context median and the autonomy rate the criteria read", async () => {
+    await mount(
+      daemonState({
+        contextFit: {
+          ...FIXTURE,
+          criteria: {
+            initial_context: { leaves: 4, median: 2000 },
+            autonomy: { terminated: 5, without_intervention: 3, rate: 0.6 },
+          },
+        },
+      }),
+    );
+    const region = await screen.findByRole("region", { name: "Context fit" });
+    expect(await within(region).findByText("2000")).toBeTruthy();
+    expect(within(region).getByText("tokens, over 4 leaves")).toBeTruthy();
+    expect(within(region).getByText("60%")).toBeTruthy();
+    expect(within(region).getByText("3 of 5 finished")).toBeTruthy();
+  });
+
+  it("also sits next to development time", async () => {
+    const answer = daemonFetch(daemonState({ contextFit: FIXTURE }));
+    daemon.apiFetch.mockImplementation(async (path: string, init?: RequestInit) => answer(path, init));
+    await renderWithRouter(<AnalyticsView />);
+    fireEvent.click(await screen.findByRole("button", { name: "Development time" }));
+    expect(await screen.findByRole("region", { name: "Context fit" })).toBeTruthy();
+  });
+
   it("says so when no node was measured", async () => {
     await mount(daemonState());
     expect(await screen.findByText("No tree nodes measured yet")).toBeTruthy();

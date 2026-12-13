@@ -14,7 +14,11 @@ One controller per node: every node of the tree (root, each sub-orchestrator, ea
 controller, which dispatches only its DIRECT children, never a phase of another node or a grandchild. Leaf
 phases are never controllers: a leaf does not dispatch, call `create_run` or start another run, and does not
 read `dispatch.md` or the `orchestrate*` skills to act on them. Routing and the full rules live in
-`dispatch.md` ("One controller per node"); read it once.
+<<<<<<< HEAD
+`dispatch.md` ("One controller per node"); read only that section, once.
+=======
+`dispatch.md` ("One controller per node"); read only that section once, not the rest.
+>>>>>>> fix/ticket-883
 
 ## Procedure
 
@@ -57,8 +61,8 @@ read `dispatch.md` or the `orchestrate*` skills to act on them. Routing and the 
    stop opening children: write your handoff file, `node_close` with status `handoff`.
 10. **Close.** `node_close` with `status` (`done`, `blocked`, `handoff`, `failed`), `summary`
     (at most 1500 characters: what landed, what is open, decisions) and `handoff_path`. The
-    handoff file is the path your prompt names (`<state_dir>/nodes/<root_id>/<node_id>.md` is the legacy
-    `tree.py`-only path; daemon-driven runs write the handoff via `node_close` with `handoff_path`), shaped by `packets/handoff.md`: the one handoff format. For the root's
+    handoff file is the path your prompt names (default only in a `tree.py` tree:
+    `<state_dir>/nodes/<root_id>/<node_id>.md`; in daemon-run trees use the file the prompt names, passed as `handoff_path`), shaped by `packets/handoff.md`: the one handoff format. For the root's
     verification, list the test and build commands for your branch under `## Commands for the
     root`, the one validation field the `node_close` parser accepts; do not run them.
     Always fill `purpose`, `what_it_did` and `what_changes_for_you` (plain language, at most 300

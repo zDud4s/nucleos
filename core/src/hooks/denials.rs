@@ -15,10 +15,10 @@ pub(super) const DENIAL_LIMIT: i64 = 3;
 /// to search a grammar with.
 pub(super) const TREE_LEAF_DENIAL_LIMIT: i64 = 6;
 
-/// Action classes whose `deny` is information about this project rather than evidence of probing:
-/// the project wrote the refusal down, and the reason names what it denies. They are answered, never
-/// counted toward the limit.
-const UNCOUNTED_CLASSES: &[&str] = &["project-denied"];
+/// Action classes whose `deny` is information rather than evidence of probing: a refusal the project
+/// wrote down, or a tree leaf's compiling cargo command, which is the gate's to run. The reason says
+/// so. They are answered, never counted toward the limit.
+const UNCOUNTED_CLASSES: &[&str] = &["project-denied", "leaf-cargo"];
 
 /// PURE: the denial allowance of a run.
 pub(super) fn denial_limit(is_tree_leaf: bool) -> i64 {
@@ -454,6 +454,7 @@ mod limit_tests {
     #[test]
     fn a_project_refusal_is_not_counted_but_every_other_class_is() {
         assert!(!counts_toward_limit("project-denied"));
+        assert!(!counts_toward_limit("leaf-cargo"));
         assert!(counts_toward_limit("destructive"));
         assert!(counts_toward_limit("executes-on-next-command"));
     }

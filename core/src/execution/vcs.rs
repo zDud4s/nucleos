@@ -4307,6 +4307,76 @@ mod tests {
         );
     }
 
+    /// A settle that signals wakes the waiter at once: well under the 1 s fallback tick.
+    #[tokio::test]
+    async fn a_signalled_settle_wakes_the_waiter_before_the_fallback_tick() {
+        let pool = test_pool().await;
+        let id = submit(&pool, &repo(), &merge_op(), Origin::Human)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let (ticket, ()) = tokio::join!(wait_for(&pool, id, Duration::from_secs(600)), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            sqlx::query(
+                "UPDATE vcs_requests SET status = 'succeeded', result_sha = 'abc' WHERE id = ?",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            wake_ticket_waiters();
+        });
+        assert_eq!(ticket.unwrap().status, "succeeded");
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "a signalled settle must not wait for the fallback tick: took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A write that never signals is still found, by the fallback poll.
+    #[tokio::test]
+    async fn an_unsignalled_settle_is_found_by_the_fallback_poll() {
+        let pool = test_pool().await;
+        let id = submit(&pool, &repo(), &merge_op(), Origin::Human)
+            .await
+            .unwrap();
+        let (ticket, ()) = tokio::join!(wait_for(&pool, id, Duration::from_secs(600)), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            sqlx::query(
+                "UPDATE vcs_requests SET status = 'failed', failure_reason = 'x' WHERE id = ?",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        });
+        let ticket = ticket.unwrap();
+        assert_eq!(ticket.status, "failed");
+        assert_eq!(ticket.failure_reason.as_deref(), Some("x"));
+    }
+
+    /// The deadline still ends the wait with the row's current, non-terminal status, and a sleep
+    /// never overshoots it by a whole fallback tick.
+    #[tokio::test]
+    async fn the_deadline_still_ends_the_wait_without_a_signal() {
+        let pool = test_pool().await;
+        let id = submit(&pool, &repo(), &merge_op(), Origin::Human)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let ticket = wait_for(&pool, id, Duration::from_millis(100))
+            .await
+            .unwrap();
+        assert_eq!(ticket.status, "queued");
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
     /// Everything, once: a request submitted through the queue, drained by the real executor, against a
     /// real repository — and the sha in the row is the commit git actually created.
     #[tokio::test]

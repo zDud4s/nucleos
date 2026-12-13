@@ -844,6 +844,49 @@ mod context_fit_tests {
         assert_eq!(fit.recompute_batch, 20);
     }
 
+    /// Every field of the section, set to a value that is not its default, reaches `Thresholds`.
+    #[test]
+    fn a_non_default_yaml_value_reaches_every_threshold_field() {
+        let yaml = "context_fit:\n  u1_reads: 11\n  o1_unread_share: 0.61\n  o2_initial_share: 0.52\n  \
+            o3_pct: 77\n  o3_window_days: 13\n  o3_min_nodes: 9\n  s2_handoffs: 4\n  s5_peak_share: 0.71\n  \
+            learn_min_nodes: 6\n  learn_budget_min_nodes: 17\n  learn_split_share: 0.41\n  \
+            learn_small_fit_share: 0.62\n  learn_small_peak_percent: 22\n  learn_step_down_percent: 66\n  \
+            learn_step_up_percent: 140\n  learn_window_days: 45\n  learn_sample_limit: 123\n  \
+            learn_max_pointers: 8\n  recompute_batch: 7\n";
+        let got = parse_devtime_config(yaml).expect("parses").context_fit;
+        let want = DevtimeContextFitConfig {
+            u1_reads: 11,
+            o1_unread_share: 0.61,
+            o2_initial_share: 0.52,
+            o3_pct: 77,
+            o3_window_days: 13,
+            o3_min_nodes: 9,
+            s2_handoffs: 4,
+            s5_peak_share: 0.71,
+            learn_min_nodes: 6,
+            learn_budget_min_nodes: 17,
+            learn_split_share: 0.41,
+            learn_small_fit_share: 0.62,
+            learn_small_peak_percent: 22,
+            learn_step_down_percent: 66,
+            learn_step_up_percent: 140,
+            learn_window_days: 45,
+            learn_sample_limit: 123,
+            learn_max_pointers: 8,
+            recompute_batch: 7,
+        };
+        assert_eq!(got, want);
+        let default = DevtimeContextFitConfig::default();
+        // Guard: the test really changes every field (a new field must be added here).
+        let (a, b) = (
+            serde_json::to_value(&got).unwrap(),
+            serde_json::to_value(&default).unwrap(),
+        );
+        for (key, value) in a.as_object().unwrap() {
+            assert_ne!(value, &b[key], "{key} is left at its default in this test");
+        }
+    }
+
     #[test]
     fn a_learn_threshold_of_zero_is_refused() {
         let error = parse_devtime_config("context_fit:\n  learn_min_nodes: 0\n")
