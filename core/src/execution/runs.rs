@@ -19,6 +19,7 @@ mod policy;
 mod provisioning;
 mod replica_search;
 mod resolution;
+mod retention;
 mod resume;
 pub mod run_output;
 mod run_stream;
