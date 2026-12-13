@@ -64,6 +64,7 @@ mod correction;
 mod correction_backoff;
 mod incident;
 mod promotion;
+mod repro;
 mod revert;
 pub(crate) mod watchdog;
 
@@ -619,7 +620,10 @@ async fn follow(pool: &sqlx::SqlitePool, project_id: &str, sha: &str, request: i
     }
     match ticket.verdict.as_deref() {
         Some("passed") => match verify_postgate::finish_green(pool, project_id, sha).await {
-            Ok(_) => Step::Green(sha.to_owned()),
+            Ok(_) => {
+                watchdog::clear_gate_taint(project_id);
+                Step::Green(sha.to_owned())
+            }
             Err(error) => Step::Failed(format!("cannot record the green: {error}")),
         },
         Some("failed") => {
@@ -886,7 +890,10 @@ async fn settle(
             // original red stands and the bisection goes ahead.
             if verify_flaky::rerun_verdict(status) == Rerun::Flaky {
                 match verify_postgate::flake_green(pool, project_id, sha).await {
-                    Ok(true) => Step::Flaky(sha.to_owned()),
+                    Ok(true) => {
+                        watchdog::clear_gate_taint(project_id);
+                        Step::Flaky(sha.to_owned())
+                    }
                     Ok(false) => waiting(),
                     Err(error) => Step::Failed(format!("cannot record the flake: {error}")),
                 }
@@ -1011,11 +1018,19 @@ async fn report_red(
 ) -> Step {
     let pool = &executor.pool;
     let deadline = Instant::now() + git_exec::OPERATION_TIMEOUT;
+    // The gate's own signals are consumed with this red, whatever it concludes.
+    let tainted = watchdog::gate_tainted(project_id);
+    watchdog::clear_gate_taint(project_id);
+    let (verdict, unattributed) = unattribute(verdict, state, tainted);
     let incident_row = match incident::ensure_incident(pool, project_id, project_root, state, None)
         .await
     {
         Ok(row) => {
-            Some(incident::record_verdict(pool, row, project_root, &verdict, deadline).await)
+            let row = incident::record_verdict(pool, row, project_root, &verdict, deadline).await;
+            Some(match unattributed {
+                Some(reason) => incident::record_unattributed(pool, row, reason).await,
+                None => row,
+            })
         }
         Err(reason) => {
             tracing::warn!(project = project_id, %reason, "postgate: cannot update the incident");
@@ -1052,6 +1067,19 @@ async fn report_red(
         }
         _ => red_summary(&state.target, red_sha, base, &verdict),
     };
+    if let Some(reason) = unattributed {
+        let rerun = verify_postgate::schedule_rerun(pool, project_id, red_sha)
+            .await
+            .unwrap_or(false);
+        summary.push_str(&format!(
+            " UNATTRIBUTED red: {reason}, so no culprit is named and nothing is reverted.{}",
+            if rerun {
+                " The gate will re-run on this tip when the machine is idle."
+            } else {
+                " The re-run budget of this tip is spent."
+            }
+        ));
+    }
     if let Some((incident, who)) = &held_by {
         summary.push_str(&format!(
             " Incident #{incident} is held by {who}, so the fix is theirs; the daemon reverts only \
@@ -1076,6 +1104,35 @@ async fn report_red(
         },
         Err(error) => Step::Failed(format!("cannot report the red: {error}")),
     }
+}
+
+/// A culprit named from a measurement that cannot be trusted is not a culprit: any inconclusive
+/// probe (the elimination then leans on probes that measured nothing - ticket #906 reverted the
+/// wrong tip that way) or a gate run after the idle hold gave up, or past the watchdog cap, turns it
+/// into an inconclusive verdict naming the former culprit as a candidate only. Returns the verdict
+/// to report and, when it was downgraded, why.
+fn unattribute(verdict: Verdict, state: &State, tainted: bool) -> (Verdict, Option<&'static str>) {
+    let Verdict::Culprit { sha, also_suspect } = verdict else {
+        return (verdict, None);
+    };
+    let reason = if state
+        .probes
+        .iter()
+        .any(|(_, probe)| matches!(probe, Probe::Inconclusive))
+    {
+        "a bisect probe was inconclusive"
+    } else if tainted {
+        "the gate ran after the idle hold gave up or overran the watchdog cap"
+    } else {
+        return (Verdict::Culprit { sha, also_suspect }, None);
+    };
+    (
+        Verdict::Inconclusive {
+            candidates: vec![sha],
+            also_suspect,
+        },
+        Some(reason),
+    )
 }
 
 /// `sha` cut to the ten characters the feed shows.
@@ -2431,6 +2488,148 @@ mod tests {
             );
         }
         assert_eq!(queue_rows(&f.pool).await.len(), 1, "only the first revert");
+    }
+
+    // --- an untrustworthy red names nobody; a culprit is reproduced before it is reverted ---
+
+    fn state_with_probes(base: &State, probes: Vec<(String, Probe)>) -> State {
+        State {
+            probes,
+            ..base.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_inconclusive_probe_or_a_tainted_gate_downgrades_a_culprit_to_unattributed() {
+        let f = fixture(Some(REVERT_OFF)).await;
+        let (c3, _c4) = confirmed_culprit(&f).await;
+        let state = verify_postgate::load(&f.pool, "alpha")
+            .await
+            .unwrap()
+            .unwrap();
+        let culprit = || Verdict::Culprit {
+            sha: c3.clone(),
+            also_suspect: Vec::new(),
+        };
+        let green = state_with_probes(&state, vec![(c3.clone(), Probe::Green)]);
+        let (verdict, why) = unattribute(culprit(), &green, false);
+        assert_eq!(verdict, culprit(), "clean probes keep the culprit");
+        assert_eq!(why, None);
+
+        let skipped = state_with_probes(
+            &state,
+            vec![
+                (c3.clone(), Probe::Green),
+                (c3.clone(), Probe::Inconclusive),
+            ],
+        );
+        let (verdict, why) = unattribute(culprit(), &skipped, false);
+        assert!(
+            matches!(&verdict, Verdict::Inconclusive { candidates, .. } if *candidates == vec![c3.clone()]),
+            "{verdict:?}"
+        );
+        assert!(why.is_some_and(|reason| reason.contains("inconclusive")));
+
+        let (verdict, why) = unattribute(culprit(), &green, true);
+        assert!(
+            matches!(verdict, Verdict::Inconclusive { .. }),
+            "{verdict:?}"
+        );
+        assert!(why.is_some_and(|reason| reason.contains("watchdog")));
+
+        // A verdict that named nobody is left as it is.
+        assert_eq!(
+            unattribute(Verdict::NoCandidates, &skipped, true),
+            (Verdict::NoCandidates, None)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gate_that_ran_past_the_idle_hold_cap_reports_unattributed_and_schedules_a_rerun() {
+        let f = fixture(Some(REVERT_ON)).await;
+        let c1 = commit_file(&f.root, "a.txt", "good\n", "c1");
+        tokio::spawn(verify_exec::run_executor(f.ex.clone()));
+        tick_until(&f, |s| matches!(s, Step::Green(sha) if *sha == c1)).await;
+        commit_file(&f.root, "b.txt", "b\n", "c2");
+        commit_file(&f.root, "a.txt", "bad\n", "c3 breaks the gate");
+        let c4 = commit_file(&f.root, "c.txt", "c\n", "c4");
+        watchdog::taint_gate("alpha");
+
+        let step = tick_until(&f, |s| matches!(s, Step::Reported { .. })).await;
+        assert!(
+            matches!(
+                &step,
+                Step::Reported {
+                    verdict: Verdict::Inconclusive { .. },
+                    ..
+                }
+            ),
+            "no culprit is named: {step:?}"
+        );
+        let summary = feed_summaries(&f.pool).await.join("\n");
+        assert!(summary.contains("UNATTRIBUTED"), "{summary}");
+        let row = incident(&f).await.unwrap();
+        assert!(row.detail.get("unattributed").is_some(), "{:?}", row.detail);
+        let state = verify_postgate::load(&f.pool, "alpha")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.revert_merge_sha, None, "no revert was started");
+        assert_eq!(state.unmeasured_runs, 1, "a re-run is scheduled");
+        assert_eq!(state.last_attempted_sha.as_deref(), Some(c4.as_str()));
+        assert!(queue_rows(&f.pool).await.is_empty(), "nothing was queued");
+    }
+
+    #[tokio::test]
+    async fn the_failing_step_is_re_run_at_the_culprit_before_the_revert_is_queued() {
+        let f = fixture(Some(REVERT_ON)).await;
+        let (_c3, _c4) = confirmed_culprit(&f).await;
+        let before = units_by(&f.pool, "bisect").await;
+        tick_until(&f, |s| matches!(s, Step::Reverting { .. })).await;
+        assert_eq!(
+            units_by(&f.pool, "bisect").await,
+            before + 1,
+            "one re-run at the culprit, then the revert"
+        );
+        assert_eq!(queue_rows(&f.pool).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_red_that_does_not_reproduce_at_the_culprit_is_recorded_and_not_reverted() {
+        let f = fixture(Some(REVERT_ON)).await;
+        let (c3, _c4) = confirmed_culprit(&f).await;
+        let state = loop {
+            let _ = step_of(&f).await;
+            let state = verify_postgate::load(&f.pool, "alpha")
+                .await
+                .unwrap()
+                .unwrap();
+            if state.revert_merge_sha.is_some() {
+                break state;
+            }
+        };
+        assert_eq!(state.revert_merge_sha.as_deref(), Some(c3.as_str()));
+        let step = repro::drop_revert(&f.ex, "alpha", &f.root, &state, "the step passed").await;
+        assert!(matches!(step, Step::RevertFailed { .. }), "{step:?}");
+        assert!(queue_rows(&f.pool).await.is_empty(), "no revert was queued");
+        let row = incident(&f).await.unwrap();
+        assert_eq!(
+            row.detail["not_reproduced"],
+            serde_json::json!("the step passed")
+        );
+        assert_eq!(row.detail["revert_failed_for"], serde_json::json!(c3));
+        assert!(
+            feed_summaries(&f.pool)
+                .await
+                .last()
+                .is_some_and(|line| line.contains("NOT reproduced")),
+            "the owner is told"
+        );
+        for _ in 0..3 {
+            let step = step_of(&f).await;
+            assert!(!matches!(step, Some(Step::Reverting { .. })), "{step:?}");
+        }
+        assert!(queue_rows(&f.pool).await.is_empty());
     }
 
     /// `revert_on_red` switched off before the queue got the revert is the owner changing their mind,
