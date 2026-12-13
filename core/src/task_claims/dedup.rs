@@ -316,7 +316,7 @@ mod tests {
             owners: vec![(
                 "tree t branch hot-db".to_owned(),
                 vec!["core/src/verify/postgate/**".to_owned()],
-                "hot-db".to_owned(),
+                "hot-database".to_owned(),
             )],
         };
         let paths = vec!["core/src/verify/postgate/gate.rs".to_owned()];
@@ -327,7 +327,7 @@ mod tests {
             "the owner is still found, to annotate the open ticket"
         );
         assert_eq!(
-            coverage.covering(&paths, "hot db pool starves postgate"),
+            coverage.covering(&paths, "hot database pool starves postgate"),
             Some("tree t branch hot-db")
         );
         assert_eq!(coverage.owning(&[]), None);
