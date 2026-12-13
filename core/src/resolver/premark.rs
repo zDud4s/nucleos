@@ -251,7 +251,10 @@ mod tests {
     fn a_git_failure_is_an_error_not_a_clean_tree() {
         assert_eq!(read_check(Some(0), "", ""), Ok(Vec::new()));
         let report = "f.rs:3: leftover conflict marker\n+<<<<<<< HEAD\n";
-        assert_eq!(read_check(Some(2), report, ""), Ok(vec!["f.rs:3".to_owned()]));
+        assert_eq!(
+            read_check(Some(2), report, ""),
+            Ok(vec!["f.rs:3".to_owned()])
+        );
         let failed = read_check(Some(128), "", "fatal: bad revision 'HEAD^1'\n");
         assert!(failed.unwrap_err().contains("bad revision"));
         assert!(read_check(None, "", "").is_err());
