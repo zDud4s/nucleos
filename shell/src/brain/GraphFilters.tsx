@@ -8,7 +8,7 @@ import { Segments } from "./Segments";
  * and orphans. A bar, never laid over the nodes.
  */
 
-export const NODE_KINDS: readonly GNodeKind[] = ["note", "knowledge", "project", "contact", "mail", "file", "job", "theme"];
+export const NODE_KINDS: readonly GNodeKind[] = ["note", "knowledge", "project", "contact", "mail", "file", "job", "theme", "folder"];
 
 export const EDGE_TYPES: readonly GEdgeType[] = [
   "relates",
@@ -38,6 +38,7 @@ export const KIND_LABELS: Record<GNodeKind, string> = {
   file: "File",
   job: "Job",
   theme: "Theme",
+  folder: "Folder",
 };
 
 const STATES: readonly (readonly [GFilters["state"], string])[] = [
@@ -46,11 +47,15 @@ const STATES: readonly (readonly [GFilters["state"], string])[] = [
   ["all", "All"],
 ];
 
-/** In force, every kind, every link type, archived and orphans off. Fresh sets each call. */
+/**
+ * In force, every kind but Folder, every link type, archived and orphans off. Fresh sets each call.
+ * The Folder chip is the one switch for folders: it brings the folder nodes and their `in_folder`
+ * links together, so that link type has no chip of its own.
+ */
 export function defaultGraphFilters(): GFilters {
   return {
     state: "in_force",
-    nodeKinds: new Set(NODE_KINDS),
+    nodeKinds: new Set(NODE_KINDS.filter((kind) => kind !== "folder")),
     edgeTypes: new Set(EDGE_TYPES),
     showArchived: false,
     showOrphans: false,
