@@ -9,8 +9,7 @@
 //! (`quota::prune_history`), `run_knowledge` (`brief::prune`), `vcs_requests.output_tail`
 //! (`vcs::prune_output_tails`) and `devtime_*` by session (`devtime::prune_old_sessions`).
 //!
-//! The windows below are the builder's proposal, taken from what the UI and the metrics read; the
-//! owner approves the list.
+//! The windows below follow what the UI and the metrics read, and the owner approved them.
 
 use chrono::{DateTime, Duration, Utc};
 use sqlx::SqlitePool;
