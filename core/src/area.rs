@@ -351,11 +351,12 @@ pub async fn seed_craft_principles(pool: &SqlitePool) -> sqlx::Result<usize> {
     for &(slug, title, body) in SEED_PRINCIPLES {
         let at = chrono::Utc::now().to_rfc3339();
         let mut tx = crate::storage::begin_write(pool).await?;
+        let folder_id = crate::brain_folders::default_for(&mut tx, "area", Some(slug)).await?;
         let done = sqlx::query(
             "INSERT INTO knowledge
                 (layer, scope_kind, scope_id, source, kind, title, body, fingerprint,
-                 status, trial, created_at, activated_at, observations)
-             SELECT 'procedural', 'area', ?1, ?2, 'memory', ?3, ?4, ?5, 'active', 0, ?6, ?6, 1
+                 status, trial, created_at, activated_at, observations, folder_id)
+             SELECT 'procedural', 'area', ?1, ?2, 'memory', ?3, ?4, ?5, 'active', 0, ?6, ?6, 1, ?7
              WHERE EXISTS (SELECT 1 FROM areas WHERE slug = ?1)
                AND NOT EXISTS (SELECT 1 FROM knowledge
                                WHERE scope_kind = 'area' AND scope_id = ?1
@@ -367,6 +368,7 @@ pub async fn seed_craft_principles(pool: &SqlitePool) -> sqlx::Result<usize> {
         .bind(body)
         .bind(crate::knowledge::title_fingerprint(title))
         .bind(&at)
+        .bind(folder_id)
         .execute(&mut *tx)
         .await?;
         if done.rows_affected() == 1 {
