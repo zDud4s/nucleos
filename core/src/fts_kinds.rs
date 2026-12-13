@@ -70,7 +70,8 @@ pub async fn fill_batch(pool: &SqlitePool, cursor: &AtomicI64) -> Result<u64, sq
            AND NOT EXISTS (SELECT 1 FROM run_events_fts_docsize d WHERE d.id = e.id)",
         search_text_sql("e.payload")
     );
-    sqlx::query(&sql)
+    // Audited: `sql` interpolates only `search_text_sql`, a constant expression over a fixed column.
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(first)
         .bind(last)
         .execute(&mut *tx)
