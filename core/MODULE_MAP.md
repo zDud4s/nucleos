@@ -503,6 +503,7 @@ the contract, not a snapshot.
 | `execution/git_exec/executor.rs` | `GitExecutor`, the queue's executor, and the merge gate it runs before publishing. |
 | `execution/git_exec/fixture.rs` | Test support: builds the one-commit test repository (`seed.txt`, identity written into `.git/config`) in three git spawns the first time and zero afterwards (a keyed, race-safe on-disk template copied with `std::fs`), with a per-thread spawn counter. |
 | `execution/git_exec/map_claims.rs` | The claim check of a merge into the integration branch: when the merge adds or renames files, every tracked file of the result must be claimed by the result's own `nucleos.tests.yaml` (`TestsMap::unclaimed`), or the merge is refused naming them. Runs no tests; a result with no map, or an unparsable one, passes. |
+| `execution/git_exec/marker_scan.rs` | Scanning what a merge brought in for committed conflict markers (ticket #908): reads the whole `git diff -U0` between two commits (not the 8 KiB `output_tail` of `diff --check`) and names the files whose added lines carry a complete `<<<<<<<` / `=======` / `>>>>>>>` block. |
 | `execution/git_exec/ops.rs` | The other queued operations: rebase, fetch, branch delete, tag and push. |
 | `execution/git_exec/publish.rs` | Publishing a computed result onto the target branch, by update-ref or by fast-forward. |
 | `execution/git_exec/repo.rs` | Read-only questions about a repository: toplevel, origin and HEAD, branches, ancestry, first-parent history, the repository key and the current branch. |
