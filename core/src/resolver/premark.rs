@@ -27,7 +27,7 @@ const MARKERS_HEADER: &str =
 /// How many marker locations are listed; the rest are counted.
 const MAX_LISTED: usize = 40;
 
-/// How long the marker check may take before it is given up (and the gate runs as before).
+/// How long the marker check may take before it is given up (the attempt then fails closed).
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The `file:line` of every leftover conflict marker in `worktree`, against the first parent of
@@ -35,8 +35,10 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 ///
 /// `git diff --check HEAD^1` compares that parent (the merge's target side) with the WORKING TREE,
 /// so a committed resolution and a merge still staged with markers in its files are both read. Any
-/// failure to run git answers empty: the check fails open, and the gate still runs.
-pub(crate) async fn markers_in(worktree: &Path) -> Vec<String> {
+/// failure to run git (spawn error, timeout, or an exit other than 0/2) is an `Err` carrying the
+/// reason: the callers decide, and `before_gate` fails closed on it, since a tree that could not be
+/// read is not a tree known to be clean (ticket #908).
+pub(crate) async fn markers_in(worktree: &Path) -> Result<Vec<String>, String> {
     let mut command = tokio::process::Command::new("git");
     command
         .arg("-C")
@@ -44,19 +46,31 @@ pub(crate) async fn markers_in(worktree: &Path) -> Vec<String> {
         .args(["diff", "--check", "HEAD^1"])
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    let Ok(Ok(output)) = tokio::time::timeout(CHECK_TIMEOUT, command.output()).await else {
-        return Vec::new();
+    let output = match tokio::time::timeout(CHECK_TIMEOUT, command.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => return Err(format!("could not run git: {error}")),
+        Err(_) => return Err(format!("git timed out after {}s", CHECK_TIMEOUT.as_secs())),
     };
-    // Exit 0 is a clean diff; 2 is `--check` reporting. Anything else is git failing.
-    if output.status.success() {
-        return Vec::new();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    read_check(output.status.code(), &stdout, &stderr)
+}
+
+/// The verdict of one `git diff --check` run: exit 0 is a clean diff, 2 is `--check` reporting, and
+/// anything else (128 for a bad revision or repository, a signal) is git failing.
+fn read_check(code: Option<i32>, stdout: &str, stderr: &str) -> Result<Vec<String>, String> {
+    match code {
+        Some(0) => Ok(Vec::new()),
+        Some(2) => {
+            let text = format!("{stdout}\n{stderr}");
+            Ok(crate::execution::git_exec::conflict_marker_lines(&text))
+        }
+        other => Err(format!(
+            "git diff --check exited {}: {}",
+            other.map_or_else(|| "without a code".to_owned(), |c| c.to_string()),
+            stderr.trim()
+        )),
     }
-    let text = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    crate::execution::git_exec::conflict_marker_lines(&text)
 }
 
 /// What a marker failure stores as the attempt's gate output: the header and the locations.
@@ -87,8 +101,7 @@ async fn is_resolution(pool: &sqlx::SqlitePool, run_id: i64) -> bool {
 }
 
 /// The gate verdict for a completed resolution run whose tree still has conflict markers, decided
-/// without running the gate; `None` (any other run, a clean tree, or a check that could not run)
-/// means the gate runs as it always did.
+/// without running the gate; `None` (any other run, or a tree verified clean) means the gate runs as it always did.
 pub(crate) async fn before_gate(
     pool: &sqlx::SqlitePool,
     run_id: i64,
@@ -97,7 +110,25 @@ pub(crate) async fn before_gate(
     if !is_resolution(pool, run_id).await {
         return None;
     }
-    let markers = markers_in(worktree).await;
+    let markers = match markers_in(worktree).await {
+        Ok(markers) => markers,
+        Err(reason) => {
+            // Fail closed: an unreadable tree is not known clean. The attempt is failed like a red
+            // gate, so it is retried under `MAX_RESOLUTION_ATTEMPTS` and cannot wedge the resolver.
+            tracing::warn!(
+                run_id,
+                %reason,
+                "resolver: could not check a resolution for conflict markers; failed before its gate"
+            );
+            return Some(crate::gate::GateOutcome::Failed {
+                exit_code: 1,
+                output: format!(
+                    "the conflict-marker check could not run ({reason}); the resolution is \
+                     treated as unverified (the gate was not run)"
+                ),
+            });
+        }
+    };
     if markers.is_empty() {
         return None;
     }
@@ -153,7 +184,10 @@ pub(super) async fn relabel_marked(pool: &sqlx::SqlitePool, ids_json: &str) -> u
     .unwrap_or_default();
     let mut relabelled = 0;
     for (run_id, worktree) in runs {
-        let markers = markers_in(Path::new(&worktree)).await;
+        // The gate is already red here, so an unreadable tree just keeps its own gate output.
+        let Ok(markers) = markers_in(Path::new(&worktree)).await else {
+            continue;
+        };
         if markers.is_empty() {
             continue;
         }
@@ -211,6 +245,16 @@ mod tests {
             crate::execution::git_exec::conflict_marker_lines(check),
             vec!["core/src/a.rs:12".to_owned(), "core/src/a.rs:20".to_owned()]
         );
+    }
+
+    #[test]
+    fn a_git_failure_is_an_error_not_a_clean_tree() {
+        assert_eq!(read_check(Some(0), "", ""), Ok(Vec::new()));
+        let report = "f.rs:3: leftover conflict marker\n+<<<<<<< HEAD\n";
+        assert_eq!(read_check(Some(2), report, ""), Ok(vec!["f.rs:3".to_owned()]));
+        let failed = read_check(Some(128), "", "fatal: bad revision 'HEAD^1'\n");
+        assert!(failed.unwrap_err().contains("bad revision"));
+        assert!(read_check(None, "", "").is_err());
     }
 
     #[test]
