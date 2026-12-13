@@ -81,12 +81,6 @@ const MMAP_SIZE_BYTES: i64 = 1024 * 1024 * 1024;
 /// neither in, a new number would be a guess. The write connection (one) uses the same values.
 const CACHE_SIZE_KIB: i64 = 16 * 1024;
 
-/// Pages of WAL after which a committing connection runs a passive checkpoint. Stated rather than
-/// inherited: it is SQLite's default (1000 pages, ~4 MiB) and stays so, because the maintenance
-/// loop ([`run_maintenance_loop`]) does the truncating checkpoints and a larger value only grows
-/// the WAL that every reader has to search.
-const WAL_AUTOCHECKPOINT_PAGES: i64 = 1000;
-
 /// `PRAGMA temp_store` value: temporary tables and indices (sorts, `GROUP BY`, `DISTINCT`) live
 /// in memory instead of a temp file. They stay small on a hot database without blobs.
 const TEMP_STORE: &str = "MEMORY";
