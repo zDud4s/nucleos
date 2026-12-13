@@ -341,6 +341,25 @@ class Prompt(CliCase):
                                        "args": {"id": "n-7", "pointers": ["core/src/wheel.rs", "docs/spec.md"]}}])
         self.assertIn("core/src/wheel.rs:222-275 - the loop", out["prompt"])
 
+    def test_learned_pointers_change_the_node_md_list(self):
+        opened = self.root / "opened.json"
+        opened.write_text(json.dumps({
+            "id": "n-9", "pointers": ["docs/learned.md"], "owned_paths": ["core/src/wheel.rs"],
+            "pointer_suggestions": [{"change": "add", "path": "docs/learned.md", "nodes": 3},
+                                    {"change": "remove", "path": "docs/stale.md", "nodes": 4}]}), encoding="utf-8")
+        out = self.ok("prompt", "n-9", "--branch", "core", "--kind", "leaf", "--goal", "Add the wheel",
+                      "--paths", "core/src/wheel.rs", "--pointers", "core/src/wheel.rs:1-9 - the loop",
+                      "docs/stale.md - old", "--opened", str(opened))
+        self.assertIn("docs/learned.md - learned: read by 3 earlier nodes", out["prompt"])
+        self.assertNotIn("docs/stale.md", out["prompt"])
+        self.assertEqual(out["pointers"], ["core/src/wheel.rs", "docs/learned.md"])
+        self.assertIn("Owned paths: core/src/wheel.rs\n", out["prompt"])
+
+    def test_an_answer_with_no_suggestions_leaves_the_pointer_list_alone(self):
+        opened = self.root / "opened.json"
+        opened.write_text(json.dumps({"id": "n-5", "pointers": [], "pointer_suggestions": []}), encoding="utf-8")
+        self.assertEqual(self.prompt("n-5", "leaf", "--opened", str(opened))["pointers"], ["core/src/wheel.rs"])
+
     def test_no_pointers_means_no_node_update(self):
         out = self.ok("prompt", "n-8", "--branch", "core", "--kind", "leaf", "--goal", "Add the wheel",
                       "--paths", "core/src/wheel.rs")

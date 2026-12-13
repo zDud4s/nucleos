@@ -143,6 +143,8 @@ export function AnalyticsView({ projectId, days: asked, onDaysChange, section: a
         <>
           <DevtimeSection projectId={projectId} days={days} machine={machine} />
           <DevtimeView projectId={projectId} days={days} />
+          {/* Context fit sits next to devtime: both measure how a tree was worked. Global route only. */}
+          {global ? <ContextFitSection days={days} anchor="context-fit-devtime" /> : null}
         </>
       ) : null}
       {/* Likewise context fit; its route is global, so a project's view has no such section. */}

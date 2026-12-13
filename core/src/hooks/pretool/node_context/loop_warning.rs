@@ -4,9 +4,11 @@
 //!
 //! - **D1 THRASH**: the same (path, offset) `Read` `READ_REPEATS` times with no edit of the path
 //!   in between.
-//! - **D7 / D8**: the same shell command run `COMMAND_REPEATS` times with no edit in between (a
-//!   check run again with nothing changed, or a command polled again and again). D3 (searches with
-//!   no read) is not mirrored: it needs the whole lane, not a counter.
+//! - **D3 SEARCH FLAIL**: `SEARCH_STREAK` `Grep`/`Glob` calls in a row with no `Read` or edit
+//!   between them.
+//! - **D7**: the same shell command run `COMMAND_REPEATS` times with no edit in between.
+//! - **D8 WAITING BY HAND**: `SLEEP_REPEATS` `sleep` commands, or a command run `COMMAND_REPEATS`
+//!   times with a `sleep` between the runs (a poll chain).
 //!
 //! The warning never denies and never changes the decision. It is shadow first: the switch is the
 //! `devtime_action_state` row `(inject, CTX)`, a pair of `cfg.actions.pairs`: no row or `shadow`
@@ -27,6 +29,8 @@ const RULE: &str = "CTX";
 const TEMPLATE_ID: &str = "inject.ctx.v1";
 const READ_REPEATS: u32 = 3;
 const COMMAND_REPEATS: u32 = 3;
+const SEARCH_STREAK: u32 = 4;
+const SLEEP_REPEATS: u32 = 3;
 const TARGET_CHARS: usize = 120;
 /// A hard bound on the runs tracked at once; the map is dropped whole past it.
 const MAX_RUNS: usize = 256;
@@ -34,7 +38,7 @@ const MAX_RUNS: usize = 256;
 /// One loop the hook noticed.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Loop {
-    /// The devtime rule it mirrors: `D1` or `D7`.
+    /// The devtime rule it mirrors: `D1`, `D3`, `D7` or `D8`.
     pub rule: &'static str,
     pub target: String,
     pub count: u32,
@@ -42,6 +46,24 @@ pub(super) struct Loop {
 
 impl Loop {
     fn advisory(&self) -> String {
+        match self.rule {
+            "D3" => {
+                return format!(
+                    "You are going in circles: {} searches in a row with no file read. Read the \
+                     files the searches found, or ask for what is missing with \
+                     `contract_request`, instead of searching again.",
+                    self.count
+                );
+            }
+            "D8" => {
+                return format!(
+                    "You are waiting by hand: `{}` ({} times). Do not sleep and poll; run the \
+                     check once, or ask for what is missing with `contract_request`.",
+                    self.target, self.count
+                );
+            }
+            _ => {}
+        }
         let what = if self.rule == "D1" {
             "re-reading"
         } else {
@@ -60,6 +82,12 @@ impl Loop {
 struct RunLoop {
     reads: HashMap<(String, i64), u32>,
     commands: HashMap<String, u32>,
+    /// Consecutive searches with no read or edit since.
+    searches: u32,
+    sleeps: u32,
+    last_command: Option<String>,
+    /// Commands with a `sleep` between two of their runs.
+    polled: HashSet<String>,
     /// Targets already reported, so a loop is said once, not on every further call.
     told: HashSet<String>,
 }
@@ -67,6 +95,13 @@ struct RunLoop {
 impl RunLoop {
     /// Counts one call; `Some` the moment a pattern reaches its threshold.
     fn observe(&mut self, tool: &str, input: &Value) -> Option<Loop> {
+        if matches!(tool, "Grep" | "Glob") {
+            let count = bump(&mut self.searches);
+            return self.first_time("D3", "search".to_owned(), count, SEARCH_STREAK);
+        }
+        if !matches!(tool, "Bash" | "PowerShell") {
+            self.searches = 0;
+        }
         match tool {
             "Read" => {
                 let path = input.get("file_path")?.as_str()?.replace('\\', "/");
@@ -76,12 +111,24 @@ impl RunLoop {
             }
             "Bash" | "PowerShell" => {
                 let command = input.get("command")?.as_str()?.trim().to_owned();
-                // A sleep alone is waiting by hand (D8 i), not a repeated check.
-                if command.is_empty() || command.starts_with("sleep") {
+                if command.is_empty() {
                     return None;
                 }
+                if command.starts_with("sleep") {
+                    if let Some(last) = &self.last_command {
+                        self.polled.insert(last.clone());
+                    }
+                    let count = bump(&mut self.sleeps);
+                    return self.first_time("D8", "sleep".to_owned(), count, SLEEP_REPEATS);
+                }
+                self.last_command = Some(command.clone());
                 let count = bump(self.commands.entry(command.clone()).or_default());
-                self.first_time("D7", command, count, COMMAND_REPEATS)
+                let rule = if self.polled.contains(&command) {
+                    "D8"
+                } else {
+                    "D7"
+                };
+                self.first_time(rule, command, count, COMMAND_REPEATS)
             }
             "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
                 if let Some(path) = ["file_path", "notebook_path"]
@@ -92,6 +139,8 @@ impl RunLoop {
                     self.reads.retain(|(read, _), _| *read != path);
                 }
                 self.commands.clear();
+                self.polled.clear();
+                self.last_command = None;
                 None
             }
             _ => None,
@@ -273,12 +322,70 @@ mod tests {
     }
 
     #[test]
-    fn a_sleep_and_other_tools_are_not_counted() {
+    fn four_searches_in_a_row_fire_d3_once_and_a_read_resets_the_streak() {
+        let mut run = RunLoop::default();
+        let grep = json!({"pattern": "x"});
+        for _ in 0..3 {
+            assert!(run.observe("Grep", &grep).is_none());
+        }
+        let found = run.observe("Glob", &grep).expect("fourth search");
+        assert_eq!((found.rule, found.count), ("D3", 4));
+        assert!(run.observe("Grep", &grep).is_none(), "said once");
+
+        let mut run = RunLoop::default();
+        for _ in 0..3 {
+            run.observe("Grep", &grep);
+        }
+        run.observe("Read", &read("a.rs", 0));
+        assert!(run.observe("Grep", &grep).is_none());
+    }
+
+    #[test]
+    fn three_sleeps_fire_d8() {
         let mut run = RunLoop::default();
         let sleep = json!({"command": "sleep 5"});
+        assert!(run.observe("Bash", &sleep).is_none());
+        assert!(run.observe("Bash", &sleep).is_none());
+        let found = run.observe("Bash", &sleep).expect("third sleep");
+        assert_eq!((found.rule, found.count), ("D8", 3));
+        assert!(run.observe("Bash", &sleep).is_none(), "said once");
+    }
+
+    #[test]
+    fn a_command_polled_with_sleeps_between_is_d8_not_d7() {
+        let mut run = RunLoop::default();
+        let poll = json!({"command": "curl localhost/status"});
+        let sleep = json!({"command": "sleep 2"});
+        run.observe("Bash", &poll);
+        run.observe("Bash", &sleep);
+        run.observe("Bash", &poll);
+        run.observe("Bash", &sleep);
+        let found = run.observe("Bash", &poll).expect("third poll");
+        assert_eq!((found.rule, found.count), ("D8", 3));
+        assert!(found.advisory().contains("waiting by hand"));
+    }
+
+    #[test]
+    fn each_rule_has_its_own_wording() {
+        let say = |rule| {
+            Loop {
+                rule,
+                target: "t".into(),
+                count: 3,
+            }
+            .advisory()
+        };
+        assert!(say("D1").contains("re-reading"));
+        assert!(say("D3").contains("searches in a row"));
+        assert!(say("D7").contains("re-running"));
+        assert!(say("D8").contains("waiting by hand"));
+    }
+
+    #[test]
+    fn other_tools_are_not_counted() {
+        let mut run = RunLoop::default();
         for _ in 0..5 {
-            assert!(run.observe("Bash", &sleep).is_none());
-            assert!(run.observe("Grep", &json!({"pattern": "x"})).is_none());
+            assert!(run.observe("TodoWrite", &json!({})).is_none());
         }
     }
 }
