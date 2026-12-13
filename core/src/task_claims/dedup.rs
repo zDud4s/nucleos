@@ -178,8 +178,7 @@ impl Coverage {
             .find(|(_, globs)| {
                 paths.iter().all(|path| {
                     globs.iter().any(|glob| {
-                        counts_as_coverage(glob)
-                            && path_contained(path.trim_end_matches('/'), glob)
+                        counts_as_coverage(glob) && path_contained(path.trim_end_matches('/'), glob)
                     })
                 })
             })
