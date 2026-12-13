@@ -29,6 +29,9 @@ pub async fn reconcile_interrupted(pool: &sqlx::SqlitePool) -> sqlx::Result<u64>
         )
         .await;
     }
+    if !reconciled.is_empty() {
+        super::tickets::wake_ticket_waiters();
+    }
     Ok(reconciled.len() as u64)
 }
 /// How long a `running` row must have been running before the worker treats an absent executor as
@@ -152,6 +155,7 @@ pub async fn reconcile_stranded_running(
     }
     if settled > 0 {
         wake_worker();
+        super::tickets::wake_ticket_waiters();
     }
     Ok(settled)
 }
@@ -185,6 +189,9 @@ pub async fn cancel_for_run(pool: &sqlx::SqlitePool, run_id: i64) -> sqlx::Resul
             Some(&crate::feed::Subject::Vcs(*id)),
         )
         .await;
+    }
+    if !cancelled.is_empty() {
+        super::tickets::wake_ticket_waiters();
     }
 
     Ok(cancelled.len() as u64)
@@ -240,6 +247,9 @@ pub async fn reap_requests_of_ended_runs(
             Some(&crate::feed::Subject::Vcs(*id)),
         )
         .await;
+    }
+    if !reaped.is_empty() {
+        super::tickets::wake_ticket_waiters();
     }
 
     Ok(reaped.len() as u64)

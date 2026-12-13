@@ -127,7 +127,10 @@ fn why(reason: &Reason) -> String {
 /// `full_allowed` is false while the project gates after landing, where a full run is the gate's
 /// job and not a session's. `filters` lets a group's `filters` narrow its `select`; it is for a
 /// session's own iteration runs and a tree leaf's gate over its own diff (`submit_narrowed`),
-/// never for the final gate, the land or an evidence run, which measure the whole group.
+/// never for the postgate, a probe, a flake check, the integration gate, the land or an evidence
+/// run, which measure the whole group. A filtered run of the `core` group goes through
+/// `scripts/gates.sh core --filter`, so only its test step is narrowed; the crates it tests are
+/// narrowed separately by `verify::gate_crates`, and neither green is cached or land evidence.
 #[allow(clippy::too_many_arguments)]
 pub fn plan(
     map: &MapState,

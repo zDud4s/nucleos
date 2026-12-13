@@ -68,6 +68,30 @@ pub async fn changed_since_merge_base(
     Ok(nul_paths(&listed.stdout))
 }
 
+/// The files that differ between two commits (`git diff from to`), for a caller that measures what a
+/// moved target brought in: the merge queue asks it for the files master changed since a branch
+/// was gated against `from`.
+pub async fn changed_between(
+    project_root: &std::path::Path,
+    from: &str,
+    to: &str,
+    deadline: std::time::Instant,
+) -> Result<Vec<String>, String> {
+    let listed = git_read(
+        project_root,
+        &["diff", "--name-only", "-z", "--no-renames", from, to, "--"],
+        deadline,
+    )
+    .await?;
+    if !listed.succeeded() {
+        return Err(format!(
+            "could not list what changed between {from} and {to}: {}",
+            listed.output_tail
+        ));
+    }
+    Ok(nul_paths(&listed.stdout))
+}
+
 /// The entry names directly under `dir` at `rev` (`git ls-tree --name-only <rev>:<dir>`). An error
 /// when `rev` or `dir` does not exist there: the caller decides whether that is fatal.
 pub async fn list_dir_names(

@@ -14,6 +14,7 @@ pub struct Decision {
 
 mod approvable;
 mod approval;
+mod approved_scripts;
 mod area;
 mod culprit;
 mod grammar;
@@ -23,6 +24,7 @@ mod leaf_self_check;
 mod node_allows;
 mod paths;
 mod reads;
+mod sed_script;
 mod shell_shape;
 mod verify_client;
 mod write_guards;
@@ -40,7 +42,7 @@ use self::verify_client::*;
 use self::write_guards::*;
 pub use self::write_guards::{heavy_wrapper_arguments, path_has_suffix, split_first_token};
 
-pub const CLASSIFIER_VERSION: u32 = 26;
+pub const CLASSIFIER_VERSION: u32 = 27;
 
 /// Tools that change nothing outside the session: they bring information in, or move the agent's own
 /// bookkeeping.
@@ -319,9 +321,9 @@ const SAFE_COMMAND_PREFIXES: &[&str] = &[
     // refused for every program by `writes_an_output_file`.
     //
     // Deliberately absent, each for its own reason:
-    //   `sed`  — `-i` edits in place, `w` writes and the `e` command executes. The one spelling
-    //            that does none of that, a print by line address under `-n`, is let in by
-    //            `prints_lines_by_address` rather than by a prefix here.
+    //   `sed`  — `-i` edits in place, `w` writes and the `e` command executes. A script that
+    //            does none of that is let in by `sed_script::reads_only` (and a print by line
+    //            address by `prints_lines_by_address`) rather than by a prefix here.
     //   `awk`  — `system()` runs a command and `print > file` writes one. A program that is only a
     //            pattern, with no action to run, is let in by `prints_lines_by_pattern`.
     //   `tee`  — writing is the whole program.
@@ -878,6 +880,8 @@ fn classify_shell_command(
     let mut declared = false;
     let mut cd_elsewhere: Option<(String, String)> = None;
     let mut after_cd_reads = 0usize;
+    // Whether an earlier `cd` left the run's own directory (`names_one_after_a_move`).
+    let mut moved = false;
     // PowerShell only: the names `$b = git merge-base ...` assigned earlier on this line, see
     // `reads::powershell_git_assignment`.
     let mut variables: Vec<String> = Vec::new();
@@ -929,6 +933,18 @@ fn classify_shell_command(
                     .flatten()
             })
             .unwrap_or_else(|| classify_segment(&segment, cwd, policy, rules, shell, unrecognized));
+        // `MayBeConfined` runs any script in the workspace, so there is nothing to hold there.
+        let verdict = if moved
+            && unrecognized != Unrecognized::MayBeConfined
+            && approved_scripts::names_one_after_a_move(&segment)
+        {
+            Segment::Unrecognized(format!(
+                "`{raw_segment}` names a repo script after `cd` left the run's directory"
+            ))
+        } else {
+            verdict
+        };
+        moved |= is_directory_change(&segment) && approved_scripts::moves_away(&segment, cwd);
         // A `cd` out of the workspace followed only by pure reads: the `cd` is held back here and
         // settled below (`cd_elsewhere`), so `cd C:/x && git status` reads and a bare `cd C:/x`
         // keeps its park.
@@ -1187,21 +1203,19 @@ fn classify_segment(
     if let Some(inner) = heavy_wrapper_inner(segment, cwd) {
         return classify_segment(&inner, cwd, policy, rules, shell, unrecognized);
     }
-    // A tree node's own copy of the broker and of the invariant checker, trusted only while it is
-    // byte-identical to the main checkout's, and the tail it prints (`node_allows`).
+    // The two safe-listed repo scripts, in every mode (`approved_scripts`).
+    if let Some(verdict) = approved_scripts::approved_run(segment, cwd) {
+        return verdict;
+    }
+    // A tree node's own copy of the broker, trusted only while it is byte-identical to the main
+    // checkout's, and the tail it prints (`node_allows`).
     if unrecognized.is_tree_node() {
         if let Some(inner) = node_allows::own_heavy_inner(segment, cwd) {
             return classify_segment(&inner, cwd, policy, rules, shell, unrecognized);
         }
-        if node_allows::is_own_invariants_run(segment, cwd)
-            || node_allows::is_own_route_index_run(segment, cwd)
-            || node_allows::is_status_echo(segment)
+        if node_allows::is_own_route_index_run(segment, cwd) || node_allows::is_status_echo(segment)
         {
             return Segment::ReadLocal;
-        }
-        // Writes `core/MODULE_MAP.md` in the node's own worktree.
-        if node_allows::is_own_module_map_fix(segment, cwd) {
-            return Segment::Confined;
         }
         // Not admitted above, so the copy differs from the main checkout's or the options are not
         // plain: never let the confinement rule run it for pointing at a file in the workspace.
@@ -1247,6 +1261,11 @@ fn classify_segment(
         return Segment::VcsLocal;
     }
     if is_safe_command(&normalized) {
+        return Segment::ReadLocal;
+    }
+    // A `sed` whose options and script can only read and print (`sed_script`). Read from the RAW
+    // segment: the normalized one is lowercased and has its newlines folded into spaces.
+    if shell_form_is_readable(&normalized) && sed_script::reads_only(segment) {
         return Segment::ReadLocal;
     }
     // `date`, `gofmt -l`, `sed -n`, `git -C <path> show|log|status|diff`: reads that need a shape
@@ -2781,7 +2800,7 @@ mod tests {
     }
 
     /// A print by line address under `-n` is judged exactly as `head` and `tail` are, asserted as
-    /// pairs so the two cannot drift apart; every other `sed` stays pending.
+    /// pairs so the two cannot drift apart; a `sed` that writes or runs stays pending.
     #[test]
     fn a_sed_that_only_prints_by_line_address_is_judged_as_head_is() {
         assert_classification(
@@ -2823,7 +2842,6 @@ mod tests {
             ("sed -i 's/a/b/' f", "pending_approval", "unrecognized"),
             ("sed -n '1,40w out' f", "pending_approval", "unrecognized"),
             ("sed -n '1e rm -rf x' f", "deny", "destructive"),
-            ("sed -n -e '1,40p' f", "pending_approval", "unrecognized"),
             ("sed -n -f script.sed f", "pending_approval", "unrecognized"),
             (
                 "sed -n --in-place '1,40p' f",
@@ -2833,10 +2851,6 @@ mod tests {
             // GNU sed takes options after its operands.
             ("sed -n '1,40p' f -i", "pending_approval", "unrecognized"),
             ("sed -ni '1,40p' f", "pending_approval", "unrecognized"),
-            // Without `-n` every line prints as well.
-            ("sed '1,40p' f", "pending_approval", "unrecognized"),
-            ("sed -n '1,40p;5q' f", "pending_approval", "unrecognized"),
-            ("sed -n '/fn main/p' f", "pending_approval", "unrecognized"),
             // The shell expands `$p` here before sed sees the script.
             (r#"sed -n "10,$p" f"#, "pending_approval", "unrecognized"),
             ("sed -n 10,$p f", "pending_approval", "unrecognized"),
@@ -2845,6 +2859,70 @@ mod tests {
                 classify("Bash", &json!({ "command": command }), None),
                 decision,
                 action_class,
+            );
+        }
+
+        // A script that can only read and print is allowed whatever its commands, addresses and
+        // options (`sed_script`): a regex address, `-e`, no `-n`, `q`.
+        for command in [
+            "sed -n '/fn main/p' f",
+            "sed -n -e '1,40p' f",
+            "sed '1,40p' f",
+            "sed -n '1,40p;5q' f",
+        ] {
+            assert_classification(
+                classify("Bash", &json!({ "command": command }), None),
+                "allow",
+                "read-local",
+            );
+        }
+    }
+
+    /// A read-only `sed` script is allowed anywhere in a chain; one that writes or runs is not.
+    #[test]
+    fn a_sed_script_is_read_only_or_the_line_is_pending() {
+        assert_classification(
+            classify("Bash", &json!({ "command": "sed 's/a/b/' f | head" }), None),
+            "allow",
+            "read-local",
+        );
+        for command in [
+            "sed 's/a/b/w o' f",
+            "sed 's/a/b/e' f",
+            "sed 'r /etc/passwd' f",
+        ] {
+            assert_classification(
+                classify("Bash", &json!({ "command": command }), None),
+                "pending_approval",
+                "unrecognized",
+            );
+        }
+    }
+
+    /// A run's read-only `sed` print, chained with `;` and `|` to other read-only commands, is
+    /// allowed as a whole; the writing spellings of `sed` are not.
+    #[test]
+    fn a_read_only_sed_and_grep_chain_in_a_run_is_allowed() {
+        let worktree = Some(Path::new("C:/Projects/nucleos/.nucleos/worktrees/job-27"));
+        for command in [
+            r#"sed -n 315,335p scripts/check_invariants.py; grep -n "events.rs" scripts/check_invariants.py | head"#,
+            "grep x f | head",
+        ] {
+            for cwd in [None, worktree] {
+                assert_classification(
+                    classify("Bash", &json!({ "command": command }), cwd),
+                    "allow",
+                    "read-local",
+                );
+            }
+        }
+        // Asked with no workspace: inside one, `sed -i` of a plain substitution is an in-workspace
+        // edit, which `shell_edit_verdict` allows on purpose.
+        for command in ["sed -i s/a/b/ f", "sed -n 1p f > out"] {
+            assert_classification(
+                classify("Bash", &json!({ "command": command }), None),
+                "pending_approval",
+                "unrecognized",
             );
         }
     }
@@ -2994,33 +3072,41 @@ mod tests {
     #[test]
     fn the_leaf_self_check_admits_exactly_the_broker_wrapped_forms() {
         for command in [
-            "python scripts/heavy.py -- cargo fmt -p nucleos-core",
-            "python scripts/heavy.py cargo fmt -p nucleos_core",
-            "python ./scripts/heavy.py --prio 2 -- cargo fmt -p core",
-            r"python scripts\heavy.py -- cargo fmt -p core",
-            "python3 scripts/heavy.py -- python scripts/check_invariants.py",
-            "py scripts/heavy.py -- python scripts/check_invariants.py",
+            "python scripts/heavy.py --agent leaf-fec35b57 -- cargo fmt -p nucleos-core",
+            "python scripts/heavy.py --agent=leaf-a_1 cargo fmt -p nucleos_core",
+            "python ./scripts/heavy.py --prio 2 --agent leaf-x -- cargo fmt -p core",
+            r"python scripts\heavy.py --agent leaf-x -- cargo fmt -p core",
+            "python3 scripts/heavy.py --agent leaf-x -- python scripts/check_invariants.py",
+            "py scripts/heavy.py --kind fmt --agent leaf-x -- python scripts/check_invariants.py",
         ] {
             assert!(leaf_self_check_form(command, false), "{command}");
         }
         for command in [
             "cargo fmt -p core",
-            "python scripts/check_invariants.py",
-            "python scripts/heavy.py -- cargo fmt",
-            "python scripts/heavy.py -- cargo fmt --all",
-            "python scripts/heavy.py -- cargo fmt -p core --check",
-            "python scripts/heavy.py -- cargo fmt -p -x",
-            "python scripts/heavy.py -- cargo fmt -p core; rm x",
-            "python scripts/heavy.py -- cargo fmt -p core && ls",
-            "python scripts/heavy.py -- cargo fmt -p $(x)",
-            "python scripts/heavy.py -- cargo fmt -p \"core\"",
-            "python scripts/heavy.py -- cargo check -p core --tests",
-            "python scripts/heavy.py -- cargo test -p core",
-            "python scripts/heavy.py -- cargo clippy -p core",
-            "python scripts/heavy.py -- cargo build -p core",
-            "python scripts/heavy.py -- cargo fmt --workspace",
-            "python scripts/heavy.py -- python scripts/other.py",
-            "python scripts/heavy.py -- python scripts/check_invariants.py --fix",
+            "python scripts/heavy.py -- cargo fmt -p core",
+            "python scripts/heavy.py --agent orchestrator-x -- cargo fmt -p core",
+            "python scripts/heavy.py --agent leaf- -- cargo fmt -p core",
+            "python scripts/heavy.py --agent= -- cargo fmt -p core",
+            "python scripts/heavy.py --agent leaf-a.b -- cargo fmt -p core",
+            "python scripts/heavy.py --agent leaf-a/b -- cargo fmt -p core",
+            "python scripts/heavy.py --agent leaf-$N -- cargo fmt -p core",
+            "python scripts/heavy.py --agent leaf-a;b -- cargo fmt -p core",
+            "python scripts/heavy.py --agent leaf-a --agent leaf-b -- cargo fmt -p core",
+            "python scripts/heavy.py --agent -- cargo fmt -p core",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt --all",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt -p core --check",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt -p -x",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt -p core; rm x",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt -p core && ls",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt -p $(x)",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt -p \"core\"",
+            "python scripts/heavy.py --agent leaf-x -- cargo check -p core --tests",
+            "python scripts/heavy.py --agent leaf-x -- cargo test -p core",
+            "python scripts/heavy.py --agent leaf-x -- cargo clippy -p core",
+            "python scripts/heavy.py --agent leaf-x -- cargo build -p core",
+            "python scripts/heavy.py --agent leaf-x -- cargo fmt --workspace",
+            "python scripts/heavy.py --agent leaf-x -- python scripts/other.py",
             "python tools/heavy.py -- cargo fmt -p core",
             "python ../scripts/heavy.py -- cargo fmt -p core",
             "node scripts/heavy.py -- cargo fmt -p core",
@@ -3036,7 +3122,7 @@ mod tests {
     #[test]
     fn the_leaf_self_check_admits_its_harmless_dressing() {
         let fmt = "python scripts/heavy.py --agent leaf-b1835318 cargo fmt -p nucleos-core";
-        let inv = "python scripts/heavy.py -- python scripts/check_invariants.py";
+        let inv = "python scripts/heavy.py --agent leaf-x -- python scripts/check_invariants.py";
         for command in [
             format!("{fmt} 2>&1 | tail -5"),
             format!("{fmt} 2>&1 | tail -n 5"),
@@ -3056,7 +3142,7 @@ mod tests {
     /// Nothing the dressing could smuggle in.
     #[test]
     fn the_leaf_self_check_dressing_admits_no_execution_or_writes() {
-        let fmt = "python scripts/heavy.py cargo fmt -p core";
+        let fmt = "python scripts/heavy.py --agent leaf-x cargo fmt -p core";
         for command in [
             format!("{fmt} | sh"),
             format!("{fmt} | tail -5 | sh"),
@@ -3082,14 +3168,16 @@ mod tests {
 
     #[test]
     fn the_leaf_cargo_check_needs_the_flag() {
-        let command = "python scripts/heavy.py -- cargo check -p nucleos-core --tests";
+        let command =
+            "python scripts/heavy.py --agent leaf-x -- cargo check -p nucleos-core --tests";
         assert!(!leaf_self_check_form(command, false));
         assert!(leaf_self_check_form(command, true));
         for refused in [
-            "python scripts/heavy.py -- cargo check -p core",
-            "python scripts/heavy.py -- cargo check --workspace --tests",
-            "python scripts/heavy.py -- cargo check -p core --tests --release",
-            "python scripts/heavy.py -- cargo test -p core",
+            "python scripts/heavy.py --agent leaf-x -- cargo check -p core",
+            "python scripts/heavy.py --agent leaf-x -- cargo check --workspace --tests",
+            "python scripts/heavy.py -- cargo check -p core --tests",
+            "python scripts/heavy.py --agent leaf-x -- cargo check -p core --tests --release",
+            "python scripts/heavy.py --agent leaf-x -- cargo test -p core",
         ] {
             assert!(!leaf_self_check_form(refused, true), "{refused}");
         }
@@ -4247,13 +4335,13 @@ mod tests {
     fn a_command_nobody_knows_may_run_when_it_points_only_at_its_own_workspace() {
         let workspace = Path::new(r"C:\work\repo");
         for command in [
-            // A `sed` script that does anything but print by line address is on no list.
-            "sed '1,60!d' ./core/src/main.rs",
+            // A `sed` that writes (`w`) is on no list.
+            "sed '1,60w out.txt' ./core/src/main.rs",
             "awk '{print $1}' ./Cargo.toml",
             "./scripts/whatever.sh ./core",
             "jq '.name' ./package.json",
             // Absolute, and inside.
-            r"sed '1,60!d' C:\work\repo\core\src\main.rs",
+            r"sed '1,60w out.txt' C:\work\repo\core\src\main.rs",
         ] {
             let got = classify_asked_for(command, Some(workspace));
             assert_eq!(
@@ -4514,7 +4602,7 @@ mod tests {
     /// Without a workspace there is nothing to be confined to.
     #[test]
     fn confinement_needs_a_workspace_to_be_inside_of() {
-        let got = classify_asked_for("sed '1,60!d' ./core/src/main.rs", None);
+        let got = classify_asked_for("sed '1,60w out.txt' ./core/src/main.rs", None);
         assert_eq!(got.decision.decision, "pending_approval");
     }
 
@@ -4522,7 +4610,7 @@ mod tests {
     #[test]
     fn the_widening_reaches_nothing_that_did_not_ask_for_it() {
         let workspace = Path::new(r"C:\work\repo");
-        let command = "sed '1,60!d' ./core/src/main.rs";
+        let command = "sed '1,60w out.txt' ./core/src/main.rs";
 
         let asked = classify_asked_for(command, Some(workspace));
         assert_eq!(asked.decision.decision, "allow");
@@ -5329,7 +5417,7 @@ mod tests {
     /// It means the code; `shadow_decisions.policy_digest` covers the policy files.
     #[test]
     fn exposes_current_classifier_version() {
-        assert_eq!(CLASSIFIER_VERSION, 26);
+        assert_eq!(CLASSIFIER_VERSION, 27);
     }
 
     /// `(decision, action_class)` of a Bash line, with the cwd every test in this group uses.

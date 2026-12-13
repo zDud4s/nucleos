@@ -169,7 +169,18 @@ async fn sweep_one(
         .chain(observed.observation.last_transcript_write.iter())
         .cloned()
         .max();
-    if insert_feed(state, kind, &subject, run_id, &summary(kind), now, episode).await? {
+    if insert_feed(
+        state,
+        kind,
+        &subject,
+        run_id,
+        &summary(kind),
+        now,
+        episode,
+        None,
+    )
+    .await?
+    {
         report.reported.push((kind.to_owned(), subject));
     }
     if daemon
@@ -264,6 +275,7 @@ async fn continue_handoffs(
                     summary,
                     now,
                     None,
+                    None,
                 )
                 .await?;
                 if inserted {
@@ -293,6 +305,7 @@ async fn continue_handoffs(
                     None,
                     &summary,
                     now,
+                    None,
                     None,
                 )
                 .await?
@@ -339,6 +352,7 @@ fn summary(kind: &str) -> String {
     format!("{kind}; use POST /conductor/resume to continue or inspect the run.")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn insert_feed(
     state: &AppState,
     kind: &str,
@@ -347,6 +361,7 @@ async fn insert_feed(
     summary: &str,
     now: DateTime<Utc>,
     episode: Option<DateTime<Utc>>,
+    project_id: Option<&str>,
 ) -> sqlx::Result<bool> {
     let exists: Option<String> = sqlx::query_scalar(
         "SELECT created_at FROM feed WHERE kind = ? AND subject = ? ORDER BY id DESC LIMIT 1",
@@ -363,8 +378,10 @@ async fn insert_feed(
         }
     }
     sqlx::query(
-        "INSERT INTO feed (kind, summary, run_id, subject, created_at) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO feed (project_id, kind, summary, run_id, subject, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
+    .bind(project_id)
     .bind(kind)
     .bind(summary)
     .bind(run_id)
@@ -402,19 +419,25 @@ async fn terminal_feed(
             "Run timed out.",
             now,
             None,
+            None,
         )
         .await?
         {
             report.reported.push(("run_timed_out".to_owned(), subject));
         }
     }
-    let nodes: Vec<(String, String)> = sqlx::query_as(
-        "SELECT id, status FROM work_nodes WHERE kind != 'root' AND status IN ('done', 'failed', 'handoff') AND closed_at >= ? \
+    // A child node often carries no project of its own: the project comes from its root node or
+    // its tree job, so every node line can be prefixed with `[project]` by the announcer.
+    let nodes: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, status, COALESCE(project_id, \
+                  (SELECT r.project_id FROM work_nodes r WHERE r.id = work_nodes.root_id), \
+                  (SELECT t.project_id FROM tree_jobs t WHERE t.root_node_id = work_nodes.root_id)) \
+         FROM work_nodes WHERE kind != 'root' AND status IN ('done', 'failed', 'handoff') AND closed_at >= ? \
          AND COALESCE(summary, '') NOT LIKE 'Liveness sweep:%' \
          AND NOT EXISTS (SELECT 1 FROM feed f WHERE f.kind = 'node_' || work_nodes.status \
                          AND f.subject = 'node:' || work_nodes.id)",
     ).bind(since.to_rfc3339()).fetch_all(&state.pool).await?;
-    for (id, status) in nodes {
+    for (id, status, project_id) in nodes {
         if report.marked_nodes.contains(&id) {
             continue;
         }
@@ -428,6 +451,7 @@ async fn terminal_feed(
             &format!("Node {status}."),
             now,
             None,
+            project_id.as_deref(),
         )
         .await?
         {
@@ -1832,6 +1856,10 @@ mod tests {
         let state = state().await;
         let now = Utc::now();
         seed_closed_node(&state, "n1", "leaf", status, now - minutes(5)).await;
+        sqlx::query("UPDATE work_nodes SET project_id = 'proj' WHERE id = 'n1'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
 
         let first = tick(&state, &[], &limits(), now).await.unwrap();
         let second = tick(&state, &[], &limits(), now + minutes(1))
@@ -1841,6 +1869,13 @@ mod tests {
         let subject = node_key("n1");
         assert_eq!(rows(&state, kind, &subject).await, 1);
         assert_eq!(rows_about(&state, &subject).await, 1);
+        let project: Option<String> =
+            sqlx::query_scalar("SELECT project_id FROM feed WHERE subject = ?")
+                .bind(&subject)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(project.as_deref(), Some("proj"));
         assert_eq!(first.reported, [(kind.to_owned(), subject)]);
         assert!(second.reported.is_empty());
     }
@@ -1858,6 +1893,63 @@ mod tests {
     #[tokio::test]
     async fn node_handoff_gets_one_feed_line() {
         assert_one_node_line("handoff", "node_handoff").await;
+    }
+
+    /// A child node with no project of its own takes it from its root node, or else from its
+    /// tree job, so the announcer can prefix the line with `[project]`.
+    #[tokio::test]
+    async fn node_lines_record_the_project_of_their_root_or_tree() {
+        let state = state().await;
+        let now = Utc::now();
+        seed_node(&state, "root-a", "root", "running", None).await;
+        seed_node(&state, "root-b", "root", "running", None).await;
+        sqlx::query("UPDATE work_nodes SET project_id = 'from-root' WHERE id = 'root-a'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO tree_jobs (id, root_node_id, project_id, goal, state, manifest, \
+                                    created_at, updated_at) \
+             VALUES ('job-b', 'root-b', 'from-tree', 'goal', 'running', '{}', ?, ?)",
+        )
+        .bind(now.to_rfc3339())
+        .bind(now.to_rfc3339())
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        seed_closed_node(&state, "leaf-a", "leaf", "done", now - minutes(5)).await;
+        seed_closed_node(&state, "leaf-b", "leaf", "failed", now - minutes(5)).await;
+        for (leaf, root) in [("leaf-a", "root-a"), ("leaf-b", "root-b")] {
+            sqlx::query("UPDATE work_nodes SET root_id = ?, depth = 1 WHERE id = ?")
+                .bind(root)
+                .bind(leaf)
+                .execute(&state.pool)
+                .await
+                .unwrap();
+        }
+
+        tick(&state, &[], &limits(), now).await.unwrap();
+
+        let project = |subject: String| {
+            let pool = state.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT project_id FROM feed WHERE subject = ?",
+                )
+                .bind(subject)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(
+            project(node_key("leaf-a")).await.as_deref(),
+            Some("from-root")
+        );
+        assert_eq!(
+            project(node_key("leaf-b")).await.as_deref(),
+            Some("from-tree")
+        );
     }
 
     /// A settled pass reports nothing and adds no row; a node closed after it is still fed.

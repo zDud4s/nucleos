@@ -9,11 +9,18 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
 use crate::tests_map::{Seed, Warm};
+
+/// Present in a worktree's warm dir while a verification unit holds it; its content is the
+/// holding daemon's PID in decimal. The Python evictor reads it (and checks the PID is alive).
+pub const MARKER_HELD: &str = ".held";
+/// Infix of the name the evictor renames a dir to before deleting it (`<wt-id>.evicting-<pid>`).
+const EVICTING: &str = ".evicting-";
 
 pub const MARKER_WORKTREE: &str = ".worktree";
 pub const MARKER_USED: &str = ".last_used";
@@ -141,7 +148,24 @@ pub fn prepare(
     // Case is kept: the sweep checks this path exists, and Linux paths are case-sensitive.
     std::fs::write(wt_dir.join(MARKER_WORKTREE), lexical(worktree))?;
     std::fs::write(wt_dir.join(MARKER_USED), now_ms().to_string())?;
+    std::fs::write(wt_dir.join(MARKER_HELD), std::process::id().to_string())?;
     Ok(env)
+}
+
+/// The last holder lets go of `dir`: drops `.held` and restarts the idle clock (`.last_used`).
+/// A dir that is gone (evicted, forgotten) stays gone: nothing is recreated.
+pub fn release(dir: &Path) {
+    if !dir.is_dir() {
+        return;
+    }
+    if let Err(e) = std::fs::remove_file(dir.join(MARKER_HELD))
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(dir = %dir.display(), error = %e, "warm: cannot remove .held");
+    }
+    if let Err(e) = std::fs::write(dir.join(MARKER_USED), now_ms().to_string()) {
+        tracing::warn!(dir = %dir.display(), error = %e, "warm: cannot refresh .last_used");
+    }
 }
 
 /// Deletes one worktree's state. Missing is fine.
@@ -149,6 +173,163 @@ pub fn forget_worktree(root: &Path, project_id: &str, worktree: &Path) -> io::Re
     match std::fs::remove_dir_all(worktree_dir(root, project_id, worktree)?) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
+    }
+}
+
+/// Exported to a brokered unit: the base path of its start marker. `scripts/heavy.py` writes
+/// `<base>.seen` when it queues a command and `<base>.started` when it admits it, before it
+/// spawns the command.
+pub const START_MARKER_ENV: &str = "NUCLEOS_START_MARKER";
+
+/// Exported with [`START_MARKER_ENV`]: the removal guard of the unit's worktree dir. While that
+/// file exists the sweep is deciding about or removing the dir, and `heavy.py` waits for it to go
+/// before it starts the command.
+pub const START_GUARD_ENV: &str = "NUCLEOS_START_GUARD";
+
+/// Beside `warm/`, never inside it: the sweep walks `warm/` and would take these for worktree dirs.
+const START_DIR: &str = "warm-start";
+const SEEN_SUFFIX: &str = ".seen";
+const STARTED_SUFFIX: &str = ".started";
+const GUARD_SUFFIX: &str = ".removing";
+
+fn with_suffix(base: &Path, suffix: &str) -> PathBuf {
+    let mut name = base.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// The removal guard of a worktree dir (`<root>/warm/<project>/<wt-id>`): `<root>/warm-start/
+/// <project>/<wt-id>.removing`. `None` for a path that is not laid out like that.
+pub fn removal_guard(dir: &Path) -> Option<PathBuf> {
+    let id = dir.file_name()?;
+    let project_dir = dir.parent()?;
+    let project = project_dir.file_name()?;
+    let warm_dir = project_dir.parent()?;
+    if warm_dir.file_name()? != "warm" {
+        return None;
+    }
+    let mut name = id.to_os_string();
+    name.push(GUARD_SUFFIX);
+    Some(warm_dir.parent()?.join(START_DIR).join(project).join(name))
+}
+
+/// Raises the removal guard of `dir`; the file names the sweeping process, so a guard a dead
+/// daemon left behind is told from a live one. Create-then-check against the start marker is what
+/// serializes a sweep with an admission: whichever of the two files is created second sees the other.
+pub fn raise_guard(dir: &Path) -> io::Result<()> {
+    let guard = removal_guard(dir).ok_or_else(|| invalid("not a warm worktree dir"))?;
+    if let Some(parent) = guard.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(guard, guard_content(std::process::id(), own_start_token()))
+}
+
+/// `<pid> <start token>`, or just `<pid>` where the token cannot be read. The token is what
+/// `scripts/heavy.py` compares with a process's creation time (`proc_identity`): the creation
+/// FILETIME on Windows, `starttime` of `/proc/<pid>/stat` on Linux.
+fn guard_content(pid: u32, token: Option<u64>) -> String {
+    match token {
+        Some(token) => format!("{pid} {token}"),
+        None => pid.to_string(),
+    }
+}
+
+#[cfg(windows)]
+fn own_start_token() -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let (mut created, mut exited, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    // SAFETY: the pseudo-handle of the current process needs no closing; the out-pointers are
+    // valid locals.
+    let timed = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    } != 0;
+    timed.then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+#[cfg(target_os = "linux")]
+fn own_start_token() -> Option<u64> {
+    let raw = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // Field 22, counted after the parenthesised command name.
+    let rest = raw.get(raw.rfind(')')? + 2..)?;
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn own_start_token() -> Option<u64> {
+    None
+}
+
+/// Lowers the removal guard of `dir`; no guard is fine.
+pub fn lower_guard(dir: &Path) {
+    if let Some(guard) = removal_guard(dir) {
+        let _ = std::fs::remove_file(guard);
+    }
+}
+
+/// What one brokered unit tells the executor about its job: `<base>.seen` once `heavy.py` has
+/// queued it, `<base>.started` once `heavy.py` admits it. A unit that never writes `.seen` (an
+/// older broker, no broker at all) is never taken for queued, so its dir stays pinned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartMarker {
+    base: PathBuf,
+}
+
+impl StartMarker {
+    /// Every marker is unique (`unit-<id>-<claim>`): a reservation that outlives its unit's
+    /// requeue never touches the entry or files of the claim that follows. A crash leaves its
+    /// files behind (empty, tiny); a restarted counter reuses a name only after [`Self::reset`]
+    /// cleared it.
+    pub fn new(root: &Path, project_id: &str, unit: i64) -> io::Result<Self> {
+        static CLAIMS: AtomicU64 = AtomicU64::new(0);
+        check_project_id(project_id)?;
+        let claim = CLAIMS.fetch_add(1, Ordering::Relaxed);
+        Ok(Self {
+            base: root
+                .join(START_DIR)
+                .join(project_id)
+                .join(format!("unit-{unit}-{claim}")),
+        })
+    }
+
+    /// The path exported as [`START_MARKER_ENV`].
+    pub fn base(&self) -> &Path {
+        &self.base
+    }
+
+    /// Creates the marker's directory and drops what an earlier attempt of the unit left.
+    pub fn reset(&self) -> io::Result<()> {
+        if let Some(parent) = self.base.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        self.clear();
+        Ok(())
+    }
+
+    pub fn clear(&self) {
+        let _ = std::fs::remove_file(with_suffix(&self.base, SEEN_SUFFIX));
+        let _ = std::fs::remove_file(with_suffix(&self.base, STARTED_SUFFIX));
+    }
+
+    /// The broker has the command queued and has not admitted it.
+    pub fn is_queued(&self) -> bool {
+        with_suffix(&self.base, SEEN_SUFFIX).exists() && !self.has_started()
+    }
+
+    /// The broker admitted the command: its process may use the dir from here on.
+    pub fn has_started(&self) -> bool {
+        with_suffix(&self.base, STARTED_SUFFIX).exists()
     }
 }
 
@@ -315,6 +496,9 @@ pub fn sweep_counted(
             }
             if c.file_name() == SHARED {
                 shared = dir_size(&cpath);
+                continue;
+            }
+            if c.file_name().to_string_lossy().contains(EVICTING) {
                 continue;
             }
             let orphan = std::fs::read_to_string(cpath.join(MARKER_WORKTREE))
@@ -529,6 +713,46 @@ mod tests {
     }
 
     #[test]
+    fn prepare_writes_held_with_the_daemon_pid_and_recreates_a_gone_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let mut w = BTreeMap::new();
+        w.insert("X".to_string(), warm("target"));
+        prepare(root.path(), "proj", wt.path(), &w).unwrap();
+        let d = worktree_dir(root.path(), "proj", wt.path()).unwrap();
+        let pid = std::fs::read_to_string(d.join(MARKER_HELD)).unwrap();
+        assert_eq!(pid, std::process::id().to_string());
+        // The evictor removed the dir meanwhile: prepare brings it back, marker included.
+        std::fs::remove_dir_all(&d).unwrap();
+        prepare(root.path(), "proj", wt.path(), &w).unwrap();
+        assert!(d.join(MARKER_HELD).is_file() && d.join("target").is_dir());
+    }
+
+    #[test]
+    fn release_drops_held_and_refreshes_last_used() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let d = mk(root.path(), "p", "d1", wt.path(), Some("10"), 1);
+        std::fs::write(d.join(MARKER_HELD), "1").unwrap();
+        release(&d);
+        assert!(!d.join(MARKER_HELD).exists());
+        assert!(last_used(&d) > 10);
+        release(&d); // no .held any more: fine
+        let gone = root.path().join("warm/p/nope");
+        release(&gone);
+        assert!(!gone.exists());
+    }
+
+    #[test]
+    fn a_sweep_ignores_a_dir_being_evicted() {
+        let root = tempfile::tempdir().unwrap();
+        let gone = root.path().join("no-such-worktree");
+        let d = mk(root.path(), "p", "d1.evicting-42", &gone, Some("5"), 1000);
+        assert!(sweep_all(root.path(), &caps(0, 0)).is_empty());
+        assert!(d.exists());
+    }
+
+    #[test]
     fn forget_removes_only_that_worktree() {
         let root = tempfile::tempdir().unwrap();
         let a = tempfile::tempdir().unwrap();
@@ -701,5 +925,82 @@ mod tests {
         w.insert("X".to_string(), warm("../out"));
         let e = prepare(root.path(), "p", wt.path(), &w).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn the_removal_guard_lives_beside_warm_not_inside_it() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let dir = worktree_dir(root.path(), "proj", wt.path()).unwrap();
+        let guard = removal_guard(&dir).unwrap();
+        assert_eq!(
+            guard,
+            root.path()
+                .join("warm-start/proj")
+                .join(format!("{}.removing", worktree_id(wt.path())))
+        );
+        assert!(!guard.starts_with(root.path().join("warm")));
+        assert_eq!(removal_guard(&root.path().join("elsewhere/proj/abc")), None);
+        assert_eq!(removal_guard(Path::new("abc")), None);
+    }
+
+    #[test]
+    fn a_guard_is_raised_and_lowered() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("warm/proj/abc");
+        let guard = removal_guard(&dir).unwrap();
+        raise_guard(&dir).unwrap();
+        let content = std::fs::read_to_string(&guard).unwrap();
+        assert_eq!(
+            content,
+            guard_content(std::process::id(), own_start_token())
+        );
+        assert!(content.starts_with(&std::process::id().to_string()));
+        lower_guard(&dir);
+        assert!(!guard.exists());
+        lower_guard(&dir);
+        assert!(raise_guard(&root.path().join("not/a/warm/dir")).is_err());
+    }
+
+    #[test]
+    fn a_guard_carries_the_start_token_when_there_is_one() {
+        assert_eq!(guard_content(7, Some(99)), "7 99");
+        assert_eq!(guard_content(7, None), "7");
+        #[cfg(any(windows, target_os = "linux"))]
+        assert!(own_start_token().is_some());
+    }
+
+    #[test]
+    fn two_markers_of_one_unit_never_share_files() {
+        let root = tempfile::tempdir().unwrap();
+        let first = StartMarker::new(root.path(), "proj", 7).unwrap();
+        let second = StartMarker::new(root.path(), "proj", 7).unwrap();
+        assert_ne!(first, second);
+        first.reset().unwrap();
+        second.reset().unwrap();
+        std::fs::write(with_suffix(second.base(), SEEN_SUFFIX), "").unwrap();
+        first.clear();
+        assert!(second.is_queued(), "clearing one claim leaves the next");
+    }
+
+    #[test]
+    fn a_start_marker_is_queued_only_between_seen_and_started() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = StartMarker::new(root.path(), "proj", 7).unwrap();
+        marker.reset().unwrap();
+        assert!(
+            !marker.is_queued(),
+            "a broker that wrote nothing is not queued"
+        );
+        assert!(!marker.has_started());
+        std::fs::write(with_suffix(marker.base(), SEEN_SUFFIX), "").unwrap();
+        assert!(marker.is_queued());
+        std::fs::write(with_suffix(marker.base(), STARTED_SUFFIX), "").unwrap();
+        assert!(marker.has_started());
+        assert!(!marker.is_queued());
+        // A retry of the unit starts clean.
+        marker.reset().unwrap();
+        assert!(!marker.is_queued() && !marker.has_started());
+        assert!(StartMarker::new(root.path(), "a/b", 1).is_err());
     }
 }

@@ -10,7 +10,7 @@ import {
   type Tree,
   type TreeBranch,
 } from "../data/trees";
-import { Button, Disclosure, ErrorNote, Modal, PageHeader, Tip } from "../ui";
+import { Button, Disclosure, ErrorNote, Modal, PageHeader, QueryState, Tip } from "../ui";
 import { Diff } from "../ui/Diff";
 
 /** The page's one sentence: how many trees are waiting on the owner. */
@@ -32,17 +32,24 @@ export function Trees() {
         headline={headlineFor(trees.data)}
         actions={<Button onClick={() => setBriefing(true)}>Briefing</Button>}
       />
-      {trees.isError ? <ErrorNote>The trees could not be read.</ErrorNote> : null}
-      {trees.data !== undefined && trees.data.length === 0 ? (
-        <p className="text-sm text-text-faint">No trees yet.</p>
-      ) : null}
-      <ul className="flex flex-col gap-4">
-        {(trees.data ?? []).map((tree) => (
-          <li key={tree.id} data-testid={`tree-${tree.id}`}>
-            <TreeCard tree={tree} onViewDiff={(branch) => setDiff({ treeId: tree.id, branch })} />
-          </li>
-        ))}
-      </ul>
+      <QueryState
+        query={trees}
+        label="trees"
+        empty={<p className="text-sm text-text-faint">No trees yet.</p>}
+      >
+        {(data) => (
+          <ul className="flex flex-col gap-4">
+            {data.map((tree) => (
+              <li key={tree.id} data-testid={`tree-${tree.id}`}>
+                <TreeCard
+                  tree={tree}
+                  onViewDiff={(branch) => setDiff({ treeId: tree.id, branch })}
+                />
+              </li>
+            ))}
+          </ul>
+        )}
+      </QueryState>
       <BriefingPanel open={briefing} onOpenChange={setBriefing} />
       <BranchDiffModal target={diff} onClose={() => setDiff(null)} />
     </div>

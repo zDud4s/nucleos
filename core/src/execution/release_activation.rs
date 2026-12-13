@@ -766,8 +766,7 @@ mod tests {
         assert!(
             !crate::project::policy::land_targets(&pool, "alpha")
                 .await
-                .iter()
-                .any(|b| b == "master")
+                .contains(&"master".to_owned())
         );
     }
 

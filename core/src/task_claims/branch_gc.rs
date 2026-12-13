@@ -7,8 +7,8 @@
 //! not moved for [`BRANCH_GRACE_DAYS`]. Anything else is left alone, whatever its name.
 //!
 //! The first pass of a project never deletes: it writes the list it *would* delete to the feed as a
-//! `dry-run` line (nothing is deleted in silence), and the passes after it delete for real. The
-//! dry-run line is the marker, so a restart does not repeat it.
+//! `dry-run` line (nothing is deleted in silence), and the passes after it delete for real. A row in
+//! `branch_gc_dry_runs` is the marker, so a restart does not repeat it.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -123,9 +123,12 @@ pub async fn gc_project(
         feed(
             pool,
             project_id,
-            &line("dry-run: would delete", &doomed, doomed.len()),
+            &line("dry-run: would remove", &doomed, doomed.len()),
         )
         .await;
+        mark_dry_run_done(pool, project_id, now)
+            .await
+            .map_err(|e| e.to_string())?;
         return Ok(Pass::DryRun(doomed));
     }
     doomed.truncate(MAX_DELETES_PER_PASS);
@@ -142,7 +145,7 @@ pub async fn gc_project(
         }
     }
     if !deleted.is_empty() {
-        feed(pool, project_id, &line("deleted", &deleted, deleted.len())).await;
+        feed(pool, project_id, &line("removed", &deleted, deleted.len())).await;
     }
     Ok(Pass::Deleted(deleted))
 }
@@ -155,7 +158,8 @@ fn line(what: &str, names: &[String], total: usize) -> String {
     } else {
         String::new()
     };
-    format!("{what} {total} branches: {}{tail}", shown.join(", "))
+    let noun = if total == 1 { "branch" } else { "branches" };
+    format!("{what} {total} {noun}: {}{tail}", shown.join(", "))
 }
 
 async fn feed(pool: &SqlitePool, project_id: &str, text: &str) {
@@ -167,14 +171,25 @@ async fn feed(pool: &SqlitePool, project_id: &str, text: &str) {
 }
 
 async fn dry_run_done(pool: &SqlitePool, project_id: &str) -> sqlx::Result<bool> {
-    let (count,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM feed WHERE project_id = ? AND kind = ? AND summary LIKE 'dry-run%'",
-    )
-    .bind(project_id)
-    .bind(FEED_KIND)
-    .fetch_one(pool)
-    .await?;
-    Ok(count > 0)
+    let found: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM branch_gc_dry_runs WHERE project_id = ?")
+            .bind(project_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(found.is_some())
+}
+
+async fn mark_dry_run_done(
+    pool: &SqlitePool,
+    project_id: &str,
+    now: DateTime<Utc>,
+) -> sqlx::Result<()> {
+    sqlx::query("INSERT OR IGNORE INTO branch_gc_dry_runs (project_id, done_at) VALUES (?, ?)")
+        .bind(project_id)
+        .bind(now.to_rfc3339())
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 /// Local branches of the families this pass owns, with the tip and its committer time.
@@ -374,6 +389,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_dry_run_marker_lives_in_its_own_table_not_the_feed() {
+        let (pool, _c, repo) = setup().await;
+        assert!(!dry_run_done(&pool, PROJECT).await.unwrap());
+        assert!(matches!(
+            pass(&pool, &repo, Utc::now()).await,
+            Pass::DryRun(_)
+        ));
+        assert!(dry_run_done(&pool, PROJECT).await.unwrap());
+        // A feed line alone is not the marker.
+        sqlx::query("DELETE FROM feed WHERE kind = ?")
+            .bind(FEED_KIND)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(dry_run_done(&pool, PROJECT).await.unwrap());
+        assert!(!dry_run_done(&pool, "other").await.unwrap());
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN SELECT 1 FROM branch_gc_dry_runs WHERE project_id = ?",
+        )
+        .bind(PROJECT)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(plan.iter().all(|step| !step.3.contains("SCAN")), "{plan:?}");
+    }
+
+    #[tokio::test]
     async fn after_the_dry_run_a_merged_branch_goes_and_a_young_unmerged_one_stays() {
         let (pool, _c, repo) = setup().await;
         git(&repo, &["branch", "tree/merged"]);
@@ -384,7 +426,7 @@ mod tests {
         let left = branches(&repo);
         assert!(!left.contains(&"tree/merged".to_owned()), "{left:?}");
         assert!(left.contains(&"tree/young".to_owned()), "{left:?}");
-        assert!(feed_lines(&pool).await[1].starts_with("deleted"));
+        assert!(feed_lines(&pool).await[1].starts_with("removed 1 branch: tree/merged"));
     }
 
     #[tokio::test]

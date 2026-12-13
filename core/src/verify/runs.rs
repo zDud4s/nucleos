@@ -104,12 +104,15 @@ pub struct Row<'a> {
     pub output_tail: Option<&'a str>,
 }
 
+/// A `failed` row gets the unnamed marker in `failed_tests`: no red row leaves the column empty.
 pub async fn record(pool: &SqlitePool, row: &Row<'_>) -> Result<i64, sqlx::Error> {
+    let unnamed = (row.status == STATUS_FAILED)
+        .then(|| crate::verify::failures::unnamed_json(row.group_name.unwrap_or(row.argv)));
     let id = sqlx::query(
         "INSERT INTO verify_runs (project_id, worktree, sha, scope, origin, origin_id, ordinal, \
          requested_by, group_name, kind, argv, fingerprint, status, exit_code, duration_ms, \
-         started_at, finished_at, output_tail) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         started_at, finished_at, output_tail, failed_tests) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(row.project_id)
     .bind(row.worktree)
@@ -129,6 +132,7 @@ pub async fn record(pool: &SqlitePool, row: &Row<'_>) -> Result<i64, sqlx::Error
     .bind(row.started_at)
     .bind(row.finished_at)
     .bind(row.output_tail)
+    .bind(unnamed)
     .execute(pool)
     .await?
     .last_insert_rowid();
@@ -206,11 +210,45 @@ pub async fn timed_gate(
 
 /// The worktree's HEAD, or `None` when it is not a repository or git did not answer in time.
 async fn head_sha(worktree: &Path) -> Option<String> {
+    rev_parse(worktree, "HEAD").await
+}
+
+/// The git tree id of the worktree's HEAD commit: equal for two checkouts holding equal content,
+/// whatever their commit ids. `None` when it is not a repository, git did not answer in time, or
+/// the checkout has uncommitted changes (the tree id would not describe what a unit measures).
+async fn clean_tree_id(worktree: &Path) -> Option<String> {
+    let mut status = crate::execution::worktree::git();
+    status
+        .arg("-C")
+        .arg(worktree)
+        .args(["status", "--porcelain"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        status.env_remove(var);
+    }
+    let output = tokio::time::timeout(SHA_TIMEOUT, status.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() || !output.stdout.is_empty() {
+        return None;
+    }
+    rev_parse(worktree, "HEAD^{tree}").await
+}
+
+/// `git rev-parse <rev>` in `worktree`, or `None` on any failure.
+async fn rev_parse(worktree: &Path, rev: &str) -> Option<String> {
     let mut command = crate::execution::worktree::git();
     command
         .arg("-C")
         .arg(worktree)
-        .args(["rev-parse", "HEAD"])
+        .args(["rev-parse", rev])
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     // The unit measures the checkout at `worktree`: a GIT_DIR inherited from the environment the
@@ -311,6 +349,42 @@ pub async fn enqueue(pool: &SqlitePool, request: &Request, now_ms: i64) -> sqlx:
     let argv = serde_json::to_string(&request.argv).unwrap_or_else(|_| "[]".to_owned());
     // IMMEDIATE takes the write lock up front: in a deferred transaction two equal submits could
     // both run the join SELECT, both miss, and both insert (or the second would get SQLITE_BUSY).
+    // A post-gate request or a rerun never joins a unit of another worktree.
+    let cross_worktree = request.requested_by != REQUESTED_BY_POSTGATE
+        && !matches!(
+            request.requested_by.as_str(),
+            REQUESTED_BY_FLAKE_CHECK | REQUESTED_BY_BISECT | REQUESTED_BY_PROBE
+        );
+    // Read before the write lock is taken: git must not run inside the transaction for our own tree.
+    let own_tree = match &request.fingerprint {
+        Some(_) if cross_worktree => clean_tree_id(Path::new(&request.worktree)).await,
+        _ => None,
+    };
+    // Cross-worktree join candidates are resolved here, before the write lock: `clean_tree_id`
+    // shells out to git, and nothing inside the transaction may spawn a process.
+    let mut verified_ids: Vec<i64> = Vec::new();
+    if let (Some(own_tree), Some(fingerprint)) = (own_tree.as_deref(), request.fingerprint.as_ref())
+    {
+        let candidates: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT id, worktree FROM verify_runs WHERE status = 'running' \
+             AND project_id IS ? AND worktree <> ? AND group_name IS ? AND kind IS ? \
+             AND argv = ? AND fingerprint = ? ORDER BY id",
+        )
+        .bind(&request.project_id)
+        .bind(&request.worktree)
+        .bind(&request.group_name)
+        .bind(&request.kind)
+        .bind(&argv)
+        .bind(fingerprint)
+        .fetch_all(pool)
+        .await?;
+        // Sequential: `futures` is not a dependency of this crate, and candidates are few.
+        for (id, worktree) in candidates {
+            if clean_tree_id(Path::new(&worktree)).await.as_deref() == Some(own_tree) {
+                verified_ids.push(id);
+            }
+        }
+    }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     // A recheck (`flake-check`) or a bisection probe exists to run again: it never joins a unit
     // that is already in flight, whatever the fingerprint says.
@@ -343,6 +417,30 @@ pub async fn enqueue(pool: &SqlitePool, request: &Request, now_ms: i64) -> sqlx:
             .await?;
             tx.commit().await?;
             return Ok(Submitted { id, joined: true });
+        }
+        // An equal unit already running in another worktree holding the same git tree measures
+        // the same content: join it. Only a running unit, never a queued one. The candidates'
+        // trees were verified above, outside the transaction; here is one cheap re-check that a
+        // verified row is still running with the same identity.
+        for id in &verified_ids {
+            let still: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM verify_runs WHERE id = ? AND status = 'running' \
+                 AND project_id IS ? AND worktree <> ? AND group_name IS ? AND kind IS ? \
+                 AND argv = ? AND fingerprint = ?",
+            )
+            .bind(id)
+            .bind(&request.project_id)
+            .bind(&request.worktree)
+            .bind(&request.group_name)
+            .bind(&request.kind)
+            .bind(&argv)
+            .bind(fingerprint)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(id) = still {
+                tx.commit().await?;
+                return Ok(Submitted { id, joined: true });
+            }
         }
     }
     let id = sqlx::query(
@@ -466,7 +564,8 @@ pub async fn claim(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<Claimed>> 
     ))
 }
 
-/// Records how a running row ended.
+/// Records how a running row ended. A row that ends `failed` without ids from
+/// [`set_failed_tests`] gets the unnamed marker, in the same statement.
 pub async fn finish(
     pool: &SqlitePool,
     id: i64,
@@ -478,8 +577,11 @@ pub async fn finish(
     let finished_at = chrono::Utc::now().to_rfc3339();
     let output_tail = output_tail.map(tail);
     sqlx::query(
-        "UPDATE verify_runs SET status = ?, exit_code = ?, duration_ms = ?, finished_at = ?, \
-         output_tail = ? WHERE id = ? AND status = 'running'",
+        "UPDATE verify_runs SET status = ?1, exit_code = ?2, duration_ms = ?3, finished_at = ?4, \
+         output_tail = ?5, failed_tests = CASE WHEN ?1 = 'failed' AND failed_tests IS NULL \
+         THEN json_object('tests', json_array(?7 || COALESCE(group_name, argv)), \
+         'files', json_array()) ELSE failed_tests END \
+         WHERE id = ?6 AND status = 'running'",
     )
     .bind(status)
     .bind(exit_code)
@@ -487,6 +589,7 @@ pub async fn finish(
     .bind(finished_at)
     .bind(output_tail)
     .bind(id)
+    .bind(crate::verify::failures::UNNAMED_PREFIX)
     .execute(pool)
     .await?;
     Ok(())
@@ -742,7 +845,8 @@ pub async fn get_many(
                     duration_ms,
                     output_tail,
                     interruptions,
-                    failed_tests: failed_tests.and_then(|json| serde_json::from_str(&json).ok()),
+                    failed_tests: failed_tests
+                        .and_then(|json| crate::verify::failures::named_from_json(&json)),
                 },
             );
         }
@@ -777,7 +881,8 @@ pub async fn get(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<State>> {
             duration_ms,
             output_tail,
             interruptions,
-            failed_tests: failed_tests.and_then(|json| serde_json::from_str(&json).ok()),
+            failed_tests: failed_tests
+                .and_then(|json| crate::verify::failures::named_from_json(&json)),
         },
     ))
 }
@@ -1023,6 +1128,26 @@ mod tests {
 
     async fn test_pool() -> SqlitePool {
         crate::testdb::fresh_pool().await
+    }
+
+    #[tokio::test]
+    async fn the_running_reads_search_the_partial_running_index() {
+        let pool = test_pool().await;
+        for sql in [
+            "SELECT id, started_at, timeout_ms FROM verify_runs WHERE status = 'running'",
+            "SELECT COUNT(*) FROM verify_runs WHERE status = 'running'",
+        ] {
+            let plan: Vec<(i64, i64, i64, String)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert!(
+                plan.iter().any(|step| step.3.starts_with("SEARCH")
+                    && step.3.contains("INDEX verify_runs_running")),
+                "{sql}: {plan:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1457,6 +1582,110 @@ mod tests {
         assert_eq!(state.output_tail.as_deref(), Some("ok"));
     }
 
+    async fn stored_failed_tests(pool: &SqlitePool, id: i64) -> Option<serde_json::Value> {
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT failed_tests FROM verify_runs WHERE id = ?")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        stored.map(|json| serde_json::from_str(&json).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_red_unit_that_named_no_test_stores_the_marker_and_reads_as_none() {
+        let pool = test_pool().await;
+        let id = enqueue(&pool, &queue_request(ORIGIN_VERIFY, 1, "/w", &["x"]), 100)
+            .await
+            .unwrap()
+            .id;
+        claim(&pool, id).await.unwrap().unwrap();
+        finish(&pool, id, STATUS_FAILED, Some(1), 1, Some("error: clippy"))
+            .await
+            .unwrap();
+        assert_eq!(
+            stored_failed_tests(&pool, id).await,
+            Some(serde_json::json!({ "tests": ["unnamed:core"], "files": [] }))
+        );
+        assert!(
+            get(&pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .failed_tests
+                .is_none()
+        );
+        assert!(
+            get_many(&pool, &[id]).await.unwrap()[&id]
+                .failed_tests
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_red_unit_keeps_the_ids_it_parsed() {
+        let pool = test_pool().await;
+        let id = enqueue(&pool, &request(None, 1), 100).await.unwrap().id;
+        claim(&pool, id).await.unwrap().unwrap();
+        let parsed = crate::verify::failures::Failures {
+            tests: ["a::t".to_owned()].into(),
+            files: Default::default(),
+        };
+        set_failed_tests(&pool, id, &parsed).await.unwrap();
+        finish(&pool, id, STATUS_FAILED, Some(1), 1, None)
+            .await
+            .unwrap();
+        let read = get(&pool, id).await.unwrap().unwrap().failed_tests;
+        assert_eq!(read.unwrap().tests, parsed.tests);
+    }
+
+    #[tokio::test]
+    async fn a_unit_that_is_not_red_stores_no_failed_tests() {
+        let pool = test_pool().await;
+        for (n, status) in [(1, STATUS_PASSED), (2, STATUS_ERRORED)] {
+            let id = enqueue(&pool, &queue_request(ORIGIN_VERIFY, n, "/w", &["x"]), 100)
+                .await
+                .unwrap()
+                .id;
+            claim(&pool, id).await.unwrap().unwrap();
+            finish(&pool, id, status, None, 1, None).await.unwrap();
+            assert_eq!(stored_failed_tests(&pool, id).await, None, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recorded_red_stores_the_marker() {
+        let pool = test_pool().await;
+        let mut row = Row {
+            project_id: Some("alpha"),
+            worktree: "/w",
+            sha: None,
+            scope: SCOPE_FULL,
+            origin: ORIGIN_VERIFY,
+            origin_id: Some(1),
+            ordinal: None,
+            requested_by: "agent",
+            group_name: None,
+            kind: Some("lint"),
+            argv: "npm run lint",
+            fingerprint: None,
+            status: STATUS_FAILED,
+            exit_code: Some(1),
+            duration_ms: 1,
+            started_at: "2026-11-22T02:00:00+00:00",
+            finished_at: "2026-11-22T02:00:01+00:00",
+            output_tail: None,
+        };
+        let red = record(&pool, &row).await.unwrap();
+        assert_eq!(
+            stored_failed_tests(&pool, red).await,
+            Some(serde_json::json!({ "tests": ["unnamed:npm run lint"], "files": [] }))
+        );
+        row.status = STATUS_PASSED;
+        let green = record(&pool, &row).await.unwrap();
+        assert_eq!(stored_failed_tests(&pool, green).await, None);
+    }
+
     #[tokio::test]
     async fn an_equal_request_joins_the_one_in_flight() {
         let pool = test_pool().await;
@@ -1477,6 +1706,106 @@ mod tests {
         let second = enqueue(&pool, &recheck, 101).await.unwrap();
         assert!(!second.joined);
         assert_ne!(first.id, second.id);
+    }
+
+    /// A committed git repository holding `core/a.rs` with `text`: two of them with the same text
+    /// hold the same git tree, whatever their paths and commit ids.
+    fn repo_holding(text: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::create_dir_all(dir.path().join("core")).unwrap();
+        std::fs::write(dir.path().join("core/a.rs"), text).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "init"]);
+        dir
+    }
+
+    /// `request(Some("fp"), ..)` in `worktree`.
+    fn request_in(worktree: &Path) -> Request {
+        Request {
+            worktree: worktree.to_string_lossy().into_owned(),
+            ..request(Some("fp"), PRIORITY_INTERACTIVE)
+        }
+    }
+
+    /// Enqueues an equal unit in `first` and starts it, so it is running, not queued.
+    async fn running_in(pool: &SqlitePool, first: &Path) -> i64 {
+        let id = enqueue(pool, &request_in(first), 100).await.unwrap().id;
+        claim(pool, id).await.unwrap().unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn an_equal_running_unit_of_another_worktree_is_joined() {
+        let pool = test_pool().await;
+        let one = repo_holding("fn a() {}\n");
+        let two = repo_holding("fn a() {}\n");
+        let running = running_in(&pool, one.path()).await;
+
+        let second = enqueue(&pool, &request_in(two.path()), 200).await.unwrap();
+        assert!(second.joined);
+        assert_eq!(second.id, running);
+        assert_eq!(row_count(&pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn an_equal_unit_with_another_tree_id_is_not_joined() {
+        let pool = test_pool().await;
+        let one = repo_holding("fn a() {}\n");
+        let two = repo_holding("fn a() { changed(); }\n");
+        let running = running_in(&pool, one.path()).await;
+
+        let second = enqueue(&pool, &request_in(two.path()), 200).await.unwrap();
+        assert!(!second.joined);
+        assert_ne!(second.id, running);
+        assert_eq!(row_count(&pool).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_postgate_request_never_joins_another_worktrees_unit() {
+        let pool = test_pool().await;
+        let one = repo_holding("fn a() {}\n");
+        let two = repo_holding("fn a() {}\n");
+        let running = running_in(&pool, one.path()).await;
+
+        let mut postgate = request_in(two.path());
+        postgate.requested_by = REQUESTED_BY_POSTGATE.to_owned();
+        postgate.priority = PRIORITY_POSTGATE;
+        let second = enqueue(&pool, &postgate, 200).await.unwrap();
+        assert!(!second.joined);
+        assert_ne!(second.id, running);
+        assert_eq!(row_count(&pool).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_probe_or_recheck_never_joins_another_worktree() {
+        let pool = test_pool().await;
+        let one = repo_holding("fn a() {}\n");
+        let two = repo_holding("fn a() {}\n");
+        let running = running_in(&pool, one.path()).await;
+
+        for requested_by in [
+            REQUESTED_BY_PROBE,
+            REQUESTED_BY_FLAKE_CHECK,
+            REQUESTED_BY_BISECT,
+        ] {
+            let mut rerun = request_in(two.path());
+            rerun.requested_by = requested_by.to_owned();
+            let second = enqueue(&pool, &rerun, 200).await.unwrap();
+            assert!(!second.joined, "{requested_by} joined");
+            assert_ne!(second.id, running, "{requested_by} joined");
+        }
     }
 
     #[tokio::test]

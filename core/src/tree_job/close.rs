@@ -182,10 +182,12 @@ fn table_id(trimmed: &str) -> Option<String> {
 ///
 /// A top branch node whose branch is not `merged` or `dropped` (a docs branch: `done` or `dropped`),
 /// and the root of a job that is not finished, do not close on a report. A valid `done`, `blocked`,
-/// `failed` or `handoff` report is recorded instead: the handoff file is written, `handoff_path` is
-/// set, the `report` transition is stored under the node's run id, and the node stays `running`
-/// for the driver to close later. A `contract_request` or `split` report on a top branch node is
-/// still refused (409); a node with no run cannot record and is refused too.
+/// `failed`, `handoff` or `split` report is recorded instead: the handoff file is written,
+/// `handoff_path` is set, the `report` transition is stored under the node's run id (a `split`
+/// stores its status, `done`), and the node stays `running` for the driver to close later. An
+/// orchestrator at the top of a branch splits while its branch is building, so its `split` report
+/// must be recorded, or its run ends with no report. A `contract_request` report on a top branch
+/// node is still refused (409); a node with no run cannot record and is refused too.
 pub async fn close_node(
     pool: &SqlitePool,
     state_dir: &Path,
@@ -249,17 +251,21 @@ pub async fn close_node(
         None => None,
     };
 
+    // A held top node records its split in every state (tickets #786, #787): the report stands
+    // under its run (status `done`) and the driver keeps the branch waiting for the children, so
+    // the run ending is not read as a run without a report.
     let records = holds
         && matches!(
             parsed.outcome.as_str(),
-            "done" | "blocked" | "failed" | "handoff"
+            "done" | "blocked" | "failed" | "handoff" | "split"
         );
     if let Some(branch) = held_branch
         && !records
     {
         return Err(NodeError::Conflict(format!(
             "node {node_id} is the top node of branch {}, which is {}; it closes only once the \
-             branch is merged or dropped, and a {} report cannot be recorded meanwhile",
+             branch is merged or dropped, and a {} report cannot be recorded meanwhile (only done, blocked, failed, handoff or \
+             split can)",
             branch.name, branch.state, parsed.outcome
         ))
         .into());
@@ -1270,8 +1276,7 @@ mod tests {
     }
 
     /// Recording is not a way round the checks: a broken report is returned to the agent as before,
-    /// and a report that is not about the node's own work (a contract request, a split) is still
-    /// a 409 while the branch is at work. Neither leaves a trace.
+    /// and a contract request is still a 409 while the branch is at work. Neither leaves a trace.
     #[tokio::test]
     async fn a_branch_top_node_still_refuses_an_invalid_report() {
         let fx = Fixture::new(None).await;
@@ -1293,12 +1298,70 @@ mod tests {
         fx.assert_untouched(top).await;
         assert!(transitions(&fx.pool, &top.id).await.is_empty());
 
-        for outcome in ["contract_request", "split"] {
-            let message = conflict(fx.send(top, &outcome_report(top, outcome), None).await);
+        let message = conflict(
+            fx.send(top, &outcome_report(top, "contract_request"), None)
+                .await,
+        );
 
-            assert!(message.contains("building"), "{outcome}: {message:?}");
-            fx.assert_untouched(top).await;
-            assert!(transitions(&fx.pool, &top.id).await.is_empty(), "{outcome}");
+        assert!(message.contains("building"), "{message:?}");
+        fx.assert_untouched(top).await;
+        assert!(transitions(&fx.pool, &top.id).await.is_empty());
+    }
+
+    /// Ticket #786: an orchestrator at the top of a branch splits while its branch is building (its
+    /// child may even be `pending`). The split report is recorded as its status, `done`, and the
+    /// node stays running, so its run does not end without a report.
+    #[tokio::test]
+    async fn a_top_branch_node_records_a_split_report_in_every_state_short_of_merged_or_dropped() {
+        for state in BRANCH_STATES {
+            if matches!(state, "merged" | "dropped") {
+                continue;
+            }
+            let fx = Fixture::new(None).await;
+            let top = &fx.leaf;
+            fx.set_branches(vec![branch("api", "backend", state, &top.id)])
+                .await;
+            set_run(&fx.pool, &top.id, "7").await;
+            let report = outcome_report(top, "split");
+
+            let recorded = fx.send(top, &report, None).await.unwrap();
+
+            fx.assert_recorded(top, &recorded, &report, "7", "done")
+                .await;
+        }
+    }
+
+    /// Ticket #787: a top node that split while its branch builds records the split (as `done`)
+    /// and stays running when the branch has a child, built or still pending a slot, so its run
+    /// ending is not read as a run without a report.
+    #[tokio::test]
+    async fn a_branch_top_node_with_a_child_records_its_split_and_stays_running() {
+        for pending in [false, true] {
+            let fx = Fixture::new(None).await;
+            let top = &fx.leaf;
+            let mut branches = vec![branch("api", "backend", "building", &top.id)];
+            if !pending {
+                let mut kid = branch("api-x", "backend", "building", "kid-node");
+                kid.parent = Some("api".to_owned());
+                branches.push(kid);
+            }
+            fx.set_branches(branches).await;
+            if pending {
+                let mut job = store::load(&fx.pool, JOB).await.unwrap().unwrap();
+                job.manifest.extra.insert(
+                    "pending_starts".to_owned(),
+                    serde_json::json!({ "api-x": { "caller": top.id, "parent": "api" } }),
+                );
+                store::update(&fx.pool, &job).await.unwrap();
+            }
+            set_run(&fx.pool, &top.id, "7").await;
+            let report = outcome_report(top, "split");
+
+            let recorded = fx.send(top, &report, None).await.unwrap();
+
+            assert_eq!(recorded.status, "running", "pending: {pending}");
+            fx.assert_recorded(top, &recorded, &report, "7", "done")
+                .await;
         }
     }
 

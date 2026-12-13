@@ -1182,6 +1182,29 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn sweep_trees_query_uses_indexes_instead_of_scanning() {
+        let pool = crate::testdb::fresh_pool().await;
+        let rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN SELECT t.id FROM tree_jobs t
+              WHERE t.state = 'finished' AND t.updated_at >= ?
+                AND t.project_id IS NOT NULL AND t.project_id <> ''
+                AND NOT EXISTS (SELECT 1 FROM distill_queue q
+                                 WHERE q.tree_id = t.id AND q.cause IN ('tree_landed', 'tree_failed'))
+              ORDER BY t.updated_at DESC LIMIT 50",
+        )
+        .bind("2026-01-01")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let text = rows.iter().map(|r| r.3.as_str()).collect::<Vec<_>>().join(
+            "
+",
+        );
+        assert!(text.contains("tree_jobs_by_state_updated"), "{text}");
+        assert!(text.contains("distill_queue_by_tree"), "{text}");
+    }
+
     // ----- 17: the daily model-call cap -----
 
     async fn seed_done(pool: &SqlitePool, job_id: i64, error: Option<&str>, at: DateTime<Utc>) {

@@ -86,7 +86,8 @@
               "D3",
               "D6",
               "D4",
-              "D5"
+              "D5",
+              "CTX"
             ],
             "propose": [
               "F1",
@@ -347,6 +348,64 @@
       "additionalProperties": false,
       "description": "The context-fit card's thresholds. A partial or absent block is valid: every field has the spec default.",
       "properties": {
+        "learn_budget_min_nodes": {
+          "default": 10,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "learn_max_pointers": {
+          "default": 5,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "learn_min_nodes": {
+          "default": 3,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "learn_sample_limit": {
+          "default": 300,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "learn_small_fit_share": {
+          "default": 0.5,
+          "format": "double",
+          "type": "number"
+        },
+        "learn_small_peak_percent": {
+          "default": 30,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "learn_split_share": {
+          "default": 0.3,
+          "format": "double",
+          "type": "number"
+        },
+        "learn_step_down_percent": {
+          "default": 75,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "learn_step_up_percent": {
+          "default": 125,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "learn_window_days": {
+          "default": 30,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "o1_unread_share": {
           "default": 0.5,
           "format": "double",
@@ -371,6 +430,12 @@
         },
         "o3_window_days": {
           "default": 30,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "recompute_batch": {
+          "default": 20,
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
@@ -1038,7 +1103,8 @@
             "D3",
             "D6",
             "D4",
-            "D5"
+            "D5",
+            "CTX"
           ],
           "propose": [
             "F1",
@@ -1066,11 +1132,22 @@
     "context_fit": {
       "$ref": "#/$defs/DevtimeContextFitConfig",
       "default": {
+        "learn_budget_min_nodes": 10,
+        "learn_max_pointers": 5,
+        "learn_min_nodes": 3,
+        "learn_sample_limit": 300,
+        "learn_small_fit_share": 0.5,
+        "learn_small_peak_percent": 30,
+        "learn_split_share": 0.3,
+        "learn_step_down_percent": 75,
+        "learn_step_up_percent": 125,
+        "learn_window_days": 30,
         "o1_unread_share": 0.5,
         "o2_initial_share": 0.4,
         "o3_min_nodes": 20,
         "o3_pct": 90,
         "o3_window_days": 30,
+        "recompute_batch": 20,
         "s2_handoffs": 2,
         "s5_peak_share": 0.8,
         "u1_reads": 8

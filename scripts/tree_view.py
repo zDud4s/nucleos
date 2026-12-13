@@ -327,11 +327,14 @@ def split_trees(trees: list[dict], now: float) -> tuple[list[dict], list[dict]]:
 # ------------------------------------------------------------------ drawing
 
 ICONS = {"running": ("●", "CYAN"), "done": ("✓", "GREEN"), "failed": ("✗", "RED"),
-         "blocked": ("!", "YELLOW"), "waiting": ("?", "YELLOW"), "handoff": ("!", "YELLOW"), "planned": ("○", "DIM")}
+         "blocked": ("!", "YELLOW"), "waiting": ("?", "YELLOW"), "handoff": ("!", "YELLOW"), "planned": ("○", "DIM"),
+         "dropped": ("–", "DIM")}
 STALE_YELLOW_S = 15 * 60  # a running leaf quiet this long turns yellow ...
 STALE_RED_S = 45 * 60  # ... and red from here
 WIDE_COLS = 160  # from this width the list uses two columns, or a broker summary on the right
 SIDE_COLS = 44
+COLUMN_MIN_COLS = 90  # each of the two running-tree columns needs at least this many columns
+GUTTER_WIDTH = 3  # ` │ ` between the two columns
 DONE_ID = "__done__"  # the synthetic row that stands for the collapsed done leaves
 REVERSE = "\x1b[7m"
 
@@ -401,11 +404,24 @@ def leaf_job(tree: dict, node: dict, jobs: list[dict]) -> dict | None:
     return next((j for j in jobs if job_matches(j, tree["id"], node)), None)
 
 
+def node_status(tree: dict, node: dict) -> str:
+    """The node's status, settled by its branch: a branch that merged is done and one that was
+    dropped is neither done nor failed, whatever an earlier attempt of its node ended as. A node
+    still running keeps its status."""
+    status = str(node.get("status") or "")
+    if status == "running" or not is_leaf(node):
+        return status
+    state = next((b.get("state") for b in tree.get("branches") or []
+                  if b.get("name") == node.get("title")), None)
+    return "done" if state == "merged" else "dropped" if state == "dropped" else status
+
+
 def leaf_stats(tree: dict, nodes: list[dict]) -> tuple[int, int]:
-    """(done, total) leaves; without loaded nodes, merged branches over all branches."""
-    leaves = [n for n in nodes if is_leaf(n)]
+    """(done, total) leaves, dropped ones not counted; without loaded nodes, merged branches over
+    all branches."""
+    leaves = [n for n in nodes if is_leaf(n) and node_status(tree, n) != "dropped"]
     if leaves:
-        return sum(1 for n in leaves if n.get("status") == "done"), len(leaves)
+        return sum(1 for n in leaves if node_status(tree, n) == "done"), len(leaves)
     branches = [b for b in tree.get("branches") or [] if b.get("state") != "dropped"]
     return sum(1 for b in branches if b.get("state") == "merged"), len(branches)
 
@@ -525,9 +541,9 @@ def tree_word(tree: dict, nodes: list[dict]) -> tuple[str, str]:
         return ("parked" if any(b.get("state") == "parked" for b in tree.get("branches") or [])
                 else "idle"), "DIM"
     leaves = [n for n in nodes if is_leaf(n)]
-    if any(n.get("status") == "failed" for n in leaves):
+    if any(node_status(tree, n) == "failed" for n in leaves):
         return "failed", "RED"
-    if any(n.get("status") in ("blocked", "handoff") for n in leaves) and not any(
+    if any(node_status(tree, n) in ("blocked", "handoff") for n in leaves) and not any(
             n.get("status") == "running" for n in leaves):
         return "blocked", "YELLOW"
     return "", "DIM"
@@ -540,7 +556,7 @@ def tree_problem(tree: dict, nodes: list[dict], jobs: list[dict], now: float) ->
     for n in nodes:
         if not is_leaf(n):
             continue
-        if n.get("status") in ("failed", "blocked", "handoff"):
+        if node_status(tree, n) in ("failed", "blocked", "handoff"):
             return True
         if n.get("status") == "running" and not waits_on_owner(tree, n) and not leaf_job(tree, n, jobs):
             age = node_age(n, tree, now)
@@ -684,17 +700,15 @@ def node_lines(tree: dict, nodes: list[dict], jobs: list[dict], now: float, widt
     tw = min(max((len(str(n.get("title") or n["id"])) for n in real), default=0), 40 if detail else 30)
     orch = any(n.get("kind") == "orchestrator" for n in real)
     waits = {n["id"] for n in real if waits_on_owner(tree, n)}
-    shown = lambda n: "waiting" if n["id"] in waits else str(n.get("status") or "")  # noqa: E731
+    shown = lambda n: "waiting" if n["id"] in waits else node_status(tree, n)  # noqa: E731
     sw = max((len(shown(n)) for n in real), default=0)
     out = []
-    for n, prefix in rows:
-        if n["id"] == DONE_ID:
-            out.append(f"{hw.DIM}{prefix}✓ {n['title']}{hw.RESET}")
-            continue
+    ages: dict[str, str] = {}
+    jobs_of: dict[str, dict | None] = {}
+    for n in real:
         status = shown(n)
-        colour = {"done": hw.GREEN, "failed": hw.RED, "blocked": hw.YELLOW, "handoff": hw.YELLOW,
-                  "waiting": hw.YELLOW, "planned": hw.DIM}.get(status, "")
         job = leaf_job(tree, n, jobs) if status == "running" else None
+        jobs_of[n["id"]] = job
         age = ""
         if is_leaf(n) and status in ("running", "waiting"):
             secs = node_age(n, tree, now)
@@ -704,11 +718,23 @@ def node_lines(tree: dict, nodes: list[dict], jobs: list[dict], now: float, widt
             if job is None and secs is not None:
                 tint = hw.DIM if status == "waiting" else age_colour(secs)
                 age = f"{tint}{fmt_age(secs)}{hw.RESET}"
+        ages[n["id"]] = age
+    aw = max((hw.visible_len(a) for a in ages.values()), default=0)  # 0 when no row shows an age
+    for n, prefix in rows:
+        if n["id"] == DONE_ID:
+            out.append(f"{hw.DIM}{prefix}✓ {n['title']}{hw.RESET}")
+            continue
+        status = shown(n)
+        colour = {"done": hw.GREEN, "failed": hw.RED, "blocked": hw.YELLOW, "handoff": hw.YELLOW,
+                  "waiting": hw.YELLOW, "planned": hw.DIM, "dropped": hw.DIM}.get(status, "")
+        job = jobs_of[n["id"]]
+        age = ages[n["id"]]
         cells = [hw.pad(trunc(str(n.get("title") or n["id"]), tw), tw)]
         if orch:
             cells.append(hw.pad(f"{hw.DIM}orch{hw.RESET}" if n.get("kind") == "orchestrator" else "", 4))
         cells.append(f"{colour}{hw.pad(status, sw)}{hw.RESET}")
-        cells.append(lpad(age, 5))
+        if aw:
+            cells.append(lpad(age, aw))
         extra = []
         if ctx_pct(n) and (detail or status == "running"):
             extra.append(ctx_pct(n))
@@ -889,6 +915,30 @@ def broker_lines(jobs: list[dict]) -> list[str]:
     return out
 
 
+def two_up(pinned: list[tuple[str, int, str | None]], col_w: int) -> list[tuple[str, int, str | None]]:
+    """Lay the pinned running section out in two columns. The first line is the section title and
+    stays full width; the tree blocks (a block starts at a line carrying a tree id) are never split:
+    the left column takes whole blocks in order, the right column the rest, and the cut is the one
+    that makes the taller column shortest."""
+    hw = _hw()
+    blocks: list[list[str]] = []
+    for text, _, tid in pinned[1:]:
+        if tid is not None or not blocks:
+            blocks.append([])
+        blocks[-1].append(text)
+    sizes = [len(b) for b in blocks]
+    cut = min(range(len(blocks) + 1), key=lambda k: (max(sum(sizes[:k]), sum(sizes[k:])), k))
+    left = [l for b in blocks[:cut] for l in b]
+    right = [l for b in blocks[cut:] for l in b]
+    sep = f" {hw.DIM}│{hw.RESET} "
+    out = [pinned[0]]
+    for i in range(max(len(left), len(right))):
+        a_ = hw.clip(left[i], col_w) if i < len(left) else ""
+        b_ = hw.clip(right[i], col_w) if i < len(right) else ""
+        out.append(((hw.pad(a_, col_w) + sep + b_).rstrip(), 0, None))
+    return out
+
+
 KEY_HINT = "↑↓ select · Enter detail · Esc back · b broker · q quit"
 HINT_MIN_ROWS = 10
 
@@ -923,14 +973,16 @@ def render_trees(snap: dict, cols: int, rows: int, jobs: list[dict] | None = Non
         pk: list[str] = []  # the kind of each pinned / scrolling line, for the scroll notes
         rk: list[str] = []
 
-        def build(width: int):
+        def build(width: int, block_w: int | None = None):
             """(pinned, rest): lines as (text, weight in trees, tree id of a selectable head), the
-            running trees first and always whole, then the part that scrolls."""
+            running trees first and always whole, then the part that scrolls. `block_w` is the width
+            of a running tree block when it is narrower than the screen (two columns)."""
             pinned, rest = [], []
             pk.clear()
             rk.clear()
             for i, t in enumerate(running):
-                lines = tree_block(t, node_map.get(t["id"], []), jobs, now, widths, width, t["id"] == sel)
+                lines = tree_block(t, node_map.get(t["id"], []), jobs, now, widths, block_w or width,
+                                   t["id"] == sel)
                 if i == 0:
                     pinned.append((f"{hw.BOLD}RUNNING ({len(running)}){hw.RESET}", 0, None))
                 pinned += [(l, 1 if j == 0 else 0, t["id"] if j == 0 else None) for j, l in enumerate(lines)]
@@ -953,13 +1005,21 @@ def render_trees(snap: dict, cols: int, rows: int, jobs: list[dict] | None = Non
 
         body: list[str] = []
         side = cols - 3 - SIDE_COLS
-        if wide:  # size the question lines to the tree rows, so the broker panel sits right after them
+        two = len(running) >= 2 and cols >= 2 * COLUMN_MIN_COLS + GUTTER_WIDTH
+        if two:  # the running trees side by side; the other sections stay full width
+            col_w = (cols - GUTTER_WIDTH) // 2
+            pinned, rest = build(cols, col_w)
+            pinned = two_up(pinned, col_w)
+            two = len(pinned) <= avail - 4  # else single column, where the running trees scroll too
+        if two:
+            pass
+        elif wide:  # size the question lines to the tree rows, so the broker panel sits right after them
             rows_w = max((hw.visible_len(l) for t in running for l in tree_block(
                 t, node_map.get(t["id"], []), jobs, now, widths, cols, question=False)), default=0)
             pinned, rest = build(max(40, min(rows_w, side)))
         else:
             pinned, rest = build(cols)
-        if wide and len(pinned) + len(rest) <= avail:
+        if wide and not two and len(pinned) + len(rest) <= avail:
             left = [l for l, _, _ in pinned + rest]
             lw = min(max((hw.visible_len(l) for l in left), default=0), side)
             right = broker_lines(jobs)
@@ -968,9 +1028,9 @@ def render_trees(snap: dict, cols: int, rows: int, jobs: list[dict] | None = Non
                 a_ = hw.clip(left[i], lw) if i < len(left) else ""
                 body.append(hw.pad(a_, lw) + sep + (hw.clip(right[i], cols - lw - 3) if i < len(right) else ""))
         else:
-            if wide:
+            if wide and not two:
                 pinned, rest = build(cols)
-            if len(pinned) > avail - 4:  # no room to pin the running trees: everything scrolls
+            if not two and len(pinned) > avail - 4:  # no room to pin the running trees: everything scrolls
                 pinned, rest = [], pinned + rest
                 rk[:] = pk + rk
             body = [l for l, _, _ in pinned]

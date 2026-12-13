@@ -290,8 +290,40 @@ const SESSION_KEPT_PROMPT: &str = "Your session is continued as it was: the node
 
 /// Whether a transcript of `fill` tokens is small enough to continue: strictly below half of the
 /// leaf budget, so the continued session keeps room to finish. The rest restarts cold.
-pub(super) fn fits_for_resume(fill: i64, leaf_budget: i64) -> bool {
+pub(crate) fn fits_for_resume(fill: i64, leaf_budget: i64) -> bool {
     fill > 0 && fill * 2 < leaf_budget
+}
+
+/// The session a relaunch under `key` continues, with what it is told; `None` starts it cold.
+///
+/// The relaunch of an interrupted node (`resume-` or `died-<dead run>`, no suffix) continues its
+/// session, and so do the fix, rescue and wrap relaunches of a run that finished or was
+/// interrupted: the session already holds the node packet, so it is given only the relaunch's own
+/// sentence. Both need the transcript below half the leaf budget, so a run that died at its context
+/// ceiling (or a failed one) starts cold.
+async fn resume_for(
+    state: &AppState,
+    launch: &StoredLaunch,
+    dead_run: &str,
+    key: &str,
+    prompt_suffix: Option<&str>,
+) -> Option<super::node_run::ResumeFrom> {
+    match prompt_suffix {
+        None if resumes_interrupted(key) => {
+            resumable_session(state, launch, dead_run, &["interrupted"])
+                .await
+                .map(|session| (session, CONTINUE_PROMPT.to_owned()))
+        }
+        Some(suffix) if CONTINUING_PREFIXES.iter().any(|p| key.starts_with(p)) => {
+            resumable_session(state, launch, dead_run, &["interrupted", "completed"])
+                .await
+                .map(|session| {
+                    let prompt = format!("{SESSION_KEPT_PROMPT}\n\n{}", suffix.trim());
+                    (session, prompt)
+                })
+        }
+        _ => None,
+    }
 }
 
 /// The session to continue for the node whose run `dead_run` was interrupted, or `None` when the
@@ -347,7 +379,7 @@ async fn resumable_session(
 /// tree runs: the engine must declare `resume` and the launch path must be able to hold the run to
 /// that engine (`node_run::keep_engine`), since an id only the engine that wrote it can read. A run
 /// with no recorded runner ran on the default one.
-fn session_resumes_here(runner: Option<&str>) -> bool {
+pub(crate) fn session_resumes_here(runner: Option<&str>) -> bool {
     let engine = runner.unwrap_or(crate::engines::CLAUDE);
     crate::engines::adapters::engine_facts::node_resume_supported(engine)
         && crate::agents::capabilities::can_resume(engine)
@@ -387,15 +419,11 @@ async fn branch_is_parked(
     })
 }
 
-/// Why the tree budget refuses an automatic relaunch of `node_id`, or `None` when it permits one
-/// (or the node has no tree row). The owner's answer relaunch does not ask: the owner decided.
-pub(super) async fn budget_refusal(pool: &SqlitePool, node_id: &str) -> Option<String> {
-    match budget_gate(pool, node_id).await {
-        // A budget that could not be read is no limit: it is not a refusal to park on.
-        BudgetGate::Open | BudgetGate::Unreadable => None,
-        BudgetGate::Refused(reason) => Some(reason),
-    }
-}
+/// The error a paid start returns when the tree budget could not be read: nothing started and
+/// nothing is parked, so the caller waits for a later tick. It reads as a "try later" refusal
+/// (see `rescue::is_exec_refusal`).
+pub(super) const BUDGET_UNREADABLE: &str =
+    "try later: the tree budget could not be read, so no paid run was started";
 
 /// What the tree budget says about an automatic relaunch of a node.
 #[derive(Debug, PartialEq)]
@@ -409,7 +437,8 @@ pub(super) enum BudgetGate {
     Unreadable,
 }
 
-/// [`budget_refusal`] that keeps a database error apart from "permitted".
+/// What the tree budget says about an automatic relaunch of `node_id`, keeping a database error
+/// apart from "permitted". The owner's answer relaunch does not ask: the owner decided.
 pub(super) async fn budget_gate(pool: &SqlitePool, node_id: &str) -> BudgetGate {
     let root: Result<Option<String>, _> =
         sqlx::query_scalar("SELECT root_id FROM work_nodes WHERE id = ?")
@@ -521,14 +550,24 @@ pub async fn relaunch_resumed(state: &AppState, resumed: &store::Resumed) -> Rel
             if run_ended_for_good(pool, &run_id).await.unwrap_or(true) {
                 continue;
             }
-            if let Some(reason) = budget_refusal(pool, &node).await {
-                // The boot does not spend past the tree's limit: the owner is asked once.
-                let question = refusal_question(&node, &reason);
-                if let Err(error) = decisions::park_or_ask(pool, job_id, &node, &question).await {
-                    tracing::warn!(%node, %error, "could not park a node over the tree budget");
+            match budget_gate(pool, &node).await {
+                BudgetGate::Open => {}
+                BudgetGate::Refused(reason) => {
+                    // The boot does not spend past the tree's limit: the owner is asked once.
+                    let question = refusal_question(&node, &reason);
+                    if let Err(error) = decisions::park_or_ask(pool, job_id, &node, &question).await
+                    {
+                        tracing::warn!(%node, %error, "could not park a node over the tree budget");
+                    }
+                    note_skipped(pool, &mut relaunched, &node, reason).await;
+                    continue;
                 }
-                note_skipped(pool, &mut relaunched, &node, reason).await;
-                continue;
+                // Unknown is not permitted: nothing is spent and nothing is parked; a later pass
+                // (or the watchdog) asks again.
+                BudgetGate::Unreadable => {
+                    note_skipped(pool, &mut relaunched, &node, BUDGET_UNREADABLE.to_owned()).await;
+                    continue;
+                }
             }
             let proposed = format!("{RESUME_PREFIX}{run_id}");
             // The sweep may have claimed this dead run first: its key is then ours too.
@@ -578,27 +617,7 @@ pub(super) async fn relaunch_node(
                 Some(suffix) => format!("{}{suffix}", launch.prompt),
                 None => launch.prompt.clone(),
             };
-            // The relaunch of an interrupted node (`resume-` or `died-<dead run>`, no suffix)
-            // continues its session, and so do the fix, rescue and wrap relaunches of a run that
-            // finished or was interrupted: the session already holds the node packet, so
-            // it is given only the relaunch's own sentence. Both need the transcript below half the
-            // leaf budget, so a run that died at its context ceiling (or a failed one) starts cold.
-            let resume = match prompt_suffix {
-                None if resumes_interrupted(key) => {
-                    resumable_session(state, &launch, dead_run, &["interrupted"])
-                        .await
-                        .map(|session| (session, CONTINUE_PROMPT.to_owned()))
-                }
-                Some(suffix) if CONTINUING_PREFIXES.iter().any(|p| key.starts_with(p)) => {
-                    resumable_session(state, &launch, dead_run, &["interrupted", "completed"])
-                        .await
-                        .map(|session| {
-                            let prompt = format!("{SESSION_KEPT_PROMPT}\n\n{}", suffix.trim());
-                            (session, prompt)
-                        })
-                }
-                _ => None,
-            };
+            let resume = resume_for(state, &launch, dead_run, key, prompt_suffix).await;
             start_again_resuming(state, &launch, key, prompt, resume).await
         }
         Ok(None) => Err(format!("run {dead_run} is gone and no launch was stored")),
@@ -1097,16 +1116,9 @@ mod tests {
         assert_eq!(started, 1);
     }
 
-    /// The boot relaunch is automatic, so the tree budget stops it: the node keeps its dead run and
-    /// the owner is asked, once.
-    #[tokio::test]
-    async fn a_resumed_node_at_boot_is_not_relaunched_past_the_budget() {
-        let (state, _runner) = crate::execution::runs::testkit::test_state_with_runner(
-            Some(Duration::from_secs(60)),
-            Duration::from_secs(600),
-        )
-        .await;
-        let pool = &state.pool;
+    /// A building branch whose `running` node lost its run (72, `interrupted`, $5 spent) to a
+    /// restart, with a stored launch: what the boot relaunch starts again.
+    async fn seed_interrupted_boot_node(pool: &SqlitePool) {
         let mut manifest = Manifest::new(JOB, "feat/relaunch", "Resume it", "C:/nowhere", &[]);
         let mut branch = Branch::new("branch", &["core/src/**".to_owned()], "core", None);
         branch.state = "building".to_owned();
@@ -1163,6 +1175,19 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    /// The boot relaunch is automatic, so the tree budget stops it: the node keeps its dead run and
+    /// the owner is asked, once.
+    #[tokio::test]
+    async fn a_resumed_node_at_boot_is_not_relaunched_past_the_budget() {
+        let (state, _runner) = crate::execution::runs::testkit::test_state_with_runner(
+            Some(Duration::from_secs(60)),
+            Duration::from_secs(600),
+        )
+        .await;
+        let pool = &state.pool;
+        seed_interrupted_boot_node(pool).await;
         sqlx::query(
             "INSERT INTO tree_budgets (tree_id, limit_usd, soft_pct, created_at, updated_at) \
              VALUES (?, 1.0, 80.0, ?, ?)",
@@ -1199,6 +1224,54 @@ mod tests {
         assert!(asked[0].to_lowercase().contains("budget"), "{:?}", asked[0]);
         let stored = store::load(pool, JOB).await.unwrap().unwrap();
         assert_eq!(stored.manifest.branches["branch"].state, "parked");
+    }
+
+    /// A budget that could not be read is no permission: the boot starts no paid run, and it is no
+    /// refusal either, so nothing is parked or asked (AC23). A later pass asks again.
+    #[tokio::test]
+    async fn a_resumed_node_at_boot_is_left_alone_when_the_budget_is_unreadable() {
+        let (state, _runner) = crate::execution::runs::testkit::test_state_with_runner(
+            Some(Duration::from_secs(60)),
+            Duration::from_secs(600),
+        )
+        .await;
+        let pool = &state.pool;
+        seed_interrupted_boot_node(pool).await;
+        // The budget read fails: `permits_next_node` answers `Retry`.
+        sqlx::query("DROP TABLE tree_budgets")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(budget_gate(pool, NODE).await, BudgetGate::Unreadable);
+        let resumed = store::Resumed {
+            jobs: vec![JOB.to_owned()],
+            ..Default::default()
+        };
+
+        let relaunched = relaunch_resumed(&state, &resumed).await;
+
+        assert!(relaunched.started.is_empty(), "{relaunched:?}");
+        assert!(
+            relaunched
+                .skipped
+                .iter()
+                .any(|(node, reason)| node == NODE && reason == BUDGET_UNREADABLE),
+            "{relaunched:?}"
+        );
+        let run: String = sqlx::query_scalar("SELECT run_id FROM work_nodes WHERE id = ?")
+            .bind(NODE)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(run, "72", "no new run was started");
+        let asked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM decisions WHERE node_id = ?")
+            .bind(NODE)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(asked, 0, "nothing is asked on an unreadable budget");
+        let stored = store::load(pool, JOB).await.unwrap().unwrap();
+        assert_eq!(stored.manifest.branches["branch"].state, "building");
     }
 
     #[test]
@@ -1309,6 +1382,33 @@ mod tests {
             resumable_session(&state, &worktree_launch(), "91", &["interrupted"]).await,
             None,
             "the boot relaunch resumes interrupted runs only"
+        );
+    }
+
+    /// AC28 (F3): a fix of an interrupted node resumes its session, as a rescue and a wrap do,
+    /// and is told only its own sentence; a transcript past half the leaf budget starts cold.
+    #[tokio::test]
+    async fn a_fix_rescue_or_wrap_of_an_interrupted_node_resumes_its_session() {
+        let (state, _runner) = crate::execution::runs::testkit::test_state_with_runner(
+            Some(Duration::from_secs(60)),
+            Duration::from_secs(600),
+        )
+        .await;
+        seed_resume_run(&state.pool, 95, "interrupted", Some(40_000)).await;
+        seed_resume_run(&state.pool, 96, "interrupted", Some(90_000)).await;
+        let launch = worktree_launch();
+
+        for key in ["fix-95", "rescue-95", "wrap-95"] {
+            let (session, told) = resume_for(&state, &launch, "95", key, Some("\n\nFix it."))
+                .await
+                .unwrap_or_else(|| panic!("{key} starts cold"));
+            assert_eq!(session, "sess-abc", "{key}");
+            assert_eq!(told, format!("{SESSION_KEPT_PROMPT}\n\nFix it."), "{key}");
+        }
+        assert_eq!(
+            resume_for(&state, &launch, "96", "fix-96", Some("\n\nFix it.")).await,
+            None,
+            "too full to continue"
         );
     }
 
