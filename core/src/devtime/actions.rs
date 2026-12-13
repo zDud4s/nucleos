@@ -5,6 +5,7 @@
 #![allow(dead_code)] // the wiring step (2.4) is the caller
 
 pub mod deliver;
+pub mod fit_report;
 pub mod holdout;
 pub mod inject;
 pub mod outcome;
