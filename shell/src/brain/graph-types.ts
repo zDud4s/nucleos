@@ -8,7 +8,7 @@ import type { KnownLayer } from "../data/knowledge";
  * it is reached.
  */
 
-export type GNodeKind = "note" | "knowledge" | "project" | "contact" | "mail" | "file" | "job" | "theme";
+export type GNodeKind = "note" | "knowledge" | "project" | "contact" | "mail" | "file" | "job" | "theme" | "folder";
 
 /** Which way an item leans for the shared Estado filter; `unknown` is a status this shell has no word for. */
 export type StateBucket = "in_force" | "proposed" | "out" | "unknown";
@@ -29,7 +29,7 @@ export interface GNode {
 }
 
 /** A note link carries its `link_type`; `supersedes_k` is knowledge → the row it replaced; `scope` is knowledge → its project. */
-export type GEdgeType = "relates" | "supports" | "contradicts" | "details" | "supersedes" | "supersedes_k" | "scope" | "member";
+export type GEdgeType = "relates" | "supports" | "contradicts" | "details" | "supersedes" | "supersedes_k" | "scope" | "member" | "in_folder";
 
 export interface GEdge {
   id: string;
