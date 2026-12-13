@@ -522,8 +522,8 @@ pub async fn mirror_step(
     let mut out = Vec::new();
     let mut next = cursor;
 
-    let runs: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, COALESCE(prompt, ''), COALESCE(status, ''), stdout FROM runs
+    let runs: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT id, COALESCE(prompt, ''), COALESCE(status, '') FROM runs
          WHERE chat_id = ? AND mode = 'assistant' AND id > ? ORDER BY id",
     )
     .bind(chat_id)
@@ -531,7 +531,7 @@ pub async fn mirror_step(
     .fetch_all(pool)
     .await
     .unwrap_or_default();
-    for (id, prompt, status, stdout) in runs {
+    for (id, prompt, status) in runs {
         if id > next.person {
             out.push(panel_message("person", strip_panel_prefix(&prompt)));
             next.person = id;
@@ -539,10 +539,13 @@ pub async fn mirror_step(
         if matches!(status.as_str(), "running" | "queued" | "pending") {
             break;
         }
-        if status == "completed"
-            && let Some(reply) = stdout.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        {
-            out.push(panel_message("agent", reply));
+        if status == "completed" {
+            let stdout = crate::execution::runs::run_output::stdout(pool, id)
+                .await
+                .unwrap_or_default();
+            if let Some(reply) = stdout.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(panel_message("agent", reply));
+            }
         }
         next.run = id;
     }

@@ -368,13 +368,19 @@ pub(super) async fn quota_resume_at(
     let Ok(number) = run_id.parse::<i64>() else {
         return Ok(None);
     };
-    let stdout: Option<Option<String>> =
-        sqlx::query_scalar("SELECT stdout FROM runs WHERE id = ? AND status = 'failed'")
+    let failed: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM runs WHERE id = ? AND status = 'failed'")
             .bind(number)
             .fetch_optional(pool)
             .await
             .map_err(|e| e.to_string())?;
-    let Some(Some(stdout)) = stdout else {
+    let stdout = match failed {
+        Some(id) => crate::execution::runs::run_output::stdout(pool, id)
+            .await
+            .map_err(|e| e.to_string())?,
+        None => None,
+    };
+    let Some(stdout) = stdout else {
         return Ok(None);
     };
     let ended = run_ended_at(pool, run_id).await;
@@ -398,14 +404,20 @@ async fn transient_death(
     let Ok(number) = run_id.parse::<i64>() else {
         return Ok(None);
     };
-    let row: Option<(Option<String>, Option<String>, String)> = sqlx::query_as(
-        "SELECT stdout, completed_at, created_at FROM runs WHERE id = ? AND status = 'failed'",
+    let row: Option<(Option<String>, String)> = sqlx::query_as(
+        "SELECT completed_at, created_at FROM runs WHERE id = ? AND status = 'failed'",
     )
     .bind(number)
     .fetch_optional(pool)
     .await
     .map_err(|e| e.to_string())?;
-    let Some((Some(stdout), completed_at, created_at)) = row else {
+    let Some((completed_at, created_at)) = row else {
+        return Ok(None);
+    };
+    let Some(stdout) = crate::execution::runs::run_output::stdout(pool, number)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
         return Ok(None);
     };
     if !crate::execution::runner::failed_on_a_transient_api_error(&stdout) {

@@ -20,6 +20,7 @@ mod provisioning;
 mod replica_search;
 mod resolution;
 mod resume;
+pub mod run_output;
 mod run_stream;
 mod spawn;
 pub mod transient;
@@ -10354,8 +10355,37 @@ tests:
         kinds
     }
 
+    #[tokio::test]
+    async fn the_automatic_backup_starts_only_once_settled_idle_and_alone() {
+        let db = crate::storage::TempDb::new().await;
+        let lock = nucleos_base::maintenance::MaintenanceLock::new();
+        {
+            let _busy = db.pool.acquire().await.unwrap();
+            assert!(auto_backup_gate(&db.pool, &lock, true).is_none(), "busy");
+        }
+        let mut guard = None;
+        for _ in 0..200 {
+            assert!(
+                auto_backup_gate(&db.pool, &lock, false).is_none(),
+                "startup has not settled"
+            );
+            guard = auto_backup_gate(&db.pool, &lock, true);
+            if guard.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(guard.is_some(), "settled and idle: the copy starts");
+        assert!(
+            auto_backup_gate(&db.pool, &lock, true).is_none(),
+            "another maintenance task is running"
+        );
+        db.close().await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_automatic_backup_waits_out_the_startup_grace() {
+        assert!(AUTO_BACKUP_STARTUP_GRACE >= std::time::Duration::from_secs(30 * 60));
         let start = tokio::time::Instant::now();
         let slack = std::time::Duration::from_secs(1);
         let mut ticker = auto_backup_ticker();

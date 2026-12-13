@@ -170,28 +170,48 @@ pub async fn history_window_after(
     chat_id: &str,
     floor: i64,
 ) -> sqlx::Result<(Vec<(String, String)>, Vec<(String, String)>)> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT prompt, stdout FROM runs
-          WHERE chat_id = ?
-            AND mode = 'assistant'
-            AND status = 'completed'
-            AND stdout IS NOT NULL
-            AND stdout <> ''
-            AND id > max(
-                      (SELECT COALESCE(MAX(id), 0) FROM runs
-                        WHERE chat_id = ? AND read_untrusted = 1),
-                      COALESCE((SELECT cleared_after_run_id FROM chats
-                                 WHERE chat_id = ?), 0), ?)
-          ORDER BY id DESC
-          LIMIT ?",
-    )
-    .bind(chat_id)
-    .bind(chat_id)
-    .bind(chat_id)
-    .bind(floor)
-    .bind(HISTORY_TURNS + ROLLED_UP_TURNS)
-    .fetch_all(pool)
-    .await?;
+    // The reply is read through the run-output reader, so a run whose reply is empty is skipped
+    // here and the next page of ids tops the window up to the same size the SQL filter gave.
+    let wanted = HISTORY_TURNS + ROLLED_UP_TURNS;
+    let mut rows: Vec<(String, String)> = Vec::new();
+    let mut before = i64::MAX;
+    while (rows.len() as i64) < wanted {
+        let page: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT id, prompt FROM runs
+              WHERE chat_id = ?
+                AND mode = 'assistant'
+                AND status = 'completed'
+                AND id < ?
+                AND id > max(
+                          (SELECT COALESCE(MAX(id), 0) FROM runs
+                            WHERE chat_id = ? AND read_untrusted = 1),
+                          COALESCE((SELECT cleared_after_run_id FROM chats
+                                     WHERE chat_id = ?), 0), ?)
+              ORDER BY id DESC
+              LIMIT ?",
+        )
+        .bind(chat_id)
+        .bind(before)
+        .bind(chat_id)
+        .bind(chat_id)
+        .bind(floor)
+        .bind(wanted)
+        .fetch_all(pool)
+        .await?;
+        let Some((last, _)) = page.last() else {
+            break;
+        };
+        before = *last;
+        for (id, prompt) in page {
+            if (rows.len() as i64) >= wanted {
+                break;
+            }
+            let answer = crate::execution::runs::run_output::stdout(pool, id).await?;
+            if let Some(answer) = answer.filter(|text| !text.is_empty()) {
+                rows.push((prompt, answer));
+            }
+        }
+    }
 
     // Trimmed newest-first, then flipped, so the exchanges that survive a tight budget are the
     // recent ones. Dropping from the other end would keep the oldest and answer a question about
