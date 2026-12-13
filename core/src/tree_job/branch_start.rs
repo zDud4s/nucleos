@@ -412,7 +412,8 @@ pub(super) async fn remember_pending_start(
         return Ok(());
     }
     if !job.manifest.branches.contains_key(name)
-        && let Some(error) = super::slots::pending_overlap(&job.manifest, name, pending.paths)
+        && let Some(error) =
+            super::slots::pending_overlap(&job.manifest, name, pending.paths, pending.base)
     {
         return Err(refuse(StatusCode::CONFLICT, error));
     }
