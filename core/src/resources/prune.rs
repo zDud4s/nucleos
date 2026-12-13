@@ -186,7 +186,16 @@ mod tests {
 
     fn age_secs(path: &Path, secs: i64) {
         let when = UNIX_EPOCH + Duration::from_secs(u64::try_from(NOW - secs).unwrap());
-        let file = std::fs::File::open(path).unwrap();
+        // Setting times needs write access; a directory also needs FILE_FLAG_BACKUP_SEMANTICS on
+        // Windows to be opened as a handle at all.
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0200_0000);
+        }
+        let file = options.open(path).unwrap();
         file.set_modified(when).unwrap();
     }
 
