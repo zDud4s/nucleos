@@ -158,7 +158,9 @@ mod tests {
         let manifest = serde_json::json!({
             "version": 1, "tree_id": id, "feature_branch": "f", "goal": "g",
             "created_at": updated, "state": state, "project_root": "/p",
-            "dirty_owner_files": ["a"], "branches": {"b": {"state": "merged"}},
+            "dirty_owner_files": ["a"],
+            "branches": {"b": {"name": "b", "paths": [], "layer": "leaf",
+                "state": "merged", "gates": [], "reviews": []}},
             "records": [{"x": 1}], "attempts": {"b": 1}, "costs_gb": {},
             "disk_samples": [1], "park": null
         });
