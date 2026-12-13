@@ -433,18 +433,12 @@ mod tests {
 
         // Now a small text: the column wins, the ref is cleared, the old file is an orphan.
         write_row(&db.pool, id, "tiny").await;
-        assert_eq!(
-            stdout(&db.pool, id).await.unwrap().as_deref(),
-            Some("tiny")
-        );
+        assert_eq!(stdout(&db.pool, id).await.unwrap().as_deref(), Some("tiny"));
         let store = store_for(&db.pool).await.unwrap();
         assert!(store.read(&ref_two).is_ok());
         sweep_orphans(&db.pool, None, Duration::ZERO).await.unwrap();
         assert!(store.read(&ref_two).is_err(), "the unreferenced file goes");
-        assert_eq!(
-            stdout(&db.pool, id).await.unwrap().as_deref(),
-            Some("tiny")
-        );
+        assert_eq!(stdout(&db.pool, id).await.unwrap().as_deref(), Some("tiny"));
         db.close().await;
     }
 
