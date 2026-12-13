@@ -48,6 +48,34 @@ pub(super) fn holder_of(row: &TaskRow) -> Option<Holder> {
 pub(super) struct RedFailures {
     pub tests: Vec<String>,
     pub files: Vec<String>,
+    /// The failing steps with a bounded tail of their output, kept in the incident's `detail`
+    /// (`red_output`) so the output outlives the verify ticket.
+    pub output: Vec<RedUnitOutput>,
+}
+
+/// Most failed units whose output the incident keeps.
+const MAX_OUTPUT_UNITS: usize = 5;
+/// Bytes of output kept per failed unit (the end of it, where the runner prints its summary).
+const MAX_OUTPUT_TAIL_BYTES: usize = 4096;
+
+/// One failed unit of the gate's ticket: which step it was and the end of what it printed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct RedUnitOutput {
+    pub step: String,
+    pub exit_code: Option<i64>,
+    pub tail: String,
+}
+
+/// `text` cut to its last `max` bytes, on a char boundary, marked when something was dropped.
+pub(super) fn cap_tail(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut start = text.len() - max;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("[...cut]\n{}", &text[start..])
 }
 
 /// Folds `(failed_tests, failed_files)` of each failed unit into sorted, deduplicated lists. A unit
@@ -66,6 +94,7 @@ pub(super) fn fold_failures<'a>(
     RedFailures {
         tests: tests.into_iter().collect(),
         files: files.into_iter().collect(),
+        output: Vec::new(),
     }
 }
 
@@ -86,6 +115,9 @@ pub(super) fn red_patch(
     patch.insert("red_groups".to_owned(), json!(red_groups));
     if !failures.tests.is_empty() {
         patch.insert("red_tests".to_owned(), json!(failures.tests));
+    }
+    if !failures.output.is_empty() {
+        patch.insert("red_output".to_owned(), json!(failures.output));
     }
     for (name, value) in [
         ("red_since_sha", red_since_sha),
@@ -192,13 +224,26 @@ async fn store_detail(
 /// What the failed units of the gate's ticket name. Read from the ticket's `failed_tests` and
 /// `failed_files`, never from `output_tail`.
 pub(super) fn failures_of_ticket(ticket: &crate::verify::plan::Ticket) -> RedFailures {
-    fold_failures(
-        ticket
-            .units
-            .iter()
-            .filter(|unit| unit.status == "failed")
-            .map(|unit| (unit.failed_tests.as_deref(), unit.failed_files.as_slice())),
-    )
+    let failed = || ticket.units.iter().filter(|unit| unit.status == "failed");
+    let mut failures = fold_failures(
+        failed().map(|unit| (unit.failed_tests.as_deref(), unit.failed_files.as_slice())),
+    );
+    failures.output = failed()
+        .take(MAX_OUTPUT_UNITS)
+        .map(|unit| {
+            let argv = unit.argv.join(" ");
+            let tail = unit.output_tail.as_deref().unwrap_or("");
+            RedUnitOutput {
+                step: match unit.group.as_deref() {
+                    Some(group) => format!("{group}: {argv}"),
+                    None => argv,
+                },
+                exit_code: unit.exit_code,
+                tail: cap_tail(tail, MAX_OUTPUT_TAIL_BYTES),
+            }
+        })
+        .collect();
+    failures
 }
 
 /// Opens (or reports again) `fmt:<target>:<group>` for every failed unit of the confirmed red's
@@ -680,6 +725,7 @@ mod tests {
         let named = RedFailures {
             tests: vec!["core::a::boom".to_owned()],
             files: vec![],
+            output: vec![],
         };
         let patch = red_patch("main", Some("s1"), None, None, &["core".to_owned()], &named);
         assert_eq!(
@@ -709,9 +755,44 @@ mod tests {
         let named = RedFailures {
             tests: vec!["core::a::boom".to_owned()],
             files: vec!["core/src/a.rs".to_owned()],
+            output: vec![],
         };
         let detail = new_incident_detail("main", Some("s1"), None, None, &groups, &named);
         assert_eq!(detail["red_tests"], json!(["core::a::boom"]));
+    }
+
+    #[test]
+    fn a_red_unit_keeps_its_step_and_a_capped_output_tail_in_the_incident_detail() {
+        let mut failed = unit("core", &["cargo", "nextest", "run"], "failed");
+        failed.exit_code = Some(101);
+        failed.output_tail = Some(format!("{}END é", "x".repeat(10_000)));
+        let passed = unit("echo", &["go", "test"], "passed");
+        let failures = failures_of_ticket(&gate_ticket(vec![failed, passed]));
+        assert_eq!(failures.output.len(), 1, "only the failed unit is kept");
+        let kept = &failures.output[0];
+        assert_eq!(kept.step, "core: cargo nextest run");
+        assert_eq!(kept.exit_code, Some(101));
+        assert!(kept.tail.ends_with("END é"), "the end of the output wins");
+        assert!(kept.tail.starts_with("[...cut]"));
+        assert!(kept.tail.len() <= MAX_OUTPUT_TAIL_BYTES + 16);
+
+        let patch = red_patch("main", None, None, None, &[], &failures);
+        assert_eq!(
+            patch["red_output"][0]["step"],
+            json!("core: cargo nextest run")
+        );
+        // A pass with no output (the bisection's) leaves the stored output alone.
+        let later = red_patch("main", None, None, None, &[], &RedFailures::default());
+        assert!(later.get("red_output").is_none());
+        let merged = merge_detail(&patch, &later);
+        assert_eq!(merged["red_output"][0]["exit_code"], json!(101));
+    }
+
+    #[test]
+    fn cap_tail_never_splits_a_char_and_leaves_short_text_alone() {
+        assert_eq!(cap_tail("short", 10), "short");
+        let capped = cap_tail("ééééé", 5);
+        assert!(capped.ends_with("éé"));
     }
 
     #[test]
