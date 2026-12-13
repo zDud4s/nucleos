@@ -103,6 +103,8 @@ enum Handle {
     Direct(SqlitePool),
 }
 
+// `Handle::Direct` exists only under `cfg(test)`, so the non-test build sees a one-variant match.
+#[allow(clippy::infallible_destructuring_match)]
 impl TelemetryWriter {
     /// Starts a writer task on `pool`. Needs a Tokio runtime.
     pub fn spawn(pool: SqlitePool, config: WriterConfig) -> Self {
