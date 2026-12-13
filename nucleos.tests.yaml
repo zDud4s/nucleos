@@ -294,6 +294,9 @@ tests:
     # Context-fit verdict measurement, run by hand; no gate calls it or its test.
     - scripts/context_fit_measure.py
     - scripts/metrics_tests/test_context_fit_measure.py
+    # DB size measurement run by hand; no gate calls it or its test.
+    - scripts/db_measure.py
+    - scripts/tests/test_db_measure.py
     - scripts/stage-bundle-bins.sh
     # Ticket queue helper run by hand; no gate calls it.
     - scripts/queues.py
