@@ -1,6 +1,6 @@
 //! G7: the contentless `run_events_fts` index (migration 0402) and its background fill.
 //!
-//! The index no longer holds the payload: it holds the terms of a bounded searchable text
+//! The index does not hold the payload: it holds the terms of a bounded searchable text
 //! ([`search_text_sql`]) so its size follows what a person can search, not the size of the stdout.
 //! New events are indexed by the migration's triggers; this module fills the index for the events
 //! recorded before it, then drops the old external-content index (`run_events_fts_old`). A
