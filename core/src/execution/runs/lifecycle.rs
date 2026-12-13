@@ -20,6 +20,8 @@ pub(super) struct RunStopRow {
     pub(super) status: String,
     pub(super) mode: String,
     pub(super) exit_code: Option<i64>,
+    /// Not selected: filled from the run-output reader after the fetch.
+    #[sqlx(default)]
     pub(super) stderr: Option<String>,
     pub(super) successor_run_id: Option<i64>,
     pub(super) created_at: String,
@@ -79,8 +81,8 @@ pub async fn get_run_stop(
     Path(id): Path<i64>,
     Query(query): Query<StopQuery>,
 ) -> Result<Json<crate::execution::run_stop::RunStopResponse>, StatusCode> {
-    let row = sqlx::query_as::<_, RunStopRow>(
-        "SELECT status, mode, exit_code, stderr, successor_run_id, created_at, completed_at
+    let mut row = sqlx::query_as::<_, RunStopRow>(
+        "SELECT status, mode, exit_code, successor_run_id, created_at, completed_at
          FROM runs WHERE id = ?",
     )
     .bind(id)
@@ -88,6 +90,9 @@ pub async fn get_run_stop(
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .ok_or(StatusCode::NOT_FOUND)?;
+    row.stderr = super::run_output::stderr(&state.pool, id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let kind = crate::execution::run_stop::derive_kind(&row.status)
         .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -673,11 +678,12 @@ pub(super) async fn prune_scope_in_batches(
     // exempt from this half: their `stdout` is the reply the chat history is rebuilt from.
     // Batched like the events above; the guard shrinks the selection each pass, so the loop ends.
     let update_sql = format!(
-        "UPDATE runs SET stdout = NULL, stderr = NULL, gate_output = NULL
+        "UPDATE runs SET stdout = NULL, stderr = NULL, stdout_ref = NULL, stderr_ref = NULL, gate_output = NULL
           WHERE id IN (SELECT id FROM runs
                         WHERE {past_the_window}
                           AND (mode IS NULL OR mode <> 'assistant')
-                          AND (stdout IS NOT NULL OR stderr IS NOT NULL OR gate_output IS NOT NULL)
+                          AND (stdout IS NOT NULL OR stderr IS NOT NULL OR gate_output IS NOT NULL
+                               OR stdout_ref IS NOT NULL OR stderr_ref IS NOT NULL)
                         LIMIT {batch})"
     );
     let mut runs = 0;
@@ -708,9 +714,9 @@ pub(super) async fn prune_scope_in_batches(
 pub(super) const RETENTION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// How long after the retention loop starts before the first automatic backup is considered. The
-/// copy is a full, unthrottled `VACUUM INTO`, which on top of startup work stalls every statement.
+/// copy reads the whole database, which on top of startup work slows every statement.
 pub(super) const AUTO_BACKUP_STARTUP_GRACE: std::time::Duration =
-    std::time::Duration::from_secs(15 * 60);
+    std::time::Duration::from_secs(30 * 60);
 
 /// When automatic backups are considered: once the startup grace is over, then every
 /// [`RETENTION_INTERVAL`].
@@ -721,12 +727,36 @@ pub(super) fn auto_backup_ticker() -> tokio::time::Interval {
     )
 }
 
-/// The only caller of [`run_auto_backup_step`] in the daemon, so automatic copies never overlap.
+/// `main` calls it once startup's resumes are done; [`auto_backup_gate`] waits for it.
+pub use nucleos_base::maintenance::mark_startup_settled;
+
+/// Whether an automatic backup may start now: startup has settled, the shared pool is idle and no
+/// other maintenance task runs. The guard is held for the whole copy; `None` skips the tick.
+pub(super) fn auto_backup_gate(
+    pool: &sqlx::SqlitePool,
+    lock: &nucleos_base::maintenance::MaintenanceLock,
+    startup_settled: bool,
+) -> Option<nucleos_base::maintenance::MaintenanceGuard> {
+    if !startup_settled {
+        return None;
+    }
+    lock.try_acquire_when_idle(pool)
+}
+
+/// The only caller of [`run_auto_backup_step`] in the daemon, always behind [`auto_backup_gate`].
 async fn run_auto_backup_loop(pool: &sqlx::SqlitePool) {
     let mut ticker = auto_backup_ticker();
     let mut failing = false;
     loop {
         ticker.tick().await;
+        let Some(_guard) = auto_backup_gate(
+            pool,
+            nucleos_base::maintenance::global(),
+            nucleos_base::maintenance::startup_settled(),
+        ) else {
+            tracing::debug!("backup: not a quiet moment; skipping this tick");
+            continue;
+        };
         run_auto_backup_step(pool, chrono::Utc::now(), &mut failing).await;
     }
 }
@@ -810,6 +840,7 @@ async fn run_retention_sweeps(
 ) {
     let mut ticker = tokio::time::interval(RETENTION_INTERVAL);
     let mut last_consolidated: Option<std::time::Instant> = None;
+    let mut orphan_cursor: Option<String> = None;
     loop {
         ticker.tick().await;
         let now = chrono::Utc::now();
@@ -832,6 +863,12 @@ async fn run_retention_sweeps(
                 "runs: worktree and shadow transcripts past the short retention window"
             ),
             Err(error) => tracing::warn!(%error, "runs: bulk transcript retention sweep failed"),
+        }
+        // Blob files no row refers to any more (a crash between file and row, or a row the sweep
+        // above just cleared). One batch an hour, resuming from where the last one stopped.
+        match super::run_output::sweep_batch(&state.pool, orphan_cursor.take()).await {
+            Ok(next) => orphan_cursor = next,
+            Err(error) => tracing::warn!(%error, "runs: orphan blob sweep failed"),
         }
         if let Some(data) = crate::daemon_client::data_dir() {
             match crate::execution::output_filter::prune_logs(

@@ -772,12 +772,8 @@ async fn collect_run(
     now: chrono::DateTime<chrono::Utc>,
 ) {
     let row: Option<(String, Option<String>)> =
-        match sqlx::query_as("SELECT status, stdout FROM runs WHERE id = ?")
-            .bind(run_id)
-            .fetch_optional(&state.pool)
-            .await
-        {
-            Ok(row) => row,
+        match crate::execution::runs::run_output::get_with_status(&state.pool, run_id).await {
+            Ok(row) => row.map(|(status, output)| (status, output.stdout)),
             Err(error) => {
                 tracing::warn!(%error, run_id, "email triage: could not read the finished run");
                 return;
