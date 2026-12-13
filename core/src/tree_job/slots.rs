@@ -155,10 +155,10 @@ pub fn branch_admission(
 }
 
 /// The first branch, by name, outside the new branch's base chain that still holds paths
-/// overlapping `paths`. The chain is the base, its base, and so on, and is cut where a name repeats
-/// or names no branch. The `parent` and its ancestors are exempt the same way: a child works inside
-/// its parent's paths. It is filtered out before the search, since `overlapping_branch` answers
-/// only the first overlap by name and that one may belong to the chain.
+/// overlapping `paths`. The chain is the base, its base, and so on (through pending starts too), and
+/// is cut where a name repeats or names neither. The `parent` and its ancestors are exempt the same
+/// way: a child works inside its parent's paths. It is filtered out before the search, since
+/// `overlapping_branch` answers only the first overlap by name and that one may belong to the chain.
 pub fn overlap_outside_base_chain(
     manifest: &Manifest,
     paths: &[String],
@@ -177,13 +177,17 @@ pub fn overlap_outside_base_chain(
     }
     let mut next = base;
     while let Some(name) = next {
-        let Some(branch) = manifest.branches.get(name) else {
-            break;
+        let base = match manifest.branches.get(name) {
+            Some(branch) => branch.base.as_deref(),
+            None => match super::pending_start::pending_record(manifest, name) {
+                Some(record) => record["base"].as_str(),
+                None => break,
+            },
         };
         if !chain.insert(name) {
             break;
         }
-        next = branch.base.as_deref();
+        next = base;
     }
     let mut rest = manifest.clone();
     rest.branches
@@ -195,11 +199,33 @@ pub fn overlap_outside_base_chain(
 /// to run, naming the first such one by name. A record of a branch already in the tree is left to
 /// [`overlap_outside_base_chain`] and its exemptions. A waiting start with no branch can be nobody's
 /// base or parent, so it has none.
-pub(super) fn pending_overlap(manifest: &Manifest, name: &str, paths: &[String]) -> Option<String> {
+pub(super) fn pending_overlap(
+    manifest: &Manifest,
+    name: &str,
+    paths: &[String],
+    base: Option<&str>,
+) -> Option<String> {
     let pending = manifest.extra.get("pending_starts")?.as_object()?;
+    // A start built on a pending base works inside that base's paths: the base chain is exempt.
+    let mut chain = BTreeSet::new();
+    let mut next = base;
+    while let Some(link) = next {
+        if !chain.insert(link) {
+            break;
+        }
+        next = match manifest.branches.get(link) {
+            Some(branch) => branch.base.as_deref(),
+            None => super::pending_start::pending_record(manifest, link)
+                .and_then(|record| record["base"].as_str()),
+        };
+    }
     pending
         .iter()
-        .filter(|(other, _)| other.as_str() != name && !manifest.branches.contains_key(*other))
+        .filter(|(other, _)| {
+            other.as_str() != name
+                && !manifest.branches.contains_key(*other)
+                && !chain.contains(other.as_str())
+        })
         .find(|(_, record)| {
             let held: Vec<String> = record["paths"]
                 .as_array()
