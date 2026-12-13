@@ -1,3 +1,6 @@
+mod online;
+
+use crate::{maintenance, storage};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::Serialize;
 use sqlx::SqlitePool;
@@ -113,17 +116,19 @@ impl From<std::io::Error> for BackupError {
 
 /// Takes a transactionally consistent snapshot of the live database.
 ///
-/// This must remain `VACUUM INTO`, not `fs::copy`. The live pool uses WAL mode, so the newest
-/// committed pages can exist only in `nucleos.db-wal`; copying `nucleos.db` alone creates a
-/// plausible SQLite file that silently lacks those commits. `VACUUM INTO` asks SQLite itself for
-/// one consistent, standalone snapshot while the database is live. SQLite also requires the
-/// destination not to exist, which is a safety property here: backups are never overwritten.
+/// This must remain a copy SQLite makes (the online backup API, or `VACUUM INTO`), never
+/// `fs::copy`. The live pool uses WAL mode, so the newest committed pages can exist only in
+/// `nucleos.db-wal`; copying `nucleos.db` alone creates a plausible SQLite file that silently
+/// lacks those commits. Backups are never overwritten.
+///
+/// Waits for the maintenance lock, so it never runs beside another maintenance task.
 pub async fn take_backup(pool: &SqlitePool, retention: usize) -> Result<BackupInfo, BackupError> {
     if retention == 0 {
         return Err(BackupError::InvalidRetention);
     }
     let db_path = database_path(pool).await?;
-    let (info, _) = snapshot(pool, &db_path, BackupKind::Manual).await?;
+    let _guard = maintenance::global().acquire().await;
+    let (info, _) = snapshot(&db_path, BackupKind::Manual).await?;
     prune_backups(&db_path, retention, &info.name, BackupKind::Manual)?;
     Ok(info)
 }
@@ -131,6 +136,8 @@ pub async fn take_backup(pool: &SqlitePool, retention: usize) -> Result<BackupIn
 /// The same snapshot as [`take_backup`], named `auto-nucleos-...` and pruned against its own
 /// retention: only `auto-` files are ever removed here, and a manual backup never counts toward
 /// (or is removed by) the automatic ones.
+///
+/// Unlike [`take_backup`] it takes no lock: the caller holds the maintenance guard.
 pub async fn take_auto_backup(
     pool: &SqlitePool,
     retention: usize,
@@ -139,7 +146,7 @@ pub async fn take_auto_backup(
         return Err(BackupError::InvalidRetention);
     }
     let db_path = database_path(pool).await?;
-    let (info, _) = snapshot(pool, &db_path, BackupKind::Auto).await?;
+    let (info, _) = snapshot(&db_path, BackupKind::Auto).await?;
     prune_backups(&db_path, retention, &info.name, BackupKind::Auto)?;
     Ok(info)
 }
@@ -174,6 +181,7 @@ fn newest_auto_backup_at(db_path: &Path) -> Result<Option<DateTime<Utc>>, Backup
 /// Removes what an interrupted automatic copy left behind: an `auto-nucleos-*.db` with its
 /// `-journal` beside it (both go), and an `auto-*.db-journal` with no database. Left alone, the
 /// half-written file passes for a fresh backup and pushes a good one out through retention.
+/// Unfinished `.partial` automatic copies go too.
 ///
 /// A journal also sits beside a copy that is still being written, so this must only run before an
 /// automatic copy starts, from the one caller that starts them. Manual copies, pre-compaction
@@ -196,6 +204,11 @@ fn remove_interrupted_auto_backups(db_path: &Path) -> Result<(), BackupError> {
             continue;
         }
         let journal = entry.file_name().to_string_lossy().into_owned();
+        if journal.starts_with(AUTO_PREFIX) && online::is_partial(&journal) {
+            remove_if_exists(&entry.path())?;
+            tracing::warn!(name = %journal, "backup: removed an unfinished automatic copy");
+            continue;
+        }
         let Some(name) = journal.strip_suffix("-journal") else {
             continue;
         };
@@ -284,7 +297,7 @@ pub async fn apply_pending_restore(db_path: &Path) -> Result<Option<AppliedResto
         let live_pool = open_existing(db_path).await?;
         let safety_result = async {
             verify_backup(&live_pool, &source).await?;
-            snapshot(&live_pool, db_path, BackupKind::Manual).await
+            snapshot(db_path, BackupKind::Manual).await
         }
         .await;
         live_pool.close().await;
@@ -383,10 +396,13 @@ pub fn compaction_pending(db_path: &Path) -> bool {
 /// [`BackupError::CompactionUnverified`], this run's safety copy is kept and the older ones are not
 /// pruned. Not having room is not a failure: it forgets the request, because retrying a disk that
 /// is still full on every start would only make every start slow.
+///
+/// Holds the maintenance lock while it runs, so it never overlaps a backup.
 pub async fn apply_pending_compaction(
     db_path: &Path,
     available_space: impl FnOnce(&Path) -> std::io::Result<u64>,
 ) -> Result<Option<Compacted>, BackupError> {
+    let _guard = maintenance::global().acquire().await;
     apply_compaction(db_path, available_space, "VACUUM").await
 }
 
@@ -703,29 +719,28 @@ fn next_backup_path(db_path: &Path, kind: BackupKind) -> Result<(String, PathBuf
     Err(BackupError::ExistingTarget(directory))
 }
 
-async fn snapshot(
-    pool: &SqlitePool,
-    db_path: &Path,
-    kind: BackupKind,
-) -> Result<(BackupInfo, PathBuf), BackupError> {
+/// Copies the database on a connection of its own, so the shared pool loses no slot while it runs.
+/// The file takes its backup name only once it is complete and verified.
+async fn snapshot(db_path: &Path, kind: BackupKind) -> Result<(BackupInfo, PathBuf), BackupError> {
     let (name, path) = next_backup_path(db_path, kind)?;
     if path.exists() {
         return Err(BackupError::ExistingTarget(path));
     }
-    let destination = path.to_string_lossy().into_owned();
-    if let Err(error) = sqlx::query("VACUUM INTO ?")
-        .bind(destination)
-        .execute(pool)
-        .await
-    {
-        let _ = remove_if_exists(&path);
-        return Err(BackupError::Database(error));
+    let partial = online::partial_path(&path);
+    online::remove_copy(&partial)?;
+    let source = storage::open_background(db_path).await?;
+    let copied = async {
+        online::copy_database(&source, &partial, online::PACE).await?;
+        let version = verify_backup(&source, &partial).await?;
+        fs::rename(&partial, &path)?;
+        Ok::<_, BackupError>(version)
     }
-
-    let version = match verify_backup(pool, &path).await {
+    .await;
+    source.close().await;
+    let version = match copied {
         Ok(version) => version,
         Err(error) => {
-            let _ = remove_if_exists(&path);
+            let _ = online::remove_copy(&partial);
             return Err(error);
         }
     };
@@ -973,7 +988,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn vacuum_backup_contains_uncheckpointed_wal_content() {
+    async fn a_backup_contains_uncheckpointed_wal_content_and_verifies() {
         let db = TempDb::new().await;
         let db_path = db.path().join("nucleos.db");
         sqlx::query("CREATE TABLE backup_probe (value TEXT NOT NULL)")
@@ -1013,6 +1028,7 @@ mod tests {
         let backup = take_backup(&db.pool, 5).await.unwrap();
         let backup_path = db.path().join("backups").join(backup.name);
         assert_eq!(probe_values(&backup_path).await, vec!["wal-only"]);
+        verify_backup(&db.pool, &backup_path).await.unwrap();
         db.close().await;
     }
 

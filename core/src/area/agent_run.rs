@@ -117,13 +117,10 @@ pub(crate) async fn wait_for_reply(
 ) -> Result<String, AgentRunError> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(RUN_WAIT_SECS);
     loop {
-        let row: Option<(String, Option<String>)> =
-            sqlx::query_as("SELECT status, stdout FROM runs WHERE id = ?")
-                .bind(run_id)
-                .fetch_optional(&state.pool)
-                .await
-                .map_err(|e| AgentRunError::Failed(e.to_string()))?;
-        let Some((status, stdout)) = row else {
+        let row = crate::execution::runs::run_output::get_with_status(&state.pool, run_id)
+            .await
+            .map_err(|e| AgentRunError::Failed(e.to_string()))?;
+        let Some((status, output)) = row else {
             return Err(AgentRunError::Failed(format!("run {run_id} vanished")));
         };
         if !crate::execution::concurrency::LIVE_RUN_STATUSES.contains(&status.as_str()) {
@@ -132,7 +129,7 @@ pub(crate) async fn wait_for_reply(
                     "run {run_id} ended {status}"
                 )));
             }
-            return crate::execution::runner::extract_reply(&stdout.unwrap_or_default())
+            return crate::execution::runner::extract_reply(&output.stdout.unwrap_or_default())
                 .filter(|reply| !reply.trim().is_empty())
                 .ok_or_else(|| AgentRunError::Failed(format!("run {run_id} left no reply")));
         }
