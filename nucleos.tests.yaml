@@ -212,6 +212,7 @@ tests:
         - scripts/heavy_cache_report.py
         - scripts/heavy_reuse_report.py
         - scripts/heavy_failfirst.py
+        - scripts/heavy_leaf.py
         - scripts/heavy_sccache_server.py
         - scripts/heavy_event.py
         # Its test, heavy_tests/test_heavy_watch.py, is picked up by the same unittest discovery.
@@ -237,6 +238,7 @@ tests:
         - scripts/heavy_cache_report.py
         - scripts/heavy_reuse_report.py
         - scripts/heavy_failfirst.py
+        - scripts/heavy_leaf.py
         - scripts/heavy_sccache_server.py
         - scripts/heavy_event.py
         - scripts/heavy_watch.py
