@@ -50,7 +50,7 @@ pub(super) async fn verify_resolution(
                 hits.join(", ")
             ),
             exit_code: parents.exit_code,
-            output_tail: parents.output_tail,
+            output_tail: hits.join("\n"),
         });
     }
     Ok(())
