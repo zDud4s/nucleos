@@ -36,6 +36,7 @@ mod agents;
 mod analytics;
 mod analytics_pipeline;
 mod areas;
+mod brain_folders;
 mod brains;
 mod central;
 mod chat_edit;
@@ -178,6 +179,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::route_index::routes())
         .merge(team::routes())
         .merge(themes::routes())
+        .merge(brain_folders::routes())
         .merge(tree_overview::routes())
         .merge(crate::tree_job::http::routes())
         .merge(crate::tree_job::open::routes())
@@ -22310,9 +22312,10 @@ mod tests {
         let state = test_state().await;
         let loser = sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, source, kind, title, body, status, created_at)
+               (layer, scope_kind, source, kind, title, body, status, created_at, folder_id)
              VALUES ('semantic', 'machine', 'owner', 'memory', 'the loser', 'lost body',
-                     'active', '2026-09-20T00:00:00Z')",
+                     'active', '2026-09-20T00:00:00Z',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .execute(&state.pool)
         .await
@@ -22320,9 +22323,10 @@ mod tests {
         .last_insert_rowid();
         let shown = sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, source, kind, title, body, status, created_at)
+               (layer, scope_kind, source, kind, title, body, status, created_at, folder_id)
              VALUES ('procedural', 'machine', 'owner', 'prompt', 'the winner', 'shown body',
-                     'active', '2026-09-20T00:00:00Z')",
+                     'active', '2026-09-20T00:00:00Z',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .execute(&state.pool)
         .await
@@ -24440,9 +24444,11 @@ mod tests {
         ] {
             sqlx::query(
                 "INSERT INTO knowledge
-                   (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
+                   (layer, scope_kind, scope_id, source, kind, title, body, status, created_at,
+                    folder_id)
                  VALUES ('episodic', ?, ?, 'distiller', 'memory', 't', 'b', ?,
-                         '2026-10-22T00:00:00+00:00')",
+                         '2026-10-22T00:00:00+00:00',
+                         (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
             )
             .bind(scope_kind)
             .bind(scope_id)
@@ -24802,9 +24808,11 @@ mod tests {
         loadout_seed_agent_and_team(&state.pool).await;
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
+               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at,
+                folder_id)
              VALUES ('semantic', 'agent', 'scout', 'owner', 'memory', 'zanzibar scout-note',
-                     'body', 'active', '2026-08-19T00:00:00+00:00')",
+                     'body', 'active', '2026-08-19T00:00:00+00:00',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .execute(&state.pool)
         .await
