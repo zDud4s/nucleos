@@ -351,7 +351,7 @@ mod tests {
             );
         }
         assert_eq!(
-            owner("core/src/vcs/**").covering(&paths("core/src/vcs/x.rs"), "vcs x"),
+            owner("core/src/vcs/**").covering(&paths("core/src/vcs/x.rs"), "resolver x"),
             Some("node")
         );
     }
