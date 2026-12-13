@@ -192,10 +192,10 @@ impl Coverage {
         self.owners_by_paths(paths).next().map(|(label, _)| label)
     }
 
-    fn owners_by_paths<'a>(
+    fn owners_by_paths<'a, 'p>(
         &'a self,
-        paths: &'a [String],
-    ) -> impl Iterator<Item = (&'a str, &'a str)> + 'a {
+        paths: &'p [String],
+    ) -> impl Iterator<Item = (&'a str, &'a str)> + use<'a, 'p> {
         self.owners
             .iter()
             .filter(move |(_, globs, _)| {
