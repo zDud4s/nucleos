@@ -574,11 +574,11 @@ the contract, not a snapshot.
 | `execution/runs/lineage.rs` | The chain of runs one piece of work went through, as `GET /runs/{id}` serves it, and what the chain is part of (a tree node or a job item). Only `successor_run_id` links define the chain. |
 | `execution/runs/policy.rs` | What a run is allowed: its environment, job-node MCP token, untrusted-context marks, tool policy and timeouts. |
 | `execution/runs/provisioning.rs` | What a run is handed to start from: `Provisioning` and its payloads (`JobNode`, `JobItem`, `Correction`, `TreeWorktree`). |
-| `execution/runs/run_output.rs` | The one reader of a run's `stdout` / `stderr` (`get`, `get_with_status`, `stdout`, `stderr`, `resolve`, `tail`): reads the `runs` columns today and is where a blob ref (`BlobStore`) will be followed once the ref columns exist. |
 | `execution/runs/replica_search.rs` | The `machine` filter of `GET /runs`: another machine's run history read from the central's `replica_rows` (kind `runs`); fields the replica does not carry (prompt, route, chat, job) are empty. Absent, blank or own machine id is the native `search`. |
 | `execution/runs/resolution.rs` | `Resolution`, a merge conflict handed to an agent, and `settle_missing_target`, which settles a conflict whose target branch no longer exists. |
 | `execution/runs/resume.rs` | Resuming a run: an approved resume, a correction, a verdict, and continuing a paused run. |
 | `execution/runs/resume/verify.rs` | Continuing a finished run with the verdict of a verification it asked for: `resume_for_verify`, its refusals and its one transaction. |
+| `execution/runs/run_output.rs` | The one reader of a run's `stdout` / `stderr` (`get`, `get_with_status`, `stdout`, `stderr`, `resolve`, `tail`): reads the `runs` columns today and is where a blob ref (`BlobStore`) will be followed once the ref columns exist. |
 | `execution/runs/run_stream.rs` | What a run's output stream leaves behind: the `run_events` rows (`append_run_events`, batched and deduped) and the live context fill, peak and tool list read from it (`mirror_context_fill`, `peak_of`, `tools_of`, `observed_context_fill`). |
 | `execution/runs/spawn.rs` | Spawning a run's process: registration, the event stream, the context-fill mirror, and `spawn_run`. |
 | `execution/runs/spawn/route_report.rs` | What the router hears when a run's terminal write wins: the run's own outcome, or what devtime's marks verified when nothing else will judge it. |
