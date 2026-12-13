@@ -129,12 +129,9 @@ impl TelemetryWriter {
     /// Queues a decision insert. With `want_id` the call waits (bounded) for the batch that carries
     /// it and returns the row id; without, it returns as soon as the item is queued.
     pub async fn decision(&self, row: DecisionRow, want_id: bool) -> Option<i64> {
-<<<<<<< HEAD
-=======
         // `Handle::Direct` exists only under cfg(test) or the `testkit` feature, so a production
         // build sees one variant.
         #[allow(clippy::infallible_destructuring_match)]
->>>>>>> master
         let inner = match &self.0 {
             Handle::Queued(inner) => inner,
             #[cfg(any(test, feature = "testkit"))]
@@ -156,10 +153,7 @@ impl TelemetryWriter {
 
     /// Queues an outcome update, applied after every insert queued before it.
     pub async fn outcome(&self, row: OutcomeRow) {
-<<<<<<< HEAD
-=======
         #[allow(clippy::infallible_destructuring_match)]
->>>>>>> master
         let inner = match &self.0 {
             Handle::Queued(inner) => inner,
             #[cfg(any(test, feature = "testkit"))]
