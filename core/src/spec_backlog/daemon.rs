@@ -91,19 +91,17 @@ pub(super) async fn run_no_tools(
     }
     let deadline = tokio::time::Instant::now() + RUN_CEILING;
     loop {
-        let row: Option<(String, Option<String>)> =
-            sqlx::query_as("SELECT status, stdout FROM runs WHERE id = ?")
-                .bind(id)
-                .fetch_optional(&state.pool)
-                .await
-                .map_err(|error| error.to_string())?;
-        if let Some((status, stdout)) = row
+        let row = crate::execution::runs::run_output::get_with_status(&state.pool, id)
+            .await
+            .map_err(|error| error.to_string())?;
+        if let Some((status, output)) = row
             && crate::execution::runs::TERMINAL_RUN_STATUSES.contains(&status.as_str())
         {
             if status != "completed" {
                 return Err(format!("run {id} ended {status}"));
             }
-            let text = stdout
+            let text = output
+                .stdout
                 .as_deref()
                 .and_then(crate::execution::runner::extract_reply)
                 .ok_or_else(|| format!("run {id} ended without a final text"))?;

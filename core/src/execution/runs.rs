@@ -20,6 +20,7 @@ mod provisioning;
 mod replica_search;
 mod resolution;
 mod resume;
+pub mod run_output;
 mod run_stream;
 mod spawn;
 pub mod transient;
