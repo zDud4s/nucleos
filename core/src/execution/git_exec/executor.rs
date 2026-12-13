@@ -107,6 +107,15 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
                 {
                     return outcome;
                 }
+                // Every other merge is scanned for committed conflict markers too: a marker can
+                // arrive through any branch, not only a resolver's (ticket #908).
+                if !request.from_resolution
+                    && let Err(outcome) =
+                        verify_no_markers(project_root, source.as_str(), target.as_str(), deadline)
+                            .await
+                {
+                    return outcome;
+                }
                 // `git.squash_checkpoints`: a leaf merged into its tree branch is merged as a rebuilt
                 // chain with its checkpoint and autoformat runs collapsed. The leaf branch itself is
                 // untouched, so rollback points stay valid. Fails open to the plain merge.

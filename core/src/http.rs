@@ -25621,14 +25621,23 @@ mod tests {
         // No stored document, so the route reads the default config: map order (inject, then
         // propose), rule ids in configured order.
         let cfg = crate::config::DevtimeConfig::default();
-        let expected: Vec<_> = cfg
+        let mut expected: Vec<_> = cfg
             .actions
             .pairs
             .iter()
             .flat_map(|(action, rules)| rules.iter().map(move |r| (action.as_str(), r.as_str())))
-            // A configured rule with no registry entry (e.g. `CTX`) has no pair view.
-            .filter(|(_, rule_id)| crate::devtime::rules::rule(rule_id).is_some())
+            // A configured rule with no registry entry has no pair view, except a context-fit pair.
+            .filter(|(action, rule_id)| {
+                crate::devtime::rules::rule(rule_id).is_some()
+                    || crate::devtime::actions::fit_report::is_fit_pair(action, rule_id)
+            })
             .collect();
+        // The context-fit pairs registered in code but not listed come after the listed ones.
+        for fit in crate::devtime::actions::fit_report::FIT_PAIRS {
+            if !expected.contains(&fit) {
+                expected.push(fit);
+            }
+        }
         // Non-empty, and the two pairs read by index below come first.
         assert!(
             expected.starts_with(&[("inject", "D3"), ("inject", "D6")]),

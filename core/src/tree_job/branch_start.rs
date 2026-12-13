@@ -38,7 +38,7 @@ use super::pending_start::queue_for_room;
 pub(super) use super::pending_start::{
     GENERATION_KEY, current_generation, heal_pending_decision, pending_decision_id,
 };
-use super::pending_start::{ask_for_pending, consume_started, set_decision_id};
+use super::pending_start::{ask_for_pending, consume_started, set_decision_id, unmerged_base};
 use super::start_log::{self, StartShape};
 use super::store::{self, StoreError, launch_recovering};
 use crate::auth::Scope;
@@ -305,11 +305,11 @@ async fn find_or_open_node(
     pointers: &[String],
     kind: Kind,
     parent_waits_for_it: bool,
-) -> Result<(String, bool), Refusal> {
+) -> Result<(String, bool, Vec<crate::context_fit::learn::Suggestion>), Refusal> {
     let lock = job_lock(job_id);
     let _guard = lock.lock().await;
     if let Some(found) = existing_node(state, caller, name).await? {
-        return Ok((found, true));
+        return Ok((found, true, Vec::new()));
     }
     check_tree_budget(state, root_id).await?;
     let limits = NodeLimits::load(Some(FsPath::new(project_root)));
@@ -321,9 +321,9 @@ async fn find_or_open_node(
         parent_may_be_blocked: parent_waits_for_it,
         ..work_nodes::OpenLinks::default()
     };
-    // Same rule as `POST /nodes`: learned pointers join only when the pointer pair is live, and
-    // never touch `owned_paths`.
-    let pointers =
+    // Same rule as `POST /nodes`: the learned changes apply only when the pointer pair is live,
+    // and never touch `owned_paths`.
+    let learned =
         crate::context_fit::learn::with_learned(&state.pool, paths, pointers.to_vec()).await;
     let opened = work_nodes::open_linked(
         &state.pool,
@@ -335,7 +335,7 @@ async fn find_or_open_node(
             title: name.to_owned(),
             goal: goal.to_owned(),
             owned_paths: paths.to_vec(),
-            pointers,
+            pointers: learned.pointers,
             ..OpenArgs::default()
         },
         links,
@@ -343,7 +343,7 @@ async fn find_or_open_node(
     .await
     .map_err(node_refusal)?;
     report_soft(state, root_id).await;
-    Ok((opened.id, false))
+    Ok((opened.id, false, learned.suggestions))
 }
 
 /// Whether the launch `(node, key)` already holds a run id.
@@ -380,20 +380,6 @@ pub(super) struct PendingStart<'a> {
     parent: Option<&'a str>,
 }
 
-/// The base a queued branch waits on: named, in the tree and not merged yet. The same test
-/// `open_branch` applies before it refuses with `BaseNotMerged`.
-fn unmerged_base<'m>(
-    manifest: &'m super::model::Manifest,
-    branch: &'m super::model::Branch,
-) -> Option<&'m str> {
-    let base = branch.base.as_deref()?;
-    manifest
-        .branches
-        .get(base)
-        .is_some_and(|base_branch| base_branch.state != "merged")
-        .then_some(base)
-}
-
 /// Stores a start that has to wait under `manifest.extra["pending_starts"][name]`. A start that
 /// waits for its base or for congestion (a slot or the disk) asks nobody; any other asks the owner
 /// once, without parking the caller. Idempotent by name: a name already pending is left as it is
@@ -426,7 +412,8 @@ pub(super) async fn remember_pending_start(
         return Ok(());
     }
     if !job.manifest.branches.contains_key(name)
-        && let Some(error) = super::slots::pending_overlap(&job.manifest, name, pending.paths)
+        && let Some(error) =
+            super::slots::pending_overlap(&job.manifest, name, pending.paths, pending.base)
     {
         return Err(refuse(StatusCode::CONFLICT, error));
     }
@@ -857,6 +844,33 @@ async fn start_branch(
     )
     .await?;
 
+    // A base that is itself a pending start has no branch to build on: the whole start is stored
+    // and the branch is added only after that base merged. Adding it earlier would make the base's
+    // own replay overlap it, and a congestion record would hold the queue ahead of the base.
+    if let Some(base) = base.as_deref()
+        && super::pending_start::starts_behind_pending_base(&state.pool, &id, &name, base).await?
+    {
+        let pending = PendingStart {
+            caller: &caller,
+            goal: &goal,
+            prompt: &prompt,
+            paths: &paths,
+            pointers: &pointers,
+            layer: &layer,
+            base: Some(base),
+            waits_for_base: Some(base),
+            congestion: false,
+            kind: requested,
+            estimate,
+            parent: parent.as_deref(),
+        };
+        remember_pending_start(&state, &id, &name, &pending).await?;
+        return Ok(Json(with_shape(
+            json!({"branch": name, "queued": true, "waiting_for": base, "replayed": false}),
+            &shape_json,
+        )));
+    }
+
     // 1. The branch, through the route that adds one: its replay, overlap and admission checks
     // are the ones a direct call gets, and nothing is stored when it refuses.
     // A start already accepted as queued (its record is stored) keeps its right to the parent it was
@@ -1051,6 +1065,7 @@ async fn start_branch(
     let worktree = worktree.unwrap_or_else(|| job.manifest.project_root.clone());
 
     // 3. The node: the one the branch is bound to, else the one an earlier call made, else a new one.
+    let mut suggestions = Vec::new();
     let node_id = match &branch.node_id {
         Some(bound) => bound.clone(),
         None => {
@@ -1075,8 +1090,9 @@ async fn start_branch(
             if opened.is_err() {
                 mark_refused(&state, &id, &name).await;
             }
-            let (node_id, found) = opened?;
+            let (node_id, found, learned) = opened?;
             replayed &= found;
+            suggestions = learned;
             node_id
         }
     };
@@ -1107,6 +1123,12 @@ async fn start_branch(
     } else {
         prompt
     };
+    // The agent has no `node.md`: the pointers stored on its node reach it in the prompt.
+    let pointers = work_nodes::get(&state.pool, &node_id)
+        .await
+        .map_err(node_refusal)?
+        .pointers;
+    let prompt = crate::context_fit::learn::with_pointer_list(&prompt, &pointers);
     let launched = launch_recovering(
         &state,
         &node_id,
@@ -1117,6 +1139,8 @@ async fn start_branch(
         LAUNCH_MODE,
     )
     .await;
+    // What the caller (the planner) is told about the node's pointers, started or queued.
+    let learned = json!({"pointers": pointers, "pointer_suggestions": suggestions});
     let run_id = match launched {
         Ok(run_id) => run_id,
         // No room to run it right now. The branch and its node stay, and the start is queued like
@@ -1137,6 +1161,7 @@ async fn start_branch(
             if account {
                 queued.0["capacity"] = json!(false);
             }
+            queued.0 = with_shape(queued.0, &learned);
             return Ok(queued);
         }
         Err(error) => return Err(run_refusal(error)),
@@ -1145,7 +1170,7 @@ async fn start_branch(
         super::journal_facts::branch_started(&state.pool, &id, &name, &node_id, &goal).await;
     }
 
-    Ok(Json(with_shape(
+    let started = with_shape(
         json!({
             "branch": name,
             "node_id": node_id,
@@ -1154,7 +1179,8 @@ async fn start_branch(
             "replayed": replayed,
         }),
         &shape_json,
-    )))
+    );
+    Ok(Json(with_shape(started, &learned)))
 }
 
 /// `response` with the `kind`, `depth`, `parent` and `degraded` of the start added.
@@ -1371,6 +1397,26 @@ mod tests {
         assert_eq!(stored(&plain).await, "[]");
     }
 
+    /// The branch's agent has no `node.md`, so its prompt is where the pointers reach it, and the
+    /// answer is where the planner that opened it sees them.
+    #[tokio::test]
+    async fn branch_start_puts_the_pointers_in_the_prompt_and_in_the_answer() {
+        let (state, app, caller, _repo) = tree().await;
+        let pointed = with(body(&caller), "pointers", json!(["docs/a.md"]));
+
+        let (status, response) = post(&app, &uri(), pointed).await;
+
+        assert_eq!(status, StatusCode::OK, "{response:?}");
+        assert_eq!(response["pointers"], json!(["docs/a.md"]));
+        assert_eq!(response["pointer_suggestions"], json!([]));
+        let prompt: String = sqlx::query_scalar("SELECT prompt FROM runs WHERE id = ?")
+            .bind(response["run_id"].as_i64().unwrap())
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert!(prompt.contains("## Pointers\n- docs/a.md\n"), "{prompt}");
+    }
+
     /// A docs branch works in the main checkout with no worktree, and its write guard lives in the
     /// PreToolUse classifier hook. Nothing else guarantees that hook is there, so a root without it
     /// takes no docs branch: the guard might never fire.
@@ -1454,6 +1500,97 @@ mod tests {
             record["decision_id"].is_null(),
             "no owner question: {record:?}"
         );
+    }
+
+    /// A base that is itself queued for room has no branch yet: the dependent is stored behind it,
+    /// starts only after it merged.
+    #[tokio::test]
+    async fn a_start_on_a_pending_base_waits_for_it_to_start_and_merge() {
+        let (state, app, caller, _repo) = tree().await;
+        let mut job = job_of(&state).await;
+        job.manifest.costs_gb.insert("core".to_owned(), json!(1e20));
+        crate::tree_job::store::update(&state.pool, &job)
+            .await
+            .unwrap();
+        let first = code_body(&caller, "first", "Build first", &["core/a/**"]);
+        let (status, queued) = post(&app, &uri(), first).await;
+        assert_eq!(status, StatusCode::OK, "{queued:?}");
+        let mut second = code_body(&caller, "second", "Build second", &["core/a/**"]);
+        second["base"] = json!("first");
+
+        let (status, waiting) = post(&app, &uri(), second).await;
+
+        assert_eq!(status, StatusCode::OK, "{waiting:?}");
+        assert_eq!(waiting["waiting_for"], "first", "{waiting:?}");
+        let mut job = job_of(&state).await;
+        assert!(!job.manifest.branches.contains_key("second"));
+        assert_eq!(
+            job.manifest.extra["pending_starts"]["second"]["waits_for_base"],
+            "first"
+        );
+
+        job.manifest.costs_gb.insert("core".to_owned(), json!(0.0));
+        crate::tree_job::store::update(&state.pool, &job)
+            .await
+            .unwrap();
+        crate::tree_job::pending_start::retry_pending_starts(&state, TREE)
+            .await
+            .unwrap();
+        let mut job = job_of(&state).await;
+        assert!(job.manifest.branches.contains_key("first"));
+        assert!(!job.manifest.branches.contains_key("second"));
+
+        let first = job.manifest.branches.get_mut("first").unwrap();
+        first.state = "merged".to_owned();
+        // A merged branch's node is closed, which frees its owned paths.
+        sqlx::query("UPDATE work_nodes SET status = 'done' WHERE id = ?")
+            .bind(first.node_id.clone().unwrap())
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        crate::tree_job::store::update(&state.pool, &job)
+            .await
+            .unwrap();
+        crate::tree_job::pending_start::retry_pending_starts(&state, TREE)
+            .await
+            .unwrap();
+        let job = job_of(&state).await;
+        assert!(job.manifest.branches["second"].node_id.is_some());
+        assert!(!job.manifest.extra.contains_key("pending_starts"));
+        assert_eq!(count(&state, "decisions").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_dependent_of_a_pending_base_that_vanishes_is_dropped() {
+        let (state, app, caller, _repo) = tree().await;
+        let mut job = job_of(&state).await;
+        job.manifest.costs_gb.insert("core".to_owned(), json!(1e20));
+        crate::tree_job::store::update(&state.pool, &job)
+            .await
+            .unwrap();
+        let first = code_body(&caller, "first", "Build first", &["core/a/**"]);
+        post(&app, &uri(), first).await;
+        let mut second = code_body(&caller, "second", "Build second", &["core/b/**"]);
+        second["base"] = json!("first");
+        post(&app, &uri(), second).await;
+        let mut job = job_of(&state).await;
+        job.manifest
+            .extra
+            .get_mut("pending_starts")
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .remove("first");
+        crate::tree_job::store::update(&state.pool, &job)
+            .await
+            .unwrap();
+
+        crate::tree_job::pending_start::retry_pending_starts(&state, TREE)
+            .await
+            .unwrap();
+
+        let job = job_of(&state).await;
+        assert!(!job.manifest.extra.contains_key("pending_starts"));
+        assert_eq!(job.manifest.branches["second"].state, "dropped");
     }
 
     /// The replay the driver makes once the base merged starts the branch from the stored record.
