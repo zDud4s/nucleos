@@ -1,6 +1,6 @@
-//! G7: the contentless `run_events_fts` index (migration 0402) and its background fill.
+//! G7: the contentless `run_events_fts` index (migration 0410) and its background fill.
 //!
-//! The index no longer holds the payload: it holds the terms of a bounded searchable text
+//! The index does not hold the payload: it holds the terms of a bounded searchable text
 //! ([`search_text_sql`]) so its size follows what a person can search, not the size of the stdout.
 //! New events are indexed by the migration's triggers; this module fills the index for the events
 //! recorded before it, then drops the old external-content index (`run_events_fts_old`). A
@@ -31,7 +31,7 @@ pub fn register() {
 }
 
 /// The SQL expression that turns the payload column `col` into its searchable text. Must stay equal
-/// to the one in the triggers of migration 0402 (a test pins the two against each other).
+/// to the one in the triggers of migration 0410 (a test pins the two against each other).
 pub fn search_text_sql(col: &str) -> String {
     format!(
         "CASE WHEN json_valid({col}) THEN substr(COALESCE((SELECT group_concat(substr(t.value, 1, {VALUE_CAP}), ' ') \
@@ -188,7 +188,7 @@ mod tests {
         let payload = assistant("narwhal and more");
         event(&pool, r, 0, "assistant", &payload).await;
         event(&pool, r, 1, "stream_event", "zebrafish delta").await;
-        // Simulate events recorded before 0402: not in the new index.
+        // Simulate events recorded before 0410: not in the new index.
         sqlx::query("INSERT INTO run_events_fts (run_events_fts) VALUES ('delete-all')")
             .execute(&pool)
             .await
