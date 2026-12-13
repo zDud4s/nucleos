@@ -682,11 +682,6 @@ mod tests {
                 "sed -n '/a;w out/,$p' f",
                 "sed -n '1,40p' Cargo.toml",
                 "sed -n 1,40p Cargo.toml",
-                // The sed script parser reads these: an empty command, a lone regex address,
-                // and `i` (insert text to stdout) write nothing.
-                "sed -n '1,5p;' f",
-                "sed -n '/fn main/p' f",
-                "sed -n '/a/,/b/ip' f",
             ],
         );
         assert_not_allowed(
@@ -697,6 +692,8 @@ mod tests {
                 "sed -n '/a/,/b/w out' f",
                 "sed -n '/a/,$p;1e id' f",
                 "sed -n '/[/]/,$p' f",
+                "sed -n '/a/,/b/ip' f",
+                "sed -n '1,5p;' f",
                 "sed -n '/x/r /etc/passwd' f",
                 "sed -n 's/a/b/w out' f",
                 "sed -i '1d' f",
@@ -704,6 +701,8 @@ mod tests {
                 "sed -n 1p f '-i'",
                 // `$` is the shell's outside single quotes.
                 r#"sed -n "/a/,$p" f"#,
+                // A lone regex address is `grep`, not a range.
+                "sed -n '/fn main/p' f",
             ],
         );
     }

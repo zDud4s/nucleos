@@ -875,7 +875,6 @@ async fn run_retention_sweeps(
             Ok(pruned) => tracing::info!(pruned, "vcs: outputs past the retention window"),
             Err(error) => tracing::warn!(%error, "vcs: retention sweep failed"),
         }
-        crate::retention::sweep(&state.pool, now).await;
         match crate::brief::prune(&state.pool, crate::brief::retention_days(), now).await {
             Ok(0) => {}
             Ok(pruned) => {

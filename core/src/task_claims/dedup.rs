@@ -177,29 +177,13 @@ impl Coverage {
             .iter()
             .find(|(_, globs)| {
                 paths.iter().all(|path| {
-                    globs.iter().any(|glob| {
-                        !glob_too_broad(glob) && path_contained(path.trim_end_matches('/'), glob)
-                    })
+                    globs
+                        .iter()
+                        .any(|glob| path_contained(path.trim_end_matches('/'), glob))
                 })
             })
             .map(|(label, _)| label.as_str())
     }
-}
-
-/// Fewer literal leading segments than this before a wildcard makes a glob too broad to prove a
-/// ticket is already planned (`**`, `core/**`, `core/src/**`): a long-lived owner of one would
-/// otherwise close every ticket under it.
-const MIN_LITERAL_SEGMENTS: usize = 3;
-
-fn glob_too_broad(glob: &str) -> bool {
-    let literal = glob
-        .trim_start_matches("./")
-        .split('/')
-        .take_while(|segment| !segment.contains(['*', '?', '[', '{']))
-        .filter(|segment| !segment.is_empty())
-        .count();
-    let has_wildcard = glob.contains(['*', '?', '[', '{']);
-    has_wildcard && literal < MIN_LITERAL_SEGMENTS
 }
 
 fn string_list(value: Option<&serde_json::Value>) -> Vec<String> {
@@ -254,24 +238,5 @@ mod tests {
         );
         assert_eq!(coverage.covering(&paths(&["core/src/other.rs"])), None);
         assert_eq!(coverage.covering(&[]), None);
-    }
-
-    #[test]
-    fn a_broad_owner_glob_covers_nothing_but_a_narrow_one_does() {
-        let owner = |glob: &str| Coverage {
-            owners: vec![("node".to_owned(), vec![glob.to_owned()])],
-        };
-        let paths = |item: &str| vec![item.to_owned()];
-        for broad in ["**", "core/**", "core/src/**"] {
-            assert_eq!(
-                owner(broad).covering(&paths("core/src/resolver.rs")),
-                None,
-                "{broad}"
-            );
-        }
-        assert_eq!(
-            owner("core/src/vcs/**").covering(&paths("core/src/vcs/x.rs")),
-            Some("node")
-        );
     }
 }

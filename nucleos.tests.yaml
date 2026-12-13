@@ -129,9 +129,6 @@ tests:
         - scripts/begin_allowlist.txt
         - scripts/ensure_dir_allowlist.txt
         - scripts/test_begin_invariants.py
-        - scripts/tx_io_allowlist.txt
-        - scripts/db_health.py
-        - scripts/db_health_tests/
         - scripts/check-landing-branch-literal.py
         - scripts/test-check-landing-branch-literal.py
       reads:
@@ -200,9 +197,6 @@ tests:
         - scripts/begin_allowlist.txt
         - scripts/ensure_dir_allowlist.txt
         - scripts/test_begin_invariants.py
-        - scripts/tx_io_allowlist.txt
-        - scripts/db_health.py
-        - scripts/db_health_tests/
         - scripts/check-landing-branch-literal.py
         - scripts/test-check-landing-branch-literal.py
       command: bash scripts/gates.sh hooks

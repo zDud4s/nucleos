@@ -56,17 +56,22 @@ pub async fn posttooluse_outcome(
     // `record_outcome` is UPDATE-only and matches nothing for a `real`-mode run, which never had a
     // decision row to begin with. Gating on mode here would only duplicate a check the UPDATE's
     // own WHERE clause already makes redundant.
-    // Queued behind the decision's own insert (the writer applies items in arrival order), so the
-    // hook never waits for the database.
-    crate::telemetry_writer::writer_for(&state.pool)
-        .outcome(shadow::OutcomeRow::new(
-            run_id,
-            &payload.tool_name,
-            &payload.tool_input,
-            &payload.tool_response,
-            &payload.event,
-        ))
-        .await;
+    if let Err(error) = shadow::record_outcome(
+        &state.pool,
+        run_id,
+        &payload.tool_name,
+        &payload.tool_input,
+        &payload.tool_response,
+        &payload.event,
+    )
+    .await
+    {
+        tracing::warn!(
+            run_id = run_id,
+            %error,
+            "posttooluse-outcome: failed to record outcome"
+        );
+    }
 
     // Always OK, on every path. There is no `permissionDecision` to give and nothing for a caller
     // to retry or appeal — this route only ever records, and a failure to record is this daemon's

@@ -416,8 +416,6 @@ pub(super) async fn write_terminal(
                 None => return Err(error),
             },
             other => {
-                // The row is committed (or already settled by someone else): wake `wait_for`.
-                super::tickets::wake_ticket_waiters();
                 // A merge or land that settled is what a tree job's landing step waits for: wake
                 // the driver, which would otherwise find it up to a sweep tick later.
                 if other.is_ok() {

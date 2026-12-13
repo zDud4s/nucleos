@@ -15,7 +15,7 @@ mod roster;
 mod stop_timer;
 
 pub use refresh::{classifier_hook_timeout_is_short, refresh_wired_hooks, rewire_wired_projects};
-pub use roster::{ProjectSummary, project_roster, project_roster_cached};
+pub use roster::{ProjectSummary, project_roster};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

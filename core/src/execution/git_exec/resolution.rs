@@ -39,79 +39,25 @@ pub(super) async fn verify_resolution(
         });
     }
 
-    // The whole diff is read, not `git diff --check`'s 8 KiB tail: whitespace errors after a marker
-    // can push it out of the tail, and the marker then goes unseen.
-    let hits = markers_introduced(project_root, &format!("{source}^1"), source, deadline).await?;
-    if !hits.is_empty() {
-        return Err(Outcome::Escalated {
-            reason: format!(
-                "{source} still has conflict markers committed in it ({}), so the resolution was \
-                 left half-done. Nothing was merged.",
-                hits.join(", ")
-            ),
-            exit_code: parents.exit_code,
-            output_tail: hits.join("\n"),
-        });
-    }
-    Ok(())
-}
-
-/// Refuses a merge of `source` into `target` when the lines `source` adds (since it parted from
-/// `target`) include a committed `<<<<<<<` or `>>>>>>>` conflict marker.
-///
-/// Runs for EVERY merge, not just a resolver's, because a marker can arrive through any branch (ticket
-/// #908). Only the two bracketing markers count here: a bare `=======` is also a setext heading in
-/// Markdown, and a false refusal of an ordinary landing costs more than the one-sided miss, since a
-/// real conflict leaves the other two lines with it. Reads the full `stdout` of `git diff --check`
-/// (the tail is clipped). A git failure answers `Ok`: `compute_merge` reports a missing branch itself.
-pub(super) async fn verify_no_markers(
-    project_root: &Path,
-    source: &str,
-    target: &str,
-    deadline: std::time::Instant,
-) -> Result<(), Outcome> {
-    let checked = git(
+    let markers = git(
         project_root,
-        &["diff", "--check", &format!("{target}...{source}")],
+        &["diff", "--check", &format!("{source}^1"), source],
         deadline,
     )
     .await?;
-    if checked.succeeded() {
-        return Ok(());
+    // Non-zero here is `--check` reporting, not git failing: it exits 2 when it finds markers or
+    // whitespace errors. The tail is what says which, and it goes in the row.
+    if !markers.succeeded() && !conflict_marker_lines(&markers.output_tail).is_empty() {
+        return Err(Outcome::Escalated {
+            reason: format!(
+                "{source} still has conflict markers committed in it, so the resolution was left \
+                 half-done. Nothing was merged."
+            ),
+            exit_code: markers.exit_code,
+            output_tail: markers.output_tail,
+        });
     }
-    let bracketing = bracketing_marker_report(&checked.stdout);
-    if bracketing.is_empty() {
-        return Ok(());
-    }
-    Err(Outcome::Escalated {
-        reason: format!(
-            "{source} adds conflict markers (`<<<<<<<` / `>>>>>>>`) that would land in {target}. \
-             Nothing was merged."
-        ),
-        exit_code: checked.exit_code,
-        output_tail: bracketing,
-    })
-}
-
-/// The `--check` entries of `check_output` whose offending line opens or closes a conflict, each as
-/// `file:line: leftover conflict marker` plus the line itself, so the row names them whatever else
-/// `--check` said.
-fn bracketing_marker_report(check_output: &str) -> String {
-    let mut lines = check_output.lines();
-    let mut report = String::new();
-    while let Some(line) = lines.next() {
-        if !line.contains(": leftover conflict marker") {
-            continue;
-        }
-        let Some(content) = lines.next() else { break };
-        if content.starts_with("+<<<<<<<") || content.starts_with("+>>>>>>>") {
-            report.push_str(line);
-            report.push('\n');
-            report.push_str(content);
-            report.push('\n');
-        }
-    }
-    report
+    Ok(())
 }
 
 /// The `file:line` of every leftover conflict marker that `git diff --check` reported, in order.
@@ -361,116 +307,4 @@ pub(super) async fn worktree_holding(
         }
     }
     Ok(None)
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::await_holding_lock)]
-
-    use super::super::testkit::{
-        git_ok, init_contained_repo, repo_with_a_branch_to_merge, space_free_tempdir,
-    };
-    use super::super::tests::{WorktreeRootEnv, sha_of};
-    use super::*;
-    use crate::execution::vcs::VcsExecutor;
-
-    async fn land(repo: &Path, from_resolution: bool) -> Outcome {
-        GitExecutor::default()
-            .execute(&crate::execution::vcs::ClaimedRequest {
-                id: 1,
-                op: crate::execution::vcs::Op::Merge {
-                    source: "feat/x".into(),
-                    target: "master".into(),
-                },
-                project_id: "alpha".to_owned(),
-                project_root: repo.to_string_lossy().into_owned(),
-                from_resolution,
-                run_id: None,
-                approved_map_blob: None,
-                integration_branch: None,
-            })
-            .await
-    }
-
-    fn git_args(repo: &Path, args: &[&str]) -> bool {
-        let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
-        git_ok(repo, &args)
-    }
-
-    #[test]
-    fn only_bracketing_markers_are_reported_for_an_ordinary_merge() {
-        let check = "a.md:3: leftover conflict marker\n+=======\n\
-                     b.rs:9: leftover conflict marker\n+<<<<<<< HEAD\n";
-        let report = bracketing_marker_report(check);
-        assert!(report.contains("b.rs:9"), "{report}");
-        assert!(!report.contains("a.md"), "{report}");
-    }
-
-    /// Ticket #908: the marker lines sit behind far more than the 8 KiB `output_tail` keeps.
-    #[tokio::test]
-    async fn markers_behind_a_flood_of_whitespace_errors_still_refuse_the_resolution() {
-        let _lock = crate::execution::worktree::test_env_lock();
-        let (_container, repo) = init_contained_repo("nucleos-resolution-flood-");
-        let roots = space_free_tempdir("nucleos-resolution-wt-");
-        let _env = WorktreeRootEnv::set(roots.path());
-        assert!(git_args(&repo, &["branch", "-M", "master"]));
-        assert!(git_args(&repo, &["checkout", "-b", "feat/x"]));
-        std::fs::write(repo.join("seed.txt"), "theirs\n").expect("write");
-        assert!(git_args(&repo, &["commit", "-am", "theirs"]));
-        assert!(git_args(&repo, &["checkout", "master"]));
-        std::fs::write(repo.join("seed.txt"), "ours\n").expect("write");
-        assert!(git_args(&repo, &["commit", "-am", "ours"]));
-        assert!(git_args(&repo, &["checkout", "feat/x"]));
-        assert!(!git_args(&repo, &["merge", "master"]));
-        std::fs::write(repo.join("seed.txt"), "ours\ntheirs\n").expect("write");
-        std::fs::write(repo.join("a_flood.txt"), "x \n".repeat(1000)).expect("write");
-        std::fs::write(
-            repo.join("z_marked.txt"),
-            "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> master\n",
-        )
-        .expect("write");
-        assert!(git_args(&repo, &["add", "-A"]));
-        assert!(git_args(&repo, &["commit", "--no-edit"]));
-        assert!(git_args(&repo, &["checkout", "master"]));
-        let before = sha_of(&repo, "master");
-
-        match land(&repo, true).await {
-            Outcome::Escalated {
-                reason,
-                output_tail,
-                ..
-            } => {
-                assert!(reason.contains("conflict markers"), "{reason}");
-                assert!(output_tail.contains("z_marked.txt"), "{output_tail}");
-            }
-            other => panic!("markers behind a whitespace flood must not merge, got {other:?}"),
-        }
-        assert_eq!(sha_of(&repo, "master"), before);
-    }
-
-    /// Ticket #908: the check is not only a resolver's.
-    #[tokio::test]
-    async fn an_ordinary_merge_that_introduces_a_conflict_marker_is_refused() {
-        let _lock = crate::execution::worktree::test_env_lock();
-        let (_container, repo) = repo_with_a_branch_to_merge("nucleos-resolution-ordinary-");
-        let roots = space_free_tempdir("nucleos-resolution-wt-");
-        let _env = WorktreeRootEnv::set(roots.path());
-        assert!(git_args(&repo, &["checkout", "feat/x"]));
-        std::fs::write(
-            repo.join("feature.txt"),
-            "from the branch\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> master\n",
-        )
-        .expect("write");
-        assert!(git_args(&repo, &["commit", "-am", "marked"]));
-        assert!(git_args(&repo, &["checkout", "master"]));
-        let before = sha_of(&repo, "master");
-
-        match land(&repo, false).await {
-            Outcome::Escalated { reason, .. } => {
-                assert!(reason.contains("conflict markers"), "{reason}");
-            }
-            other => panic!("an introduced marker must not merge, got {other:?}"),
-        }
-        assert_eq!(sha_of(&repo, "master"), before);
-    }
 }

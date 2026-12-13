@@ -76,77 +76,18 @@ async fn insert_run_event(
     }
 }
 
-/// How often a LIVE run's context fill is looked at. The look is a memory read; the database write it
-/// may lead to is gated by [`fill_write_due`].
+/// How often a LIVE run's context fill is copied from the stream mirror into its row. Throttled: the
+/// mirror is rewritten on every streamed line and the number needs no line resolution.
 const CONTEXT_FILL_PERSIST_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// The longest a changed fill waits before it is written, however small the change.
-const CONTEXT_FILL_MAX_STALENESS: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// A fill that moved by at least this share (percent) of the value last written is written at
-/// once, without waiting out [`CONTEXT_FILL_MAX_STALENESS`].
-const CONTEXT_FILL_SIGNIFICANT_PERCENT: i64 = 1;
-
-/// What was last written to the row, and the fullest the fill has been, as `(fill, peak)`.
-type FillPair = (i64, i64);
-
-/// Whether the fill/peak pair `current` must be written now, given what the row holds (`persisted`)
-/// and how long ago the last write landed. Pure, so the policy is testable without a clock or a pool:
-/// - nothing changed: never, not even for the final flush;
-/// - the final flush (run end): always, when anything changed;
-/// - nothing written yet, or the fill moved by >= 1% of the value last written: now;
-/// - otherwise, once `since_last_write` reaches [`CONTEXT_FILL_MAX_STALENESS`].
-fn fill_write_due(
-    persisted: Option<FillPair>,
-    current: FillPair,
-    since_last_write: std::time::Duration,
-    final_flush: bool,
-) -> bool {
-    let Some((last_fill, _)) = persisted else {
-        return true;
-    };
-    if persisted == Some(current) {
-        return false;
-    }
-    if final_flush {
-        return true;
-    }
-    let moved = (current.0 - last_fill).abs();
-    let scale = last_fill.abs();
-    if moved * 100 >= scale * CONTEXT_FILL_SIGNIFICANT_PERCENT && moved > 0 {
-        return true;
-    }
-    since_last_write >= CONTEXT_FILL_MAX_STALENESS
-}
-
-/// What the mirror task has learned and written so far; shared with the guard's final flush.
-#[derive(Default)]
-struct FillState {
-    persisted: Option<FillPair>,
-    peak: Option<i64>,
-}
-
-/// Hands the pair to the telemetry writer, which writes it onto the row of a run that is still
-/// `running` (`AND status = 'running'`) in its next batch, the last pair per run winning. `final_flush`
-/// asks for that batch at once. Never waits for the database.
-fn write_fill(pool: &sqlx::SqlitePool, id: i64, pair: FillPair, final_flush: bool) {
-    crate::telemetry_writer::writer_for(pool).fill(id, pair, final_flush);
-}
-
-/// Aborts the task it names when whatever owns it is dropped, then runs the final flush, if any.
-/// The run body is left by more paths than it returns from: the wall clock drops its future and
-/// `finalize_termination` aborts it, and neither runs a statement placed after the await.
-pub struct AbortOnDrop(
-    tokio::task::AbortHandle,
-    Option<Box<dyn FnOnce() + Send + Sync>>,
-);
+/// Aborts the task it names when whatever owns it is dropped. The run body is left by more paths
+/// than it returns from: the wall clock drops its future and `finalize_termination` aborts it, and
+/// neither runs a statement placed after the await.
+pub struct AbortOnDrop(tokio::task::AbortHandle);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
-        if let Some(flush) = self.1.take() {
-            flush();
-        }
     }
 }
 
@@ -154,67 +95,46 @@ impl Drop for AbortOnDrop {
 /// `runs.context_peak`, until the returned guard is dropped. Written through to the row (not an
 /// in-memory map) so an aborted run keeps its number; compare-and-set on `status = 'running'` so a
 /// late tick cannot put a stale number onto a finished run.
-///
-/// Writes are throttled by [`fill_write_due`]; dropping the guard writes whatever is still unwritten
-/// from a detached task, so the run's last number lands even when the run is aborted.
 pub fn mirror_context_fill(
     pool: &sqlx::SqlitePool,
     id: i64,
     context_fill: std::sync::Arc<std::sync::Mutex<Option<i64>>>,
 ) -> AbortOnDrop {
-    let state = std::sync::Arc::new(std::sync::Mutex::new(FillState::default()));
-    let task_pool = pool.clone();
-    let task_fill = std::sync::Arc::clone(&context_fill);
-    let task_state = std::sync::Arc::clone(&state);
-    let handle = tokio::spawn(async move {
-        let pool = task_pool;
-        let mut last_write = std::time::Instant::now();
-        loop {
-            tokio::time::sleep(CONTEXT_FILL_PERSIST_INTERVAL).await;
-            let current = task_fill.lock().map(|fill| *fill).unwrap_or(None);
-            let Some(now) = current else { continue };
-            // The peak lives in `FillState` and only there — nothing added to `RunOutcome`. The
-            // paths that most need it are the ones that never see an outcome.
-            let (persisted, pair) = {
-                let Ok(mut st) = task_state.lock() else {
+    let pool = pool.clone();
+    AbortOnDrop(
+        tokio::spawn(async move {
+            let mut persisted: Option<i64> = None;
+            let mut persisted_peak: Option<i64> = None;
+            // The peak lives here and only here — no second `Arc`, and nothing added to
+            // `RunOutcome`. The paths that most need it are the ones that never see an outcome.
+            let mut peak: Option<i64> = None;
+            loop {
+                tokio::time::sleep(CONTEXT_FILL_PERSIST_INTERVAL).await;
+                let current = context_fill.lock().map(|fill| *fill).unwrap_or(None);
+                let Some(now) = current else { continue };
+                peak = Some(peak.map_or(now, |seen: i64| seen.max(now)));
+                // Nothing changed only when both the fill and the peak agree with what was written.
+                if current == persisted && peak == persisted_peak {
                     continue;
-                };
-                let peak = st.peak.map_or(now, |seen| seen.max(now));
-                st.peak = Some(peak);
-                (st.persisted, (now, peak))
-            };
-            if !fill_write_due(persisted, pair, last_write.elapsed(), false) {
-                continue;
+                }
+                let written = sqlx::query(
+                    "UPDATE runs SET context_fill = ?, context_peak = ? WHERE id = ? AND status = 'running'",
+                )
+                .bind(current)
+                .bind(peak)
+                .bind(id)
+                .execute(&pool)
+                .await;
+                // Only a write that landed counts as persisted, so a transient database error is
+                // retried on the next tick instead of being remembered as done.
+                if written.is_ok() {
+                    persisted = current;
+                    persisted_peak = peak;
+                }
             }
-            // Queued, not yet written: the writer keeps the last pair per run and retries a failed
-            // batch itself, so the pair counts as handed over.
-            write_fill(&pool, id, pair, false);
-            last_write = std::time::Instant::now();
-            if let Ok(mut st) = task_state.lock() {
-                st.persisted = Some(pair);
-            }
-        }
-    })
-    .abort_handle();
-
-    let flush_pool = pool.clone();
-    let flush = move || {
-        let Some(now) = context_fill.lock().map(|fill| *fill).unwrap_or(None) else {
-            return;
-        };
-        let (persisted, pair) = {
-            let Ok(mut st) = state.lock() else { return };
-            let peak = st.peak.map_or(now, |seen| seen.max(now));
-            st.peak = Some(peak);
-            (st.persisted, (now, peak))
-        };
-        if !fill_write_due(persisted, pair, std::time::Duration::ZERO, true) {
-            return;
-        }
-        // The writer lives on its own task, so the hand-over outlives an aborted run body.
-        write_fill(&flush_pool, id, pair, true);
-    };
-    AbortOnDrop(handle, Some(Box::new(flush)))
+        })
+        .abort_handle(),
+    )
 }
 
 /// The fullest this stream ever got (the peak is not the last line).
@@ -306,95 +226,5 @@ mod run_event_batch_tests {
         let got = rows(&state.pool, id).await;
         assert_eq!(got.len(), 25);
         assert!(got.iter().enumerate().all(|(i, r)| r.0 == i as i64));
-    }
-}
-
-#[cfg(test)]
-mod fill_write_policy_tests {
-    use super::{CONTEXT_FILL_MAX_STALENESS, fill_write_due};
-    use std::time::Duration;
-
-    const FRESH: Duration = Duration::from_millis(500);
-
-    #[test]
-    fn the_first_reading_is_written_at_once() {
-        assert!(fill_write_due(None, (1_000, 1_000), Duration::ZERO, false));
-    }
-
-    #[test]
-    fn an_unchanged_pair_is_never_written_not_even_at_the_end() {
-        let pair = (50_000, 60_000);
-        assert!(!fill_write_due(
-            Some(pair),
-            pair,
-            Duration::from_secs(60),
-            false
-        ));
-        assert!(!fill_write_due(
-            Some(pair),
-            pair,
-            Duration::from_secs(60),
-            true
-        ));
-    }
-
-    #[test]
-    fn a_move_of_one_percent_is_written_without_waiting() {
-        // 100_000 -> 101_000 moves by 1_000, which is exactly 1% of 100_000; 100_500 is below it.
-        assert!(fill_write_due(
-            Some((100_000, 100_000)),
-            (101_000, 101_000),
-            FRESH,
-            false
-        ));
-        assert!(!fill_write_due(
-            Some((100_000, 100_000)),
-            (100_500, 100_500),
-            FRESH,
-            false
-        ));
-        // Downwards counts too: a compaction is a big move.
-        assert!(fill_write_due(
-            Some((190_000, 190_000)),
-            (40_000, 190_000),
-            FRESH,
-            false
-        ));
-    }
-
-    #[test]
-    fn a_small_change_waits_for_the_five_second_timer() {
-        let last = Some((100_000, 100_000));
-        let tiny = (100_100, 100_100);
-        assert!(!fill_write_due(
-            last,
-            tiny,
-            CONTEXT_FILL_MAX_STALENESS - Duration::from_millis(1),
-            false
-        ));
-        assert!(fill_write_due(
-            last,
-            tiny,
-            CONTEXT_FILL_MAX_STALENESS,
-            false
-        ));
-    }
-
-    #[test]
-    fn the_final_flush_writes_any_change_however_small_and_fresh() {
-        let last = Some((100_000, 100_000));
-        assert!(fill_write_due(
-            last,
-            (100_001, 100_001),
-            Duration::ZERO,
-            true
-        ));
-        // A peak-only difference is a change too.
-        assert!(fill_write_due(
-            last,
-            (100_000, 100_001),
-            Duration::ZERO,
-            true
-        ));
     }
 }

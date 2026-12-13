@@ -51,109 +51,33 @@ pub struct ProjectSummary {
 /// open_shadow_decisions, wip_override)`.
 type RosterRow = (String, String, Option<String>, i64, i64, i64, Option<i64>);
 
-/// The most recent gate verdict for every ROSTERED project, in one query.
+/// The most recent gate verdict for every project, in one query.
 ///
-/// One read for the whole roster, not one per row: the shell polls the roster every three seconds.
+/// One grouped read, not one per row: the shell polls the roster every three seconds.
 ///
-/// "Last per project" is an indexed descent, not a `GROUP BY` over every run: for each
-/// `autopilot_state` row the subquery takes the newest gated run through the partial index
-/// `runs_gate_by_project (project_id, completed_at, gate_status) WHERE gate_status IS NOT NULL`
-/// (migration 0198), so the rows read are bounded by the number of projects, not by the history.
-/// The `gate_status IS NOT NULL` term must stay spelled out: the planner only picks a partial index
-/// whose predicate the query visibly implies. Ties on `completed_at` go to the higher run id.
+/// **Relies on a SQLite-specific behaviour (not standard SQL):** a bare column beside `MAX(...)`
+/// is taken from the row that supplied the maximum, so `gate_status` is the newest run's status.
+/// On another engine this would need a window function.
 ///
 /// Rows with no verdict are excluded: the last run that DID reach the gate is still the answer.
-/// A project that is in `runs` but not in `autopilot_state` is not on the roster and is not read.
-const LAST_GATE_SQL: &str = "SELECT state.project_id, newest.gate_status, newest.completed_at
-     FROM autopilot_state AS state
-     JOIN runs AS newest ON newest.id = (
-         SELECT g.id FROM runs AS g
-         WHERE g.project_id = state.project_id
-           AND g.gate_status IS NOT NULL
-           AND g.completed_at IS NOT NULL
-         ORDER BY g.completed_at DESC, g.id DESC
-         LIMIT 1)";
-
 async fn last_gate_verdicts(
     pool: &SqlitePool,
 ) -> sqlx::Result<std::collections::HashMap<String, (String, String)>> {
-    let rows: Vec<(String, String, String)> = sqlx::query_as(LAST_GATE_SQL).fetch_all(pool).await?;
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT project_id, gate_status, MAX(completed_at)
+         FROM runs
+         WHERE project_id IS NOT NULL
+           AND gate_status IS NOT NULL
+           AND completed_at IS NOT NULL
+         GROUP BY project_id",
+    )
+    .fetch_all(pool)
+    .await?;
 
     Ok(rows
         .into_iter()
         .map(|(project_id, status, at)| (project_id, (status, at)))
         .collect())
-}
-
-/// How long a cached roster may be served at most, whatever the revision says: a backstop for
-/// anything the triggers behind `roster_rev` do not see (the rollup tables behind readiness).
-const CACHE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(15);
-
-struct CachedRoster {
-    /// The pool the roster was read from, by the identity of its connect options (held weakly, so
-    /// the address cannot be reused while the entry lives): two databases never share an entry.
-    pool: std::sync::Weak<sqlx::sqlite::SqliteConnectOptions>,
-    rev: i64,
-    at: std::time::Instant,
-    roster: Vec<ProjectSummary>,
-}
-
-static ROSTER_CACHE: std::sync::LazyLock<std::sync::Mutex<Vec<CachedRoster>>> =
-    std::sync::LazyLock::new(std::sync::Mutex::default);
-
-/// The current `roster_rev` revision: bumped by triggers on every change to what the roster reads
-/// (migration 0405), whoever writes it. A missing row is revision 0.
-async fn roster_rev(pool: &SqlitePool) -> sqlx::Result<i64> {
-    let rev: Option<i64> = sqlx::query_scalar("SELECT rev FROM roster_rev WHERE id = 1")
-        .fetch_optional(pool)
-        .await?;
-    Ok(rev.unwrap_or(0))
-}
-
-/// [`project_roster`] behind an in-memory cache, for the shell's 3 s poll.
-///
-/// A hit costs one primary-key read of `roster_rev`. The entry is served only while that revision
-/// is the one it was computed at AND it is under [`CACHE_MAX_AGE`] old. The revision is read BEFORE
-/// the roster, so a write landing mid-computation leaves the entry stale and the next call
-/// recomputes. A pure read: nothing here mutates durable state, so cancelling it is harmless.
-pub async fn project_roster_cached(pool: &SqlitePool) -> sqlx::Result<Vec<ProjectSummary>> {
-    let rev = roster_rev(pool).await?;
-    let options = pool.connect_options();
-    {
-        let cache = ROSTER_CACHE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let hit = cache.iter().find(|entry| {
-            entry.rev == rev
-                && entry.at.elapsed() < CACHE_MAX_AGE
-                && entry
-                    .pool
-                    .upgrade()
-                    .is_some_and(|held| std::sync::Arc::ptr_eq(&held, &options))
-        });
-        if let Some(entry) = hit {
-            return Ok(entry.roster.clone());
-        }
-    }
-    let roster = project_roster(pool).await?;
-    let mut cache = ROSTER_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // One entry per pool; entries of dropped pools go too, so the list stays as small as the
-    // number of live databases.
-    cache.retain(|entry| {
-        entry
-            .pool
-            .upgrade()
-            .is_some_and(|held| !std::sync::Arc::ptr_eq(&held, &options))
-    });
-    cache.push(CachedRoster {
-        pool: std::sync::Arc::downgrade(&options),
-        rev,
-        at: std::time::Instant::now(),
-        roster: roster.clone(),
-    });
-    Ok(roster)
 }
 
 pub async fn project_roster(pool: &SqlitePool) -> sqlx::Result<Vec<ProjectSummary>> {
@@ -244,214 +168,4 @@ pub async fn project_roster(pool: &SqlitePool) -> sqlx::Result<Vec<ProjectSummar
             },
         )
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    async fn seed_project(pool: &SqlitePool, id: &str) {
-        sqlx::query("INSERT INTO autopilot_state (project_id, mode) VALUES (?, 'shadow')")
-            .bind(id)
-            .execute(pool)
-            .await
-            .unwrap();
-    }
-
-    async fn gated_run(pool: &SqlitePool, project: &str, gate: &str, at: &str) {
-        sqlx::query(
-            "INSERT INTO runs (project_id, prompt, status, gate_status, completed_at, created_at)
-             VALUES (?, 'p', 'completed', ?, ?, ?)",
-        )
-        .bind(project)
-        .bind(gate)
-        .bind(at)
-        .bind(at)
-        .execute(pool)
-        .await
-        .unwrap();
-    }
-
-    /// The query this one replaced, kept to prove the new shape answers the same.
-    async fn last_gate_reference(
-        pool: &SqlitePool,
-    ) -> std::collections::HashMap<String, (String, String)> {
-        let rows: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT project_id, gate_status, MAX(completed_at)
-             FROM runs
-             WHERE project_id IS NOT NULL AND gate_status IS NOT NULL AND completed_at IS NOT NULL
-             GROUP BY project_id",
-        )
-        .fetch_all(pool)
-        .await
-        .unwrap();
-        rows.into_iter().map(|(p, s, a)| (p, (s, a))).collect()
-    }
-
-    #[tokio::test]
-    async fn last_gate_verdicts_equal_the_old_group_by_for_rostered_projects() {
-        let pool = crate::testdb::fresh_pool().await;
-        for project in ["a", "b", "c"] {
-            seed_project(&pool, project).await;
-        }
-        for day in 1..=9 {
-            let at = format!("2026-12-{day:02}T10:00:00Z");
-            gated_run(
-                &pool,
-                "a",
-                if day % 2 == 0 { "passed" } else { "failed" },
-                &at,
-            )
-            .await;
-            gated_run(&pool, "b", "passed", &at).await;
-        }
-        // A run that never reached the gate, newer than every gated one.
-        sqlx::query(
-            "INSERT INTO runs (project_id, prompt, status, completed_at, created_at)
-             VALUES ('a', 'p', 'completed', '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z')",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        // Not on the roster: the new query does not read it.
-        gated_run(&pool, "stranger", "failed", "2026-12-05T00:00:00Z").await;
-
-        let mut expected = last_gate_reference(&pool).await;
-        expected.remove("stranger");
-        assert_eq!(last_gate_verdicts(&pool).await.unwrap(), expected);
-        assert_eq!(expected.len(), 2, "{expected:?}");
-        assert_eq!(expected["a"].1, "2026-12-09T10:00:00Z");
-    }
-
-    #[tokio::test]
-    async fn last_gate_query_descends_the_partial_index_and_scans_no_runs() {
-        let pool = crate::testdb::fresh_pool().await;
-        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "EXPLAIN QUERY PLAN {LAST_GATE_SQL}"
-        )))
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-        let text = plan
-            .iter()
-            .map(|row| row.3.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains("runs_gate_by_project"), "{text}");
-        assert!(
-            !text.contains("SCAN g") && !text.contains("SCAN runs"),
-            "{text}"
-        );
-        assert!(!text.contains("SCAN newest"), "{text}");
-    }
-
-    #[tokio::test]
-    async fn cached_roster_is_served_until_the_revision_moves() {
-        let pool = crate::testdb::fresh_pool().await;
-        seed_project(&pool, "p").await;
-        let first = project_roster_cached(&pool).await.unwrap();
-        assert_eq!(first.len(), 1);
-
-        // With the trigger gone a change is invisible: this call is a hit.
-        sqlx::query("DROP TRIGGER roster_rev_state_au")
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("UPDATE autopilot_state SET mode = 'active' WHERE project_id = 'p'")
-            .execute(&pool)
-            .await
-            .unwrap();
-        assert_eq!(project_roster_cached(&pool).await.unwrap(), first);
-        assert_ne!(project_roster(&pool).await.unwrap(), first);
-
-        // Moving the revision, as any covered write does, makes the next call recompute.
-        sqlx::query(
-            "INSERT INTO roster_rev (id, rev) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET rev = rev + 1",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            project_roster_cached(&pool).await.unwrap(),
-            project_roster(&pool).await.unwrap()
-        );
-    }
-
-    #[tokio::test]
-    async fn every_roster_input_bumps_the_revision() {
-        let pool = crate::testdb::fresh_pool().await;
-        async fn rev(pool: &SqlitePool) -> i64 {
-            roster_rev(pool).await.unwrap()
-        }
-        let mut seen = rev(&pool).await;
-        seed_project(&pool, "p").await;
-        assert!(rev(&pool).await > seen, "autopilot_state insert");
-        seen = rev(&pool).await;
-
-        sqlx::query("UPDATE autopilot_state SET wip_limit = 2 WHERE project_id = 'p'")
-            .execute(&pool)
-            .await
-            .unwrap();
-        assert!(rev(&pool).await > seen, "autopilot_state update");
-        seen = rev(&pool).await;
-
-        let run_id = sqlx::query(
-            "INSERT INTO runs (project_id, prompt, status, mode, created_at)
-             VALUES ('p', 'x', 'running', 'shadow', '2026-12-01T00:00:00Z')",
-        )
-        .execute(&pool)
-        .await
-        .unwrap()
-        .last_insert_rowid();
-        assert!(rev(&pool).await > seen, "run insert");
-        seen = rev(&pool).await;
-
-        sqlx::query("UPDATE runs SET status = 'completed', gate_status = 'passed', completed_at = '2026-12-01T01:00:00Z' WHERE id = ?")
-            .bind(run_id)
-            .execute(&pool)
-            .await
-            .unwrap();
-        assert!(rev(&pool).await > seen, "run status/gate update");
-        seen = rev(&pool).await;
-
-        // An update of a column the roster does not read leaves the revision alone.
-        sqlx::query("UPDATE runs SET stdout = 'noise' WHERE id = ?")
-            .bind(run_id)
-            .execute(&pool)
-            .await
-            .unwrap();
-        assert_eq!(rev(&pool).await, seen, "unrelated run column");
-
-        let decision = sqlx::query(
-            "INSERT INTO shadow_decisions (run_id, tool_name, decision, action_class,
-                                           classifier_version, created_at)
-             VALUES (?, 'Bash', 'allow', 'net', 1, '2026-12-01T00:00:00Z')",
-        )
-        .bind(run_id)
-        .execute(&pool)
-        .await
-        .unwrap()
-        .last_insert_rowid();
-        assert!(rev(&pool).await > seen, "shadow decision insert");
-        seen = rev(&pool).await;
-
-        assert!(
-            crate::governance::shadow::set_verdict(&pool, decision, "approve")
-                .await
-                .unwrap()
-        );
-        assert!(rev(&pool).await > seen, "verdict");
-        seen = rev(&pool).await;
-
-        sqlx::query("UPDATE autopilot_global SET wip_limit = 5")
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM shadow_decisions WHERE id = ?")
-            .bind(decision)
-            .execute(&pool)
-            .await
-            .unwrap();
-        assert!(rev(&pool).await > seen, "shadow decision delete");
-    }
 }

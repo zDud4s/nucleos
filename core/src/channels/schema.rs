@@ -371,15 +371,7 @@ async fn migration_0237_keeps_existing_rows_and_indexes() {
     .fetch_all(&pool)
     .await
     .unwrap();
-    // `channel_outbox_failed` arrives with migration 0403.
-    assert_eq!(
-        names,
-        [
-            "channel_outbox_due",
-            "channel_outbox_failed",
-            "channel_outbox_settled"
-        ]
-    );
+    assert_eq!(names, ["channel_outbox_due", "channel_outbox_settled"]);
     let due = index_sql(&pool, "channel_outbox_due").await.unwrap();
     assert!(
         due.contains("WHERE state IN ('pending', 'leased')"),

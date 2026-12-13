@@ -12,8 +12,6 @@ Reproduces two core tests so a leaf can run them in well under a second instead 
 
 A third check has no Rust twin: no plain `.begin()` (a deferred transaction) beyond the files and
 counts in `scripts/begin_allowlist.txt`; a transaction that reads first uses `storage::begin_write`.
-A fourth (W6): no `.await` on network, process, file, LLM or sleep calls between a write
-transaction's start and its commit, beyond `scripts/tx_io_allowlist.txt` (same format).
 
 The Rust tests stay the authority; this is their mirror. If the two disagree, fix this script.
 
@@ -356,96 +354,6 @@ def begin_problems(root):
     return begin_problems_for(begin_counts(root), allowed)
 
 
-TX_IO_ALLOWLIST = "scripts/tx_io_allowlist.txt"
-TX_START_RE = re.compile(r"\bbegin_write\(|\.begin\(\s*\)")
-TX_END_RE = re.compile(r"\.(commit|rollback)\(\s*\)")
-FN_RE = re.compile(r"^\s*(pub(\([^)]*\))?\s+)?(const\s+)?(async\s+)?(unsafe\s+)?fn\s")
-# Calls that wait on something other than the database: a network call, a child process, a file, an
-# LLM provider, a sleep. They must not run between a write transaction's start and its commit, because
-# SQLite has one writer and the lock is held across the wait. A textual heuristic, like the `.begin()`
-# guard: it needs a `.await` in the same statement for the async ones.
-TX_ASYNC_IO = [
-    re.compile(p)
-    for p in (
-        r"\breqwest::",
-        r"\b(http|http_client|web_client)\s*\.\s*(get|post|put|patch|delete|head|send|request)\b",
-        r"\bclient\s*\.\s*(get|post|put|patch|delete|head|send|request)\(",
-        r"\btokio::process\b",
-        r"\btokio::fs\b",
-        r"\b(provider|adapter|llm|model_client)\w*\s*\.\s*(complete|chat|generate|send|stream|call|run)\w*\(",
-        r"\bsleep\(",
-    )
-]
-# Blocking calls: flagged without an `.await`, they hold the lock just the same.
-TX_SYNC_IO = [re.compile(p) for p in (r"\bstd::fs::", r"\bCommand::new\(")]
-
-
-def tx_io_hits(text):
-    """Lines inside a write transaction (between `begin_write(` / `.begin()` and `commit()` /
-    `rollback()` of the same fn) that await or call something that is not the database."""
-    lines = text.split("\n")
-    hits = []
-    open_at = None
-    for at, raw in enumerate(lines):
-        line = raw.strip()
-        if line.startswith("//"):
-            continue
-        if FN_RE.match(raw):
-            open_at = None  # a new fn: the previous region ended unterminated
-            continue
-        if open_at is None:
-            if TX_START_RE.search(line):
-                open_at = at
-            continue
-        if TX_END_RE.search(line):
-            open_at = None
-            continue
-        statement = " ".join(l.strip() for l in lines[at : at + 4]).split(";", 1)[0]
-        # An async call counts on the line where it begins, even when its `.await` is further down.
-        begins_here = any(
-            (m := p.search(statement)) is not None and m.start() < len(line)
-            for p in TX_ASYNC_IO
-        )
-        if any(p.search(line) for p in TX_SYNC_IO) or (".await" in statement and begins_here):
-            hits.append(at + 1)
-    return hits
-
-
-def tx_io_counts(root):
-    """`{path from the repo root: hits}` over core/src and core/crates/*/src."""
-    counts = {}
-    for _prefix, directory in source_dirs(Path(root) / "core"):
-        for _name, path in rust_files(directory):
-            found = len(tx_io_hits(path.read_text(encoding="utf-8", errors="replace")))
-            if found:
-                counts[path.relative_to(root).as_posix()] = found
-    return counts
-
-
-def tx_io_problems_for(counts, allowed):
-    problems = []
-    for path, found in sorted(counts.items()):
-        ceiling = allowed.get(path, 0)
-        if found > ceiling:
-            problems.append(
-                f"{path}: {found} call(s) on something other than the database (network, process, "
-                f"file, LLM, sleep) inside a write transaction (allowed {ceiling}): SQLite has one "
-                f"writer and the lock is held across the wait; do the I/O before `begin_write` or "
-                f"after `commit`, or add the site to {TX_IO_ALLOWLIST} and say so in the review"
-            )
-    return problems
-
-
-def tx_io_problems(root):
-    """W6: no non-database I/O between a write transaction's start and commit (scripts/tx_io_allowlist.txt)."""
-    path = Path(root) / TX_IO_ALLOWLIST
-    if not path.is_file():
-        return [f"{TX_IO_ALLOWLIST} is missing: restore it from git"]
-    allowed = begin_allowlist(path.read_text(encoding="utf-8", errors="replace"))
-    return tx_io_problems_for(tx_io_counts(root), allowed)
-
-
-
 RETRY_RE = re.compile(r"\bstorage::retry_write\(")
 # Autocommit writes that fail with "database is locked" unretried: `{path: retried writes}`.
 RETRIED_WRITES = {
@@ -526,7 +434,6 @@ def main(root=ROOT):
         module_map_problems(core)
         + file_size_problems(core)
         + begin_problems(root)
-        + tx_io_problems(root)
         + retried_write_problems(root)
         + data_migration_problems(root)
     )

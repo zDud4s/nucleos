@@ -327,8 +327,7 @@ def split_trees(trees: list[dict], now: float) -> tuple[list[dict], list[dict]]:
 # ------------------------------------------------------------------ drawing
 
 ICONS = {"running": ("●", "CYAN"), "done": ("✓", "GREEN"), "failed": ("✗", "RED"),
-         "blocked": ("!", "YELLOW"), "waiting": ("?", "YELLOW"), "handoff": ("!", "YELLOW"), "planned": ("○", "DIM"),
-         "dropped": ("–", "DIM")}
+         "blocked": ("!", "YELLOW"), "waiting": ("?", "YELLOW"), "handoff": ("!", "YELLOW"), "planned": ("○", "DIM")}
 STALE_YELLOW_S = 15 * 60  # a running leaf quiet this long turns yellow ...
 STALE_RED_S = 45 * 60  # ... and red from here
 WIDE_COLS = 160  # from this width the list uses two columns, or a broker summary on the right
@@ -404,24 +403,11 @@ def leaf_job(tree: dict, node: dict, jobs: list[dict]) -> dict | None:
     return next((j for j in jobs if job_matches(j, tree["id"], node)), None)
 
 
-def node_status(tree: dict, node: dict) -> str:
-    """The node's status, settled by its branch: a branch that merged is done and one that was
-    dropped is neither done nor failed, whatever an earlier attempt of its node ended as. A node
-    still running keeps its status."""
-    status = str(node.get("status") or "")
-    if status == "running" or not is_leaf(node):
-        return status
-    state = next((b.get("state") for b in tree.get("branches") or []
-                  if b.get("name") == node.get("title")), None)
-    return "done" if state == "merged" else "dropped" if state == "dropped" else status
-
-
 def leaf_stats(tree: dict, nodes: list[dict]) -> tuple[int, int]:
-    """(done, total) leaves, dropped ones not counted; without loaded nodes, merged branches over
-    all branches."""
-    leaves = [n for n in nodes if is_leaf(n) and node_status(tree, n) != "dropped"]
+    """(done, total) leaves; without loaded nodes, merged branches over all branches."""
+    leaves = [n for n in nodes if is_leaf(n)]
     if leaves:
-        return sum(1 for n in leaves if node_status(tree, n) == "done"), len(leaves)
+        return sum(1 for n in leaves if n.get("status") == "done"), len(leaves)
     branches = [b for b in tree.get("branches") or [] if b.get("state") != "dropped"]
     return sum(1 for b in branches if b.get("state") == "merged"), len(branches)
 
@@ -541,9 +527,9 @@ def tree_word(tree: dict, nodes: list[dict]) -> tuple[str, str]:
         return ("parked" if any(b.get("state") == "parked" for b in tree.get("branches") or [])
                 else "idle"), "DIM"
     leaves = [n for n in nodes if is_leaf(n)]
-    if any(node_status(tree, n) == "failed" for n in leaves):
+    if any(n.get("status") == "failed" for n in leaves):
         return "failed", "RED"
-    if any(node_status(tree, n) in ("blocked", "handoff") for n in leaves) and not any(
+    if any(n.get("status") in ("blocked", "handoff") for n in leaves) and not any(
             n.get("status") == "running" for n in leaves):
         return "blocked", "YELLOW"
     return "", "DIM"
@@ -556,7 +542,7 @@ def tree_problem(tree: dict, nodes: list[dict], jobs: list[dict], now: float) ->
     for n in nodes:
         if not is_leaf(n):
             continue
-        if node_status(tree, n) in ("failed", "blocked", "handoff"):
+        if n.get("status") in ("failed", "blocked", "handoff"):
             return True
         if n.get("status") == "running" and not waits_on_owner(tree, n) and not leaf_job(tree, n, jobs):
             age = node_age(n, tree, now)
@@ -700,7 +686,7 @@ def node_lines(tree: dict, nodes: list[dict], jobs: list[dict], now: float, widt
     tw = min(max((len(str(n.get("title") or n["id"])) for n in real), default=0), 40 if detail else 30)
     orch = any(n.get("kind") == "orchestrator" for n in real)
     waits = {n["id"] for n in real if waits_on_owner(tree, n)}
-    shown = lambda n: "waiting" if n["id"] in waits else node_status(tree, n)  # noqa: E731
+    shown = lambda n: "waiting" if n["id"] in waits else str(n.get("status") or "")  # noqa: E731
     sw = max((len(shown(n)) for n in real), default=0)
     out = []
     ages: dict[str, str] = {}
@@ -726,7 +712,7 @@ def node_lines(tree: dict, nodes: list[dict], jobs: list[dict], now: float, widt
             continue
         status = shown(n)
         colour = {"done": hw.GREEN, "failed": hw.RED, "blocked": hw.YELLOW, "handoff": hw.YELLOW,
-                  "waiting": hw.YELLOW, "planned": hw.DIM, "dropped": hw.DIM}.get(status, "")
+                  "waiting": hw.YELLOW, "planned": hw.DIM}.get(status, "")
         job = jobs_of[n["id"]]
         age = ages[n["id"]]
         cells = [hw.pad(trunc(str(n.get("title") or n["id"]), tw), tw)]

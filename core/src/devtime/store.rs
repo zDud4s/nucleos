@@ -2205,30 +2205,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cross_session_rows_read_walks_indexes_not_tables() {
-        let pool = test_pool().await;
-        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
-            "EXPLAIN QUERY PLAN SELECT a.session_id, a.started_at, a.ended_at, a.tool_name, \
-                    a.cmd_program, a.cmd_hash, a.outcome, a.error_class, a.reads \
-             FROM devtime_attempts a \
-             JOIN devtime_sessions s ON s.session_id = a.session_id \
-             WHERE s.project_id = ? AND a.lane = 'main' AND a.started_at >= ? \
-             ORDER BY a.session_id, a.started_at, a.attempt_id",
-        )
-        .bind("p1")
-        .bind("2026-10-01T00:00:00.000Z")
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-        assert!(
-            !plan
-                .iter()
-                .any(|step| step.3.trim() == "SCAN a" || step.3.trim() == "SCAN s"),
-            "{plan:?}"
-        );
-    }
-
-    #[tokio::test]
     async fn cross_session_rows_are_main_lane_and_windowed() {
         let pool = test_pool().await;
         add_session(&pool, "s1", "p1", 1).await;

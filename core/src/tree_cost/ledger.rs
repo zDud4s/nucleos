@@ -1,8 +1,7 @@
 //! What one tree of work nodes has cost so far: what its runs reported, what the runs that reported
 //! nothing are assumed to have cost, and what the judge cost on those runs.
 //!
-//! The sums and tokens are `tree_run_costs` (inlined with the root filter in each arm, see
-//! [`TREE_RUN_COSTS_BY_ROOT_SQL`]), and the price of an unmeasured run is
+//! The sums and tokens are the view `tree_run_costs`, and the price of an unmeasured run is
 //! `governance::budget::unmeasured_usd`: neither is restated here. Only the judge sum is local,
 //! because `judge_spend` has no per-tree scope. The token estimate for top-level sessions
 //! (`devtime_messages`) is not part of this figure.
@@ -27,42 +26,6 @@ pub struct TreeCost {
     pub cache_creation_tokens: i64,
 }
 
-/// What `tree_run_costs` answers for ONE root, with the `root_id` filter written inside each arm of
-/// the `tree_run_ids` union (migration 0270) instead of on the view from outside: SQLite does not
-/// push a `root_id = ?` through a view over a UNION, and then reads every node and run of every tree.
-/// Here `work_nodes` is searched by `work_nodes_root` in both arms. The columns are
-/// `(runs, measured_usd, unmeasured_runs, input_tokens, output_tokens, cache_read_tokens,
-/// cache_creation_tokens)`; like the view, a root with no run yields no row (`runs > 0`). One
-/// parameter, `?1`, the root id. The union keeps a run once per tree, as the view does.
-pub(crate) const TREE_RUN_COSTS_BY_ROOT_SQL: &str = "\
-SELECT runs, measured_usd, unmeasured_runs, input_tokens, output_tokens,
-       cache_read_tokens, cache_creation_tokens
-FROM (
-    SELECT
-        COUNT(r.id) AS runs,
-        COALESCE(SUM(r.cost_usd), 0.0) AS measured_usd,
-        COALESCE(SUM(CASE WHEN r.cost_usd IS NULL THEN 1 ELSE 0 END), 0) AS unmeasured_runs,
-        COALESCE(SUM(r.input_tokens), 0) AS input_tokens,
-        COALESCE(SUM(r.output_tokens), 0) AS output_tokens,
-        COALESCE(SUM(r.cache_read_tokens), 0) AS cache_read_tokens,
-        COALESCE(SUM(r.cache_creation_tokens), 0) AS cache_creation_tokens
-    FROM (
-        SELECT CAST(n.run_id AS INTEGER) AS run_id
-        FROM work_nodes n
-        WHERE n.root_id = ?1 AND n.run_id IS NOT NULL
-        UNION
-        SELECT h.run_id AS run_id
-        FROM work_node_runs h
-        JOIN work_nodes n ON n.id = h.node_id
-        WHERE n.root_id = ?1
-    ) ids
-    JOIN runs r ON r.id = ids.run_id
-)
-WHERE runs > 0";
-
-/// The root-cost aggregate row read by [`root_run_totals`].
-type RootCostRow = (i64, Option<f64>, i64, i64, i64, i64, i64);
-
 /// `(runs, measured_usd, unmeasured_runs)` of the tree job `job_id`, or `None` when it has no run.
 /// The root id is read first and bound as a plain parameter: with `root_id = (SELECT ...)` in the
 /// `WHERE`, SQLite may not push the filter into the view's aggregate over a UNION, and then
@@ -79,11 +42,12 @@ pub async fn root_run_totals(
     let Some(root) = root else {
         return Ok(None);
     };
-    let row: Option<RootCostRow> = sqlx::query_as(TREE_RUN_COSTS_BY_ROOT_SQL)
-        .bind(root)
-        .fetch_optional(pool)
-        .await?;
-    Ok(row.map(|(runs, measured, unmeasured, ..)| (runs, measured, unmeasured)))
+    sqlx::query_as(
+        "SELECT runs, measured_usd, unmeasured_runs FROM tree_run_costs WHERE root_id = ?1",
+    )
+    .bind(root)
+    .fetch_optional(pool)
+    .await
 }
 
 /// The cost of the tree rooted at `root_id`. `now` closes the duration of a run still open. A root
@@ -93,15 +57,18 @@ pub async fn tree_cost(
     root_id: &str,
     now: DateTime<Utc>,
 ) -> sqlx::Result<TreeCost> {
-    let row: Option<(i64, f64, i64, i64, i64, i64, i64)> =
-        sqlx::query_as(TREE_RUN_COSTS_BY_ROOT_SQL)
-            .bind(root_id)
-            .fetch_optional(pool)
-            .await?;
+    let row: Option<(i64, i64, f64, i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT runs, unmeasured_runs, measured_usd,
+                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens
+         FROM tree_run_costs WHERE root_id = ?",
+    )
+    .bind(root_id)
+    .fetch_optional(pool)
+    .await?;
     let Some((
         runs,
-        measured_usd,
         unmeasured_runs,
+        measured_usd,
         input_tokens,
         output_tokens,
         cache_read_tokens,

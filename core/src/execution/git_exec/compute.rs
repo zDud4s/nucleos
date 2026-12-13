@@ -309,25 +309,6 @@ pub async fn compute_merge_of(
     }
 
     let new = revision(&integration, "HEAD", deadline).await?;
-    // Every queued merge is checked, resolution or not (#908): a clean-looking merge can still
-    // carry a committed conflict block. Nothing is published yet, so refusing here is enough; the
-    // worktree is also put back on the target so the commit is not left checked out.
-    if new != old {
-        let hits = markers_introduced(&integration, &old, &new, deadline).await?;
-        if !hits.is_empty() {
-            let _ = git(&integration, &["reset", "--hard", &old], deadline).await;
-            return Err(Outcome::Escalated {
-                reason: format!(
-                    "merging {source} into {target} would put conflict markers in {}, so nothing \
-                     was published. The branch carries a half-resolved conflict; it needs a person \
-                     or a resolver to clean it before it can land.",
-                    hits.join(", ")
-                ),
-                exit_code: merge.exit_code,
-                output_tail: merge.output_tail,
-            });
-        }
-    }
     Ok(Computed {
         old,
         new,

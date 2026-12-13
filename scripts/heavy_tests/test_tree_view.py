@@ -937,21 +937,6 @@ class WaitingTreeTests(unittest.TestCase):
         t = tree("t1", branches=("merged", "dropped", "dropped", "building"))
         self.assertEqual(T.leaf_stats(t, []), (1, 2))
 
-    def test_branch_state_settles_a_failed_node(self):
-        t = tree("t1", branches=("merged", "merged", "dropped", "building"))
-        nodes = leafnodes(("b0", "failed", 60), ("b1", "failed", 60), ("b2", "failed", 60),
-                          ("b3", "running", 60))
-        self.assertEqual([T.node_status(t, n) for n in nodes[1:]],
-                         ["done", "done", "dropped", "running"])
-        self.assertEqual(T.leaf_stats(t, nodes), (2, 3))
-        self.assertEqual(T.tree_word(t, nodes)[0], "")
-        self.assertFalse(T.tree_problem(t, nodes, [], time.time()))
-
-    def test_a_failed_node_of_a_live_branch_still_fails(self):
-        t = tree("t1", branches=("building",))
-        nodes = leafnodes(("b0", "failed", 60))
-        self.assertEqual(T.tree_word(t, nodes)[0], "failed")
-
 
 def parked_tree(tid, secs):
     t = tree(tid, branches=("parked", "merged"), ago=40 * 3600)

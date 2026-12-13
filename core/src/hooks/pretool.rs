@@ -520,9 +520,6 @@ pub(super) async fn pretooluse_decision_from(
         // records a decision and this is the policy the decision was taken under. Recording the
         // machine's label beside a verdict a project's declaration produced would put the wrong
         // configuration on the evidence, which is the one thing this column exists to prevent.
-        // The id is only waited for when the judge will use it; otherwise the row is queued and
-        // the hook moves on.
-        let judged = judge_snapshot.for_run(&mode) != crate::judge::JudgeMode::Off && cwd.is_some();
         if is_in_flight
             && let Some(decision_id) = hook_budget::record_shadow(
                 started,
@@ -531,10 +528,9 @@ pub(super) async fn pretooluse_decision_from(
                 &payload,
                 &classification,
                 policy.digest(),
-                judged,
             )
             .await
-            && judged
+            && judge_snapshot.for_run(&mode) != crate::judge::JudgeMode::Off
             && let Some(cwd) = cwd.as_deref()
         {
             crate::judge::observe_if_asked(
@@ -574,7 +570,6 @@ pub(super) async fn pretooluse_decision_from(
             &payload,
             &classification,
             policy.digest(),
-            true,
         )
         .await
     } else {

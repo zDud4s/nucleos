@@ -690,8 +690,8 @@ fn capped_for_fence(value: &Value) -> Value {
 }
 
 /// Records the call the node scope fence refused as a `deny` row of `shadow_decisions`, so the
-/// refusal is read back with the call that caused it. Fail-open: the row is queued for the batched
-/// telemetry writer and nothing about the answer the hook gives depends on it.
+/// refusal is read back with the call that caused it. Fail-open: a write error is logged and
+/// changes nothing about the answer the hook gives.
 pub(super) async fn record_fence_refusal(
     state: &AppState,
     run_id: i64,
@@ -707,17 +707,18 @@ pub(super) async fn record_fence_refusal(
         culprit: None,
         segments: Vec::new(),
     };
-    let row = crate::governance::shadow::DecisionRow::new(
+    if let Err(error) = crate::governance::shadow::record_decision(
+        &state.pool,
         run_id,
         &payload.tool_name,
         &capped_for_fence(&payload.tool_input),
         &classification,
         state.github.policy.digest(),
-    );
-    // Queued for the telemetry writer: the refusal does not wait for the database.
-    crate::telemetry_writer::writer_for(&state.pool)
-        .decision(row, false)
-        .await;
+    )
+    .await
+    {
+        tracing::warn!(run_id, %error, "pretooluse-decision: failed to record the fence refusal");
+    }
 }
 
 #[cfg(test)]

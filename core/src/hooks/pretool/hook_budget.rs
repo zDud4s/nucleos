@@ -71,11 +71,8 @@ pub(super) async fn within<T>(
     bounded(left(started), run_id, step, work).await
 }
 
-/// Hands `shadow::record_decision`'s row to the telemetry writer, which commits it in a batch: the
-/// hook never writes to the database itself. With `want_id` the wait for the row's id (the judge
-/// and the verification guard link to it) is bounded by what is left of the budget; the row is
-/// queued, and so still written, even when that wait runs out. `None` when there is no id to link
-/// to (always, without `want_id`).
+/// `shadow::record_decision` on its own task: the row is written even when the wait for its id
+/// runs out. `None` when there is no id to link to.
 pub(super) async fn record_shadow(
     started: Instant,
     state: &AppState,
@@ -83,20 +80,42 @@ pub(super) async fn record_shadow(
     payload: &PreToolUsePayload,
     classification: &classifier::Classification,
     policy_digest: &str,
-    want_id: bool,
 ) -> Option<i64> {
-    let writer = crate::telemetry_writer::writer_for(&state.pool);
+    let pool = state.pool.clone();
+    let tool_name = payload.tool_name.clone();
+    let tool_input = payload.tool_input.clone();
     // The fields the row stores.
-    let row = shadow::DecisionRow::new(
-        run_id,
-        &payload.tool_name,
-        &payload.tool_input,
-        classification,
-        policy_digest,
-    );
-    // On its own task, so running out of time stops the wait and not the hand-over.
-    let handover = tokio::spawn(async move { writer.decision(row, want_id).await });
-    within(started, run_id, "record the decision", handover)
+    let recorded = classifier::Classification {
+        decision: Decision {
+            decision: classification.decision.decision.clone(),
+            reason: classification.decision.reason.clone(),
+        },
+        action_class: classification.action_class,
+        reason: classification.reason.clone(),
+        culprit: None,
+        segments: Vec::new(),
+    };
+    let policy_digest = policy_digest.to_owned();
+    let write = tokio::spawn(async move {
+        shadow::record_decision(
+            &pool,
+            run_id,
+            &tool_name,
+            &tool_input,
+            &recorded,
+            &policy_digest,
+        )
+        .await
+        .inspect_err(|error| {
+            tracing::warn!(
+                run_id,
+                %error,
+                "pretooluse-decision: failed to record shadow decision"
+            )
+        })
+        .ok()
+    });
+    within(started, run_id, "record the decision", write)
         .await?
         .ok()
         .flatten()

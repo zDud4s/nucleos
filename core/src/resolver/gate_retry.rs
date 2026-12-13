@@ -15,7 +15,7 @@
 //! refusal says the retry could not run; the announcement itself stays deduplicated durably
 //! (`announce_once`), so nobody is told twice.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -105,7 +105,7 @@ enum Slot {
 /// they outlive a restart), and the in-flight retry of each failed gate (empty after a restart).
 #[derive(Default)]
 pub(super) struct Refusals {
-    refused: super::refusal_store::RefusalCache,
+    refused: HashSet<(i64, String)>,
     retries: HashMap<(i64, String), Slot>,
     /// The gate-only retries of resolutions whose gate hit an infrastructure error.
     pub(super) infra: super::gate_infra::InfraRetries,
@@ -114,12 +114,15 @@ pub(super) struct Refusals {
 impl Refusals {
     /// Records the pair as refused (durably, see `refusal_store`) and says whether it was new.
     pub(super) async fn insert(&mut self, pool: &sqlx::SqlitePool, key: (i64, String)) -> bool {
-        super::refusal_store::mark_refused(pool, &mut self.refused, key.0, &key.1).await
+        let known = self.refused.contains(&key);
+        self.refused.insert(key.clone());
+        let new = super::refusal_store::mark_refused(pool, key.0, &key.1).await;
+        new && !known
     }
 
     /// Whether the pair was refused, by this process or one before the last restart.
-    pub(super) async fn contains(&mut self, pool: &sqlx::SqlitePool, key: &(i64, String)) -> bool {
-        super::refusal_store::is_refused(pool, &mut self.refused, key.0, &key.1).await
+    pub(super) async fn contains(&self, pool: &sqlx::SqlitePool, key: &(i64, String)) -> bool {
+        self.refused.contains(key) || super::refusal_store::is_refused(pool, key.0, &key.1).await
     }
 
     /// Starts the one re-run of the gate for `key` the first time it is asked, and reports on it

@@ -34,7 +34,6 @@ use super::driver::{git, persist};
 use super::engine::apply_transition;
 use super::http::job_lock;
 use super::model::{Branch, JOB_TERMINAL_STATE, Manifest};
-use super::pending_start::pending_record;
 use super::relaunch::{BudgetGate, budget_gate, relaunch_node, run_is_live};
 use super::rescue;
 use super::store;
@@ -184,49 +183,17 @@ fn waits_on(branch: &Branch) -> Option<&str> {
     branch.park.as_ref()?.get(PARK_KEY)?.as_str()
 }
 
-/// The base the pending start `name` is held behind.
-fn pending_base<'a>(manifest: &'a Manifest, name: &str) -> Option<&'a str> {
-    pending_record(manifest, name)?["base"].as_str()
-}
-
-/// The branch that holds `target` back: `target` itself, or the first branch down the bases of a
-/// pending start. `None` when there is none.
-fn holding_branch<'a>(manifest: &'a Manifest, target: &str) -> Option<&'a Branch> {
-    let mut current = target.to_owned();
-    let mut seen = std::collections::BTreeSet::new();
-    while seen.insert(current.clone()) {
-        if let Some(branch) = manifest.branches.get(&current) {
-            return Some(branch);
-        }
-        current = pending_base(manifest, &current)?.to_owned();
-    }
-    None
-}
-
 /// Follows the `waits_for` chain from `target`. `true` when it loops back to `me` or ends in a
 /// branch that is itself stuck (parked with a decision, or parked by hand): waiting there would
 /// never be released.
 fn chain_is_stuck(manifest: &Manifest, me: &str, target: &str) -> bool {
     let mut current = target.to_owned();
-    let pending = manifest
-        .extra
-        .get("pending_starts")
-        .and_then(Value::as_object)
-        .map_or(0, serde_json::Map::len);
-    for _ in 0..=manifest.branches.len() + pending {
+    for _ in 0..=manifest.branches.len() {
         if current == me {
             return true;
         }
         let Some(branch) = manifest.branches.get(&current) else {
-            let Some(base) = pending_base(manifest, &current) else {
-                return false;
-            };
-            // A merged base holds nothing back.
-            if manifest.branches.get(base).is_some_and(landed) {
-                return false;
-            }
-            current = base.to_owned();
-            continue;
+            return false;
         };
         if let Some(next) = waits_on(branch) {
             current = next.to_owned();
@@ -234,7 +201,7 @@ fn chain_is_stuck(manifest: &Manifest, me: &str, target: &str) -> bool {
         }
         return branch.state == PARKED;
     }
-    // Longer than the number of branches and pending starts: a loop that does not pass through `me`.
+    // Longer than the number of branches: a loop that does not pass through `me`.
     true
 }
 
@@ -259,7 +226,7 @@ pub(super) fn wait_is_stuck(manifest: &Manifest, branch: &Branch, now: DateTime<
         return true;
     }
     waits_on(branch)
-        .and_then(|target| holding_branch(manifest, target))
+        .and_then(|target| manifest.branches.get(target))
         .is_some_and(|target| {
             target.state == PARKED
                 || (landed(target)
@@ -269,13 +236,14 @@ pub(super) fn wait_is_stuck(manifest: &Manifest, branch: &Branch, now: DateTime<
 }
 
 /// Puts `name` in a wait on `target`. `false` (nothing changed) when the branch is not at work,
-/// the sibling (a branch, or by name a pending start) is unknown or dropped, a branch under a
-/// merged sibling is parked on a decision, or the branch already waited [`MAX_WAITS`] times.
+/// the sibling is unknown or dropped, a branch under a merged sibling is parked on a decision, or
+/// the branch already waited [`MAX_WAITS`] times.
 pub(super) fn begin(manifest: &mut Manifest, name: &str, target: &str) -> bool {
-    let sibling_name = match sibling(manifest, name, target) {
-        Some(sibling) if sibling.state != "dropped" => sibling.name.clone(),
-        None if target != name && pending_record(manifest, target).is_some() => target.to_owned(),
-        _ => return false,
+    let Some(sibling_name) = sibling(manifest, name, target)
+        .filter(|sibling| sibling.state != "dropped")
+        .map(|sibling| sibling.name.clone())
+    else {
+        return false;
     };
     if chain_is_stuck(manifest, name, &sibling_name)
         || (manifest.branches.get(&sibling_name).is_some_and(landed)
@@ -345,12 +313,6 @@ pub(super) fn plan_release(manifest: &mut Manifest) -> Vec<Resumed> {
             // report takes the normal path (the decision run).
             Some(sibling) if parked_with_decision(sibling) => false,
             Some(sibling) if sibling.state != "dropped" => continue,
-            // Still pending: keep waiting, unless what holds it back is stuck on a decision.
-            None if pending_record(manifest, &target).is_some()
-                && !holding_branch(manifest, &target).is_some_and(parked_with_decision) =>
-            {
-                continue;
-            }
             _ => false,
         };
         let Some(branch) = manifest.branches.get_mut(&name) else {
@@ -973,43 +935,6 @@ mod tests {
         assert_eq!(park["prev_state"], "building");
         assert_eq!(park[PARK_KEY], "db");
         assert!(park.get("decision_id").is_none());
-    }
-
-    #[test]
-    fn a_pending_sibling_is_waited_for_until_it_lands_or_goes() {
-        let mut m = manifest(vec![code_branch("api", "building", Some("api-node"))]);
-        m.extra
-            .insert("pending_starts".to_owned(), json!({ "db": {} }));
-        assert!(begin(&mut m, "api", "db"));
-        assert!(plan_release(&mut m).is_empty());
-        assert!(!wait_is_stuck(&m, &m.branches["api"], Utc::now()));
-
-        m.branches.insert(
-            "db".to_owned(),
-            code_branch("db", "merged", Some("db-node")),
-        );
-        assert!(plan_release(&mut m)[0].landed);
-
-        m.branches.remove("db");
-        assert!(begin(&mut m, "api", "db"));
-        m.extra.remove("pending_starts");
-        assert!(!plan_release(&mut m)[0].landed);
-    }
-
-    #[test]
-    fn a_pending_sibling_held_behind_the_waiter_or_a_parked_base_is_stuck() {
-        let mut m = manifest(vec![
-            code_branch("api", "building", Some("api-node")),
-            code_branch("db", "building", Some("db-node")),
-        ]);
-        m.extra.insert(
-            "pending_starts".to_owned(),
-            json!({ "ui": { "base": "api" }, "cli": { "base": "db" } }),
-        );
-        assert!(!begin(&mut m, "api", "ui"), "ui waits for api to merge");
-        assert!(begin(&mut m, "api", "cli"));
-        m.branches.get_mut("db").unwrap().state = "parked".to_owned();
-        assert!(wait_is_stuck(&m, &m.branches["api"], Utc::now()));
     }
 
     #[test]

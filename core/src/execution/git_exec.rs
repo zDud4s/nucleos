@@ -22,7 +22,6 @@ mod executor;
 #[cfg(any(test, feature = "testkit"))]
 mod fixture;
 mod map_claims;
-mod marker_scan;
 mod ops;
 mod publish;
 mod repo;
@@ -39,7 +38,6 @@ use self::clean_move::*;
 pub use self::compute::*;
 pub use self::executor::*;
 use self::map_claims::*;
-use self::marker_scan::*;
 use self::ops::*;
 pub use self::publish::*;
 pub use self::repo::*;
