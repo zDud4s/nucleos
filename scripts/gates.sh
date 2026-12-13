@@ -999,6 +999,7 @@ if [ "$target" = hooks ] || [ "$target" = all ]; then
     failures="$failures  hooks: python not installed"$'\n'
   else
     run "hooks: filter"   . "$py" scripts/test-hook-filter.py
+    run "hooks: ask_daemon roles" . "$py" core/hooks/test_ask_daemon_roles.py
     run "hooks: conductor" . "$py" scripts/test-conductor-hook.py
     run "hooks: agent model" . "$py" scripts/test-agent-model-hook.py
     run "hooks: generated context" . "$py" scripts/test-generated-context-hook.py
@@ -1037,6 +1038,7 @@ if [ "$target" = hooks ] || [ "$target" = all ]; then
       echo "node missing — skipping site: spec refs (the shell group runs it)" >&2
     fi
     run "repo: begin guard" . "$py" scripts/test_begin_invariants.py
+    run "db: measure" . "$py" scripts/tests/test_db_measure.py
     run "repo: db health" . "$py" -m unittest discover -s scripts/db_health_tests -p 'test_*.py'
     # The scripts of the bundled `nucleos-dev` workflow, which the daemon packages and every
     # project's controller runs from its library copy. Their tests used to run only from the

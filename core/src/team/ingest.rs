@@ -42,11 +42,8 @@ pub(super) async fn ingest_landed_items(
             continue;
         }
 
-        let answer: Option<String> = sqlx::query_scalar("SELECT stdout FROM runs WHERE id = ?")
-            .bind(run_id)
-            .fetch_optional(&state.pool)
-            .await?
-            .flatten();
+        let answer: Option<String> =
+            crate::execution::runs::run_output::stdout(&state.pool, run_id).await?;
         let answer = crate::execution::runner::extract_reply(answer.as_deref().unwrap_or_default())
             .unwrap_or_else(|| answer.unwrap_or_default());
 
@@ -114,14 +111,14 @@ pub(super) async fn ingest_director(state: &AppState, run: TeamRun) -> Result<()
         return clear_director_node(state, &run).await;
     };
 
-    let landed: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT status, stdout FROM runs WHERE id = ?")
-            .bind(director_run_id)
-            .fetch_optional(&state.pool)
-            .await?;
-    let Some((status, stdout)) = landed else {
+    let landed: Option<String> = sqlx::query_scalar("SELECT status FROM runs WHERE id = ?")
+        .bind(director_run_id)
+        .fetch_optional(&state.pool)
+        .await?;
+    let Some(status) = landed else {
         return clear_director_node(state, &run).await;
     };
+    let stdout = crate::execution::runs::run_output::stdout(&state.pool, director_run_id).await?;
     if status == "running" {
         return Ok(());
     }

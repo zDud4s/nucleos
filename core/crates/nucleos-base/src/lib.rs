@@ -14,6 +14,7 @@
 pub mod agent;
 pub mod autostart;
 pub mod backup;
+pub mod blob_store;
 pub mod browser_client;
 pub mod browser_policy;
 pub mod command_reader;
@@ -28,6 +29,7 @@ pub mod instance_lock;
 pub mod join;
 pub mod keep_awake;
 pub mod logging;
+pub mod maintenance;
 pub mod mentions;
 pub mod notes;
 pub mod notify_policy;
