@@ -236,10 +236,12 @@ mod tests {
         );
 
         let (goal, state, manifest, contract): (String, String, String, Option<String>) =
-            sqlx::query_as("SELECT goal, state, manifest, contract FROM tree_jobs WHERE id = 'old-done'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+            sqlx::query_as(
+                "SELECT goal, state, manifest, contract FROM tree_jobs WHERE id = 'old-done'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!((goal.as_str(), state.as_str()), ("the goal", "finished"));
         assert!(contract.is_none());
         let manifest: crate::tree_job::model::Manifest = serde_json::from_str(&manifest).unwrap();
