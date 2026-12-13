@@ -54,8 +54,7 @@ pub(super) fn reads_only(segment: &str) -> bool {
                     'e' => {
                         let attached: String = cluster[at + 1..].iter().collect();
                         if attached.is_empty() {
-                            let Some(next) = arguments.next().and_then(|next| dequote(next))
-                            else {
+                            let Some(next) = arguments.next().and_then(|next| dequote(next)) else {
                                 return false;
                             };
                             scripts.push(next);
@@ -103,7 +102,10 @@ fn dequote(word: &str) -> Option<String> {
             Some(_) => out.push(character),
             None if matches!(character, '\'' | '"') => quote = Some(character),
             None if character.is_ascii_alphanumeric()
-                || matches!(character, ',' | '.' | '_' | '-' | '=' | '/' | ':' | '@' | '+' | '%') =>
+                || matches!(
+                    character,
+                    ',' | '.' | '_' | '-' | '=' | '/' | ':' | '@' | '+' | '%'
+                ) =>
             {
                 out.push(character);
             }
@@ -117,7 +119,11 @@ fn dequote(word: &str) -> Option<String> {
 /// commands, parsed to the end. `false` on any parse failure.
 fn script_is_read_only(script: &str) -> bool {
     let chars: Vec<char> = script.chars().collect();
-    Parser { chars: &chars, at: 0 }.run()
+    Parser {
+        chars: &chars,
+        at: 0,
+    }
+    .run()
 }
 
 struct Parser<'a> {
@@ -128,10 +134,6 @@ struct Parser<'a> {
 impl Parser<'_> {
     fn peek(&self) -> Option<char> {
         self.chars.get(self.at).copied()
-    }
-
-    fn peek_at(&self, offset: usize) -> Option<char> {
-        self.chars.get(self.at + offset).copied()
     }
 
     fn skip_blanks(&mut self) {
@@ -290,10 +292,7 @@ impl Parser<'_> {
     /// After a command: blanks, then the end of the script, `;`, a newline, `}` or a comment.
     fn end_of_command(&mut self) -> bool {
         self.skip_blanks();
-        matches!(
-            self.peek(),
-            None | Some(';' | '\n' | '\r' | '}' | '#')
-        )
+        matches!(self.peek(), None | Some(';' | '\n' | '\r' | '}' | '#'))
     }
 
     /// A label. It ends at whitespace or `;`, and for a branch also at `}`: where sed ends it later
