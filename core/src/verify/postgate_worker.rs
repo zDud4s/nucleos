@@ -2605,8 +2605,10 @@ mod tests {
         assert!(why.is_some_and(|reason| reason.contains("watchdog")));
 
         // A verdict that named nobody is left as it is.
-        let none = Verdict::NoCandidates;
-        assert_eq!(unattribute(none.clone(), &skipped, true), (none, None));
+        assert_eq!(
+            unattribute(Verdict::NoCandidates, &skipped, true),
+            (Verdict::NoCandidates, None)
+        );
     }
 
     #[tokio::test]
