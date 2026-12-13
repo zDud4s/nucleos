@@ -678,11 +678,12 @@ pub(super) async fn prune_scope_in_batches(
     // exempt from this half: their `stdout` is the reply the chat history is rebuilt from.
     // Batched like the events above; the guard shrinks the selection each pass, so the loop ends.
     let update_sql = format!(
-        "UPDATE runs SET stdout = NULL, stderr = NULL, gate_output = NULL
+        "UPDATE runs SET stdout = NULL, stderr = NULL, stdout_ref = NULL, stderr_ref = NULL, gate_output = NULL
           WHERE id IN (SELECT id FROM runs
                         WHERE {past_the_window}
                           AND (mode IS NULL OR mode <> 'assistant')
-                          AND (stdout IS NOT NULL OR stderr IS NOT NULL OR gate_output IS NOT NULL)
+                          AND (stdout IS NOT NULL OR stderr IS NOT NULL OR gate_output IS NOT NULL
+                               OR stdout_ref IS NOT NULL OR stderr_ref IS NOT NULL)
                         LIMIT {batch})"
     );
     let mut runs = 0;
@@ -839,6 +840,7 @@ async fn run_retention_sweeps(
 ) {
     let mut ticker = tokio::time::interval(RETENTION_INTERVAL);
     let mut last_consolidated: Option<std::time::Instant> = None;
+    let mut orphan_cursor: Option<String> = None;
     loop {
         ticker.tick().await;
         let now = chrono::Utc::now();
@@ -861,6 +863,12 @@ async fn run_retention_sweeps(
                 "runs: worktree and shadow transcripts past the short retention window"
             ),
             Err(error) => tracing::warn!(%error, "runs: bulk transcript retention sweep failed"),
+        }
+        // Blob files no row refers to any more (a crash between file and row, or a row the sweep
+        // above just cleared). One batch an hour, resuming from where the last one stopped.
+        match super::run_output::sweep_batch(&state.pool, orphan_cursor.take()).await {
+            Ok(next) => orphan_cursor = next,
+            Err(error) => tracing::warn!(%error, "runs: orphan blob sweep failed"),
         }
         if let Some(data) = crate::daemon_client::data_dir() {
             match crate::execution::output_filter::prune_logs(
