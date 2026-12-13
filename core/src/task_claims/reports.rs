@@ -88,13 +88,24 @@ pub async fn report(
             // reporter still gets a row and an audit trail but nobody is offered a duplicate.
             if let Some(owner) = coverage
                 .as_ref()
-                .and_then(|coverage| coverage.covering(&new.hint_paths))
+                .and_then(|coverage| {
+                    coverage.covering(&new.hint_paths, &format!("{} {}", new.title, new.key))
+                })
             {
                 let note = format!("covered by {owner}");
                 close_in_tx(&mut tx, id, &Closer::Resolved, &note, now).await?;
                 covered_by = Some(owner.to_owned());
                 (id, false)
             } else {
+                // Path ownership alone is not proof the tree plans this problem: the ticket stays
+                // open, with an event naming the owner so a human can link it.
+                if let Some(owner) = coverage
+                    .as_ref()
+                    .and_then(|coverage| coverage.owning(&new.hint_paths))
+                {
+                    let note = format!("paths owned by {owner}; not closed: no topic match");
+                    record_event_on(&mut tx, id, "overlaps", None, &note, now).await?;
+                }
                 (id, true)
             }
         }

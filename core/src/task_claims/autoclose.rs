@@ -272,7 +272,9 @@ pub async fn revalidate_parked(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::R
                 let loaded = Coverage::load(pool, &row.project_id).await;
                 coverage.insert(row.project_id.clone(), loaded);
             }
-            match coverage[&row.project_id].covering(&paths) {
+            match coverage[&row.project_id]
+                .covering(&paths, &format!("{} {}", row.title, row.key))
+            {
                 Some(owner) => format!("covered by {owner}"),
                 None => continue,
             }
