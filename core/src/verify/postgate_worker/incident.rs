@@ -386,6 +386,21 @@ async fn store_checked_sha(pool: &sqlx::SqlitePool, row: &mut TaskRow, red_sha: 
     }
 }
 
+/// The recorded probes as `[{"sha", "probe"}]`, in the order they were recorded.
+fn probes_json(probes: &[(String, Probe)]) -> Value {
+    let word = |probe: &Probe| match probe {
+        Probe::Green => "green",
+        Probe::Red => "red",
+        Probe::Inconclusive => "inconclusive",
+    };
+    Value::Array(
+        probes
+            .iter()
+            .map(|(sha, probe)| json!({"sha": sha, "probe": word(probe)}))
+            .collect(),
+    )
+}
+
 /// Writes the bisection's verdict into the incident: the culprit (and so `hint_paths`, the files
 /// of the culprit commit) or the candidates. `hint_paths` never block anything.
 pub(super) async fn record_verdict(
@@ -393,9 +408,10 @@ pub(super) async fn record_verdict(
     mut row: TaskRow,
     project_root: &Path,
     verdict: &Verdict,
+    probes: &[(String, Probe)],
     deadline: Instant,
 ) -> TaskRow {
-    let (patch, culprit) = match verdict {
+    let (mut patch, culprit) = match verdict {
         Verdict::Culprit { sha, also_suspect } => (
             json!({"culprit_sha": sha, "also_suspect": also_suspect}),
             Some(sha.as_str()),
@@ -409,6 +425,10 @@ pub(super) async fn record_verdict(
         ),
         Verdict::NoCandidates => (json!({}), None),
     };
+    // The evidence behind the verdict, so an owner can tell a proven culprit from a guess.
+    if let Some(map) = patch.as_object_mut() {
+        map.insert("probes".to_owned(), probes_json(probes));
+    }
     let hints = match culprit {
         Some(sha) => git_exec::changed_by_commit(project_root, sha, deadline)
             .await
