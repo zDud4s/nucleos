@@ -61,7 +61,11 @@ fn step_names(state: &State) -> String {
 /// Whether a failed unit of the reproduction run is one of the steps of the red. A red that named
 /// no step, or a run whose failed units carry no group, is matched by any failure.
 fn same_step(state: &State, ticket: &crate::verify::plan::Ticket) -> bool {
-    let failed: Vec<_> = ticket.units.iter().filter(|u| u.status == "failed").collect();
+    let failed: Vec<_> = ticket
+        .units
+        .iter()
+        .filter(|u| u.status == "failed")
+        .collect();
     if failed.is_empty() {
         return false;
     }

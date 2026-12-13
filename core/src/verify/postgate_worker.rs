@@ -2493,7 +2493,10 @@ mod tests {
     // --- an untrustworthy red names nobody; a culprit is reproduced before it is reverted ---
 
     fn state_with_probes(base: &State, probes: Vec<(String, Probe)>) -> State {
-        State { probes, ..base.clone() }
+        State {
+            probes,
+            ..base.clone()
+        }
     }
 
     #[tokio::test]
@@ -2528,7 +2531,10 @@ mod tests {
         assert!(why.is_some_and(|reason| reason.contains("inconclusive")));
 
         let (verdict, why) = unattribute(culprit(), &green, true);
-        assert!(matches!(verdict, Verdict::Inconclusive { .. }), "{verdict:?}");
+        assert!(
+            matches!(verdict, Verdict::Inconclusive { .. }),
+            "{verdict:?}"
+        );
         assert!(why.is_some_and(|reason| reason.contains("watchdog")));
 
         // A verdict that named nobody is left as it is.
@@ -2549,7 +2555,13 @@ mod tests {
 
         let step = tick_until(&f, |s| matches!(s, Step::Reported { .. })).await;
         assert!(
-            matches!(&step, Step::Reported { verdict: Verdict::Inconclusive { .. }, .. }),
+            matches!(
+                &step,
+                Step::Reported {
+                    verdict: Verdict::Inconclusive { .. },
+                    ..
+                }
+            ),
             "no culprit is named: {step:?}"
         );
         let summary = feed_summaries(&f.pool).await.join("\n");
@@ -2599,7 +2611,10 @@ mod tests {
         assert!(matches!(step, Step::RevertFailed { .. }), "{step:?}");
         assert!(queue_rows(&f.pool).await.is_empty(), "no revert was queued");
         let row = incident(&f).await.unwrap();
-        assert_eq!(row.detail["not_reproduced"], serde_json::json!("the step passed"));
+        assert_eq!(
+            row.detail["not_reproduced"],
+            serde_json::json!("the step passed")
+        );
         assert_eq!(row.detail["revert_failed_for"], serde_json::json!(c3));
         assert!(
             feed_summaries(&f.pool)
