@@ -159,7 +159,7 @@ async fn post_node(
     State(state): State<AppState>,
     Extension(scope): Extension<crate::auth::Scope>,
     body: Result<Json<OpenBody>, JsonRejection>,
-) -> Result<Json<work_nodes::Opened>, Refusal> {
+) -> Result<Json<OpenResponse>, Refusal> {
     let Json(body) = body.map_err(bad_body)?;
     if let crate::auth::Scope::Run(run_id) = &scope {
         let own: Option<i64> = match body.parent_id.as_deref().filter(|id| !id.trim().is_empty()) {
@@ -181,8 +181,8 @@ async fn post_node(
         }
     }
     let owned_paths = body.owned_paths.unwrap_or_default();
-    // Shadow by default: only a `live` pointer pair appends the learned pointers (never owned paths).
-    let pointers = crate::context_fit::learn::with_learned(
+    // Shadow by default: only a `live` pointer pair changes the pointers (never the owned paths).
+    let learned = crate::context_fit::learn::with_learned(
         &state.pool,
         &owned_paths,
         body.pointers.unwrap_or_default(),
@@ -194,7 +194,7 @@ async fn post_node(
         title: required("title", body.title)?,
         goal: required("goal", body.goal)?,
         owned_paths,
-        pointers,
+        pointers: learned.pointers,
         budget_tokens: body.budget_tokens,
         task_id: present(body.task_id),
         session_id: present(body.session_id),
@@ -279,7 +279,21 @@ async fn post_node(
     {
         tracing::warn!(%error, root_id, "could not report the tree's soft budget threshold");
     }
-    Ok(Json(opened))
+    Ok(Json(OpenResponse {
+        opened,
+        pointers: args.pointers,
+        pointer_suggestions: learned.suggestions,
+    }))
+}
+
+/// What `POST /nodes` answers: the node it opened, the pointers stored on it and the learned
+/// changes that produced them (for the planner; empty unless the pointer pair is `live`).
+#[derive(serde::Serialize)]
+struct OpenResponse {
+    #[serde(flatten)]
+    opened: work_nodes::Opened,
+    pointers: Vec<String>,
+    pointer_suggestions: Vec<crate::context_fit::learn::Suggestion>,
 }
 
 /// `PATCH /nodes/{id}`: `{status?, decision?, context_peak?, widen_paths?, pointers?, log?}`; only
@@ -1588,6 +1602,79 @@ mod tests {
         };
         assert_eq!(pointers_of(&with), json!(["core/src/a/x.rs", "docs/a.md"]));
         assert_eq!(pointers_of(&without), json!([]));
+    }
+
+    #[tokio::test]
+    async fn node_open_hands_the_live_learned_pointers_back_to_the_planner() {
+        let (app, pool) = app_and_pool().await;
+        // Three closed nodes on these paths, each of which went looking for the same file and never
+        // opened the same pointer.
+        for node in ["past-1", "past-2", "past-3"] {
+            sqlx::query(
+                "INSERT INTO work_nodes (id, root_id, depth, kind, title, goal, status, \
+                 owned_paths, created_at, updated_at) VALUES (?, ?, 0, 'leaf', 't', 'g', 'done', \
+                 '[\"core/src/a/**\"]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            )
+            .bind(node)
+            .bind(node)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO node_context_fit (node_id, tree_id, layer, verdicts, evidence, \
+                 given, used, rules_version, computed_at) \
+                 VALUES (?, 't', 'core', '[]', '[]', '{}', ?, 2, ?)",
+            )
+            .bind(node)
+            .bind(
+                json!({
+                    "outside_paths": ["core/src/found.rs"],
+                    "pointers_unread_paths": ["docs/stale.md"],
+                })
+                .to_string(),
+            )
+            .bind(chrono::Utc::now().to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO devtime_action_state (action, rule_id, mode, since, changed_by) \
+             VALUES ('context_fit', 'pointers', 'live', 'now', 'owner')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let root = open_root(&app, "s-learned").await;
+
+        let (status, opened) = call(
+            &app,
+            "POST",
+            "/nodes",
+            Some(json!({
+                "parent_id": root, "kind": "leaf", "title": "Next", "goal": "Do a part",
+                "owned_paths": ["core/src/a/**"], "pointers": ["docs/stale.md", "docs/a.md"],
+            })),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{opened}");
+        assert_eq!(
+            opened["pointers"],
+            json!(["docs/a.md", "core/src/found.rs"])
+        );
+        assert_eq!(
+            opened["pointer_suggestions"],
+            json!([
+                {"change": "add", "path": "core/src/found.rs", "nodes": 3},
+                {"change": "remove", "path": "docs/stale.md", "nodes": 3},
+            ])
+        );
+        let node = work_nodes::get(&pool, opened["id"].as_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(node.pointers, vec!["docs/a.md", "core/src/found.rs"]);
+        assert_eq!(node.owned_paths, vec!["core/src/a/**"]);
     }
 
     #[tokio::test]
