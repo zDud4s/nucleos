@@ -102,8 +102,8 @@ pub async fn load_view(pool: &SqlitePool, job_id: i64) -> sqlx::Result<JobView> 
     // The round's latest review, how many reviews the round has had, and — for a review that
     // FAILED, and only then — what it printed. The `CASE` is the point of the second column: a
     // review that completed can carry a long stream, and nothing here reads it, so it is never loaded.
-    let review_run: Option<(String, Option<String>, i64)> = sqlx::query_as(
-        "SELECT status, CASE WHEN status = 'failed' THEN stdout END,
+    let latest_review: Option<(i64, String, i64)> = sqlx::query_as(
+        "SELECT id, status,
                 (SELECT COUNT(*) FROM runs WHERE job_id = ? AND stage = 'review' AND id > ?)
          FROM runs WHERE job_id = ? AND stage = 'review' AND id > ?
          ORDER BY id DESC LIMIT 1",
@@ -114,6 +114,17 @@ pub async fn load_view(pool: &SqlitePool, job_id: i64) -> sqlx::Result<JobView> 
     .bind(round_opened_at)
     .fetch_optional(pool)
     .await?;
+    let review_run: Option<(String, Option<String>, i64)> = match latest_review {
+        Some((id, status, count)) => {
+            let stdout = if status == "failed" {
+                crate::execution::runs::run_output::stdout(pool, id).await?
+            } else {
+                None
+            };
+            Some((status, stdout, count))
+        }
+        None => None,
+    };
 
     let review = match (review_wanted != 0, review_run) {
         (false, _) => ReviewState::NotWanted,

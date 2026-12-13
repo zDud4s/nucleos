@@ -338,8 +338,8 @@ async fn review_from_runs(
     round_opened_at: i64,
     passed_this_round: i64,
 ) -> sqlx::Result<Option<NodeState>> {
-    let run: Option<(String, Option<String>, i64)> = sqlx::query_as(
-        "SELECT status, CASE WHEN status = 'failed' THEN stdout END,
+    let latest: Option<(i64, String, i64)> = sqlx::query_as(
+        "SELECT id, status,
                 (SELECT COUNT(*) FROM runs WHERE job_id = ? AND stage = 'review' AND id > ?)
          FROM runs WHERE job_id = ? AND stage = 'review' AND id > ?
          ORDER BY id DESC LIMIT 1",
@@ -350,6 +350,18 @@ async fn review_from_runs(
     .bind(round_opened_at)
     .fetch_optional(pool)
     .await?;
+    // The stream is loaded for a `failed` review only; a completed one can carry a long stream.
+    let run: Option<(String, Option<String>, i64)> = match latest {
+        Some((id, status, count)) => {
+            let stdout = if status == "failed" {
+                crate::execution::runs::run_output::stdout(pool, id).await?
+            } else {
+                None
+            };
+            Some((status, stdout, count))
+        }
+        None => None,
+    };
     Ok(match run {
         None if passed_this_round == 0 => Some(NodeState::Skipped),
         None => None,

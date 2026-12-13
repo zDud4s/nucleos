@@ -93,8 +93,8 @@ pub async fn recurrences(
         }
         // Team runs have no gate: a failed team item is signed from its stderr and reply instead,
         // the same way the team distiller fingerprints the row's `gate_signature`.
-        let team_failures: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT DISTINCT r.id, r.stdout, r.stderr FROM team_items ti
+        let team_failures: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT r.id FROM team_items ti
                JOIN runs r ON r.id = ti.run_id
                JOIN agents a ON a.id = ti.agent_id
                JOIN run_knowledge rk ON rk.run_id = r.id AND rk.knowledge_id = ? AND rk.shown = 1 AND rk.at > ?
@@ -105,8 +105,14 @@ pub async fn recurrences(
         .bind(area)
         .fetch_all(pool)
         .await?;
-        for (id, stdout, stderr) in team_failures {
-            let text = crate::distill::team::failure_text(stdout.as_deref(), stderr.as_deref());
+        for id in team_failures {
+            let output = crate::execution::runs::run_output::get(pool, id)
+                .await?
+                .unwrap_or_default();
+            let text = crate::distill::team::failure_text(
+                output.stdout.as_deref(),
+                output.stderr.as_deref(),
+            );
             if crate::knowledge::failure_signature(&text)
                 .is_some_and(|found| found.fingerprint == signature)
             {
