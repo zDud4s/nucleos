@@ -178,7 +178,7 @@ impl Coverage {
             .find(|(_, globs)| {
                 paths.iter().all(|path| {
                     globs.iter().any(|glob| {
-                        !glob_too_broad(glob) && path_contained(path.trim_end_matches('/'), glob)
+                        counts_as_coverage(glob) && path_contained(path.trim_end_matches('/'), glob)
                     })
                 })
             })
@@ -186,20 +186,25 @@ impl Coverage {
     }
 }
 
-/// Fewer literal leading segments than this before a wildcard makes a glob too broad to prove a
-/// ticket is already planned (`**`, `core/**`, `core/src/**`): a long-lived owner of one would
-/// otherwise close every ticket under it.
-const MIN_LITERAL_SEGMENTS: usize = 3;
+/// The fewest literal directory segments a wildcard owner glob must have before it counts as
+/// coverage: `core/src/task_claims/**` (3) does, `core/src/**` (2) does not.
+const MIN_COVERAGE_PREFIX_SEGMENTS: usize = 3;
 
-fn glob_too_broad(glob: &str) -> bool {
+/// Whether an owner glob is specific enough to close a ticket as "covered". A glob without any
+/// wildcard (a file or one exact directory) always counts. A glob with a wildcard counts only when
+/// the literal segments before the first wildcard segment number at least
+/// `MIN_COVERAGE_PREFIX_SEGMENTS`; so `**`, `*.rs` and `core/src/**` are too broad and are
+/// ignored, while `core/src/task_claims/**` still covers.
+fn counts_as_coverage(glob: &str) -> bool {
+    let glob = glob.trim_start_matches("./");
+    if !glob.contains(['*', '?', '[', '{']) {
+        return true;
+    }
     let literal = glob
-        .trim_start_matches("./")
         .split('/')
         .take_while(|segment| !segment.contains(['*', '?', '[', '{']))
-        .filter(|segment| !segment.is_empty())
         .count();
-    let has_wildcard = glob.contains(['*', '?', '[', '{']);
-    has_wildcard && literal < MIN_LITERAL_SEGMENTS
+    literal >= MIN_COVERAGE_PREFIX_SEGMENTS
 }
 
 fn string_list(value: Option<&serde_json::Value>) -> Vec<String> {
@@ -272,6 +277,25 @@ mod tests {
         assert_eq!(
             owner("core/src/vcs/**").covering(&paths("core/src/vcs/x.rs")),
             Some("node")
+        );
+    }
+
+    #[test]
+    fn a_broad_owner_glob_does_not_cover_but_a_specific_one_does() {
+        let owner = |glob: &str| Coverage {
+            owners: vec![("node x".to_owned(), vec![glob.to_owned()])],
+        };
+        let hint = |p: &str| vec![p.to_owned()];
+        assert_eq!(
+            owner("core/src/**").covering(&hint("core/src/resolver.rs")),
+            None
+        );
+        assert_eq!(owner("**").covering(&hint("core/src/resolver.rs")), None);
+        let target = "core/src/task_claims/dedup.rs";
+        assert_eq!(owner(target).covering(&hint(target)), Some("node x"));
+        assert_eq!(
+            owner("core/src/task_claims/**").covering(&hint(target)),
+            Some("node x")
         );
     }
 }
