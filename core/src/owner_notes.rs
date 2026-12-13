@@ -159,14 +159,18 @@ async fn insert_note_in(
         return Err(NoteError::UnknownOrigin);
     }
     let at = now();
+    let folder_id = crate::brain_folders::default_for(conn, "note", None)
+        .await
+        .map_err(sqlx::Error::from)?;
     let id = sqlx::query(
-        "INSERT INTO owner_notes (note_text, origin, state, created_at, updated_at)
-         VALUES (?, ?, 'active', ?, ?)",
+        "INSERT INTO owner_notes (note_text, origin, state, created_at, updated_at, folder_id)
+         VALUES (?, ?, 'active', ?, ?, ?)",
     )
     .bind(text)
     .bind(origin)
     .bind(&at)
     .bind(&at)
+    .bind(folder_id)
     .execute(&mut *conn)
     .await?
     .last_insert_rowid();

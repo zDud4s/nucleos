@@ -31,6 +31,7 @@ pub mod fts_kinds;
 pub use nucleos_base::autostart;
 pub use nucleos_base::backup;
 pub mod backoff_store;
+pub mod brain_folders;
 pub mod brief;
 pub mod browser;
 pub use nucleos_base::browser_client;
