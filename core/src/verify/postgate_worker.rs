@@ -1004,26 +1004,6 @@ async fn bisect_step(
     }
 }
 
-/// A culprit named by elimination is a guess when any probe could not tell (an overloaded host, the
-/// idle hold giving up at its cap, the watchdog firing all record `Inconclusive`): the skipped
-/// commit may be the real culprit. Such a verdict is demoted to `Inconclusive`, which names no
-/// culprit and reverts nothing; the suspects stay listed as candidates.
-fn proven_verdict(verdict: Verdict, probes: &[(String, Probe)]) -> Verdict {
-    match verdict {
-        Verdict::Culprit { sha, also_suspect }
-            if probes
-                .iter()
-                .any(|(_, probe)| *probe == Probe::Inconclusive) =>
-        {
-            Verdict::Inconclusive {
-                candidates: vec![sha],
-                also_suspect,
-            }
-        }
-        other => other,
-    }
-}
-
 /// Stores `verdict` and tells the owner, in one transaction (`verify_postgate::report`). With the
 /// project's `revert_on_red` on, a culprit that is not already being reverted also starts its
 /// revert in that same transaction (`verify_postgate::report_with_revert`), and the line says so.
@@ -1037,7 +1017,6 @@ async fn report_red(
     verdict: Verdict,
 ) -> Step {
     let pool = &executor.pool;
-    let verdict = proven_verdict(verdict, &state.probes);
     let deadline = Instant::now() + git_exec::OPERATION_TIMEOUT;
     // The gate's own signals are consumed with this red, whatever it concludes.
     let tainted = watchdog::gate_tainted(project_id);
@@ -1047,15 +1026,7 @@ async fn report_red(
         .await
     {
         Ok(row) => {
-            let row = incident::record_verdict(
-                pool,
-                row,
-                project_root,
-                &verdict,
-                &state.probes,
-                deadline,
-            )
-            .await;
+            let row = incident::record_verdict(pool, row, project_root, &verdict, deadline).await;
             Some(match unattributed {
                 Some(reason) => incident::record_unattributed(pool, row, reason).await,
                 None => row,
@@ -1951,44 +1922,6 @@ mod tests {
             git_in(&f.root, &["rev-parse", "main"]),
             c4,
             "nothing was reverted"
-        );
-    }
-
-    fn culprit(sha: &str) -> Verdict {
-        Verdict::Culprit {
-            sha: sha.to_owned(),
-            also_suspect: vec!["s1".to_owned()],
-        }
-    }
-
-    #[test]
-    fn a_culprit_found_with_an_inconclusive_probe_is_demoted_and_reverts_nothing() {
-        let probes = vec![
-            ("a".to_owned(), Probe::Green),
-            ("b".to_owned(), Probe::Inconclusive),
-            ("c".to_owned(), Probe::Red),
-        ];
-        assert_eq!(
-            proven_verdict(culprit("c"), &probes),
-            Verdict::Inconclusive {
-                candidates: vec!["c".to_owned()],
-                also_suspect: vec!["s1".to_owned()],
-            }
-        );
-    }
-
-    #[test]
-    fn a_culprit_proven_by_green_and_red_probes_stands() {
-        let probes = vec![("a".to_owned(), Probe::Green), ("c".to_owned(), Probe::Red)];
-        assert_eq!(proven_verdict(culprit("c"), &probes), culprit("c"));
-    }
-
-    #[test]
-    fn an_inconclusive_probe_leaves_other_verdicts_alone() {
-        let probes = vec![("a".to_owned(), Probe::Inconclusive)];
-        assert_eq!(
-            proven_verdict(Verdict::NoCandidates, &probes),
-            Verdict::NoCandidates
         );
     }
 
