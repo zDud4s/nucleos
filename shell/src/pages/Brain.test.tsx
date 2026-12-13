@@ -81,17 +81,6 @@ const AREA_LIST = [
   { slug: "review", display_name: "Review", permanent: 0, trial: 0, agents: 1, study_in_flight: false, last_study_at: null },
 ];
 
-const FOLDER_TREE = {
-  folders: [
-    { id: 1, parent_id: null, name: "", kind: "root", path: "", visibility: "inherit", agent_visible: true, has_text: false, items: 0, folders: 2 },
-    { id: 2, parent_id: 1, name: "Inbox", kind: "inbox", path: "Inbox", visibility: "inherit", agent_visible: true, has_text: false, items: 0, folders: 0 },
-    { id: 3, parent_id: 1, name: "Work", kind: "user", path: "Work", visibility: "inherit", agent_visible: true, has_text: false, items: 0, folders: 0 },
-  ],
-  items: [],
-  unfiled: 0,
-  inbox_id: 2,
-};
-
 interface Served {
   listed?: OwnerNote[];
   matched?: OwnerNote[];
@@ -116,8 +105,6 @@ function daemonWith({ listed = [], matched = [], graph = GRAPH, review = REVIEW,
     }
     if (path === "/knowledge") return knowledge ? Promise.reject(knowledge) : Promise.resolve([]);
     if (path === "/projects") return Promise.resolve([]);
-    if (path === "/brain/folders") return Promise.resolve(FOLDER_TREE);
-    if (path === "/brain/folders/suggestions") return Promise.resolve([]);
     if (path === "/areas") return Promise.resolve([AREA_LIST[0], AREA_LIST[1]]);
     const area = /^\/areas\/([a-z-]+)$/.exec(path);
     if (area) {
@@ -162,7 +149,7 @@ describe("Brain", () => {
     daemon.apiFetch.mockImplementation((path: string, init?: RequestInit) =>
       path === "/knowledge" ? Promise.resolve([row]) : daemonWith({ listed: [note()] })(path, init),
     );
-    await renderWithRouter(<Brain />, { initialPath: "/brain?view=list&item=knowledge:5" });
+    await renderWithRouter(<Brain />, { initialPath: "/brain?item=knowledge:5" });
 
     expect(await screen.findByText("Rust owns the state")).toBeTruthy();
     expect((await screen.findAllByText(/Prefer small diffs/)).length).toBeGreaterThan(1);
@@ -173,7 +160,7 @@ describe("Brain", () => {
     daemon.apiFetch.mockImplementation((path: string, init?: RequestInit) =>
       path === "/knowledge" ? Promise.resolve([proposed]) : daemonWith({ listed: [note()] })(path, init),
     );
-    await renderWithRouter(<Brain />, { initialPath: "/brain?view=list" });
+    await renderWithRouter(<Brain />, { initialPath: "/brain" });
 
     const aside = await screen.findByRole("complementary", { name: "For you" });
     expect(await within(aside).findByRole("heading", { level: 2, name: "Lessons to approve" })).toBeTruthy();
@@ -206,7 +193,7 @@ describe("Brain", () => {
     expect(drawn.textContent).toContain("project:nucleos");
 
     fireEvent.click(screen.getByRole("button", { name: "List" }));
-    await waitFor(() => expect(router.state.location.search).toEqual({ view: "list" }));
+    await waitFor(() => expect(router.state.location.search).toEqual({}));
     expect(screen.queryByRole("list", { name: "Graph nodes" })).toBeNull();
   });
 
@@ -247,7 +234,7 @@ describe("Brain", () => {
     const before = entries();
 
     fireEvent.click(screen.getByRole("button", { name: "List" }));
-    await waitFor(() => expect(router.state.location.search).toEqual({ view: "list" }));
+    await waitFor(() => expect(router.state.location.search).toEqual({}));
     expect(entries()).toBe(before);
 
     fireEvent.click(screen.getByRole("button", { name: "Graph" }));
@@ -314,8 +301,8 @@ describe("Brain", () => {
 
   it("a malformed item is ignored", async () => {
     expect(validateBrainSearch({ view: "graph", item: "knowledge:abc" })).toEqual({ view: "graph" });
-    expect(validateBrainSearch({ view: "bogus", item: "note:0" })).toEqual({ view: "folders" });
-    expect(validateBrainSearch({ item: "note:45" })).toEqual({ view: "folders", item: "note:45" });
+    expect(validateBrainSearch({ view: "bogus", item: "note:0" })).toEqual({ view: "list" });
+    expect(validateBrainSearch({ item: "note:45" })).toEqual({ view: "list", item: "note:45" });
 
     daemon.apiFetch.mockImplementation(daemonWith());
     await renderWithRouter(<Brain />, { initialPath: "/brain?view=graph&item=knowledge:abc" });
@@ -332,7 +319,7 @@ describe("Brain", () => {
   });
   it("Escape typed in a field does not close the open item; elsewhere it does", async () => {
     daemon.apiFetch.mockImplementation(daemonWith());
-    await renderWithRouter(<Brain />, { initialPath: "/brain?view=list&item=note:1" });
+    await renderWithRouter(<Brain />, { initialPath: "/brain?item=note:1" });
     await screen.findByRole("complementary", { name: "Selected" });
 
     const box = screen.getByRole("textbox", { name: "Capture a note" });
@@ -346,7 +333,7 @@ describe("Brain", () => {
 
   it("a failed lessons read shows a dash and a Retry, never an empty queue", async () => {
     daemon.apiFetch.mockImplementation(daemonWith({ knowledge: new Error("down") }));
-    await renderWithRouter(<Brain />, { initialPath: "/brain?view=list" });
+    await renderWithRouter(<Brain />, { initialPath: "/brain" });
 
     const aside = await screen.findByRole("complementary", { name: "For you" });
     expect(await screen.findByRole("button", { name: "Retry" })).toBeTruthy();
@@ -356,7 +343,7 @@ describe("Brain", () => {
 
   it("saving a note announces it", async () => {
     daemon.apiFetch.mockImplementation(daemonWith({ listed: [note()] }));
-    await renderWithRouter(<Brain />, { initialPath: "/brain?view=list" });
+    await renderWithRouter(<Brain />, { initialPath: "/brain" });
     fireEvent.change(await screen.findByRole("textbox", { name: "Capture a note" }), { target: { value: "x" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(await screen.findByText("Note saved")).toBeTruthy();
@@ -364,7 +351,7 @@ describe("Brain", () => {
 
   it("shows the weekly review summary between the capture box and the list, and a row opens its note", async () => {
     daemon.apiFetch.mockImplementation(daemonWith({ listed: [note()] }));
-    await renderWithRouter(<Brain />, { initialPath: "/brain?view=list" });
+    await renderWithRouter(<Brain />, { initialPath: "/brain" });
 
     expect(await screen.findByText("This week: 2 written, 3 unlinked, 1 to revisit, 1 proposal waiting")).toBeTruthy();
     const capture = screen.getByRole("textbox", { name: "Capture a note" });
@@ -377,26 +364,11 @@ describe("Brain", () => {
     expect(await screen.findByRole("complementary", { name: "Selected" })).toBeTruthy();
   });
 
-  it("Folders is the first and default tab, and the Areas tab reads Principles", async () => {
-    daemon.apiFetch.mockImplementation(daemonWith());
-    await renderWithRouter(<Brain />, { initialPath: "/brain" });
-
-    await screen.findByRole("button", { name: "Principles" });
-    expect(screen.queryByRole("button", { name: "Areas" })).toBeNull();
-    const labels = ["Folders", "List", "Graph", "Principles"].map((name) =>
-      screen.getByRole("button", { name }),
-    );
-    expect(labels[0]!.getAttribute("aria-pressed")).toBe("true");
-    for (let i = 1; i < labels.length; i += 1) {
-      expect(labels[i - 1]!.compareDocumentPosition(labels[i]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    }
-  });
-
-  it("the Principles tab is reached from the View switch and writes the address", async () => {
+  it("the Areas view is reached from the View switch and writes the address", async () => {
     daemon.apiFetch.mockImplementation(daemonWith());
     const { router } = await renderWithRouter(<Brain />, { initialPath: "/brain" });
 
-    fireEvent.click(await screen.findByRole("button", { name: "Principles" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Areas" }));
     await waitFor(() => expect(router.state.location.search).toEqual({ view: "areas" }));
     await waitFor(() => expect(daemon.apiFetch.mock.calls.map((call) => call[0])).toContain("/areas"));
   });
@@ -412,7 +384,7 @@ describe("Brain", () => {
   it("remembers the Areas view like the others", async () => {
     daemon.apiFetch.mockImplementation(daemonWith());
     const first = await renderWithRouter(<Brain />, { initialPath: "/brain" });
-    fireEvent.click(await screen.findByRole("button", { name: "Principles" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Areas" }));
     await waitFor(() => expect(window.localStorage.getItem("brain.view")).toBe("areas"));
     first.unmount();
 
@@ -434,14 +406,14 @@ describe("Brain", () => {
 
     fireEvent.click(await screen.findByRole("button", { name }));
     await waitFor(() => expect(router.state.location.search).not.toHaveProperty("area"));
-    expect(router.state.location.search).toEqual(name === "Graph" ? { view: "graph" } : { view: "list" });
+    expect(router.state.location.search).toEqual(name === "Graph" ? { view: "graph" } : {});
   });
 
   it("an explicit ?view=list beats a remembered Areas view", async () => {
     daemon.apiFetch.mockImplementation(daemonWith());
     window.localStorage.setItem("brain.view", "areas");
     const { router } = await renderWithRouter(<Brain />, { initialPath: "/brain?view=list" });
-    await screen.findByRole("button", { name: "Principles" });
+    await screen.findByRole("button", { name: "Areas" });
     expect(router.state.location.search).toEqual({ view: "list" });
   });
 

@@ -1,5 +1,4 @@
 import type { Known } from "../data/knowledge";
-import type { FolderTree } from "../data/brain-folders";
 import type { NoteLink, NotesGraph } from "../data/owner-notes";
 import type { GEdge, GEdgeType, GFilters, GModel, GNode, GNodeKind, GraphTheme } from "./graph-types";
 import { neighbours } from "./graph-util";
@@ -33,8 +32,6 @@ export function buildModel(
   filters: GFilters,
   /** Themes above the entities; a member that is not a node (filtered, gone) draws no edge. */
   themes: GraphTheme[] = [],
-  /** The folder tree; folders join the graph only while the Folder kind is on. */
-  folders?: FolderTree,
 ): GModel {
   // Observations are raw material for the pass and the themes, not entities: no node, edge or
   // project stub is drawn for one.
@@ -57,8 +54,7 @@ export function buildModel(
     return placed;
   };
   const addEdge = (type: GEdgeType, source: string, target: string) => {
-    // `in_folder` follows the Folder kind alone: it has no link-type chip.
-    if (type !== "in_folder" && !filters.edgeTypes.has(type)) return;
+    if (!filters.edgeTypes.has(type)) return;
     const id = `${type}|${source}|${target}`;
     if (!edges.has(id)) edges.set(id, { id, source, target, type });
   };
@@ -164,25 +160,6 @@ export function buildModel(
     for (const m of t.members) {
       const target = nodes.get(targetId(m.kind, String(m.id)));
       if (target) addEdge("member", self.id, target.id);
-    }
-  }
-
-  if (folders !== undefined && keepsKind("folder")) {
-    for (const folder of folders.folders) {
-      if (folder.kind === "inbox") continue; // the inbox is the unfiled pile, not a place
-      add({
-        id: `folder:${folder.id}`,
-        kind: "folder",
-        ref: String(folder.id),
-        label: folder.kind === "root" ? "All" : folder.name,
-        bucket: "in_force",
-        missing: false,
-      });
-    }
-    for (const item of folders.items) {
-      const self = nodes.get(`folder:${item.folder_id}`);
-      const target = nodes.get(item.kind === "note" ? `n:${item.id}` : `k:${item.id}`);
-      if (self && target) addEdge("in_folder", self.id, target.id);
     }
   }
 

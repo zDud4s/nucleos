@@ -63,20 +63,19 @@ describe("formatItem / nodeIdOf / itemOfNode", () => {
 });
 
 describe("parseView", () => {
-  it("defaults to the folders", () => {
-    expect(parseView(undefined)).toBe("folders");
-    expect(parseView("nonsense")).toBe("folders");
-    expect(parseView(7)).toBe("folders");
+  it("defaults to the list", () => {
+    expect(parseView(undefined)).toBe("list");
+    expect(parseView("nonsense")).toBe("list");
+    expect(parseView(7)).toBe("list");
   });
 
-  it("accepts the views", () => {
-    expect(parseView("folders")).toBe("folders");
+  it("accepts the two views", () => {
     expect(parseView("list")).toBe("list");
     expect(parseView("graph")).toBe("graph");
   });
 
   it("parseView accepts areas", () => {
     expect(parseView("areas")).toBe("areas");
-    expect(parseView("bogus")).toBe("folders");
+    expect(parseView("bogus")).toBe("list");
   });
 });

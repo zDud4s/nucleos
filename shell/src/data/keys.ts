@@ -428,13 +428,6 @@ export const keys = {
    * write to a note or a link refetches the list, the open note and the graph
    * together: a link edit changes all three.
    */
-  brainFolders: {
-    all: ["brain-folders"] as const,
-    tree: ["brain-folders", "tree"] as const,
-    events: (id: number) => ["brain-folders", "events", id] as const,
-    suggestions: ["brain-folders", "suggestions"] as const,
-  },
-
   ownerNotes: {
     all: ["owner-notes"] as const,
     list: (state: string) => ["owner-notes", "list", state] as const,

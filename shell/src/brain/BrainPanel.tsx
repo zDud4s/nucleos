@@ -162,8 +162,7 @@ function OtherPanel({
       </section>
       {/* A note stub (gone or hidden) is a note, not a target something is written about. */}
       {/* A theme is a derived cluster, not a target a note can be written about. */}
-      {/* A folder is a container, not a target either. */}
-      {node.kind !== "note" && node.kind !== "theme" && node.kind !== "folder" && (
+      {node.kind !== "note" && node.kind !== "theme" && (
         <NotesAbout
           kind={node.kind satisfies TargetKind}
           ref={node.ref}

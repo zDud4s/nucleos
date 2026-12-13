@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest";
 import type { Known } from "../data/knowledge";
 import type { NoteLink, NotesGraph, OwnerNote } from "../data/owner-notes";
 import type { GEdgeType, GFilters, GNodeKind } from "./graph-types";
-import type { FolderTree } from "../data/brain-folders";
 import { neighbours } from "./graph-util";
 import { backlinks, buildModel, localModel } from "./graph-model";
 
@@ -46,48 +45,6 @@ function graph(notes: OwnerNote[], links: NoteLink[] = [], targets: NotesGraph["
   return { notes, links, targets };
 }
 const ids = (m: { nodes: { id: string }[] }) => m.nodes.map((n) => n.id);
-
-function folderTree(): FolderTree {
-  const base = { visibility: "inherit" as const, agent_visible: true, has_text: false, items: 0, folders: 0, path: "" };
-  return {
-    inbox_id: 2,
-    unfiled: 0,
-    folders: [
-      { ...base, id: 1, parent_id: null, name: "", kind: "root" },
-      { ...base, id: 2, parent_id: 1, name: "Inbox", kind: "inbox" },
-      { ...base, id: 3, parent_id: 1, name: "Work", kind: "user" },
-    ],
-    items: [
-      { id: 1, kind: "note", title: "note 1", folder_id: 3, status: "active" },
-      { id: 7, kind: "lesson", title: "row 7", folder_id: 3, status: "active" },
-      { id: 9, kind: "note", title: "in the inbox", folder_id: 2, status: "active" },
-    ],
-  };
-}
-
-describe("buildModel folders", () => {
-  it("draws no folder node or in_folder edge while the Folder kind is off", () => {
-    const off = filters({ nodeKinds: new Set(ALL_KINDS) });
-    const m = buildModel(graph([note(1)]), [known(7)], [], off, [], folderTree());
-    expect(ids(m).some((id) => id.startsWith("folder:"))).toBe(false);
-    expect(m.edges.some((e) => e.type === "in_folder")).toBe(false);
-  });
-
-  it("draws folder nodes and folder→item edges while the Folder kind is on", () => {
-    const on = filters({ nodeKinds: new Set<GNodeKind>([...ALL_KINDS, "folder"]) });
-    const m = buildModel(graph([note(1)]), [known(7)], [], on, [], folderTree());
-    expect(ids(m)).toContain("folder:3");
-    expect(ids(m)).not.toContain("folder:2"); // the inbox is not a place
-    const inFolder = m.edges.filter((e) => e.type === "in_folder").map((e) => `${e.source}>${e.target}`);
-    expect(inFolder.sort()).toEqual(["folder:3>k:7", "folder:3>n:1"]);
-  });
-
-  it("an in_folder edge does not need a link-type chip", () => {
-    const on = filters({ nodeKinds: new Set<GNodeKind>([...ALL_KINDS, "folder"]), edgeTypes: new Set() });
-    const m = buildModel(graph([note(1)]), [], [], on, [], folderTree());
-    expect(m.edges.filter((e) => e.type === "in_folder")).toHaveLength(1);
-  });
-});
 
 describe("buildModel nodes", () => {
   it("makes n: nodes for notes and k: nodes for every knowledge row", () => {

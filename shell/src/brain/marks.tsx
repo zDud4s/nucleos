@@ -19,8 +19,7 @@ export type MarkKey =
   | "mail"
   | "file"
   | "job"
-  | "theme"
-  | "folder";
+  | "theme";
 
 // An octagon: the one shape with eight sides, apart from the hexagon of a project.
 export const MARK_PATHS: Record<MarkKey, string> = {
@@ -36,8 +35,6 @@ export const MARK_PATHS: Record<MarkKey, string> = {
   // A pentagon, point up: the one regular shape no other kind takes.
   job: "M0 -1L0.95 -0.31L0.59 0.81H-0.59L-0.95 -0.31Z",
   theme: "M-0.38 -0.92H0.38L0.92 -0.38V0.38L0.38 0.92H-0.38L-0.92 0.38V-0.38Z",
-  // A tab-topped folder outline.
-  folder: "M-1 -0.7H-0.2L0.1 -0.4H1V0.8H-1Z",
 };
 
 /** The mark a graph node takes: a knowledge row by its layer, anything else by its kind. */
