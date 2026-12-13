@@ -39,22 +39,18 @@ pub(super) async fn verify_resolution(
         });
     }
 
-    let markers = git(
-        project_root,
-        &["diff", "--check", &format!("{source}^1"), source],
-        deadline,
-    )
-    .await?;
-    // Non-zero here is `--check` reporting, not git failing: it exits 2 when it finds markers or
-    // whitespace errors. The tail is what says which, and it goes in the row.
-    if !markers.succeeded() && !conflict_marker_lines(&markers.output_tail).is_empty() {
+    // The whole diff is read, not `git diff --check`'s 8 KiB tail: whitespace errors after a marker
+    // can push it out of the tail, and the marker then goes unseen.
+    let hits = markers_introduced(project_root, &format!("{source}^1"), source, deadline).await?;
+    if !hits.is_empty() {
         return Err(Outcome::Escalated {
             reason: format!(
-                "{source} still has conflict markers committed in it, so the resolution was left \
-                 half-done. Nothing was merged."
+                "{source} still has conflict markers committed in it ({}), so the resolution was \
+                 left half-done. Nothing was merged.",
+                hits.join(", ")
             ),
-            exit_code: markers.exit_code,
-            output_tail: markers.output_tail,
+            exit_code: parents.exit_code,
+            output_tail: parents.output_tail,
         });
     }
     Ok(())
