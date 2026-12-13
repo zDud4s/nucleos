@@ -200,10 +200,11 @@ mod measure_tests {
     async fn principle(pool: &SqlitePool, area: &str, title: &str, trial: i64) -> i64 {
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, status, trial, created_at, trial_started_at)
+               (layer, scope_kind, scope_id, source, kind, title, body, status, trial, created_at, trial_started_at, folder_id)
              VALUES ('procedural', 'area', ?, 'study', 'memory', ?, 'Check the exit code before reading output.',
                      'active', ?, '2026-11-01T00:00:00+00:00',
-                     CASE WHEN ? = 1 THEN '2026-11-01T00:00:00+00:00' END)",
+                     CASE WHEN ? = 1 THEN '2026-11-01T00:00:00+00:00' END,
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(area)
         .bind(title)
