@@ -693,12 +693,13 @@ mod tests {
             sqlx::query(
                 "INSERT INTO work_nodes (id, project_id, root_id, parent_id, depth, kind, title, goal,
                                          status, owned_paths, created_at, updated_at)
-                 VALUES (?, 'proj', 'r', ?, ?, ?, 'Node', 'g', 'running', ?, ?, ?)",
+                 VALUES (?, 'proj', 'r', ?, ?, ?, ?, 'g', 'running', ?, ?, ?)",
             )
             .bind(id)
             .bind(parent)
             .bind(i64::from(parent.is_some()))
             .bind(if parent.is_some() { "leaf" } else { "root" })
+            .bind("Topic work")
             .bind(paths)
             .bind(&now)
             .bind(&now)
