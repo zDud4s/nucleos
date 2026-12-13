@@ -155,9 +155,7 @@ pub fn register_backfill() {
         let cursor = cursor.clone();
         async move {
             let _guard = loop {
-                if let Some(g) =
-                    nucleos_base::maintenance::global().try_acquire_when_idle(&pool)
-                {
+                if let Some(g) = nucleos_base::maintenance::global().try_acquire_when_idle(&pool) {
                     break g;
                 }
                 tokio::time::sleep(BACKFILL_RETRY).await;
@@ -591,7 +589,9 @@ mod tests {
         }
         // Idempotent: a fresh cursor finds nothing left to move.
         assert_eq!(
-            backfill_batch(&db.pool, &AtomicI64::new(0), 50).await.unwrap(),
+            backfill_batch(&db.pool, &AtomicI64::new(0), 50)
+                .await
+                .unwrap(),
             0
         );
         db.close().await;
