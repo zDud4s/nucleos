@@ -1037,6 +1037,7 @@ if [ "$target" = hooks ] || [ "$target" = all ]; then
       echo "node missing — skipping site: spec refs (the shell group runs it)" >&2
     fi
     run "repo: begin guard" . "$py" scripts/test_begin_invariants.py
+    run "db: measure" . "$py" scripts/tests/test_db_measure.py
     run "repo: db health" . "$py" -m unittest discover -s scripts/db_health_tests -p 'test_*.py'
     # The scripts of the bundled `nucleos-dev` workflow, which the daemon packages and every
     # project's controller runs from its library copy. Their tests used to run only from the

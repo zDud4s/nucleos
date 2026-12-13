@@ -693,7 +693,7 @@ pub(super) async fn search_assistant(
         return Json(Vec::new());
     }
     let pattern = like_pattern(needle);
-    let rows = sqlx::query_as::<_, SearchRow>(
+    let mut rows = sqlx::query_as::<_, SearchRow>(
         "SELECT r.chat_id AS chat_id, c.title AS title, r.id AS turn_id,
                 r.prompt AS asked, r.stdout AS answered, r.created_at AS created_at
            FROM runs r
@@ -713,6 +713,47 @@ pub(super) async fn search_assistant(
         tracing::warn!(%error, "searching the conversations failed");
         Vec::new()
     });
+
+    // Answers of BLOB_THRESHOLD_BYTES or more live in a blob and their column is NULL, so the
+    // LIKE above cannot see them: scan the newest offloaded ones in Rust and merge.
+    let offloaded = sqlx::query_as::<_, (String, Option<String>, i64, String, String)>(
+        "SELECT r.chat_id, c.title, r.id, r.prompt, r.created_at
+           FROM runs r
+           JOIN chats c ON c.chat_id = r.chat_id
+          WHERE r.mode = 'assistant'
+            AND c.archived_at IS NULL
+            AND r.stdout IS NULL AND r.stdout_ref IS NOT NULL
+          ORDER BY r.id DESC
+          LIMIT 200",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+    for (chat_id, title, turn_id, asked, created_at) in offloaded {
+        if rows.iter().any(|row| row.turn_id == turn_id) {
+            continue;
+        }
+        let answered = crate::execution::runs::run_output::stdout(&state.pool, turn_id)
+            .await
+            .ok()
+            .flatten();
+        let hit = find_ascii_ci(&chars(&asked), &chars(needle)).is_some()
+            || answered
+                .as_deref()
+                .is_some_and(|text| find_ascii_ci(&chars(text), &chars(needle)).is_some());
+        if hit {
+            rows.push(SearchRow {
+                chat_id,
+                title,
+                turn_id,
+                asked,
+                answered,
+                created_at,
+            });
+        }
+    }
+    rows.sort_by_key(|row| std::cmp::Reverse(row.turn_id));
+    rows.truncate(SEARCH_HITS as usize);
 
     Json(
         rows.into_iter()

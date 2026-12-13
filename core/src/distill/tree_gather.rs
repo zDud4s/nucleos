@@ -82,13 +82,8 @@ pub(super) async fn gather_blocks(
         }
         // The last message of the node's run.
         if in_focus && let Some(run) = run_id.as_deref().and_then(|raw| raw.parse::<i64>().ok()) {
-            let stdout: Option<Option<String>> =
-                sqlx::query_scalar("SELECT stdout FROM runs WHERE id = ?")
-                    .bind(run)
-                    .fetch_optional(pool)
-                    .await?;
+            let stdout = crate::execution::runs::run_output::stdout(pool, run).await?;
             if let Some(reply) = stdout
-                .flatten()
                 .and_then(|out| crate::execution::runner::extract_reply(&out))
                 .filter(|reply| !reply.trim().is_empty())
             {
