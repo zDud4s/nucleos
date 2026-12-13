@@ -39,24 +39,18 @@ pub(super) async fn verify_resolution(
         });
     }
 
-    let markers = git(
-        project_root,
-        &["diff", "--check", &format!("{source}^1"), source],
-        deadline,
-    )
-    .await?;
-    // Non-zero here is `--check` reporting, not git failing: it exits 2 when it finds markers or
-    // whitespace errors. Read from the FULL stdout, never `output_tail`: the tail is clipped to the
-    // last few KiB, so a flood of whitespace warnings after the marker lines would push them out of
-    // the window and the marker would land (ticket #908).
-    if !markers.succeeded() && !conflict_marker_lines(&markers.stdout).is_empty() {
+    // The whole diff is read, not `git diff --check`'s 8 KiB tail: whitespace errors after a marker
+    // can push it out of the tail, and the marker then goes unseen.
+    let hits = markers_introduced(project_root, &format!("{source}^1"), source, deadline).await?;
+    if !hits.is_empty() {
         return Err(Outcome::Escalated {
             reason: format!(
-                "{source} still has conflict markers committed in it, so the resolution was left \
-                 half-done. Nothing was merged."
+                "{source} still has conflict markers committed in it ({}), so the resolution was \
+                 left half-done. Nothing was merged.",
+                hits.join(", ")
             ),
-            exit_code: markers.exit_code,
-            output_tail: marker_report(&markers.stdout),
+            exit_code: parents.exit_code,
+            output_tail: parents.output_tail,
         });
     }
     Ok(())
@@ -115,24 +109,6 @@ fn bracketing_marker_report(check_output: &str) -> String {
             report.push('\n');
             report.push_str(content);
             report.push('\n');
-        }
-    }
-    report
-}
-
-/// Only the marker entries of `check_output`, so a row's `output_tail` shows them even when
-/// whitespace warnings around them are many.
-fn marker_report(check_output: &str) -> String {
-    let mut lines = check_output.lines();
-    let mut report = String::new();
-    while let Some(line) = lines.next() {
-        if line.contains(": leftover conflict marker") {
-            report.push_str(line);
-            report.push('\n');
-            if let Some(content) = lines.next() {
-                report.push_str(content);
-                report.push('\n');
-            }
         }
     }
     report
@@ -428,7 +404,6 @@ mod tests {
         let report = bracketing_marker_report(check);
         assert!(report.contains("b.rs:9"), "{report}");
         assert!(!report.contains("a.md"), "{report}");
-        assert!(marker_report(check).contains("a.md:3"));
     }
 
     /// Ticket #908: the marker lines sit behind far more than the 8 KiB `output_tail` keeps.
