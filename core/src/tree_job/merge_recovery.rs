@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use super::driver::{Park, persist};
 use super::engine::apply_transition;
 use super::ladder::{self, Kind, Spent, Step};
-use super::relaunch::{RESOLVE_PREFIX, budget_refusal, relaunch_node};
+use super::relaunch::{BUDGET_UNREADABLE, BudgetGate, RESOLVE_PREFIX, budget_gate, relaunch_node};
 use super::retry::{is_load_reason, is_permanent_spawn_error};
 use super::store::TreeJob;
 use crate::state::AppState;
@@ -149,14 +149,15 @@ pub(super) async fn on_not_merged(
 /// The prompt suffix of a resolve-conflict run.
 pub(super) fn resolve_suffix(integration: &str, reason: &str) -> String {
     format!(
-        "\n\nYour branch conflicts with `{integration}`, and no conflict resolver took it. This is a resolve-conflict run: in your worktree merge `{integration}` into your branch, resolve every conflict keeping the intent of both sides, make sure the code still builds, commit, and finish the node again so the branch is gated and merged. What the queue said:\n{}",
+        "\n\nYour branch conflicts with `{integration}`, and no conflict resolver took it. This is a resolve-conflict run: in your worktree merge `{integration}` into your branch, resolve every conflict keeping the intent of both sides, make sure the code still builds, commit, and finish the node again so the branch is gated and merged. Run `git merge` and `git commit` each as its own command, never chained with `&&`, `;` or a pipe: the queue guard refuses a merge inside a compound line and nothing on that line runs. What the queue said:\n{}",
         super::rescue::tail(reason, 1500)
     )
 }
 
 /// Starts the branch's node again as a resolve-conflict run, inside the tree. `Ok(true)` when it was
 /// started (the branch is `fixing` again); `Ok(false)` when the ladder's attempts are spent, the
-/// tree's budget refuses a paid run, or the node cannot be started: the caller asks the owner.
+/// tree's budget refuses a paid run, or the node cannot be started: the caller asks the owner. A
+/// budget that could not be read is `Err(BUDGET_UNREADABLE)`: nothing started, nothing to ask.
 pub(super) async fn resolve_in_tree(
     state: &AppState,
     job: &mut TreeJob,
@@ -186,8 +187,14 @@ pub(super) async fn resolve_in_tree(
             ..Spent::default()
         },
     );
-    if !matches!(step, Step::Retry { .. }) || budget_refusal(pool, node).await.is_some() {
+    if !matches!(step, Step::Retry { .. }) {
         return Ok(false);
+    }
+    match budget_gate(pool, node).await {
+        BudgetGate::Open => {}
+        BudgetGate::Refused(_) => return Ok(false),
+        // Neither started nor refused: the caller must not ask the owner; a later tick retries.
+        BudgetGate::Unreadable => return Err(BUDGET_UNREADABLE.to_owned()),
     }
     let dead_run: Option<Option<String>> =
         sqlx::query_scalar("SELECT run_id FROM work_nodes WHERE id = ?")
@@ -237,6 +244,83 @@ pub(super) async fn resolve_in_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tree_job::driver::tests::{Fixture, code_branch};
+
+    const JOB: &str = "job-merge";
+    const NODE: &str = "merge-api";
+    const LOCKED: &str = "fatal: Unable to create '.git/index.lock': File exists";
+
+    async fn green_branch() -> Fixture {
+        let fx = Fixture::new().await;
+        fx.seed_job(JOB, vec![code_branch("api", "green", Some(NODE))], None)
+            .await;
+        fx
+    }
+
+    /// One refusal of `api`, applied to the stored job; returns the parks it pushed.
+    async fn refused(fx: &Fixture, claimed: bool) -> Vec<Park> {
+        let mut job = fx.job(JOB).await;
+        let mut parks = Vec::new();
+        on_not_merged(
+            &fx.state.pool,
+            &mut job,
+            "api",
+            Some(NODE.to_owned()),
+            LOCKED,
+            claimed,
+            &mut parks,
+        )
+        .await
+        .unwrap();
+        parks
+    }
+
+    #[tokio::test]
+    async fn a_transient_refusal_backs_off_and_parks_only_past_the_cap() {
+        let fx = green_branch().await;
+
+        assert!(refused(&fx, false).await.is_empty());
+        let extra = fx.branch(JOB, "api").await.extra;
+        assert_eq!(extra.get(MERGE_RETRIES), Some(&json!(1)));
+        assert!(backing_off(&extra));
+
+        let mut retries = 1;
+        while matches!(
+            ladder::next_step(
+                Kind::Merge,
+                Spent {
+                    retries,
+                    ..Spent::default()
+                }
+            ),
+            Step::Retry { .. }
+        ) {
+            assert!(refused(&fx, false).await.is_empty(), "retry {retries}");
+            retries += 1;
+            let extra = fx.branch(JOB, "api").await.extra;
+            assert_eq!(extra.get(MERGE_RETRIES), Some(&json!(retries)));
+            assert!(backing_off(&extra));
+        }
+
+        let parks = refused(&fx, false).await;
+        assert_eq!(parks.len(), 1, "{parks:?}");
+        assert_eq!(parks[0].0, NODE);
+        let extra = fx.branch(JOB, "api").await.extra;
+        assert!(!extra.contains_key(MERGE_RETRIES));
+        assert!(!extra.contains_key(MERGE_BACKOFF_UNTIL));
+    }
+
+    #[tokio::test]
+    async fn a_claimed_conflict_parks_at_once() {
+        let fx = green_branch().await;
+
+        let parks = refused(&fx, true).await;
+        assert_eq!(parks.len(), 1, "{parks:?}");
+        assert_eq!(parks[0].0, NODE);
+        let extra = fx.branch(JOB, "api").await.extra;
+        assert!(!extra.contains_key(MERGE_RETRIES));
+        assert!(!extra.contains_key(MERGE_BACKOFF_UNTIL));
+    }
 
     #[test]
     fn locks_fetches_and_the_queue_are_transient() {
@@ -285,5 +369,14 @@ mod tests {
         assert!(suffix.contains("`feat/tree`"), "{suffix}");
         assert!(suffix.contains("CONFLICT in a.rs"), "{suffix}");
         assert!(suffix.contains("resolve-conflict"), "{suffix}");
+    }
+
+    #[test]
+    fn the_resolve_suffix_forbids_chaining_the_merge() {
+        let suffix = resolve_suffix("feat/tree", "CONFLICT in a.rs");
+        assert!(
+            suffix.contains("each as its own command, never chained"),
+            "{suffix}"
+        );
     }
 }

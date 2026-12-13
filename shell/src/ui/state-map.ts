@@ -303,6 +303,9 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     // as still going.
     vcs_request_settled: { tone: "info", label: "git request no longer needs you" },
     vcs_resolution_started: { tone: "info", label: "conflict resolution started" },
+    // The resolver continued an earlier, stopped resolution of the same operation from its saved
+    // work (`resolver/continuation.rs`): a fact.
+    vcs_resolution_continued: { tone: "info", label: "conflict resolution continued" },
     vcs_resolution_cancelled: { tone: "off", label: "conflict resolution stopped" },
     // The resolver set a head-of-line row aside for an hour (`resolver/skips.rs`): it cannot start it and needs a person.
     vcs_resolution_skipped: { tone: "pending", label: "conflict resolution skipped" },
@@ -391,8 +394,10 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     // `execution/runs/limit_brake.rs` (raw SQL): claude launches are held while the plan limit or the failure breaker pauses them; the journal's briefing counts these lines.
     claude_run_limit: { tone: "paused", label: "claude launches held by a limit" },
   },
-  /** Rule settings are shell derivations: armed is stated, capped is a ceiling, and never-fires is a fault. */
-  rule: { armed: { tone: "info", label: "armed" }, "never-fires": { tone: "danger", label: "never fires" }, capped: { tone: "paused", label: "capped today" }, unseen: { tone: "info", label: "no commit seen yet" } },
+  /** Rule settings are shell derivations: armed is stated, capped is a ceiling, and never-fires is a fault.
+   * `inert` is the settings read listing an enabled rule whose trigger cannot fire until a setting is added, so it is held.
+   */
+  rule: { armed: { tone: "info", label: "armed" }, "never-fires": { tone: "danger", label: "never fires" }, capped: { tone: "paused", label: "capped today" }, unseen: { tone: "info", label: "no commit seen yet" }, inert: { tone: "paused", label: "Inert" } },
   /** Folder facts are derived by the shell; an unnamed folder is off, while a missing named one is a fault.
    * A healthy folder is the absence of a fact, so `ok` is absent rather than a map row nobody renders.
    */

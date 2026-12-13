@@ -201,14 +201,9 @@ async fn tree_overview(
             .map(|d| waiting_of(job, d, now))
             .collect()
     };
-    let cost: Option<(i64, Option<f64>, i64)> = sqlx::query_as(
-        "SELECT runs, measured_usd, unmeasured_runs FROM tree_run_costs \
-         WHERE root_id = (SELECT root_node_id FROM tree_jobs WHERE id = ?1)",
-    )
-    .bind(&job.id)
-    .fetch_optional(pool)
-    .await?;
-    let (runs, usd, unmeasured_runs) = cost.unwrap_or((0, None, 0));
+    let (runs, usd, unmeasured_runs) = crate::tree_cost::ledger::root_run_totals(pool, &job.id)
+        .await?
+        .unwrap_or((0, None, 0));
 
     let journal = list_tree(pool, &job.id).await?;
     let mut branches = Vec::new();

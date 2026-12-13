@@ -629,6 +629,21 @@ mod tests {
         state
     }
 
+    /// A fake repository root in the platform's own path syntax, so a file under it is an
+    /// absolute path inside the run's cwd on Windows and on unix alike.
+    #[cfg(windows)]
+    const WORK_REPO: &str = r"C:\work\repo";
+    #[cfg(not(windows))]
+    const WORK_REPO: &str = "/work/repo";
+
+    /// `name` joined under [`WORK_REPO`] with the platform's separator.
+    fn work_repo_file(name: &str) -> String {
+        std::path::Path::new(WORK_REPO)
+            .join(name)
+            .to_string_lossy()
+            .into_owned()
+    }
+
     fn call(run_id: i64, tool: &str, input: serde_json::Value) -> String {
         serde_json::json!({"run_id": run_id, "tool_name": tool, "tool_input": input}).to_string()
     }
@@ -659,8 +674,7 @@ mod tests {
     }
 
     async fn resolving_run(state: &AppState, resolve: &str) -> i64 {
-        let run_id =
-            in_flight_run(state, "worktree", Some("p"), Some("C:\\work\\repo"), None).await;
+        let run_id = in_flight_run(state, "worktree", Some("p"), Some(WORK_REPO), None).await;
         sqlx::query("UPDATE runs SET judge_resolve = ?, prompt = 'Fix the build' WHERE id = ?")
             .bind(resolve)
             .bind(run_id)
@@ -1355,7 +1369,7 @@ mod tests {
         decide(
             &app,
             &serde_json::json!({"run_id": run_id, "tool_name": "Write",
-                "tool_input": {"file_path": "C:\\work\\repo\\a.rs", "content": "x"}})
+                "tool_input": {"file_path": work_repo_file("a.rs"), "content": "x"}})
             .to_string(),
         )
         .await;
@@ -1833,8 +1847,9 @@ mod tests {
         let state = judged_state(judge.clone()).await;
         let run_id = sqlx::query(
             "INSERT INTO runs (prompt, status, mode, project_id, cwd, judge, created_at)
-             VALUES ('x', 'running', 'worktree', 'p', 'C:\\work\\repo', 'observe', '2026-09-27T00:00:00Z')",
+             VALUES ('x', 'running', 'worktree', 'p', ?, 'observe', '2026-09-27T00:00:00Z')",
         )
+        .bind(WORK_REPO)
         .execute(&state.pool)
         .await
         .unwrap()
@@ -1846,7 +1861,7 @@ mod tests {
             &call(
                 run_id,
                 "Write",
-                serde_json::json!({"file_path": "C:\\work\\repo\\a.rs", "content": "x"}),
+                serde_json::json!({"file_path": work_repo_file("a.rs"), "content": "x"}),
             ),
         )
         .await;
@@ -5410,11 +5425,12 @@ mod tests {
     /// is `deny(... daemon unreachable or errored ...)`: the judge would have refused everything,
     /// with a message that reads as the daemon being down rather than as a decision.
     ///
-    /// A three-second judge against a one-second assertion: if the model were awaited here, this
-    /// cannot pass.
+    /// A thirty-second judge against a ten-second assertion: if the model were awaited here, this
+    /// cannot pass, and the wide margin keeps it green when the machine is under heavy load (the
+    /// real ceiling is five seconds; the assertion only has to prove the judge was not awaited).
     #[tokio::test]
     async fn the_decision_returns_without_waiting_for_the_judge() {
-        let (state, _) = state_with_judge(Ok("YES"), std::time::Duration::from_secs(3)).await;
+        let (state, _) = state_with_judge(Ok("YES"), std::time::Duration::from_secs(30)).await;
         let app = test_router(state.clone());
         let run_id = rooted_turn_on(
             &state,
@@ -5437,7 +5453,7 @@ mod tests {
 
         assert_eq!(decision.decision, "asking");
         assert!(
-            took < std::time::Duration::from_secs(1),
+            took < std::time::Duration::from_secs(10),
             "the fast path waited on the judge: {took:?}"
         );
     }
@@ -8042,6 +8058,78 @@ mod tests {
         assert!(queued_run_rows(&state).await.is_empty());
     }
 
+    /// A run with no node row: a call carrying the subagent marker and no `agent_id` is not the
+    /// root, so a root-only declaration does not apply to it. The unmarked call shows it does apply.
+    #[tokio::test]
+    async fn a_marked_subagent_with_no_agent_id_is_not_admitted_as_root() {
+        let state = test_state().await;
+        let repo = rostered_repo(&state, "hook-run-declared-marked-subagent").await;
+        crate::project::policy::declare_git_op_with(
+            &state.pool,
+            "p",
+            "rebase",
+            &crate::role_policy::Permission {
+                roles: Some(vec![crate::role_policy::Role::Root]),
+                max_depth: None,
+            },
+        )
+        .await
+        .unwrap();
+        let run_id = in_flight_run(
+            &state,
+            "worktree",
+            Some("p"),
+            repo.path().to_str(),
+            Some("declared-marked-subagent"),
+        )
+        .await;
+        let app = test_router(state.clone());
+        let marked = serde_json::json!({
+            "run_id": run_id,
+            "tool_name": "Bash",
+            "tool_input": {"command": "git rebase feature"},
+            "subagent": true,
+        });
+
+        let decision = decide(&app, &marked.to_string()).await;
+
+        assert!(
+            !decision.reason.contains("git queue"),
+            "a marked subagent must not be auto-queued as the root: {}",
+            decision.reason
+        );
+        assert!(queued_run_rows(&state).await.is_empty());
+
+        // The refused call above may have parked its run, so the control uses a fresh one.
+        let state = test_state().await;
+        let repo = rostered_repo(&state, "hook-run-declared-unmarked-root").await;
+        crate::project::policy::declare_git_op_with(
+            &state.pool,
+            "p",
+            "rebase",
+            &crate::role_policy::Permission {
+                roles: Some(vec![crate::role_policy::Role::Root]),
+                max_depth: None,
+            },
+        )
+        .await
+        .unwrap();
+        let run_id = in_flight_run(
+            &state,
+            "worktree",
+            Some("p"),
+            repo.path().to_str(),
+            Some("declared-unmarked-root"),
+        )
+        .await;
+        let app = test_router(state.clone());
+
+        let decision = run_git_decision(&app, run_id, "git rebase feature").await;
+
+        assert!(decision.reason.contains("git queue"), "{}", decision.reason);
+        assert_eq!(queued_run_rows(&state).await.len(), 1);
+    }
+
     /// A run is never the owner's top-level session: a declared push is refused with who may push
     /// and nothing is queued.
     #[tokio::test]
@@ -8098,6 +8186,113 @@ mod tests {
         assert_eq!(status, "awaiting_approval");
     }
 
+    /// The git branch of the sibling `tree_leaf_on` puts in its tree's manifest.
+    const SIBLING_BRANCH: &str = "tree/sibling-job/sib";
+
+    /// A ticket held by the tree of a leaf made by `tree_leaf_on(prefix)`, on which the owner
+    /// approved merging `branch`. `approve` false leaves the approval out.
+    async fn tree_ticket_approving(state: &AppState, prefix: &str, branch: &str, approve: bool) {
+        use crate::task_claims::{Holder, HolderKind, NewTask, TaskKind, keys};
+        let new = NewTask {
+            key: keys::normalize("topic:sibling-merge", Path::new("/repo")).unwrap(),
+            kind: TaskKind::Declared,
+            title: "merge a sibling".to_owned(),
+            detail: serde_json::json!({}),
+            guard_paths: vec![],
+            hint_paths: vec![],
+        };
+        let holder = Holder {
+            kind: HolderKind::Job,
+            id: format!("{prefix}-tree"),
+            worktree: "/repo".to_owned(),
+        };
+        let outcome =
+            crate::task_claims::store::claim(&state.pool, "p", new, &holder, chrono::Utc::now())
+                .await
+                .unwrap();
+        assert!(outcome.is_won());
+        if approve {
+            let ticket: i64 = sqlx::query_scalar("SELECT MAX(id) FROM task_claims")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+            assert!(
+                crate::task_claims::approved_merges::replace(
+                    &state.pool,
+                    "p",
+                    ticket,
+                    &[branch.to_owned()],
+                    chrono::Utc::now(),
+                )
+                .await
+                .unwrap()
+            );
+        }
+    }
+
+    /// The owner approved a sibling of the leaf's own tree on a ticket the tree holds: the merge
+    /// goes to the queue like the base sync. Without that record, or for an approved branch that is
+    /// not a branch of this tree, it does not.
+    #[tokio::test]
+    async fn a_tree_leaf_merging_an_approved_sibling_is_queued_and_only_that() {
+        // Approved sibling of the same tree.
+        let state = test_state().await;
+        let (_repo, run_id) = tree_leaf_on(&state, "sib-approved", "tree/job/leaf").await;
+        tree_ticket_approving(&state, "sib-approved", SIBLING_BRANCH, true).await;
+        let app = test_router(state.clone());
+        let decision = run_git_decision(
+            &app,
+            run_id,
+            &format!("git -C . merge --no-ff {SIBLING_BRANCH}"),
+        )
+        .await;
+        assert_eq!(decision.decision, "deny", "{}", decision.reason);
+        assert!(decision.reason.contains("request 1"), "{}", decision.reason);
+        assert_eq!(
+            queued_run_rows(&state).await,
+            vec![(
+                1,
+                "merge".to_owned(),
+                "run".to_owned(),
+                "queued".to_owned(),
+                Some(run_id),
+            )]
+        );
+
+        // A sibling nobody approved.
+        let state = test_state().await;
+        let (_repo, run_id) = tree_leaf_on(&state, "sib-unapproved", "tree/job/leaf").await;
+        tree_ticket_approving(&state, "sib-unapproved", SIBLING_BRANCH, false).await;
+        let app = test_router(state.clone());
+        let decision = run_git_decision(
+            &app,
+            run_id,
+            &format!("git -C . merge --no-ff {SIBLING_BRANCH}"),
+        )
+        .await;
+        assert!(
+            decision.reason.contains("autonomous tree job"),
+            "{}",
+            decision.reason
+        );
+        assert!(queued_run_rows(&state).await.is_empty());
+
+        // An approved branch of ANOTHER tree is not a sibling.
+        let state = test_state().await;
+        let (_repo, run_id) = tree_leaf_on(&state, "sib-foreign", "tree/job/leaf").await;
+        tree_ticket_approving(&state, "sib-foreign", "tree/other-job/x", true).await;
+        let app = test_router(state.clone());
+        let decision =
+            run_git_decision(&app, run_id, "git -C . merge --no-ff tree/other-job/x").await;
+        assert_eq!(decision.decision, "deny", "{}", decision.reason);
+        assert!(
+            decision.reason.contains("autonomous tree job"),
+            "{}",
+            decision.reason
+        );
+        assert!(queued_run_rows(&state).await.is_empty());
+    }
+
     /// A rostered repo whose checkout is on `branch` (the integration branch is `master`), and a
     /// running `worktree` run standing in it that is a node of a tree job whose feature branch is
     /// `feat/tree`. No git operation is declared.
@@ -8144,6 +8339,16 @@ mod tests {
         .await
         .unwrap();
         let tree_id = format!("{prefix}-tree");
+        let mut manifest = crate::tree_job::model::Manifest::new(
+            &tree_id,
+            "feat/tree",
+            "g",
+            repo.path().to_str().unwrap(),
+            &[],
+        );
+        let mut sibling = crate::tree_job::model::Branch::new("sib", &[], "code", None);
+        sibling.git_branch = Some(SIBLING_BRANCH.to_owned());
+        manifest.branches.insert("sib".to_owned(), sibling);
         crate::tree_job::store::save(
             &state.pool,
             &crate::tree_job::store::TreeJob {
@@ -8153,13 +8358,7 @@ mod tests {
                 feature_branch: Some("feat/tree".to_owned()),
                 goal: "g".to_owned(),
                 state: "open".to_owned(),
-                manifest: crate::tree_job::model::Manifest::new(
-                    &tree_id,
-                    "feat/tree",
-                    "g",
-                    repo.path().to_str().unwrap(),
-                    &[],
-                ),
+                manifest,
                 contract: None,
                 created_at: "2026-11-14T00:00:00Z".to_owned(),
                 updated_at: "2026-11-14T00:00:00Z".to_owned(),

@@ -32,6 +32,20 @@ pub(crate) async fn is_tree_branch(pool: &SqlitePool, project_id: &str, source: 
     }
 }
 
+/// Why a queued delete of `branch` must be refused: it is the feature branch of a tree that has not
+/// finished, whose driver merges into it and prompts agents with it. `None` lets the delete run.
+pub(crate) async fn delete_refusal(
+    pool: &SqlitePool,
+    project_id: &str,
+    branch: &str,
+) -> Option<String> {
+    is_tree_branch(pool, project_id, branch).await.then(|| {
+        format!(
+            "{branch} is the feature branch of a tree that has not finished; deleting it would strand the tree. Land or abandon the tree first"
+        )
+    })
+}
+
 /// The step a tree branch gets when the project declares none for the migrations directory.
 pub(crate) fn implicit_migration_step() -> IntegrationStep {
     IntegrationStep {
@@ -126,6 +140,17 @@ mod tests {
         // Another project's tree does not count.
         seed_tree(&pool, "t2", "feat/other", "running").await;
         assert!(!is_tree_branch(&pool, "q", "feat/other").await);
+    }
+
+    #[tokio::test]
+    async fn a_live_trees_feature_branch_is_not_deleted_but_a_finished_ones_is() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_tree(&pool, "t1", "feat/live", "running").await;
+        seed_tree(&pool, "t2", "feat/done", JOB_TERMINAL_STATE).await;
+        let reason = delete_refusal(&pool, "p", "feat/live").await.unwrap();
+        assert!(reason.contains("feat/live"), "{reason}");
+        assert!(delete_refusal(&pool, "p", "feat/done").await.is_none());
+        assert!(delete_refusal(&pool, "p", "feat/plain").await.is_none());
     }
 
     #[tokio::test]

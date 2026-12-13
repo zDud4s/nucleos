@@ -15,11 +15,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod changed;
+mod clean_move;
 mod compute;
 mod discard;
 mod executor;
 #[cfg(any(test, feature = "testkit"))]
 mod fixture;
+mod map_claims;
 mod ops;
 mod publish;
 mod repo;
@@ -32,8 +34,10 @@ mod transport;
 mod worktrees;
 
 pub use self::changed::*;
+use self::clean_move::*;
 pub use self::compute::*;
 pub use self::executor::*;
+use self::map_claims::*;
 use self::ops::*;
 pub use self::publish::*;
 pub use self::repo::*;
@@ -1307,7 +1311,7 @@ integration_steps:
         git_stdout(&repo, &["checkout", "feat/x"]);
         std::fs::write(
             repo.join(crate::tests_map::MAP_FILE),
-            "version: 1\ntests:\n  groups: {}\n",
+            "version: 1\ntests:\n  groups: {}\n  no_test: [seed.txt, feature.txt]\n",
         )
         .expect("write the map");
         git_stdout(&repo, &["add", "-A"]);
@@ -1456,6 +1460,93 @@ integration_steps:
         assert_eq!(rows, 0);
     }
 
+    // ---- every tracked file of a landed tree is claimed by the test map -------------------------
+
+    /// No gate runs, so a refusal can only be the map's claim check.
+    const UNGATED: &str = "gate_command: git rev-parse --verify nao-existe\n";
+
+    /// Commits a map on `master` that leaves `claimed` out of testing and claims nothing else.
+    fn commit_claims_on_master(repo: &Path, claimed: &str) {
+        std::fs::write(
+            repo.join(crate::tests_map::MAP_FILE),
+            format!("version: 1\ntests:\n  groups: {{}}\n  no_test: [{claimed}]\n"),
+        )
+        .expect("write the map");
+        git_stdout(repo, &["add", "-A"]);
+        git_stdout(repo, &["commit", "--no-verify", "-m", "add the map"]);
+    }
+
+    #[tokio::test]
+    async fn a_merge_adding_a_file_the_map_does_not_claim_is_refused() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (_container, repo) = repo_with_a_branch_to_merge("nucleos-gitexec-claims-refused-");
+        let roots = space_free_tempdir("nucleos-gitexec-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+        write_autopilot_rules(UNGATED);
+        commit_claims_on_master(&repo, "seed.txt");
+        let before = sha_of(&repo, "master");
+
+        let outcome = land_with(&repo, None, None, None).await;
+
+        match outcome {
+            Outcome::Failed {
+                reason, exit_code, ..
+            } => {
+                assert!(reason.contains("feature.txt"), "{reason}");
+                assert!(!reason.contains("seed.txt"), "{reason}");
+                assert!(reason.contains("no_test"), "{reason}");
+                assert_eq!(exit_code, None);
+            }
+            other => panic!("an unclaimed file must refuse the merge, got {other:?}"),
+        }
+        assert_eq!(sha_of(&repo, "master"), before, "master moved");
+    }
+
+    #[tokio::test]
+    async fn a_merge_adding_a_claimed_file_lands() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (_container, repo) = repo_with_a_branch_to_merge("nucleos-gitexec-claims-claimed-");
+        let roots = space_free_tempdir("nucleos-gitexec-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+        write_autopilot_rules(UNGATED);
+        commit_claims_on_master(&repo, "seed.txt, feature.txt");
+        let before = sha_of(&repo, "master");
+
+        let outcome = land_with(&repo, None, None, None).await;
+
+        assert!(matches!(outcome, Outcome::Succeeded { .. }), "{outcome:?}");
+        assert_ne!(sha_of(&repo, "master"), before, "nothing was published");
+    }
+
+    #[tokio::test]
+    async fn a_merge_adding_no_file_ignores_an_unclaimed_file_already_there() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let container = space_free_tempdir("nucleos-gitexec-claims-nonew-");
+        let repo = container.path().join("repo");
+        committed_repo(
+            &repo,
+            &RepoSpec {
+                branch: Some("master"),
+                autocrlf_false: true,
+            },
+        );
+        let roots = space_free_tempdir("nucleos-gitexec-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+        write_autopilot_rules(UNGATED);
+        std::fs::write(repo.join("stray.txt"), "nobody claims me\n").expect("write");
+        commit_claims_on_master(&repo, "seed.txt");
+        git_stdout(&repo, &["checkout", "-b", "feat/x"]);
+        std::fs::write(repo.join("seed.txt"), "changed on the branch\n").expect("write");
+        git_stdout(&repo, &["commit", "--no-verify", "-am", "change the seed"]);
+        git_stdout(&repo, &["checkout", "master"]);
+        let before = sha_of(&repo, "master");
+
+        let outcome = land_with(&repo, None, None, None).await;
+
+        assert!(matches!(outcome, Outcome::Succeeded { .. }), "{outcome:?}");
+        assert_ne!(sha_of(&repo, "master"), before, "nothing was published");
+    }
+
     // ---- `gate_before_publish` combined with `gate_after_land` ----------------------------------
     //
     // Every fixture pairs a RED `gate_command` with a GREEN map group (or the reverse), so the
@@ -1472,8 +1563,8 @@ integration_steps:
         std::fs::write(
             repo.join(crate::tests_map::MAP_FILE),
             format!(
-                "version: 1\ntests:\n  groups:\n    feature:\n      paths: [feature.txt]\n      \
-                 check: {group_command}\n      command: {group_command}\n"
+                "version: 1\ntests:\n  no_test: [seed.txt, probe.txt]\n  groups:\n    feature:\n      \
+                 paths: [feature.txt]\n      check: {group_command}\n      command: {group_command}\n"
             ),
         )
         .expect("write the map");
@@ -1917,6 +2008,174 @@ integration_steps:
         assert_eq!(merge_gate_rows(&pool).await, 1, "the full gate ran");
     }
 
+    // ---- a clean merge onto a master that moved while the branch waited ------------------------
+
+    /// A map with two groups, `feature` (the branch's file) and `other` (what master changes).
+    fn commit_two_group_map(repo: &Path, command: &str) {
+        let group = |name: &str, path: &str| {
+            format!(
+                "    {name}:\n      paths: [{path}]\n      check: {command}\n      command: {command}\n"
+            )
+        };
+        std::fs::write(
+            repo.join(crate::tests_map::MAP_FILE),
+            format!(
+                "version: 1\ntests:\n  groups:\n{}{}",
+                group("feature", "feature.txt"),
+                group("other", "other.txt")
+            ),
+        )
+        .expect("write the map");
+        assert!(git_ok(repo, &[OsStr::new("add"), OsStr::new("-A")]));
+        assert!(git_ok(
+            repo,
+            &[
+                OsStr::new("commit"),
+                OsStr::new("-m"),
+                OsStr::new("add the map")
+            ]
+        ));
+    }
+
+    /// Master moves on with a commit of its own: the clean-move case.
+    fn master_moves(repo: &Path) {
+        std::fs::write(repo.join("other.txt"), "from master\n").expect("write");
+        assert!(git_ok(repo, &[OsStr::new("add"), OsStr::new("-A")]));
+        assert!(git_ok(
+            repo,
+            &[
+                OsStr::new("commit"),
+                OsStr::new("-m"),
+                OsStr::new("master moved")
+            ]
+        ));
+    }
+
+    /// Gates the clean merge of `feat/x` into the moved `master` with `moved` as the master delta.
+    /// `drained` is whether the verify queue has a worker. Returns the gate result and the groups the
+    /// scope ran, sorted.
+    async fn gate_a_clean_move(
+        gate_command: &str,
+        moved: &MasterDelta,
+        drained: bool,
+    ) -> (Result<MergeGate, Outcome>, Vec<String>, sqlx::SqlitePool) {
+        let (container, repo) = repo_with_a_branch_to_merge("nucleos-gitexec-clean-move-");
+        let roots = space_free_tempdir("nucleos-gitexec-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+        commit_two_group_map(&repo, GREEN_GATE);
+        master_moves(&repo);
+        write_autopilot_rules(&format!(
+            "{BOTH_SWITCHES}gate_command: {gate_command}
+"
+        ));
+        let pool = crate::testdb::fresh_pool().await;
+        roster(&pool, &repo).await;
+        let executor = if drained {
+            verify_executor(&pool, container.path())
+        } else {
+            crate::verify::exec::Executor::new(
+                pool.clone(),
+                crate::config::VerifyConfig::default(),
+                Some(container.path().to_path_buf()),
+            )
+        };
+        compute_merge(&repo, "feat/x", "master", deadline())
+            .await
+            .expect("compute the merge the gate measures");
+
+        let gate = gate_the_merge_into(
+            Some(&pool),
+            7,
+            "alpha",
+            &repo,
+            &integration_worktree(&repo),
+            Duration::from_secs(120),
+            Duration::from_millis(if drained { 60_000 } else { 300 }),
+            Some("master"),
+            Some(&executor),
+            true,
+            Some("master"),
+            moved,
+        )
+        .await;
+        let groups: Vec<String> = sqlx::query_scalar(
+            "SELECT group_name FROM verify_runs WHERE origin = ? AND group_name IS NOT NULL              ORDER BY group_name",
+        )
+        .bind(crate::verify::runs::ORIGIN_VERIFY)
+        .fetch_all(&pool)
+        .await
+        .expect("read the scope's units");
+        (gate, groups, pool)
+    }
+
+    fn files(paths: &[&str]) -> MasterDelta {
+        MasterDelta::Files(paths.iter().map(|path| (*path).to_owned()).collect())
+    }
+
+    /// The scope measures the branch's own diff AND the files master changed, so `other` runs although
+    /// the branch never touched it. The (red) `gate_command` never runs.
+    #[tokio::test]
+    async fn a_clean_move_gates_the_branch_plus_the_new_master_files() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (gate, groups, _pool) = gate_a_clean_move(RED_GATE, &files(&["other.txt"]), true).await;
+
+        assert!(matches!(gate, Ok(MergeGate::Scope)), "{gate:?}");
+        assert_eq!(groups, ["feature", "other"]);
+    }
+
+    /// A master delta inside what the branch already touches adds no unit.
+    #[tokio::test]
+    async fn a_clean_move_touching_nothing_the_branch_does_runs_only_the_branch_units() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (gate, groups, _pool) =
+            gate_a_clean_move(RED_GATE, &files(&["feature.txt"]), true).await;
+
+        assert!(matches!(gate, Ok(MergeGate::Scope)), "{gate:?}");
+        assert_eq!(groups, ["feature"]);
+    }
+
+    /// A path no group claims cannot be attributed, so every group runs.
+    #[tokio::test]
+    async fn an_unclaimed_path_in_the_delta_widens_to_every_group() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (gate, groups, _pool) =
+            gate_a_clean_move(RED_GATE, &files(&["somewhere/else.md"]), true).await;
+
+        assert!(matches!(gate, Ok(MergeGate::Scope)), "{gate:?}");
+        assert_eq!(groups, ["feature", "other"]);
+    }
+
+    /// Over the cap the delta is `Wide`: no scope is asked, the full gate (red here) decides.
+    #[tokio::test]
+    async fn a_delta_over_the_cap_falls_back_to_the_full_gate() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let many: Vec<String> = (0..=clean_move::DELTA_CAP)
+            .map(|n| format!("gen/f{n}.txt"))
+            .collect();
+        let moved = MasterDelta::from_files(many);
+        assert_eq!(moved, MasterDelta::Wide);
+
+        let (gate, groups, pool) = gate_a_clean_move(RED_GATE, &moved, true).await;
+
+        assert!(matches!(gate, Err(Outcome::Failed { .. })), "{gate:?}");
+        assert!(groups.is_empty());
+        assert!(request_callers(&pool).await.is_empty(), "no verify request");
+        assert_eq!(merge_gate_rows(&pool).await, 1, "the full gate ran");
+    }
+
+    /// A scope over branch + delta that is accepted and never finishes is no refusal either: the
+    /// full gate measures the merge, exactly as without a moved master.
+    #[tokio::test]
+    async fn a_scope_that_reaches_no_verdict_still_falls_back_to_the_full_gate() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (gate, _groups, pool) =
+            gate_a_clean_move(GREEN_GATE, &files(&["other.txt"]), false).await;
+
+        assert!(matches!(gate, Ok(MergeGate::FullCovering)), "{gate:?}");
+        assert_eq!(request_callers(&pool).await, vec!["merge:7".to_owned()]);
+        assert_eq!(merge_gate_rows(&pool).await, 1, "the full gate ran");
+    }
+
     /// A merge that is not into the land target (`integration_branch` names another branch) keeps
     /// today's full gate, asks the verify queue nothing and marks nothing covered.
     #[tokio::test]
@@ -2030,6 +2289,85 @@ integration_steps:
             std::fs::read_to_string(repo.join("seed.txt")).expect("read"),
             "ours\n",
             "the user's file is byte-identical"
+        );
+    }
+
+    /// A run's merge into the branch its own worktree stands on leaves the conflict STAGED there,
+    /// and ends `Blocked` so no resolver is started beside the asker.
+    #[tokio::test]
+    async fn a_conflicted_merge_into_a_runs_own_branch_is_staged_in_its_worktree() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (_container, repo) = init_contained_repo("nucleos-gitexec-ownconflict-");
+        let roots = space_free_tempdir("nucleos-gitexec-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+
+        assert!(git_ok(
+            &repo,
+            &[OsStr::new("branch"), OsStr::new("-M"), OsStr::new("master")]
+        ));
+        assert!(git_ok(
+            &repo,
+            &[
+                OsStr::new("checkout"),
+                OsStr::new("-b"),
+                OsStr::new("feat/x")
+            ]
+        ));
+        std::fs::write(repo.join("seed.txt"), "theirs\n").expect("write");
+        assert!(git_ok(
+            &repo,
+            &[
+                OsStr::new("commit"),
+                OsStr::new("-am"),
+                OsStr::new("theirs")
+            ]
+        ));
+        assert!(git_ok(
+            &repo,
+            &[OsStr::new("checkout"), OsStr::new("master")]
+        ));
+        let own = roots.path().join("own");
+        assert!(git_ok(
+            &repo,
+            &[
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("-b"),
+                OsStr::new("node/a"),
+                own.as_os_str()
+            ]
+        ));
+        std::fs::write(own.join("seed.txt"), "ours\n").expect("write");
+        assert!(git_ok(
+            &own,
+            &[OsStr::new("commit"), OsStr::new("-am"), OsStr::new("ours")]
+        ));
+
+        let escalated = compute_merge(&repo, "feat/x", "node/a", deadline())
+            .await
+            .expect_err("a conflict must not produce a merge commit");
+        let outcome =
+            stage_conflict_in_own_worktree(&repo, &own, "feat/x", "node/a", escalated, deadline())
+                .await;
+
+        assert!(
+            matches!(outcome, Outcome::Blocked { .. }),
+            "a staged conflict is the asker's to resolve: {outcome:?}"
+        );
+        let unmerged = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&own)
+            .args(["ls-files", "--unmerged"])
+            .output()
+            .expect("git");
+        assert!(
+            !unmerged.stdout.is_empty(),
+            "the conflict must be staged in the worktree"
+        );
+        assert!(
+            std::fs::read_to_string(own.join("seed.txt"))
+                .expect("read")
+                .contains("<<<<<<<")
         );
     }
 
@@ -2651,6 +2989,51 @@ integration_steps:
         assert!(path.join("feature.txt").exists());
     }
 
+    /// An empty directory where the postgate tree belongs is the leftover of an interrupted removal;
+    /// it is replaced by a working worktree instead of blocking every gate.
+    #[tokio::test]
+    async fn an_empty_orphan_directory_is_replaced_by_the_postgate_worktree() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (_container, repo) = repo_with_a_branch_to_merge("nucleos-gitexec-pgorphan-");
+        let roots = space_free_tempdir("nucleos-gitexec-pgorphan-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+        let master = sha_of(&repo, "master");
+
+        let orphan = crate::verify::postgate::postgate_worktree(&repo);
+        std::fs::create_dir_all(&orphan).expect("an empty orphan directory");
+
+        let path = prepare_postgate_worktree(&repo, &master, deadline())
+            .await
+            .expect("an empty orphan directory must not block the postgate worktree");
+        assert_eq!(path, orphan);
+        assert!(path.join(".git").is_file(), "a linked worktree was created");
+        assert_eq!(sha_of(&path, "HEAD"), master);
+    }
+
+    /// The data-loss guard stays: a non-empty directory that is not a worktree is refused untouched.
+    #[tokio::test]
+    async fn a_non_empty_plain_directory_is_still_refused_for_the_postgate_worktree() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (_container, repo) = repo_with_a_branch_to_merge("nucleos-gitexec-pgplain-");
+        let roots = space_free_tempdir("nucleos-gitexec-pgplain-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+        let master = sha_of(&repo, "master");
+
+        let plain = crate::verify::postgate::postgate_worktree(&repo);
+        std::fs::create_dir_all(&plain).expect("a plain directory");
+        std::fs::write(plain.join("keep.txt"), "not ours\n").expect("write");
+
+        let error = prepare_postgate_worktree(&repo, &master, deadline())
+            .await
+            .expect_err("a non-empty directory that is not a worktree must be refused");
+        assert!(error.contains("is not a git worktree"), "got: {error}");
+        assert_eq!(
+            std::fs::read_to_string(plain.join("keep.txt")).expect("read"),
+            "not ours\n",
+            "the refused directory is left untouched"
+        );
+    }
+
     /// The proof tree of `verify::probe` is its own directory, apart from the post-merge gate's.
     #[tokio::test]
     async fn the_probe_worktree_is_its_own_directory_and_moves_to_the_sha() {
@@ -2823,6 +3206,8 @@ integration_steps:
         let _env = WorktreeRootEnv::set(&roots);
         let integration = integration_worktree(&repo);
         std::fs::create_dir_all(&integration).expect("a directory that is not a worktree");
+        // Not empty: an empty directory is an orphan and is replaced, not refused.
+        std::fs::write(integration.join("keep.txt"), "not ours\n").expect("write");
 
         let outcome = compute_merge(&repo, "feat/x", "master", deadline())
             .await

@@ -56,7 +56,8 @@ pub(super) fn configured<'a>(config: &'a ChannelConfig, category: &str) -> Optio
 }
 
 /// Asks for the category topics that are missing or `stale`; with `repair` (a `hello`, or a
-/// config change seen here) the `unavailable` ones too. Idempotent: only whoever inserts or
+/// config change seen here) the `unavailable` ones too, and on a `hello` the renames of
+/// `rename::rename_stale_names`. Idempotent: only whoever inserts or
 /// moves the row to `creating` enqueues the `CreateTopic`.
 pub async fn ensure(
     state: &AppState,
@@ -64,6 +65,7 @@ pub async fn ensure(
     now: DateTime<Utc>,
     repair: bool,
 ) -> sqlx::Result<()> {
+    let hello = repair;
     let config = state.channels.config(channel).unwrap_or_default();
     let changed = state.channels.topics_seen.changed(channel, &config);
     let repair = repair || changed;
@@ -141,6 +143,10 @@ pub async fn ensure(
     if asked {
         outbox::wake(state, channel);
     }
+    // A (re)start renames in place the topics an older release named otherwise.
+    if hello {
+        super::rename::rename_stale_names(state, channel, now).await?;
+    }
     Ok(())
 }
 
@@ -196,6 +202,9 @@ pub(super) async fn cancel_creations(
 #[derive(Deserialize)]
 struct Creation {
     category: String,
+    /// What the topic was created with; a recreated row may still hold an older name.
+    #[serde(default)]
+    name: Option<String>,
 }
 
 /// The ok ack of a `create_topic`: the topic is `active` and queued lines follow it.
@@ -206,7 +215,7 @@ pub async fn created(
     payload: &str,
     thread: &str,
 ) -> sqlx::Result<()> {
-    let Ok(Creation { category }) = serde_json::from_str(payload) else {
+    let Ok(Creation { category, name }) = serde_json::from_str(payload) else {
         return Ok(());
     };
     let new = format!("{chat}:{thread}");
@@ -221,11 +230,13 @@ pub async fn created(
     // `deleted` and its notice mark survive the recreation: that cause is told only once.
     sqlx::query(
         "UPDATE channel_topics SET conversation_ref = ?, state = 'active', \
+         name = COALESCE(?, name), \
          reason = CASE WHEN reason = 'deleted' THEN reason END, \
          notified_at = CASE WHEN reason = 'deleted' THEN notified_at END \
          WHERE channel = ? AND category = ?",
     )
     .bind(&new)
+    .bind(name)
     .bind(channel)
     .bind(&category)
     .execute(&mut *conn)
@@ -254,7 +265,7 @@ pub async fn creation_failed(
     reason: &str,
     now: DateTime<Utc>,
 ) -> sqlx::Result<()> {
-    let Ok(Creation { category }) = serde_json::from_str(payload) else {
+    let Ok(Creation { category, .. }) = serde_json::from_str(payload) else {
         return Ok(());
     };
     let not_forum = reason.ends_with(contract::REASON_NOT_FORUM);
@@ -351,9 +362,9 @@ struct Body {
     silent: bool,
 }
 
-/// Handles the loss of a category topic; `false` when the conversation is not one. The topic is
-/// marked (a created one `stale`, the owner's own `unavailable`, never recreated) and the content
-/// goes once to Outros, else home. A row that is itself a replacement is never re-routed.
+/// Handles the loss of a category topic; `false` when the conversation is not one. A created topic
+/// turns `stale`; Outros and the owner's own turn `unavailable`, so no sweep recreates them. The
+/// content goes once to Outros, else home. A replacement row is never re-routed.
 pub async fn topic_lost(
     tx: &mut Transaction<'_, Sqlite>,
     state: &AppState,
@@ -406,7 +417,8 @@ pub async fn topic_lost(
         .await?;
     }
     sqlx::query(
-        "UPDATE channel_topics SET state = 'stale', \
+        "UPDATE channel_topics SET \
+         state = CASE WHEN category = 'outros' THEN 'unavailable' ELSE 'stale' END, \
          notified_at = CASE WHEN reason = 'deleted' THEN notified_at END, reason = 'deleted' \
          WHERE channel = ? AND conversation_ref = ? AND state = 'active'",
     )

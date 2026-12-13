@@ -399,12 +399,9 @@ impl ClaudeCliRunner {
         // Registered after the killer so it drops first; lets the liveness sweep ask the OS about it.
         let _cli_pid = super::cli_pids::register(&request.env, child.id());
 
-        // A process meant to outlive its TURN must not outlive the DAEMON.
-        // `TreeKiller` only runs on drop; a hard-killed daemon runs no destructor. `KEPT_ALIVE` is a
-        // `Litter`, so the kernel takes the whole tree down with this process. Every run is enrolled.
-        if let Some(pid) = child.id() {
-            KEPT_ALIVE.adopt(pid);
-        }
+        // A process meant to outlive its TURN must not outlive the DAEMON: `TreeKiller` only runs on
+        // drop, so a hard-killed daemon relies on the kernel-held `KEPT_ALIVE` litter instead.
+        // `start_cli` already enrolled the child in `KEPT_ALIVE`, before its `TreeKiller` existed.
 
         // A steerable run's turns are written in their OWN task, concurrently with the stdout loop
         // below, for the same reason stderr is drained in one: a turn written while the CLI is

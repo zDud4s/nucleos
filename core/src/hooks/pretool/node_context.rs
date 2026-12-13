@@ -381,7 +381,7 @@ fn docs_workspace_navigation_or_creation(segment: &str) -> bool {
 
 /// This guard only refuses. It may therefore inspect a mutable in-checkout `heavy.py` wrapper,
 /// unlike the general classifier, which cannot trust it when deciding to allow a command.
-fn docs_heavy_wrapper_inner(segment: &str) -> Option<&str> {
+pub(super) fn docs_heavy_wrapper_inner(segment: &str) -> Option<&str> {
     let (program, rest) = crate::governance::classifier::split_first_token(segment)?;
     let program = std::path::Path::new(&program)
         .file_name()?
@@ -690,8 +690,8 @@ fn capped_for_fence(value: &Value) -> Value {
 }
 
 /// Records the call the node scope fence refused as a `deny` row of `shadow_decisions`, so the
-/// refusal is read back with the call that caused it. Fail-open: a write error is logged and
-/// changes nothing about the answer the hook gives.
+/// refusal is read back with the call that caused it. Fail-open: the row is queued for the batched
+/// telemetry writer and nothing about the answer the hook gives depends on it.
 pub(super) async fn record_fence_refusal(
     state: &AppState,
     run_id: i64,
@@ -707,18 +707,17 @@ pub(super) async fn record_fence_refusal(
         culprit: None,
         segments: Vec::new(),
     };
-    if let Err(error) = crate::governance::shadow::record_decision(
-        &state.pool,
+    let row = crate::governance::shadow::DecisionRow::new(
         run_id,
         &payload.tool_name,
         &capped_for_fence(&payload.tool_input),
         &classification,
         state.github.policy.digest(),
-    )
-    .await
-    {
-        tracing::warn!(run_id, %error, "pretooluse-decision: failed to record the fence refusal");
-    }
+    );
+    // Queued for the telemetry writer: the refusal does not wait for the database.
+    crate::telemetry_writer::writer_for(&state.pool)
+        .decision(row, false)
+        .await;
 }
 
 #[cfg(test)]
@@ -727,13 +726,13 @@ mod tests {
 
     #[test]
     fn docs_run_case_insensitive_absolute_path_preserves_declared_file_case() {
-        let path = "C:/PROJ/.ai/specs/README.md";
-        let relative = strip_root_prefix(path, "c:/proj", true).expect("path below root");
+        let path = "C:/STATE/specs/README.md";
+        let relative = strip_root_prefix(path, "c:/state", true).expect("path below root");
 
-        assert_eq!(relative, ".ai/specs/README.md");
+        assert_eq!(relative, "specs/README.md");
         assert!(crate::tree_job::docs_paths::owned_glob_matches(
-            ".ai/specs/README.md",
-            relative,
+            "<state_dir>/specs/README.md",
+            &format!("{STATE_DIR_PREFIX}{relative}"),
         ));
     }
 

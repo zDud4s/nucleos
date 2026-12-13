@@ -136,30 +136,102 @@ pub(super) fn is_load_reason(reason: &str) -> bool {
     .any(|marker| reason.contains(marker))
 }
 
+/// The summary header `scripts/gates.sh print_summary` writes before its failed steps. It names the
+/// failure, it is not a diagnostic of one.
+fn is_gates_header(line: &str) -> bool {
+    line.trim() == "gates FAILED:"
+}
+
+/// The failed steps under the `gates FAILED:` header, each as its label and evidence text joined
+/// (label at two spaces of indent, evidence at six; the section ends at the first unindented line).
+/// Empty when the output has no such header.
+fn gate_steps(output: &str) -> Vec<String> {
+    let mut steps: Vec<String> = Vec::new();
+    let mut in_section = false;
+    for line in output.lines() {
+        if is_gates_header(line) {
+            in_section = true;
+            continue;
+        }
+        if !in_section || line.trim().is_empty() {
+            continue;
+        }
+        if !line.starts_with(' ') {
+            in_section = false;
+            continue;
+        }
+        let is_label = line.starts_with("  ") && !line.starts_with("   ");
+        match steps.last_mut() {
+            Some(step) if !is_label => {
+                step.push('\n');
+                step.push_str(line);
+            }
+            _ => steps.push(line.to_owned()),
+        }
+    }
+    steps
+}
+
+/// Whether a line is the sccache client saying it lost its server (#811). Only sccache's own
+/// lines count: a bare `os error 10054` is a connection reset any test may report.
+fn is_sccache_reset(line: &str) -> bool {
+    let line = line.trim_start().to_ascii_lowercase();
+    line.starts_with("sccache:")
+        && [
+            "error reading compile response from server",
+            "failed to read response header",
+            "failed to send data to server",
+            "os error 10054",
+        ]
+        .iter()
+        .any(|marker| line.contains(marker))
+}
+
+/// Whether `text` shows a compiler that died without judging the code: cargo's own report of it,
+/// or the sccache reset, which may be all that gates.sh's few kept lines hold of it.
+fn shows_compiler_crash(text: &str) -> bool {
+    (text.contains("could not compile") && text.contains("process didn't exit successfully"))
+        || text.lines().any(is_sccache_reset)
+}
+
 /// Whether a failed unit's output is infrastructure, not the branch's: cargo says it could not
-/// compile and that a process did not exit successfully, but neither rustc nor a test runner said
-/// anything about the code (no `error[..]` or other `error:` line, no failed or panicked test).
-/// Answers the reason to give the gate, which `is_load_reason` reads as load.
+/// compile and that a process did not exit successfully, or sccache lost its server, but neither
+/// rustc nor a test runner said anything about the code (no `error[..]` or other `error:` line, no
+/// failed or panicked test). Answers the reason to give the gate, which `is_load_reason` reads as
+/// load.
 pub(crate) fn infrastructure_failure(output: &str) -> Option<String> {
-    if !output.contains("could not compile") || !output.contains("process didn't exit successfully")
-    {
+    if !shows_compiler_crash(output) {
         return None;
     }
     let diagnosed = output.lines().any(|line| {
+        if is_gates_header(line) {
+            return false;
+        }
         let line = line.trim_start();
         line.starts_with("error[")
             || line.contains("panicked at")
             || line.contains("FAILED")
             || (line.starts_with("error:")
                 && !line.contains("could not compile")
-                && !line.contains("process didn't exit successfully"))
+                && !line.contains("process didn't exit successfully")
+                // nextest wrapping the failed build; gates.sh may cut off its exit code.
+                && !(line.starts_with("error: command `") && line.contains("--no-run")))
     });
     if diagnosed {
         return None;
     }
+    // Every step gates.sh lists as failed must itself show the crash; one that does not (a fmt diff,
+    // a step with no output) is a real red sitting beside it.
+    if !gate_steps(output)
+        .iter()
+        .all(|evidence| shows_compiler_crash(evidence))
+    {
+        return None;
+    }
     Some(
         "infrastructure failure: a compiler process exited non-zero without any diagnostic \
-         (cargo could not compile, no rustc error), so nothing was measured"
+         (cargo could not compile or sccache lost its server, no rustc error), so nothing was \
+         measured"
             .to_owned(),
     )
 }
@@ -195,23 +267,35 @@ pub(crate) fn is_infra_findings(findings: &str) -> bool {
         return true;
     }
     let diagnosed = findings.lines().any(|line| {
+        if is_gates_header(line) {
+            return false;
+        }
         let line = line.trim_start();
         line.starts_with("error[") || line.contains("panicked at") || line.contains("FAILED")
     });
     if diagnosed {
         return false;
     }
-    let lower = findings.to_ascii_lowercase();
-    [
-        "pool timed out",
-        "broker gave up its queue wait",
-        "broker killed a stalled command",
-        "(exit 75)",
-        "(exit 76)",
-        "infrastructure failure",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
+    let unmeasured = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        [
+            "pool timed out",
+            "broker gave up its queue wait",
+            "broker killed a stalled command",
+            "(exit 75)",
+            "(exit 76)",
+            "infrastructure failure",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+    };
+    // Under a gates.sh header every failed step must be unmeasured, not just one of them.
+    let steps = gate_steps(findings);
+    if steps.is_empty() {
+        unmeasured(findings)
+    } else {
+        steps.iter().all(|step| unmeasured(step))
+    }
 }
 
 /// What the driver does with a red branch whose findings may be infrastructure.
@@ -588,6 +672,12 @@ pub(super) async fn count_land_attempt(
     reason: &str,
     parks: &mut Vec<Park>,
 ) -> Result<(), String> {
+    // The request this failure belongs to, read once so a stale id never outlives its failure.
+    let failed = job
+        .manifest
+        .extra
+        .remove(super::land_resolver::FAILED_REQUEST_KEY)
+        .and_then(|id| id.as_i64());
     // A red final verify is about a tip that has not changed: trying again repeats it, so the
     // landing is not counted. A fix run of the integrated tip is asked for instead, and the owner
     // only once the ladder's rungs for it are spent (`final_verify::step`).
@@ -611,6 +701,14 @@ pub(super) async fn count_land_attempt(
                 .insert(LAND_GONE_FREE_KEY.to_owned(), json!(free + 1));
             return persist(pool, job).await;
         }
+    }
+    // A conflict that came back only because the integration branch moved since the last
+    // resolution is not a failure of the tree's: bounded by `MASTER_MOVED_FREE`.
+    if let Some(failed) = failed
+        && super::land_resolver::master_moved(pool, failed, reason).await
+        && super::land_resolver::take_free_move(job, failed)
+    {
+        return persist(pool, job).await;
     }
     let mut count = land_record(job)
         .get("count")
@@ -644,6 +742,17 @@ async fn decision_status(pool: &SqlitePool, id: &str) -> Result<Option<String>, 
         .map_err(|e| e.to_string())
 }
 
+/// Whether the job's root node has branches and every one of them is `dropped`.
+fn root_branch_dropped(job: &TreeJob) -> bool {
+    let mut mine = job
+        .manifest
+        .branches
+        .values()
+        .filter(|branch| branch.node_id.as_deref() == Some(job.root_node_id.as_str()))
+        .peekable();
+    mine.peek().is_some() && mine.all(|branch| branch.state == "dropped")
+}
+
 /// Whether the job may submit a landing now. Past the cap it waits for the owner: the decision the
 /// root was asked on is remembered in the record, and once it is answered the record is dropped,
 /// which is a fresh allowance. Until then the park is asked again (a no-op while it is open).
@@ -673,6 +782,9 @@ pub(super) async fn land_allowed(
             Some(_) if super::decisions::owner_answered(pool, &asked).await? => {
                 job.manifest.extra.remove(LAND_ATTEMPTS_KEY);
                 job.manifest.extra.remove(LAND_GONE_FREE_KEY);
+                job.manifest
+                    .extra
+                    .remove(super::land_resolver::MASTER_MOVED_KEY);
                 // The answer is a fresh allowance for the fix of the integrated tip too.
                 job.manifest.extra.remove(FINAL_FIX_KEY);
                 // ... and for the grace of the next escalated landing: the grace of the answered
@@ -680,6 +792,12 @@ pub(super) async fn land_allowed(
                 land_conflict::clear_grace(job);
                 persist(pool, job).await?;
                 return Ok(true);
+            }
+            // Closed by a rule because the root's branch was dropped: there is nothing left to
+            // land, and asking again would only be closed the same way a minute later.
+            Some("closed") if root_branch_dropped(job) => {
+                tracing::info!(job = %job.id, "root branch dropped: ending the landing");
+                super::driver::finish_held(pool, job).await?;
             }
             // Gone, stale or answered automatically: no owner answered, so the counters stay.
             Some(_) | None => {
@@ -1046,6 +1164,139 @@ mod tests {
         assert!(!is_infra_findings("failure: boom"));
     }
 
+    const CRASH_EVIDENCE: &str = "      error: could not compile `darling_core` (lib)\n      \n      Caused by:\n        process didn't exit successfully: `sccache rustc --crate-name darling_core` (exit status: 2)";
+
+    fn gates_output(steps: &[(&str, &str)]) -> String {
+        let mut out = String::from("== shell (scope)\n\ngates FAILED:\n");
+        for (label, evidence) in steps {
+            out.push_str(&format!("  {label}\n{evidence}\n"));
+        }
+        out
+    }
+
+    #[test]
+    fn a_gates_sh_crash_alone_is_infrastructure() {
+        let out = gates_output(&[("shell/src-tauri: clippy", CRASH_EVIDENCE)]);
+        assert!(infrastructure_failure(&out).is_some());
+        assert!(is_infra_findings(&out));
+        let two = gates_output(&[("a: clippy", CRASH_EVIDENCE), ("b: clippy", CRASH_EVIDENCE)]);
+        assert!(is_infra_findings(&two));
+    }
+
+    #[test]
+    fn a_real_failure_beside_a_gates_sh_crash_stays_red() {
+        let unittest = "      Ran 3 tests in 0.1s\n      FAILED (failures=1)";
+        let fmt = "      Diff in src/lib.rs:1:\n      -let a=1;\n      +let a = 1;";
+        let others = [
+            unittest,
+            fmt,
+            "      error[E0308]: mismatched types",
+            "      thread 'x' panicked at src/lib.rs:1",
+        ];
+        for other in others {
+            let out = gates_output(&[("a: clippy", CRASH_EVIDENCE), ("b: other", other)]);
+            assert!(infrastructure_failure(&out).is_none(), "{other}");
+            assert!(!is_infra_findings(&out), "{other}");
+        }
+    }
+
+    const SCCACHE_DROP: &str = "      Compiling nucleos-core v0.1.0\n      sccache: error: failed to execute compile\n      sccache: caused by: error reading compile response from server\n      sccache: caused by: Failed to read response header\n      sccache: caused by: An existing connection was forcibly closed by the remote host. (os error 10054)\n      error: could not compile `nucleos-core` (lib)";
+    const NEXTEST_WRAPPER: &str =
+        "      error: command `cargo test --no-run --message-format json-render-diagnostics";
+
+    #[test]
+    fn a_dropped_sccache_server_is_infrastructure() {
+        assert!(infrastructure_failure(SCCACHE_DROP).is_some());
+        let wrapped = format!("{SCCACHE_DROP}\n{NEXTEST_WRAPPER}` exited with code 101");
+        let out = gates_output(&[("core: test", &wrapped)]);
+        assert!(infrastructure_failure(&out).is_some());
+        assert!(is_infra_findings(&out));
+        // The kept tail lost the `could not compile` line and the end of nextest's.
+        let tail =
+            format!("      sccache: caused by: Failed to read response header\n{NEXTEST_WRAPPER}");
+        assert!(is_infra_findings(&gates_output(&[("core: test", &tail)])));
+    }
+
+    #[test]
+    fn a_real_failure_beside_a_dropped_sccache_server_stays_red() {
+        for other in [
+            "      error[E0308]: mismatched types",
+            "      thread 'x' panicked at src/lib.rs:1",
+            "      test a::b ... FAILED",
+        ] {
+            let same_step = format!("{SCCACHE_DROP}\n{other}");
+            assert!(!is_infra_findings(&same_step), "{other}");
+            let out = gates_output(&[("core: test", SCCACHE_DROP), ("b: other", other)]);
+            assert!(!is_infra_findings(&out), "{other}");
+        }
+        let fmt = "      Diff in src/lib.rs:1:";
+        let out = gates_output(&[("core: test", SCCACHE_DROP), ("core: fmt", fmt)]);
+        assert!(!is_infra_findings(&out));
+    }
+
+    #[test]
+    fn the_os_error_number_alone_is_not_a_dropped_sccache_server() {
+        let counter = "error: could not compile `x` (lib)\ntests run: 10054 (os error 10054)";
+        assert!(infrastructure_failure(counter).is_none());
+        assert!(!is_infra_findings(counter));
+    }
+
+    /// What gates.sh keeps of a lost sccache server: the tail, without cargo's own two lines.
+    const SCCACHE_EVIDENCE: &str = "         Compiling nucleos-core v0.1.0 (C:\\wt\\core)\n      sccache: error: failed to execute compile\n      sccache: caused by: error reading compile response from server\n      sccache: caused by: Failed to read response header\n      sccache: caused by: An existing connection was forcibly closed by the remote host. (os error 10054)";
+
+    #[test]
+    fn a_lost_sccache_server_is_infrastructure() {
+        let alone = gates_output(&[("core: clippy", SCCACHE_EVIDENCE)]);
+        assert!(infrastructure_failure(&alone).is_some_and(|reason| is_load_reason(&reason)));
+        assert!(is_infra_findings(&alone));
+        for line in [
+            "      sccache: error reading compile response from server",
+            "      sccache: caused by: Failed to read response header",
+            "      sccache: caused by: connection reset (os error 10054)",
+        ] {
+            let out = gates_output(&[("core: clippy", line)]);
+            assert!(is_infra_findings(&out), "{line}");
+        }
+        let beside_a_crash = gates_output(&[
+            ("core: clippy", SCCACHE_EVIDENCE),
+            ("shell/src-tauri: clippy", CRASH_EVIDENCE),
+        ]);
+        assert!(is_infra_findings(&beside_a_crash));
+    }
+
+    #[test]
+    fn a_real_failure_beside_a_lost_sccache_server_stays_red() {
+        let others = [
+            "      Diff in src/lib.rs:1:",
+            "      error[E0308]: mismatched types",
+            "      error: unused variable: `x`",
+            "      thread 'x' panicked at src/lib.rs:1",
+            "      test a::b ... FAILED",
+            "      Os { code: 10054, message: \"reset\" } (os error 10054)",
+        ];
+        for other in others {
+            let out = gates_output(&[("a: clippy", SCCACHE_EVIDENCE), ("b: other", other)]);
+            assert!(infrastructure_failure(&out).is_none(), "{other}");
+            assert!(!is_infra_findings(&out), "{other}");
+        }
+        let bare = gates_output(&[(
+            "core: test",
+            "      connection reset by peer (os error 10054)",
+        )]);
+        assert!(infrastructure_failure(&bare).is_none());
+        assert!(!is_infra_findings(&bare));
+    }
+
+    #[test]
+    fn a_gates_sh_header_is_not_a_diagnostic_for_broker_markers() {
+        let broker = "      the broker gave up its queue wait (exit 75)";
+        assert!(is_infra_findings(&gates_output(&[("a: test", broker)])));
+        assert!(!is_infra_findings(&gates_output(&[
+            ("a: test", broker),
+            ("b: fmt", "      Diff in src/lib.rs:1:")
+        ])));
+    }
+
     #[test]
     fn an_infra_red_retries_with_a_backoff_and_counts_the_wait() {
         let mut extra = BTreeMap::new();
@@ -1311,6 +1562,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(land_record(&job)["count"], json!(2));
+    }
+
+    #[tokio::test]
+    async fn a_land_decision_closed_by_a_dropped_root_ends_the_landing_instead_of_asking_again() {
+        let pool = crate::testdb::fresh_pool().await;
+        let mut job = spent_land_job(&pool, Some(("closed", "agent"))).await;
+        let mut root = super::super::model::Branch::new("root", &[], "backend", None);
+        root.state = "dropped".to_owned();
+        root.node_id = Some("root-1".to_owned());
+        job.manifest.branches.insert("root".to_owned(), root);
+        let mut parks = Vec::new();
+
+        // Several ticks: the first ends the job, none mints a park.
+        for _ in 0..3 {
+            assert!(!land_allowed(&pool, &mut job, &mut parks).await.unwrap());
+        }
+
+        assert!(parks.is_empty(), "no new question: {parks:?}");
+        assert_eq!(job.state, JOB_TERMINAL_STATE);
     }
 
     #[tokio::test]

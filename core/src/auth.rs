@@ -75,10 +75,9 @@ pub fn generate_uuid_v4() -> String {
 /// gate is only a gate while what is behind it cannot be reached another way.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
-    /// The human's key (shell, telegram sidecar, orchestrator turns). Every route.
+    /// The owner's key (the shell and the owner's own tools). Every route.
     ///
-    /// An orchestrator turn may hold it only because `ToolPolicy::McpOnly` leaves it no Bash, Read
-    /// or Write, so it cannot look at its own environment.
+    /// No channel adapter or assistant turn is handed it: each gets a narrower key of its own.
     Control,
     /// One autonomous run's key. Dead the moment the run stops running, and good for exactly the
     /// seven run routes: the gate conversation about its own tool calls (ask, wait, report back),
@@ -369,10 +368,10 @@ const READ_ONLY_ROUTES: &[(Method, &str)] = &[
 /// - `POST /github/requests`: the same answer, and this route IS the leaving the machine. Because
 ///   neither a read-only key nor a run can reach it, the read/act partition of its two tools can
 ///   rest on the parameter TYPES at the tool boundary rather than on the transport.
-/// - `POST /assistant/message`: it buys a turn of the ORCHESTRATOR, spawned holding the control
-///   token (`assistant::chat_key::turn_env`), and the body names its own `origin`, so `"shell"`
-///   buys a rooted turn with Bash and Write. A run-creating key posting here would hold Control by
-///   one hop. Every legitimate caller already holds the control token.
+/// - `POST /assistant/message`: it buys an assistant turn, and the body names its own `origin`, so
+///   `"shell"` buys a rooted turn with Bash and Write on this machine. No turn holds the control
+///   token (`assistant::chat_key::turn_env`), but either kind reaches past what a run-creating key
+///   bought. Admin's.
 const RUN_CREATING_ROUTES: &[(Method, &str)] = &[
     (Method::POST, "/runs"),
     // `Scope::Run` must never reach this: each job starts runs, so a run that could start jobs
@@ -570,6 +569,7 @@ const REMOTE_DENIED_SEGMENTS: &[&str] = &[
     "nodes",
     "pricing",
     "remote",
+    "resources",
     "routes",
     "sidecars",
     "system",
@@ -648,6 +648,10 @@ const REMOTE_AGENT_ONLY_SEGMENTS: &[(&str, &str)] = &[
     ),
     ("nodes", "node registration of agent runtimes"),
     ("pricing", "price tables the host's cost accounting reads"),
+    (
+        "resources",
+        "the disk-site ledger agent tools register their dirs in; machine paths, no shell page yet",
+    ),
     ("routes", "the route index searched by agent sessions"),
     ("tasks", "the claim board agent sessions coordinate through"),
     ("team-files", "files agents of a team exchange"),
@@ -692,6 +696,8 @@ use chat_door::{
     chat_browser_agent_admits, owner_tab_admits, owner_tab_route,
 };
 use scoped_routes::{COUNCIL_ROUTES, TEAM_ROUTES};
+mod tree_door;
+use tree_door::{tree_route_id, tree_run_admits};
 mod vcs_door;
 use vcs_door::{VCS_DOOR_BODY_LIMIT, VCS_REQUESTS_ROUTE, VCS_TICKET_ROUTE, vcs_tree_run_admits};
 
@@ -798,74 +804,6 @@ async fn loadout_admits(
     }
 }
 
-/// The id in `{id}` of `/<head>/{id}<tail>`, read off the real request path. `None` when the path
-/// has another shape, or the id is empty or percent-encoded: the door only admits what it can read
-/// back exactly.
-fn tree_route_id<'a>(path: &'a str, head: &str, tail: &str) -> Option<&'a str> {
-    let id = path.strip_prefix(head)?.strip_suffix(tail)?;
-    (!id.is_empty() && !id.contains(['/', '%'])).then_some(id)
-}
-
-/// Whether a run key bound to a tree node may use a tree or node route. Admits exactly
-/// `POST /trees/{id}/branch_start` for its own tree, `PATCH /nodes/{id}` and `POST /nodes/{id}/close`
-/// for the node it is bound to (`work_nodes.run_id`, text), and `POST /nodes` when that node is an
-/// orchestrator (the handler then requires `parent_id` to be that node). Everything else, every
-/// error and a run bound to no node is refused: the binding is the credential. `grants` stays pure.
-async fn tree_run_admits(
-    pool: &sqlx::SqlitePool,
-    scope: &Scope,
-    method: &Method,
-    matched: &str,
-    path: &str,
-) -> bool {
-    let Scope::Run(run_id) = scope else {
-        return false;
-    };
-    let tree_route = *method == Method::POST && matched == "/trees/{id}/branch_start";
-    let update_route = *method == Method::PATCH && matched == "/nodes/{id}";
-    let close_route = *method == Method::POST && matched == "/nodes/{id}/close";
-    let open_route = *method == Method::POST && matched == "/nodes";
-    if !(tree_route || update_route || close_route || open_route) {
-        return false;
-    }
-    let bound: Result<Vec<(String, String, String)>, sqlx::Error> =
-        sqlx::query_as("SELECT id, root_id, kind FROM work_nodes WHERE run_id = ?")
-            .bind(run_id.to_string())
-            .fetch_all(pool)
-            .await;
-    let Ok(bound) = bound else {
-        return false;
-    };
-    if open_route {
-        return bound
-            .iter()
-            .any(|(_, _, kind)| kind == crate::work_nodes::KIND_ORCHESTRATOR);
-    }
-    if tree_route {
-        let Some(tree) = tree_route_id(path, "/trees/", "/branch_start") else {
-            return false;
-        };
-        for (_, root_id, _) in &bound {
-            let owns: Result<Option<i64>, sqlx::Error> =
-                sqlx::query_scalar("SELECT 1 FROM tree_jobs WHERE id = ? AND root_node_id = ?")
-                    .bind(tree)
-                    .bind(root_id)
-                    .fetch_optional(pool)
-                    .await;
-            if matches!(owns, Ok(Some(_))) {
-                return true;
-            }
-        }
-        return false;
-    }
-    let node = if update_route {
-        tree_route_id(path, "/nodes/", "")
-    } else {
-        tree_route_id(path, "/nodes/", "/close")
-    };
-    node.is_some_and(|node| bound.iter().any(|(id, _, _)| id == node))
-}
-
 /// A team run's key and the secret to store for it: `team:<team_run_id>.<secret>`.
 ///
 /// `resolve` picks the table by prefix, and a bare TEXT team-run id would collide with the numeric
@@ -877,9 +815,9 @@ pub fn mint_team_token(team_run_id: &str) -> (String, String) {
 
 /// A process the daemon launches and hands a key of its own, rather than the control token.
 ///
-/// The telegram sidecar deliberately keeps the control token: it is the user's remote control (the
-/// shell's surface), so an allowlist for it would be Control minus a few routes, a boundary in
-/// appearance only.
+/// Each messaging channel's adapter, Telegram's included, gets a per-boot `Channel` key. It runs no
+/// commands and originates no notifications: it relays through its own channel routes, and the core
+/// does the rest.
 ///
 /// `Council` is not a sidecar but belongs here: the enum lists "a subprocess of ours that must not
 /// hold the controls", and a council seat is an agent CLI (up to eight at once) deciding what to
@@ -1206,8 +1144,8 @@ pub async fn require_token(
     {
         allowed = loadout_admits(&state.pool, &scope, req.method(), matched, req.headers()).await;
     }
-    // The tree-run door: an autonomous tree run's key on its own tree's branch_start and on its
-    // own node's update and close, decided by the run's `work_nodes` binding.
+    // The tree-run door: an autonomous tree run's key on its own tree's branch_start, status and
+    // cost reads and on its own node's update and close, decided by the run's `work_nodes` binding.
     if !allowed
         && device.is_none()
         && let Some(matched) = route.as_deref()
@@ -1499,6 +1437,11 @@ mod tests {
             // Mounted so the tree-run door's refusals are not 404s.
             .route("/trees", post(|| async {}))
             .route("/trees/{id}/branch_start", post(|| async {}))
+            .route("/trees/overview", get(|| async {}))
+            .route("/trees/{id}", get(|| async {}))
+            .route("/trees/{id}/cost", get(|| async {}))
+            .route("/trees/{id}/diff", get(|| async {}))
+            .route("/trees/{id}/context-fit", get(|| async {}))
             .route("/nodes", post(|| async {}))
             .route("/nodes/active", get(|| async {}))
             .route("/nodes/{id}", axum::routing::patch(|| async {}))
@@ -3305,6 +3248,65 @@ mod tests {
         );
     }
 
+    /// A run bound to any node of a tree, the root node or a child, reads that tree and its cost.
+    #[tokio::test]
+    async fn tree_run_key_may_read_its_own_tree_and_cost() {
+        let state = test_state("owner-token").await;
+        let app = protected_router(state.clone());
+        seed_tree(&state, "tree-x", "root-x").await;
+        let child = tree_run_key(&state, "leaf-x", "root-x", "tree-x").await;
+        let (root_run, root) = running_run_with_token(&state).await;
+        sqlx::query("UPDATE work_nodes SET run_id = ? WHERE id = 'root-x'")
+            .bind(root_run.to_string())
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        for key in [&root, &child] {
+            for uri in ["/trees/tree-x", "/trees/tree-x/cost"] {
+                assert_eq!(
+                    status_with_json(&app, "GET", uri, key).await,
+                    StatusCode::OK,
+                    "{uri}"
+                );
+            }
+        }
+    }
+
+    /// The read door opens nothing else: not another tree, not another route under `/trees`, and
+    /// nothing for a run bound to no node.
+    #[tokio::test]
+    async fn tree_run_key_reads_no_other_tree_or_route() {
+        let state = test_state("owner-token").await;
+        let app = protected_router(state.clone());
+        seed_tree(&state, "tree-x", "root-x").await;
+        seed_tree(&state, "tree-y", "root-y").await;
+        let bound = tree_run_key(&state, "leaf-x", "root-x", "tree-x").await;
+        let (_, unbound) = running_run_with_token(&state).await;
+
+        for uri in [
+            "/trees/tree-y",
+            "/trees/tree-y/cost",
+            "/trees/no-such-tree",
+            "/trees/tree-x/diff",
+            "/trees/tree-x/context-fit",
+            "/trees/overview",
+        ] {
+            assert_eq!(
+                status_with_json(&app, "GET", uri, &bound).await,
+                StatusCode::FORBIDDEN,
+                "{uri} with a run of tree-x"
+            );
+        }
+        for uri in ["/trees/tree-x", "/trees/tree-x/cost"] {
+            assert_eq!(
+                status_with_json(&app, "GET", uri, &unbound).await,
+                StatusCode::FORBIDDEN,
+                "{uri} with a run bound to no node"
+            );
+        }
+    }
+
     async fn seed_run_worktree(state: &AppState, run: i64, project: &str, branch: &str) {
         sqlx::query(
             "INSERT INTO worktrees (owner_kind, owner_id, project_id, project_root, path, branch,
@@ -4605,7 +4607,7 @@ mod tests {
             ("POST", "/autopilot/budget"),
             ("POST", "/autopilot/state"),
             ("POST", "/proposals/7/approve"),
-            // An orchestrator turn holds the control token: see `RUN_CREATING_ROUTES`'s doc.
+            // It can buy a rooted turn with Bash: see `RUN_CREATING_ROUTES`'s doc.
             ("POST", "/assistant/message"),
             ("POST", "/backups/snapshot.db/restore"),
             ("POST", "/system/storage/compact"),
@@ -4952,9 +4954,9 @@ mod tests {
         }
     }
 
-    /// An assistant turn is the orchestrator (spawned with the control token, and `origin` can ask
-    /// for a rooted one with Bash), so a key narrower than Control must not start one. Asserted as
-    /// membership against someone filing this route beside `/runs`.
+    /// The body's `origin` can ask for a rooted assistant turn with Bash, so none of the scoped
+    /// route tables may start one. Asserted as membership against someone filing this route beside
+    /// `/runs`.
     #[test]
     fn no_key_narrower_than_control_can_speak_to_the_assistant() {
         let (method, path) = (Method::POST, "/assistant/message");
@@ -5406,6 +5408,27 @@ mod tests {
     #[test]
     fn approving_a_tickets_paths_is_the_owners_alone() {
         let route = "/projects/p/tasks/1/approve-paths";
+
+        for scope in [
+            Scope::Run(7),
+            Scope::ApiToken(ApiTokenLevel::ReadOnly),
+            Scope::ApiToken(ApiTokenLevel::RunCreating),
+            Scope::Service(Service::Email),
+            Scope::Service(Service::Council),
+            Scope::TeamRun("team-1".to_owned()),
+        ] {
+            assert!(!permits(&scope, &Method::POST, route), "{scope:?}");
+        }
+        for scope in [Scope::ApiToken(ApiTokenLevel::Admin), Scope::Control] {
+            assert!(permits(&scope, &Method::POST, route), "{scope:?}");
+        }
+    }
+
+    /// Approving a sibling merge (#691) is the same grant shape: a run that could call this would
+    /// authorize its own merge.
+    #[test]
+    fn approving_a_tickets_merges_is_the_owners_alone() {
+        let route = "/projects/p/tasks/1/approve-merges";
 
         for scope in [
             Scope::Run(7),

@@ -26,8 +26,13 @@ pub mod map;
 pub mod parse;
 pub mod precision;
 pub mod rules;
+mod scan;
 pub mod store;
 pub mod unexplained;
+mod walk;
+
+pub use scan::path_key;
+use scan::{is_unchanged, mtime_text};
 
 use crate::config::DevtimeConfig;
 use crate::devtime::actions as devtime_actions;
@@ -44,10 +49,11 @@ use crate::devtime::store::{
 use serde_json::{Value, json};
 use sqlx::{SqliteConnection, SqlitePool};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use walk::{CwdCache, Found, settled_links, walk};
 
 /// The most bytes one transaction covers. This bounds how long one chunk holds the write lock.
 const CHUNK_BYTES: u64 = 1024 * 1024;
@@ -55,8 +61,13 @@ const CHUNK_BYTES: u64 = 1024 * 1024;
 /// behind it for up to the shared pool's `storage::BUSY_TIMEOUT` (3s), so this is the number that
 /// says whether CHUNK_BYTES needs to shrink.
 const SLOW_CHUNK: Duration = Duration::from_secs(1);
-/// How far into a transcript the first record carrying a `cwd` is looked for.
-const CWD_SCAN_BYTES: u64 = 1024 * 1024;
+/// The most items one write transaction applies. A chunk is read and parsed with no transaction
+/// open, then written in batches of at most this many items (and `BATCH_BYTES`), each its own short
+/// transaction, so the write lock is never held for a whole chunk (a 5.7 GB database once held it
+/// 5 s for 22 items).
+const BATCH_ITEMS: usize = 8;
+/// The most source bytes one write transaction covers.
+const BATCH_BYTES: u64 = 64 * 1024;
 /// A tool input string longer than this cannot be a task id and is not kept for comparison.
 const MAX_INPUT_VALUE: usize = 64;
 
@@ -89,216 +100,14 @@ impl From<sqlx::Error> for Fail {
     }
 }
 
-/// The key a transcript is stored under in `devtime_files`.
-pub fn path_key(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
-}
-
-fn mtime_text(time: SystemTime) -> String {
-    chrono::DateTime::<chrono::Utc>::from(time)
-        .format("%Y-%m-%dT%H:%M:%S%.9fZ")
-        .to_string()
-}
-
-// ---- walking ---------------------------------------------------------------------------------
-
-struct AgentMeta {
-    tool_use_id: Option<String>,
-    agent_type: Option<String>,
-}
-
-/// One transcript file found under the projects directory.
-struct Found {
-    path: PathBuf,
-    /// The session's main transcript, which exists or not; where the session's cwd is looked for.
-    main: PathBuf,
-    session: String,
-    /// `main` or `agent:<id>`.
-    lane: String,
-    meta: Option<AgentMeta>,
-}
-
-fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
-    let mut entries: Vec<PathBuf> = match std::fs::read_dir(dir) {
-        Ok(read) => read
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .collect(),
-        Err(_) => Vec::new(),
-    };
-    entries.sort();
-    entries
-}
-
-/// Agent files whose launch link already sits on its attempt row, by [`path_key`]. Such a file needs
-/// neither its meta read again nor the link re-applied. Without this every agent file would re-read
-/// its meta and re-run the UPDATE on every cycle.
-fn settled_links() -> &'static Mutex<HashSet<String>> {
-    static SETTLED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    SETTLED.get_or_init(Mutex::default)
-}
-
-fn link_settled(key: &str) -> bool {
-    settled_links()
-        .lock()
-        .is_ok_and(|settled| settled.contains(key))
-}
-
-fn read_meta(path: &Path) -> Option<AgentMeta> {
-    let value: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
-    Some(AgentMeta {
-        tool_use_id: text("toolUseId"),
-        agent_type: text("agentType"),
-    })
-}
-
-/// `projects_dir/*/<session>.jsonl` and `projects_dir/*/<session>/subagents/agent-<id>.jsonl`;
-/// everything else is ignored. A session's main file sorts before its agent files.
-fn walk(projects_dir: &Path) -> Vec<Found> {
-    let mut found = Vec::new();
-    for project in sorted_entries(projects_dir) {
-        if !project.is_dir() {
-            continue;
-        }
-        for entry in sorted_entries(&project) {
-            let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if entry.is_dir() {
-                let subagents = entry.join("subagents");
-                let main = project.join(format!("{name}.jsonl"));
-                for file in sorted_entries(&subagents) {
-                    let Some(id) = file
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .and_then(|n| n.strip_prefix("agent-"))
-                        .and_then(|n| n.strip_suffix(".jsonl"))
-                    else {
-                        continue;
-                    };
-                    if !file.is_file() {
-                        continue;
-                    }
-                    let meta = if link_settled(&path_key(&file)) {
-                        None
-                    } else {
-                        read_meta(&subagents.join(format!("agent-{id}.meta.json")))
-                    };
-                    found.push(Found {
-                        lane: format!("agent:{id}"),
-                        path: file,
-                        main: main.clone(),
-                        session: name.to_owned(),
-                        meta,
-                    });
-                }
-            } else if let Some(session) = name.strip_suffix(".jsonl")
-                && entry.is_file()
-            {
-                found.push(Found {
-                    session: session.to_owned(),
-                    lane: "main".to_owned(),
-                    main: entry.clone(),
-                    path: entry,
-                    meta: None,
-                });
-            }
-        }
-    }
-    found.sort_by(|a, b| {
-        (&a.main, a.lane != "main", &a.path).cmp(&(&b.main, b.lane != "main", &b.path))
-    });
-    found
-}
-
-/// The first `cwd` in the first megabyte of a transcript.
-fn cwd_in(path: &Path) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut reader = BufReader::new(file.take(CWD_SCAN_BYTES));
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        if reader.read_until(b'\n', &mut line).ok()? == 0 {
-            return None;
-        }
-        let Ok(Value::Object(record)) = serde_json::from_slice::<Value>(&line) else {
-            continue;
-        };
-        if let Some(cwd) = record.get("cwd").and_then(Value::as_str)
-            && !cwd.is_empty()
-        {
-            return Some(cwd.to_owned());
-        }
-    }
-}
-
-/// What a past scan of one transcript's head learned. A found `cwd` never changes, so it is kept
-/// for good; a miss is only valid for the file length it was made at (the file may grow a `cwd`).
-#[derive(Clone)]
-enum CwdMemo {
-    Found(String),
-    Missing { len: u64 },
-}
-
-/// Process-level memory of the head scans, so an idle cycle does not reopen and re-parse up to a
-/// megabyte of every transcript it walks past.
-#[derive(Default)]
-struct CwdCache {
-    memo: std::sync::Mutex<HashMap<PathBuf, CwdMemo>>,
-    /// How many head scans actually ran; the tests read it.
-    scans: std::sync::atomic::AtomicUsize,
-}
-
-impl CwdCache {
-    fn global() -> &'static CwdCache {
-        static CACHE: std::sync::OnceLock<CwdCache> = std::sync::OnceLock::new();
-        CACHE.get_or_init(CwdCache::default)
-    }
-
-    /// The first `cwd` among the candidates, scanning one only when the cache cannot answer for it.
-    fn find(&self, paths: &[PathBuf]) -> Option<String> {
-        for path in paths {
-            let len = std::fs::metadata(path).map_or(0, |m| m.len());
-            let known = self
-                .memo
-                .lock()
-                .ok()
-                .and_then(|memo| memo.get(path).cloned());
-            match known {
-                Some(CwdMemo::Found(cwd)) => return Some(cwd),
-                Some(CwdMemo::Missing { len: seen }) if seen == len => continue,
-                _ => {}
-            }
-            self.scans
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let found = cwd_in(path);
-            if let Ok(mut memo) = self.memo.lock() {
-                let entry = match &found {
-                    Some(cwd) => CwdMemo::Found(cwd.clone()),
-                    None => CwdMemo::Missing { len },
-                };
-                memo.insert(path.clone(), entry);
-            }
-            if found.is_some() {
-                return found;
-            }
-        }
-        None
-    }
-}
-
-/// True when the stored state says this transcript was fully ingested at exactly this size and
-/// mtime, so nothing in it can have changed since.
-fn is_unchanged(state: &devtime_store::FileState, size: i64, mtime: &str) -> bool {
-    state.status == "ok" && state.size == size && state.mtime.as_deref() == Some(mtime)
-}
-
 // ---- reading ---------------------------------------------------------------------------------
 
 struct Item {
     event: Event,
     /// Per `tool_use` of an assistant record: its id and the short string values of its input.
     inputs: Vec<(String, Vec<String>)>,
+    /// Bytes of the chunk consumed up to and including this record's line.
+    end: u64,
 }
 
 struct Chunk {
@@ -380,7 +189,11 @@ fn read_chunk(path: &Path, offset: u64, vocab: Arc<ParseVocab>) -> std::io::Resu
         match devtime_parse::parse_line_with(line, &vocab) {
             Parsed::Event(event) => {
                 let inputs = tool_inputs(&event, line);
-                chunk.items.push(Item { event, inputs });
+                chunk.items.push(Item {
+                    event,
+                    inputs,
+                    end: chunk.consumed,
+                });
             }
             Parsed::Skipped => {}
             Parsed::Unknown => chunk.unknown += 1,
@@ -666,6 +479,27 @@ async fn apply_event(
     Ok(())
 }
 
+/// Splits `items` into consecutive batches of at most `max_items` items and, past the first item of
+/// a batch, at most `max_bytes` of source lines (a single large item is its own batch). The ends
+/// are cumulative byte offsets, as `Item::end`.
+fn batch_bounds(ends: &[u64], max_items: usize, max_bytes: u64) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut start_end = 0u64;
+    for (i, end) in ends.iter().enumerate() {
+        let full = i - start >= max_items || (i > start && end - start_end > max_bytes);
+        if full {
+            out.push(start..i);
+            start = i;
+            start_end = ends[i - 1];
+        }
+    }
+    if start < ends.len() {
+        out.push(start..ends.len());
+    }
+    out
+}
+
 async fn apply_chunk(
     conn: &mut SqliteConnection,
     ctx: &Ctx<'_>,
@@ -707,7 +541,7 @@ async fn set_status(pool: &SqlitePool, key: &str, status: &str) {
         if known.is_some_and(|state| state.status == status) {
             return Ok(());
         }
-        let mut conn = pool.acquire().await?;
+        let mut conn = devtime_store::writer(pool).acquire().await?;
         devtime_store::mark_file_status(&mut conn, key, status).await?;
         Ok(())
     }
@@ -738,7 +572,9 @@ async fn ingest_file(
     if let (Some(agent), Some(link)) = (file.lane.strip_prefix("agent:"), file.meta.as_ref())
         && let Some(tool_use_id) = link.tool_use_id.as_deref()
     {
-        let mut conn = pool.acquire().await?;
+        // The write queue's only connection: dropped at the end of this block, before the next
+        // write asks for it.
+        let mut conn = devtime_store::writer(pool).acquire().await?;
         let changed = devtime_store::link_agent(
             &mut conn,
             &file.session,
@@ -796,33 +632,57 @@ async fn ingest_file(
             .await
             .map_err(|error| Fail::Io(std::io::Error::other(error)))??;
 
-        let started = std::time::Instant::now();
-        let mut tx = devtime_store::begin_chunk(pool).await?;
-        if !turn_loaded {
-            turn = devtime_store::last_turn(&mut tx, &file.session).await?;
-            turn_loaded = true;
+        // The chunk is already read and parsed: from here on only the database is awaited. It is
+        // written in short batches, each its own transaction.
+        let ends: Vec<u64> = chunk.items.iter().map(|i| i.end).collect();
+        let mut bounds = batch_bounds(&ends, BATCH_ITEMS, BATCH_BYTES);
+        if bounds.is_empty() {
+            bounds.push(0..0);
         }
-        apply_chunk(&mut tx, &ctx, &chunk.items, &mut turn).await?;
-        offset += i64::try_from(chunk.consumed).unwrap_or(0);
-        counters.lines_read += chunk.lines_read;
-        counters.lines_failed += chunk.lines_failed;
-        counters.unknown_records += chunk.unknown;
-        devtime_store::save_offset(&mut tx, &key, offset, size, Some(&mtime), &counters).await?;
-        devtime_store::set_file_identity(&mut tx, &key, &file.session, &file.lane, account_id)
-            .await?;
-        if needs_ok {
-            devtime_store::mark_file_status(&mut tx, &key, "ok").await?;
-        }
-        tx.commit().await?;
-        let held = started.elapsed();
-        if held >= SLOW_CHUNK {
-            tracing::info!(
-                held_ms = u64::try_from(held.as_millis()).unwrap_or(u64::MAX),
-                items = chunk.items.len(),
-                bytes = chunk.consumed,
-                file = %key,
-                "devtime: slow chunk transaction"
-            );
+        let chunk_start = offset;
+        let last = bounds.len() - 1;
+        for (n, range) in bounds.into_iter().enumerate() {
+            let batch = &chunk.items[range.clone()];
+            let is_last = n == last;
+            let started = std::time::Instant::now();
+            let mut tx = devtime_store::begin_chunk(pool).await?;
+            if !turn_loaded {
+                turn = devtime_store::last_turn(&mut tx, &file.session).await?;
+                turn_loaded = true;
+            }
+            apply_chunk(&mut tx, &ctx, batch, &mut turn).await?;
+            // Only the last batch carries the chunk's line counters and its full offset (it also
+            // covers the skipped lines after the final item); an earlier batch stops at its last
+            // item, so a crash between batches replays from there and counts nothing twice.
+            let batch_end = if is_last {
+                chunk.consumed
+            } else {
+                batch.last().map_or(0, |i| i.end)
+            };
+            offset = chunk_start + i64::try_from(batch_end).unwrap_or(0);
+            if is_last {
+                counters.lines_read += chunk.lines_read;
+                counters.lines_failed += chunk.lines_failed;
+                counters.unknown_records += chunk.unknown;
+            }
+            devtime_store::save_offset(&mut tx, &key, offset, size, Some(&mtime), &counters)
+                .await?;
+            devtime_store::set_file_identity(&mut tx, &key, &file.session, &file.lane, account_id)
+                .await?;
+            if needs_ok {
+                devtime_store::mark_file_status(&mut tx, &key, "ok").await?;
+            }
+            tx.commit().await?;
+            let held = started.elapsed();
+            if held >= SLOW_CHUNK {
+                tracing::info!(
+                    held_ms = u64::try_from(held.as_millis()).unwrap_or(u64::MAX),
+                    items = batch.len(),
+                    bytes = batch_end,
+                    file = %key,
+                    "devtime: slow chunk transaction"
+                );
+            }
         }
 
         stats.lines_read += chunk.lines_read;
@@ -1078,7 +938,8 @@ fn accumulate(totals: &mut CycleStats, stats: &CycleStats) {
 pub async fn run_ingest_loop(pool: SqlitePool, cfg: DevtimeConfig, projects_dir: Option<PathBuf>) {
     let Some(projects_dir) = projects_dir.filter(|_| cfg.enabled) else {
         let off = status_row(false, &cfg, &CycleStats::default(), &CycleStats::default());
-        if let Err(error) = devtime_store::write_ingest_status(&pool, &off).await {
+        let writer = devtime_store::writer(&pool);
+        if let Err(error) = devtime_store::write_ingest_status(&writer, &off).await {
             tracing::warn!(%error, "devtime: could not write the ingest status");
         }
         return;
@@ -1109,7 +970,8 @@ pub async fn run_ingest_loop(pool: SqlitePool, cfg: DevtimeConfig, projects_dir:
             }
         }
         let row = status_row(true, &cfg, &stats, &totals);
-        if let Err(error) = devtime_store::write_ingest_status(&pool, &row).await {
+        let writer = devtime_store::writer(&pool);
+        if let Err(error) = devtime_store::write_ingest_status(&writer, &row).await {
             tracing::warn!(%error, "devtime: could not write the ingest status");
         }
     }
@@ -1205,6 +1067,23 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     const ROOT: &str = "C:/fixture/proj";
+
+    #[test]
+    fn batches_hold_at_most_k_items_and_cover_every_item_once() {
+        let ends: Vec<u64> = (1..=22).map(|n| n * 100).collect();
+        let bounds = batch_bounds(&ends, 8, u64::MAX);
+        assert_eq!(bounds, vec![0..8, 8..16, 16..22]);
+        assert!(batch_bounds(&[], 8, 1000).is_empty());
+    }
+
+    #[test]
+    fn batches_respect_the_byte_bound_but_never_split_an_item() {
+        // Items of 400 bytes each, 1000-byte bound: two per batch (800), a third would be 1200.
+        let ends = [400, 800, 1200, 1600, 2000];
+        assert_eq!(batch_bounds(&ends, 100, 1000), vec![0..2, 2..4, 4..5]);
+        // One item larger than the bound is a batch of its own.
+        assert_eq!(batch_bounds(&[5000, 5100], 100, 1000), vec![0..1, 1..2]);
+    }
 
     #[test]
     fn a_chunk_is_at_most_one_mebibyte() {
@@ -1384,6 +1263,32 @@ mod tests {
 
     fn proj_file(h: &Harness, name: &str) -> PathBuf {
         h.projects.join("c--fixture-proj").join(name)
+    }
+
+    #[tokio::test]
+    async fn a_cycle_writes_to_the_write_pool_and_leaves_the_read_pool_untouched() {
+        let h = harness(&["parallel"]).await;
+        let writes = crate::testdb::fresh_pool().await;
+        devtime_store::TEST_WRITER
+            .scope(
+                writes.clone(),
+                ingest_cycle(&h.pool, &cycle_config(), &h.projects),
+            )
+            .await;
+        for table in [
+            "devtime_cwd_map",
+            "devtime_files",
+            "devtime_sessions",
+            "devtime_messages",
+            "devtime_attempts",
+        ] {
+            assert!(count(&writes, table).await > 0, "{table} was not written");
+            assert_eq!(
+                count(&h.pool, table).await,
+                0,
+                "{table} bypassed the writer"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2304,6 +2209,130 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(plain, 0, "a daemon run with no node stays skipped");
+    }
+
+    /// Criterion 12: a tick that also ingests tree-node runs (a `runs`/`work_node_runs` lookup per
+    /// daemon-worktree transcript) costs at most 20% more than the same sessions ingested plain.
+    /// Best of three runs each, with a small absolute slack so scheduler noise cannot fail it.
+    #[tokio::test]
+    async fn ingesting_tree_node_runs_costs_at_most_a_fifth_more() {
+        async fn tick(bound: bool) -> std::time::Duration {
+            let h = harness(&[]).await;
+            for n in 0..12_i64 {
+                let sid = format!("s-perf-{bound}-{n}");
+                let file = write_rules_session(&h, &sid, 10);
+                if !bound {
+                    continue;
+                }
+                let run = 100 + n;
+                let body = std::fs::read_to_string(&file).unwrap().replace(
+                    &format!("\"cwd\":\"{ROOT}\""),
+                    &format!("\"cwd\":\"{ROOT}/.nucleos/worktrees/run-{run}\""),
+                );
+                std::fs::write(&file, body).unwrap();
+                sqlx::query(
+                    "INSERT INTO runs (id, project_id, prompt, status, session_id, created_at)
+                     VALUES (?, 'p1', 'x', 'completed', ?, '2026-11-12T00:00:00.000Z')",
+                )
+                .bind(run)
+                .bind(&sid)
+                .execute(&h.pool)
+                .await
+                .unwrap();
+                sqlx::query("INSERT INTO work_node_runs (node_id, run_id) VALUES (?, ?)")
+                    .bind(format!("n-{n}"))
+                    .bind(run)
+                    .execute(&h.pool)
+                    .await
+                    .unwrap();
+            }
+            let started = std::time::Instant::now();
+            let stats = ingest_cycle(&h.pool, &cycle_config(), &h.projects).await;
+            let took = started.elapsed();
+            assert_eq!(stats.files_failed, 0);
+            took
+        }
+        let (mut plain, mut bound) = (std::time::Duration::MAX, std::time::Duration::MAX);
+        for _ in 0..3 {
+            plain = plain.min(tick(false).await);
+            bound = bound.min(tick(true).await);
+        }
+        let slack = std::time::Duration::from_millis(50);
+        assert!(
+            bound <= plain.mul_f64(1.2) + slack,
+            "tree-node ingestion {bound:?} vs plain {plain:?}"
+        );
+    }
+
+    /// The stamp is rule-agnostic: the context-waste detectors' findings (D1, D3, D7, D8, D9, D14)
+    /// of a node's session carry its run and node, and a session without a node leaves them NULL.
+    #[tokio::test]
+    async fn context_waste_findings_of_a_node_session_carry_run_and_node() {
+        let pool = crate::testdb::fresh_pool().await;
+        for (session, run, node) in [
+            ("s-node", Some(7_i64), Some("n-leaf")),
+            ("s-own", None, None),
+        ] {
+            sqlx::query(
+                "INSERT INTO devtime_sessions (session_id, project_id, parser_version, updated_at, run_id, node_id)
+                 VALUES (?, 'p', 1, '2026-11-12T00:00:00.000Z', ?, ?)",
+            )
+            .bind(session)
+            .bind(run)
+            .bind(node)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let head = devtime_store::SessionHead {
+                session_id: session.to_owned(),
+                project_id: "p".to_owned(),
+                updated_at: "2026-11-12T00:00:00.000Z".to_owned(),
+                dirty: 1,
+                ..Default::default()
+            };
+            let rules = ["D1", "D3", "D7", "D8", "D9", "D14"];
+            let findings = rules
+                .iter()
+                .map(|rule| devtime_store::FindingRow {
+                    finding_key: format!("{session}:{rule}"),
+                    project_id: "p".to_owned(),
+                    session_id: session.to_owned(),
+                    scope: "session".to_owned(),
+                    rule_id: (*rule).to_owned(),
+                    rule_version: 1,
+                    level: "base".to_owned(),
+                    waste: "avoidable".to_owned(),
+                    lever: "context".to_owned(),
+                    confidence: "exact".to_owned(),
+                    lane: "main".to_owned(),
+                    attempt_ids: "[]".to_owned(),
+                    sessions: "[]".to_owned(),
+                    rules_version: "t".to_owned(),
+                    parser_version: 1,
+                    ..Default::default()
+                })
+                .collect();
+            let write = devtime_store::RuleWrite {
+                findings,
+                ..Default::default()
+            };
+            devtime_store::write_rule_results(&pool, &head, &write, "fp")
+                .await
+                .unwrap();
+            let rows: Vec<(String, Option<i64>, Option<String>)> = sqlx::query_as(
+                "SELECT rule_id, run_id, node_id FROM devtime_findings WHERE session_id = ?",
+            )
+            .bind(session)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(rows.len(), rules.len(), "{rows:?}");
+            assert!(
+                rows.iter()
+                    .all(|(_, r, n)| *r == run && n.as_deref() == node),
+                "{rows:?}"
+            );
+        }
     }
 
     #[tokio::test]

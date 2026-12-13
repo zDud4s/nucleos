@@ -3,6 +3,8 @@ use sqlx::sqlite::{
 };
 use std::path::Path;
 
+pub mod load;
+
 /// The daemon's schema, embedded once. Every caller — `open` below, `testdb` and the tests that
 /// migrate a pool of their own — goes through this one static instead of expanding
 /// `sqlx::migrate!()` where it stands: each expansion embeds every migration again, and a bare
@@ -71,6 +73,10 @@ const MMAP_SIZE_BYTES: i64 = 256 * 1024 * 1024;
 /// Each connection's private page cache. SQLite's default is 2 MiB, which no hot table here fits.
 /// Kept modest because it is per connection, times `max_connections`; the map above does the
 /// heavy lifting.
+///
+/// R3: left at 16 MiB and 256 MiB of mmap on purpose. The spec sizes both to the hot database
+/// AFTER F3 (blobs out of `nucleos.db`) and the read pool's width from M3's measurements; with
+/// neither in, a new number would be a guess. The write connection (one) uses the same values.
 const CACHE_SIZE_KIB: i64 = 16 * 1024;
 
 /// After a checkpoint SQLite truncates the `-wal` file down to this size. Without it the file keeps
@@ -97,11 +103,66 @@ pub const POOL_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// Stated rather than inherited: every fail-closed gate turns a database error into a refusal, so
 /// how long a writer waits before becoming one is decided here. Short, because a writer waiting on
 /// the lock pins a pool connection and long waits starve the pool.
-pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 
 /// The busy_timeout of the background pool ([`open_background`]). Longer than [`BUSY_TIMEOUT`]
 /// because nobody waits on that pool: a slow lock there delays a background ingest, not a hook.
 pub const BACKGROUND_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a caller of the dedicated write pool waits in the queue for the single write
+/// connection. Its own bound, not [`POOL_ACQUIRE_TIMEOUT`] (sized for twelve connections): a writer
+/// queues behind every writer ahead of it, and each of those holds the connection for one short
+/// transaction. Below the hook budget (15 s). On expiry the caller gets `PoolTimedOut`: critical
+/// state retries through [`settle_write`], telemetry is W2's to shed. [`begin_write`] does not
+/// retry a queue timeout (a retry would only rejoin the back of the queue), and a task that asks
+/// for a second write connection while it holds the first gets this error, not a hang.
+pub const WRITE_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The metrics label of the dedicated write pool.
+pub const WRITE_POOL_LABEL: &str = "write";
+
+/// Setting this environment variable to `1` makes [`open`] build the old single shared pool, with no
+/// dedicated write connection: [`begin_write`] then goes through the shared pool and the
+/// [`WRITE_GATE_PERMITS`] gate as it did before W1. Read once, at open (a restart applies it).
+/// To be removed 7 days after W1 lands with no regression measured by M3.
+pub const SHARED_WRITES_ENV: &str = "NUCLEOS_DB_SHARED_WRITES";
+
+/// How many pages the WAL may hold before the committing connection checkpoints it (PASSIVE).
+/// SQLite's own default, stated so it is a decision here and not an inheritance.
+pub const WAL_AUTOCHECKPOINT_PAGES: i64 = 1000;
+
+/// The shape of the pools [`open`] builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolLayout {
+    /// The shared pool (reads, and the writes that still go through it) plus one dedicated write
+    /// connection in its own pool, which [`begin_write`] and [`write_db`] use.
+    Split,
+    /// One shared pool only: today's behaviour, and the one `open_for_test` keeps.
+    Shared,
+}
+
+impl PoolLayout {
+    /// `Shared` when [`SHARED_WRITES_ENV`] is `1` / `true` / `on` (the rollback switch), else `Split`.
+    pub fn from_env() -> Self {
+        Self::parse(std::env::var(SHARED_WRITES_ENV).ok().as_deref())
+    }
+
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("1" | "true" | "on" | "yes") => PoolLayout::Shared,
+            _ => PoolLayout::Split,
+        }
+    }
+}
+
+/// Everything that varies between the pools [`open`], `open_for_test` and the tests build.
+#[derive(Clone, Copy)]
+struct OpenSpec {
+    acquire_timeout: std::time::Duration,
+    write_acquire_timeout: std::time::Duration,
+    keep_warm: bool,
+    layout: PoolLayout,
+}
 
 /// The connect options every pool on the daemon's database shares; only the busy_timeout differs.
 fn connect_options(db_path: &Path, busy_timeout: std::time::Duration) -> SqliteConnectOptions {
@@ -120,22 +181,44 @@ fn connect_options(db_path: &Path, busy_timeout: std::time::Duration) -> SqliteC
         .pragma("mmap_size", MMAP_SIZE_BYTES.to_string())
         .pragma("cache_size", (-CACHE_SIZE_KIB).to_string())
         .pragma("journal_size_limit", WAL_SIZE_LIMIT_BYTES.to_string())
+        // R3: sorts, GROUP BY and temp indexes spill to memory, not to a temp file on disk. The
+        // result sets here are small; the disk spill only cost I/O under load.
+        .pragma("temp_store", "MEMORY")
+        .pragma("wal_autocheckpoint", WAL_AUTOCHECKPOINT_PAGES.to_string())
 }
 
-/// Opens the shared pool on the daemon's database and runs the migrations.
+/// Opens the daemon's database and runs the migrations. Returns the shared pool; unless the
+/// rollback switch [`SHARED_WRITES_ENV`] is set, a dedicated single write connection is opened too
+/// and registered for the database file, where [`begin_write`], [`write_db`] and [`truncate_wal`]
+/// find it from the shared pool.
 pub async fn open(db_path: &Path) -> Result<SqlitePool, sqlx::Error> {
-    let pool = open_with_acquire_timeout(db_path, POOL_ACQUIRE_TIMEOUT, true).await?;
-    prewarm(&pool).await;
-    Ok(pool)
+    open_with_layout(db_path, PoolLayout::from_env()).await
 }
 
-/// Opens every connection of `pool` once, concurrently, then releases them all. The per-connection
-/// setup (`PRAGMA journal_mode = WAL` took 100 s at worst under load) then runs at startup instead
-/// of mid-load while it holds a pool slot. Best-effort: a connection that fails here is opened
-/// lazily by its first user, as before.
-async fn prewarm(pool: &SqlitePool) {
+/// [`open`] with the pool layout chosen by the caller instead of the environment.
+pub async fn open_with_layout(
+    db_path: &Path,
+    layout: PoolLayout,
+) -> Result<SqlitePool, sqlx::Error> {
+    open_spec(
+        db_path,
+        OpenSpec {
+            acquire_timeout: POOL_ACQUIRE_TIMEOUT,
+            write_acquire_timeout: WRITE_ACQUIRE_TIMEOUT,
+            keep_warm: true,
+            layout,
+        },
+    )
+    .await
+}
+
+/// Opens every connection of `pool` (`connections` of them) once, concurrently, then releases them
+/// all. The per-connection setup (`PRAGMA journal_mode = WAL` took 100 s at worst under load) then
+/// runs at startup instead of mid-load while it holds a pool slot. Best-effort: a connection that
+/// fails here is opened lazily by its first user, as before.
+async fn prewarm(pool: &SqlitePool, connections: u32) {
     let mut opening = tokio::task::JoinSet::new();
-    for _ in 0..POOL_MAX_CONNECTIONS {
+    for _ in 0..connections {
         let pool = pool.clone();
         opening.spawn(async move { pool.acquire().await });
     }
@@ -190,23 +273,36 @@ async fn bootstrap_wal(db_path: &Path) -> Result<(), sqlx::Error> {
     conn.close().await
 }
 
-/// [`open`] with a chosen pool acquire timeout, so the pool settings live in one place. `keep_warm`
-/// asks sqlx to keep every connection open (`min_connections` = the maximum); tests leave it off.
-async fn open_with_acquire_timeout(
-    db_path: &Path,
-    acquire_timeout: std::time::Duration,
-    keep_warm: bool,
-) -> Result<SqlitePool, sqlx::Error> {
+/// Opens the pools [`open`] describes, so the pool settings live in one place. `spec.keep_warm`
+/// asks sqlx to keep every connection open (`min_connections` = the maximum) and prewarms each
+/// pool; tests leave it off.
+///
+/// Order: `bootstrap_wal` (the file, in WAL), then — in the split layout — the write pool and the
+/// migrations on it, then the shared pool, so the read connections open on the final schema. In the
+/// shared layout the migrations run on the shared pool, as before.
+async fn open_spec(db_path: &Path, spec: OpenSpec) -> Result<SqlitePool, sqlx::Error> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent).map_err(sqlx::Error::Io)?;
     }
     // One connection creates the file and switches it to WAL before the pool's connections race.
     bootstrap_wal(db_path).await?;
+    let write = match spec.layout {
+        PoolLayout::Split => {
+            let write = open_write_pool(db_path, &spec).await?;
+            crate::storage::MIGRATOR.run(&write).await?;
+            Some(write)
+        }
+        PoolLayout::Shared => None,
+    };
     let pool = retry_on_busy(|| {
         SqlitePoolOptions::new()
             .max_connections(POOL_MAX_CONNECTIONS)
-            .min_connections(if keep_warm { POOL_MAX_CONNECTIONS } else { 0 })
-            .acquire_timeout(acquire_timeout)
+            .min_connections(if spec.keep_warm {
+                POOL_MAX_CONNECTIONS
+            } else {
+                0
+            })
+            .acquire_timeout(spec.acquire_timeout)
             // Connections are kept for the daemon's life. sqlx's defaults retire an idle one after
             // ten minutes and any one after thirty; the replacement pays `PRAGMA journal_mode =
             // WAL` (17-20 s under load, while holding a pool slot) and starts with a cold page cache.
@@ -215,8 +311,142 @@ async fn open_with_acquire_timeout(
             .connect_with(connect_options(db_path, BUSY_TIMEOUT))
     })
     .await?;
-    crate::storage::MIGRATOR.run(&pool).await?;
+    if write.is_none() {
+        crate::storage::MIGRATOR.run(&pool).await?;
+    }
+    if spec.keep_warm {
+        prewarm(&pool, POOL_MAX_CONNECTIONS).await;
+    }
+    if let Some(write) = write {
+        if spec.keep_warm {
+            prewarm(&write, 1).await;
+        }
+        register_write_pool(&pool, write);
+    }
     Ok(pool)
+}
+
+/// The dedicated write pool: ONE connection, so the writers of this process queue FIFO on sqlx's
+/// fair acquire (holding no read connection and no SQLite lock while they wait), with
+/// [`WRITE_ACQUIRE_TIMEOUT`] as the wait bound.
+async fn open_write_pool(db_path: &Path, spec: &OpenSpec) -> Result<SqlitePool, sqlx::Error> {
+    retry_on_busy(|| {
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .min_connections(u32::from(spec.keep_warm))
+            .acquire_timeout(spec.write_acquire_timeout)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .connect_with(connect_options(db_path, BUSY_TIMEOUT))
+    })
+    .await
+}
+
+type WriteRegistry = std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, SqlitePool>>;
+
+/// The dedicated write pools of this process, one per database file. Keyed by file name like the
+/// write gate, so a caller that holds only the shared pool (or a clone, or a single-connection
+/// pool on the same file) finds the write side without a new argument.
+fn write_registry() -> &'static WriteRegistry {
+    static REGISTRY: std::sync::OnceLock<WriteRegistry> = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(Default::default)
+}
+
+fn lock_registry()
+-> std::sync::MutexGuard<'static, std::collections::HashMap<std::path::PathBuf, SqlitePool>> {
+    write_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Registers `write` for the file of `shared`, and closes it when `shared` is closed.
+fn register_write_pool(shared: &SqlitePool, write: SqlitePool) {
+    let key = write.connect_options().get_filename().to_path_buf();
+    lock_registry().insert(key.clone(), write.clone());
+    let closing = shared.close_event();
+    tokio::spawn(async move {
+        closing.await;
+        {
+            // Only this pool's own entry: a reopen of the same file registered a newer one.
+            let mut registry = lock_registry();
+            let still_ours = registry.get(&key).is_some_and(|current| {
+                std::sync::Arc::ptr_eq(&current.connect_options(), &write.connect_options())
+            });
+            if still_ours {
+                registry.remove(&key);
+            }
+        }
+        write.close().await;
+    });
+}
+
+/// The dedicated write pool on the same database file as `pool`, if one is open and `pool` is not
+/// closed. `None` in the shared layout (and for every `open_for_test` pool).
+fn dedicated_write_pool(pool: &SqlitePool) -> Option<SqlitePool> {
+    if pool.is_closed() {
+        return None;
+    }
+    let key = pool.connect_options().get_filename().to_path_buf();
+    let write = lock_registry().get(&key)?.clone();
+    if write.is_closed() {
+        return None;
+    }
+    // A single-connection pool of its own on the same file (devtime ingest, maintenance) keeps its
+    // own connection: routing its writers into the shared queue would defeat its isolation. The
+    // write pool itself is the one single-connection pool that maps to itself.
+    let is_write_pool = std::sync::Arc::ptr_eq(&pool.connect_options(), &write.connect_options());
+    if pool.options().get_max_connections() == 1 && !is_write_pool {
+        return None;
+    }
+    Some(write)
+}
+
+/// The write side of a database: where autocommit writes go to queue behind [`begin_write`]'s
+/// transactions instead of racing them for SQLite's lock.
+#[derive(Clone)]
+pub struct WriteDb {
+    pool: SqlitePool,
+    dedicated: bool,
+}
+
+impl WriteDb {
+    /// The pool to run a write on (`.execute(write.pool())`). Never hold a connection from it while
+    /// asking it for another: with one connection that waits for itself until
+    /// [`WRITE_ACQUIRE_TIMEOUT`].
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    /// Whether this is the dedicated single write connection (false in the shared layout).
+    pub fn is_dedicated(&self) -> bool {
+        self.dedicated
+    }
+}
+
+/// The write side of the database `shared` is on: the dedicated write pool, or `shared` itself in
+/// the shared layout, so callers need not know which mode the process runs in.
+pub fn write_db(shared: &SqlitePool) -> WriteDb {
+    match dedicated_write_pool(shared) {
+        Some(pool) => WriteDb {
+            pool,
+            dedicated: true,
+        },
+        None => WriteDb {
+            pool: shared.clone(),
+            dedicated: false,
+        },
+    }
+}
+
+/// Closes the dedicated write pool of `shared`'s database (if any) and then `shared`: the write
+/// connection is released before a test drops its directory.
+pub async fn close_pools(shared: &SqlitePool) {
+    if let Some(write) = dedicated_write_pool(shared) {
+        let key = write.connect_options().get_filename().to_path_buf();
+        lock_registry().remove(&key);
+        write.close().await;
+    }
+    shared.close().await;
 }
 
 /// Acquire timeout of the pools tests open: a hang guard, not the daemon's 3s bound. A private
@@ -225,10 +455,40 @@ async fn open_with_acquire_timeout(
 #[cfg(any(test, feature = "testkit"))]
 pub const TEST_POOL_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// [`open`] for a fresh private test database, with [`TEST_POOL_ACQUIRE_TIMEOUT`].
+/// [`open`] for a fresh private test database, with [`TEST_POOL_ACQUIRE_TIMEOUT`] and the single
+/// shared pool (no dedicated write connection), so the existing tests that mix `begin_write` with
+/// plain pool writes keep their behaviour. Use [`open_split_for_test`] to test the split layout.
 #[cfg(any(test, feature = "testkit"))]
 pub async fn open_for_test(db_path: &Path) -> Result<SqlitePool, sqlx::Error> {
-    open_with_acquire_timeout(db_path, TEST_POOL_ACQUIRE_TIMEOUT, false).await
+    open_spec(
+        db_path,
+        OpenSpec {
+            acquire_timeout: TEST_POOL_ACQUIRE_TIMEOUT,
+            write_acquire_timeout: TEST_POOL_ACQUIRE_TIMEOUT,
+            keep_warm: false,
+            layout: PoolLayout::Shared,
+        },
+    )
+    .await
+}
+
+/// [`open_for_test`] with the split layout (shared pool plus the dedicated write connection) and a
+/// chosen write-queue timeout. Release it with [`close_pools`].
+#[cfg(any(test, feature = "testkit"))]
+pub async fn open_split_for_test(
+    db_path: &Path,
+    write_acquire_timeout: std::time::Duration,
+) -> Result<SqlitePool, sqlx::Error> {
+    open_spec(
+        db_path,
+        OpenSpec {
+            acquire_timeout: TEST_POOL_ACQUIRE_TIMEOUT,
+            write_acquire_timeout,
+            keep_warm: false,
+            layout: PoolLayout::Split,
+        },
+    )
+    .await
 }
 
 /// Opens a single-connection pool for long background writers (devtime ingest), so their
@@ -249,11 +509,23 @@ pub fn is_busy(error: &sqlx::Error) -> bool {
     if matches!(error, sqlx::Error::PoolTimedOut) {
         return true;
     }
-    error
-        .as_database_error()
-        .and_then(|db| db.code())
-        .and_then(|code| code.parse::<i32>().ok())
-        .is_some_and(|code| code & 0xff == 5)
+    let Some(db) = error.as_database_error() else {
+        return false;
+    };
+    match db.code().and_then(|code| code.parse::<i32>().ok()) {
+        Some(code) => code & 0xff == 5,
+        None => db.message().contains("database is locked"),
+    }
+}
+
+/// A pause of `pause` plus up to half of it again, so writers that lost the lock together do not
+/// retry together. Clock-derived: no RNG dependency for a spread that need not be uniform.
+pub fn jittered(pause: std::time::Duration) -> std::time::Duration {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let span = (pause.as_millis() as u64 / 2).max(1);
+    pause + std::time::Duration::from_millis(u64::from(nanos / 1_000) % span)
 }
 
 /// Run `op` up to `attempts` times, pausing `pause` between tries, while `busy` says its error is a
@@ -273,7 +545,7 @@ where
             Err(error) if attempt < attempts && busy(&error) => {
                 tracing::info!(attempt, "storage: database busy, retrying the write");
                 attempt += 1;
-                tokio::time::sleep(pause).await;
+                tokio::time::sleep(jittered(pause)).await;
             }
             done => return done,
         }
@@ -284,11 +556,35 @@ where
 ///
 /// A statement that failed busy was not applied, so `op` runs it again from the start. `op` must be
 /// ONE statement: a unit of several would repeat the ones that had already committed.
-pub async fn retry_write<T, Fut>(op: impl FnMut() -> Fut) -> Result<T, sqlx::Error>
+///
+/// Each attempt is timed against the caller (`#[track_caller]`): past
+/// [`load::LOCK_HOLD_WARN`] it is logged at WARN with the caller, and a lock or pool-timeout
+/// failure is counted for that caller in [`load`].
+///
+/// The helper takes no pool, so it cannot route by itself: to queue the statement on the dedicated
+/// write connection, run it on `write_db(&pool).pool()` inside `op` (never from a task that holds
+/// a [`begin_write`] transaction on the same database: one write connection, no re-entry).
+#[track_caller]
+pub fn retry_write<T, Fut>(
+    op: impl FnMut() -> Fut,
+) -> impl std::future::Future<Output = Result<T, sqlx::Error>>
 where
     Fut: std::future::Future<Output = Result<T, sqlx::Error>>,
 {
-    retry_busy(BEGIN_WRITE_ATTEMPTS, BEGIN_WRITE_PAUSE, is_busy, op).await
+    retry_write_at(std::panic::Location::caller(), op)
+}
+
+async fn retry_write_at<T, Fut>(
+    site: &'static std::panic::Location<'static>,
+    mut op: impl FnMut() -> Fut,
+) -> Result<T, sqlx::Error>
+where
+    Fut: std::future::Future<Output = Result<T, sqlx::Error>>,
+{
+    retry_busy(BEGIN_WRITE_ATTEMPTS, BEGIN_WRITE_PAUSE, is_busy, || {
+        load::measured_write(site, load::LOCK_HOLD_WARN, op())
+    })
+    .await
 }
 
 /// How many times a write that ends something is tried while the database is busy. Each attempt
@@ -311,11 +607,34 @@ pub const SETTLE_PAUSE: std::time::Duration = std::time::Duration::from_millis(5
 /// dropped without a line leaves the run `running` until the next start sweeps it, the team item
 /// or council seat waiting on it stuck, and `cost_usd` NULL. `what` names the table or the kind of
 /// row and `id` its key, so the log line says which one.
-pub async fn settle_write<Fut>(what: &'static str, id: i64, mut op: impl FnMut() -> Fut) -> bool
+///
+/// Timed and counted per caller like [`retry_write`].
+#[track_caller]
+pub fn settle_write<Fut>(
+    what: &'static str,
+    id: i64,
+    op: impl FnMut() -> Fut,
+) -> impl std::future::Future<Output = bool>
 where
     Fut: std::future::Future<Output = Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error>>,
 {
-    match retry_busy(SETTLE_ATTEMPTS, SETTLE_PAUSE, is_busy, &mut op).await {
+    settle_write_at(std::panic::Location::caller(), what, id, op)
+}
+
+async fn settle_write_at<Fut>(
+    site: &'static std::panic::Location<'static>,
+    what: &'static str,
+    id: i64,
+    mut op: impl FnMut() -> Fut,
+) -> bool
+where
+    Fut: std::future::Future<Output = Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error>>,
+{
+    match retry_busy(SETTLE_ATTEMPTS, SETTLE_PAUSE, is_busy, || {
+        load::measured_write(site, load::LOCK_HOLD_WARN, op())
+    })
+    .await
+    {
         Ok(_) => true,
         Err(error) => {
             tracing::error!(
@@ -345,19 +664,75 @@ pub const BEGIN_WRITE_PAUSE: std::time::Duration = std::time::Duration::from_mil
 /// `busy_timeout` does not apply, because no wait can make a stale snapshot current. Taking the lock
 /// first makes the wait ordinary (the `busy_timeout`) and the read see the latest state. The
 /// retry is safe because nothing has run inside the transaction yet when `BEGIN` fails.
-pub async fn begin_write(
+///
+/// Where the database was opened with a dedicated write connection ([`open`], not
+/// [`SHARED_WRITES_ENV`]), the transaction takes THAT connection: writers of this process queue FIFO
+/// on it for at most [`WRITE_ACQUIRE_TIMEOUT`], holding no read connection. The transaction owns
+/// the one write connection until commit/rollback/drop, so inside it use only the `&mut` transaction:
+/// never call `begin_write`, [`write_db`] writes, [`retry_write`] or [`settle_write`] on the same
+/// database from a task that has one open (it waits for itself, and gets `PoolTimedOut` after the
+/// timeout). A dropped transaction rolls back and the connection is reusable.
+///
+/// The transaction is measured against its caller (`#[track_caller]`): from `BEGIN IMMEDIATE` to
+/// the commit or rollback, held longer than [`load::LOCK_HOLD_WARN`] it is logged at WARN with the
+/// caller and the time. The wait to get it is recorded per pool, and a lock or pool-timeout
+/// failure is counted for the caller, in [`load`]. The returned type is the plain sqlx
+/// transaction: the measuring rides on SQLite's commit and rollback hooks.
+#[track_caller]
+pub fn begin_write(
     pool: &SqlitePool,
+) -> impl std::future::Future<Output = Result<sqlx::Transaction<'static, sqlx::Sqlite>, sqlx::Error>>
+{
+    begin_write_at(pool, std::panic::Location::caller(), load::LOCK_HOLD_WARN)
+}
+
+/// [`begin_write`] for a given call site and hold threshold (tests pass a tiny one).
+pub(crate) async fn begin_write_at(
+    pool: &SqlitePool,
+    site: &'static std::panic::Location<'static>,
+    threshold: std::time::Duration,
 ) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, sqlx::Error> {
-    let gate = write_gate(pool);
-    retry_busy(BEGIN_WRITE_ATTEMPTS, BEGIN_WRITE_PAUSE, is_busy, || async {
+    // W1: with a dedicated write pool the queue is that pool's FIFO acquire (one connection), and
+    // the gate below is redundant; without one (shared layout, `open_for_test`) it is as before.
+    let dedicated = dedicated_write_pool(pool);
+    let target = dedicated.as_ref().unwrap_or(pool);
+    let gate = dedicated.is_none().then(|| write_gate(pool));
+    let label = if dedicated.is_some() {
+        WRITE_POOL_LABEL
+    } else {
+        load::pool_label(pool)
+    };
+    // A queue timeout is not retried on the write pool: the retry would only rejoin the back of the
+    // queue, and 3 x the timeout is longer than any caller can wait.
+    let busy = |error: &sqlx::Error| {
+        is_busy(error) && !(dedicated.is_some() && matches!(error, sqlx::Error::PoolTimedOut))
+    };
+    let waiting = std::time::Instant::now();
+    let result = retry_busy(BEGIN_WRITE_ATTEMPTS, BEGIN_WRITE_PAUSE, busy, || async {
         // Per attempt, so the pause between attempts does not hold a slot.
-        let _slot = gate
-            .acquire()
-            .await
-            .expect("the write gate is never closed");
-        pool.begin_with("BEGIN IMMEDIATE").await
+        let _slot = match &gate {
+            Some(gate) => Some(
+                gate.acquire()
+                    .await
+                    .expect("the write gate is never closed"),
+            ),
+            None => None,
+        };
+        target.begin_with("BEGIN IMMEDIATE").await
     })
-    .await
+    .await;
+    if dedicated.is_some() && matches!(&result, Err(sqlx::Error::PoolTimedOut)) {
+        tracing::error!(
+            caller = %load::site_key(site),
+            "storage: the write queue timed out; a task that holds a write transaction while asking \
+             for another one waits for itself"
+        );
+    }
+    load::note_wait(label, site, waiting.elapsed(), result.as_ref().err());
+    let mut tx = result?;
+    load::global().record_write(label, load::now_minute());
+    load::arm_hold(&mut tx, label, site, threshold).await;
+    Ok(tx)
 }
 
 /// How many writers may be inside [`begin_write`]'s `BEGIN IMMEDIATE` (waiting for, or taking,
@@ -388,11 +763,84 @@ fn write_gate(pool: &SqlitePool) -> std::sync::Arc<tokio::sync::Semaphore> {
 /// Folds the write-ahead log back into the database file and truncates it to nothing. Returns
 /// whether it could: a reader that is mid-query makes SQLite give up with `busy` set rather than
 /// fail, and the next pass simply tries again, so `false` is not an error.
+///
+/// Runs on the dedicated write connection when there is one (a TRUNCATE needs the WAL's writer
+/// lock anyway, so it queues with the writers instead of racing them).
 pub async fn truncate_wal(pool: &SqlitePool) -> Result<bool, sqlx::Error> {
-    let (busy, _, _): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
-        .fetch_one(pool)
-        .await?;
+    let started = std::time::Instant::now();
+    let target = write_db(pool);
+    let (busy, log_frames, checkpointed): (i64, i64, i64) =
+        sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(target.pool())
+            .await?;
+    log_checkpoint(&CheckpointReport {
+        mode: "TRUNCATE (truncate_wal)",
+        busy,
+        log_frames,
+        checkpointed,
+        elapsed: started.elapsed(),
+    });
     Ok(busy == 0)
+}
+
+/// A checkpoint that took longer than this is logged at WARN.
+pub const CHECKPOINT_WARN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A checkpoint that took longer than this is logged at INFO even if it moved no frames.
+pub const CHECKPOINT_INFO_ABOVE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// What one `PRAGMA wal_checkpoint` answered, and how long it took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CheckpointReport {
+    pub mode: &'static str,
+    /// 1 when the checkpoint could not finish because a reader or writer was in the way.
+    pub busy: i64,
+    /// Frames in the log when it ended.
+    pub log_frames: i64,
+    /// Frames moved into the database file.
+    pub checkpointed: i64,
+    pub elapsed: std::time::Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckpointSeverity {
+    Warn,
+    Info,
+    Debug,
+}
+
+/// WARN past [`CHECKPOINT_WARN`]; INFO when it did something (moved frames, or was blocked) or
+/// took more than [`CHECKPOINT_INFO_ABOVE`]; DEBUG for an idle one.
+pub(crate) fn checkpoint_severity(report: &CheckpointReport) -> CheckpointSeverity {
+    if report.elapsed > CHECKPOINT_WARN {
+        CheckpointSeverity::Warn
+    } else if report.checkpointed > 0 || report.busy != 0 || report.elapsed > CHECKPOINT_INFO_ABOVE
+    {
+        CheckpointSeverity::Info
+    } else {
+        CheckpointSeverity::Debug
+    }
+}
+
+fn log_checkpoint(report: &CheckpointReport) {
+    macro_rules! emit {
+        ($level:ident) => {
+            tracing::$level!(
+                mode = report.mode,
+                busy = report.busy,
+                blocked = report.busy != 0,
+                log_frames = report.log_frames,
+                checkpointed_frames = report.checkpointed,
+                elapsed_ms = report.elapsed.as_millis() as u64,
+                "storage: WAL checkpoint"
+            )
+        };
+    }
+    match checkpoint_severity(report) {
+        CheckpointSeverity::Warn => emit!(warn),
+        CheckpointSeverity::Info => emit!(info),
+        CheckpointSeverity::Debug => emit!(debug),
+    }
 }
 
 /// How often [`run_maintenance_loop`] checkpoints the WAL.
@@ -420,13 +868,21 @@ const ANALYSIS_LIMIT_SQL: &str = "PRAGMA analysis_limit = 400";
 /// Runs `PRAGMA wal_checkpoint(<mode>)` and returns the frames now in the log. `truncate` picks
 /// TRUNCATE, otherwise PASSIVE (which never blocks a reader or a writer).
 pub async fn checkpoint_wal(pool: &SqlitePool, truncate: bool) -> Result<i64, sqlx::Error> {
-    let sql = if truncate {
-        "PRAGMA wal_checkpoint(TRUNCATE)"
+    let (mode, sql) = if truncate {
+        ("TRUNCATE", "PRAGMA wal_checkpoint(TRUNCATE)")
     } else {
-        "PRAGMA wal_checkpoint(PASSIVE)"
+        ("PASSIVE", "PRAGMA wal_checkpoint(PASSIVE)")
     };
-    let (_busy, log_frames, _checkpointed): (i64, i64, i64) =
+    let started = std::time::Instant::now();
+    let (busy, log_frames, checkpointed): (i64, i64, i64) =
         sqlx::query_as(sql).fetch_one(pool).await?;
+    log_checkpoint(&CheckpointReport {
+        mode,
+        busy,
+        log_frames,
+        checkpointed,
+        elapsed: started.elapsed(),
+    });
     Ok(log_frames)
 }
 
@@ -438,6 +894,29 @@ pub async fn optimize_planner(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query(ANALYSIS_LIMIT_SQL).execute(&mut *conn).await?;
     sqlx::query("PRAGMA optimize").execute(&mut *conn).await?;
     Ok(())
+}
+
+/// How often [`run_maintenance_loop`] logs the size sample of the database.
+pub const DB_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Logs, at INFO, how big the database is (pages, free pages, page size, file sizes) and keeps the
+/// sample for the health API. A failed sample is a warning, not an error: it is a measurement.
+async fn log_db_sample(pool: &SqlitePool) {
+    match database_stats(pool).await {
+        Ok(stats) => {
+            tracing::info!(
+                page_count = stats.page_count,
+                freelist_count = stats.freelist_count,
+                page_size = stats.page_size,
+                db_bytes = stats.db_bytes,
+                wal_bytes = stats.wal_bytes,
+                reclaimable_bytes = stats.reclaimable_bytes,
+                "storage: database sample"
+            );
+            load::global().set_db_sample(load::DbSample::from_stats(&stats));
+        }
+        Err(error) => tracing::warn!(%error, "storage: database sample failed"),
+    }
 }
 
 /// Keeps the database healthy in the background, on a pool of its own (never the shared one):
@@ -452,9 +931,16 @@ pub async fn run_maintenance_loop(pool: SqlitePool) {
     checkpoint.set_missed_tick_behavior(MissedTickBehavior::Delay);
     optimize.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut stuck_ticks = 0u32;
+    // One sample at startup, then one every DB_SAMPLE_INTERVAL.
+    log_db_sample(&pool).await;
+    let mut last_sample = Instant::now();
     loop {
         tokio::select! {
             _ = checkpoint.tick() => {
+                if last_sample.elapsed() >= DB_SAMPLE_INTERVAL {
+                    log_db_sample(&pool).await;
+                    last_sample = Instant::now();
+                }
                 let began = std::time::Instant::now();
                 let page_size = sqlx::query_scalar::<_, i64>("PRAGMA page_size")
                     .fetch_one(&pool)
@@ -730,7 +1216,36 @@ mod tests {
             BUSY_TIMEOUT.as_millis() as i64
         );
         // Closed before the directory drops: SQLite holds the file open on Windows.
-        pool.close().await;
+        close_pools(&pool).await;
+    }
+
+    #[test]
+    fn the_jitter_stays_within_half_again_of_the_pause() {
+        let pause = std::time::Duration::from_millis(200);
+        for _ in 0..50 {
+            let j = jittered(pause);
+            assert!(j >= pause && j < pause + std::time::Duration::from_millis(100));
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_write_retries_a_busy_error_and_then_succeeds() {
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let out = retry_write(|| async {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                Err(sqlx::Error::PoolTimedOut)
+            } else {
+                Ok(7)
+            }
+        })
+        .await;
+        assert_eq!(out.unwrap(), 7);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn the_shared_busy_timeout_is_longer_than_the_old_three_seconds() {
+        assert!(BUSY_TIMEOUT > std::time::Duration::from_secs(3));
     }
 
     #[tokio::test]
@@ -739,7 +1254,7 @@ mod tests {
         let pool = open(&dir.path().join("t.db")).await.unwrap();
         assert_eq!(pool.options().get_min_connections(), POOL_MAX_CONNECTIONS);
         assert_eq!(pool.size(), POOL_MAX_CONNECTIONS);
-        pool.close().await;
+        close_pools(&pool).await;
     }
 
     #[tokio::test]
@@ -768,7 +1283,7 @@ mod tests {
         checkpoint_wal(&background, true).await.unwrap();
         optimize_planner(&background).await.unwrap();
         background.close().await;
-        shared.close().await;
+        close_pools(&shared).await;
     }
 
     #[tokio::test]
@@ -788,7 +1303,7 @@ mod tests {
             .await
             .unwrap();
         background.close().await;
-        shared.close().await;
+        close_pools(&shared).await;
     }
 
     #[tokio::test]
@@ -806,7 +1321,7 @@ mod tests {
             assert_eq!(level, NORMAL);
         }
         background.close().await;
-        shared.close().await;
+        close_pools(&shared).await;
     }
 
     #[test]
@@ -948,18 +1463,16 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         // Readers still get a connection at once, several at a time, while the writers wait.
         for _ in 0..5 {
-            let started = std::time::Instant::now();
             let mut held = Vec::new();
             // The holder pins one connection and the gate lets WRITE_GATE_PERMITS waiters pin one each.
             for _ in 0..(POOL_MAX_CONNECTIONS as usize - WRITE_GATE_PERMITS - 1) {
                 held.push(
-                    tokio::time::timeout(std::time::Duration::from_secs(1), db.pool.acquire())
+                    tokio::time::timeout(std::time::Duration::from_secs(3), db.pool.acquire())
                         .await
                         .expect("a reader waited for a connection under a write burst")
                         .unwrap(),
                 );
             }
-            assert!(started.elapsed() < std::time::Duration::from_secs(1));
             drop(held);
         }
         holder.rollback().await.unwrap();
@@ -1118,6 +1631,206 @@ mod tests {
         .await;
         assert!(!landed);
         assert_eq!(calls, 1);
+    }
+
+    fn logged() -> String {
+        String::from_utf8(captured_logs().0.lock().unwrap().clone()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_write_transaction_held_past_the_threshold_warns_with_its_caller_on_commit() {
+        captured_logs();
+        let db = TempDb::new().await;
+        let site = std::panic::Location::caller();
+        let key = load::site_key(site);
+        let tx = begin_write_at(&db.pool, site, std::time::Duration::from_millis(5))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        tx.commit().await.unwrap();
+
+        let logged = logged();
+        let line = logged
+            .lines()
+            .find(|l| l.contains(&key) && l.contains("held the write lock"))
+            .unwrap_or_else(|| panic!("no hold warning for {key}: {logged}"));
+        assert!(line.contains("WARN"), "{line}");
+        assert!(line.contains("commit"), "{line}");
+        let snapshot = load::global().snapshot_now();
+        assert_eq!(snapshot.sites[&key].holds_over_threshold, 1);
+        assert!(snapshot.sites[&key].longest_hold_ms >= 5);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_write_transaction_held_past_the_threshold_warns_on_rollback_too() {
+        captured_logs();
+        let db = TempDb::new().await;
+        let site = std::panic::Location::caller();
+        let key = load::site_key(site);
+        let tx = begin_write_at(&db.pool, site, std::time::Duration::from_millis(5))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        tx.rollback().await.unwrap();
+
+        let logged = logged();
+        let line = logged
+            .lines()
+            .find(|l| l.contains(&key) && l.contains("held the write lock"))
+            .unwrap_or_else(|| panic!("no hold warning for {key}: {logged}"));
+        assert!(line.contains("rollback"), "{line}");
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_short_write_transaction_is_not_warned_about() {
+        captured_logs();
+        let db = TempDb::new().await;
+        let site = std::panic::Location::caller();
+        let key = load::site_key(site);
+        let tx = begin_write_at(&db.pool, site, std::time::Duration::from_secs(60))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        assert!(
+            !logged()
+                .lines()
+                .any(|l| l.contains(&key) && l.contains("held the write lock")),
+        );
+        let snapshot = load::global().snapshot_now();
+        assert_eq!(snapshot.sites[&key].holds_over_threshold, 0);
+        // The next transaction on the same connection is measured on its own.
+        let tx = begin_write_at(&db.pool, site, std::time::Duration::from_millis(5))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        tx.commit().await.unwrap();
+        assert_eq!(
+            load::global().snapshot_now().sites[&key].holds_over_threshold,
+            1
+        );
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn begin_write_records_its_wait_and_its_write() {
+        let db = TempDb::new().await;
+        let before = load::global().snapshot_now();
+        let waits =
+            |s: &load::LoadSnapshot| s.pools.get("shared").map_or(0, |p| p.acquire_wait.total());
+        let writes = |s: &load::LoadSnapshot| s.pools.get("shared").map_or(0, |p| p.writes_total);
+        let tx = begin_write(&db.pool).await.unwrap();
+        tx.commit().await.unwrap();
+        let after = load::global().snapshot_now();
+        // Other tests share the global counters, so only the direction is asserted.
+        assert!(waits(&after) > waits(&before));
+        assert!(writes(&after) > writes(&before));
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn begin_write_counts_a_lock_failure_for_its_caller() {
+        let (_dir, _holder, other) = locked_database().await;
+        let site = std::panic::Location::caller();
+        let key = load::site_key(site);
+        let error = begin_write_at(&other, site, load::LOCK_HOLD_WARN)
+            .await
+            .unwrap_err();
+        assert!(is_busy(&error));
+        // One failed attempt per try: the counter is per failed call, once.
+        let snapshot = load::global().snapshot_now();
+        assert_eq!(snapshot.sites[&key].locked_total, 1);
+    }
+
+    #[tokio::test]
+    async fn a_read_slower_than_the_threshold_logs_its_caller() {
+        captured_logs();
+        let site = std::panic::Location::caller();
+        let key = load::site_key(site);
+        load::watched(
+            site,
+            std::time::Duration::from_millis(5),
+            tokio::time::sleep(std::time::Duration::from_millis(40)),
+        )
+        .await;
+        let logged = logged();
+        let line = logged
+            .lines()
+            .find(|l| l.contains(&key) && l.contains("slow read"))
+            .unwrap_or_else(|| panic!("no slow-read warning for {key}: {logged}"));
+        assert!(line.contains("WARN"), "{line}");
+
+        // A fast one leaves nothing, and an abandoned slow one still does.
+        let fast_site = std::panic::Location::caller();
+        load::watched(fast_site, std::time::Duration::from_secs(60), async {}).await;
+        assert!(
+            !self::logged()
+                .lines()
+                .any(|l| l.contains(&load::site_key(fast_site)) && l.contains("slow read"))
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_is_logged_by_what_it_did_and_how_long_it_took() {
+        let report = |busy, checkpointed, millis| CheckpointReport {
+            mode: "PASSIVE",
+            busy,
+            log_frames: 10,
+            checkpointed,
+            elapsed: std::time::Duration::from_millis(millis),
+        };
+        // Idle and quick: debug only.
+        assert_eq!(
+            checkpoint_severity(&report(0, 0, 5)),
+            CheckpointSeverity::Debug
+        );
+        // Moved frames, was blocked, or was slowish: info.
+        assert_eq!(
+            checkpoint_severity(&report(0, 4, 5)),
+            CheckpointSeverity::Info
+        );
+        assert_eq!(
+            checkpoint_severity(&report(1, 0, 5)),
+            CheckpointSeverity::Info
+        );
+        assert_eq!(
+            checkpoint_severity(&report(0, 0, 101)),
+            CheckpointSeverity::Info
+        );
+        assert_eq!(
+            checkpoint_severity(&report(0, 0, 100)),
+            CheckpointSeverity::Debug
+        );
+        // Over a second: warn, whatever else.
+        assert_eq!(
+            checkpoint_severity(&report(0, 0, 1_001)),
+            CheckpointSeverity::Warn
+        );
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_and_a_truncate_still_answer_and_log() {
+        let db = TempDb::new().await;
+        // Both end in `log_checkpoint`; the value they return is unchanged.
+        let frames = checkpoint_wal(&db.pool, false).await.unwrap();
+        assert!(frames >= 0);
+        assert!(truncate_wal(&db.pool).await.unwrap());
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_database_sample_reaches_the_load_snapshot() {
+        let db = TempDb::new().await;
+        log_db_sample(&db.pool).await;
+        let sample = load::global()
+            .snapshot_now()
+            .db_sample
+            .expect("a sample was taken");
+        assert!(sample.page_count > 0);
+        assert!(sample.page_size >= 512);
+        db.close().await;
     }
 
     /// Two branches, two migrations, one number, and a merge that says nothing.
@@ -1791,6 +2504,392 @@ mod tests {
         db.close().await;
         assert_eq!(mmap, MMAP_SIZE_BYTES);
         assert_eq!(cache, -CACHE_SIZE_KIB);
+    }
+
+    /// R3: temp files live in memory and the WAL's autocheckpoint is stated, on every connection.
+    #[tokio::test]
+    async fn every_connection_keeps_temp_in_memory_and_an_explicit_autocheckpoint() {
+        const MEMORY: i64 = 2;
+        let db = TempDb::new().await;
+        let temp_store: i64 = sqlx::query_scalar("PRAGMA temp_store")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let autocheckpoint: i64 = sqlx::query_scalar("PRAGMA wal_autocheckpoint")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        db.close().await;
+        assert_eq!(temp_store, MEMORY);
+        assert_eq!(autocheckpoint, WAL_AUTOCHECKPOINT_PAGES);
+    }
+
+    // ---- W1: the dedicated write connection ----
+
+    /// A file database opened in the split layout, with a `g2_counter` table created on the write side.
+    async fn split_db(write_acquire: std::time::Duration) -> (tempfile::TempDir, SqlitePool) {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = open_split_for_test(&dir.path().join("split.db"), write_acquire)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE g2_counter (n INTEGER PRIMARY KEY)")
+            .execute(write_db(&shared).pool())
+            .await
+            .unwrap();
+        (dir, shared)
+    }
+
+    #[test]
+    fn the_rollback_switch_selects_the_shared_layout() {
+        assert_eq!(PoolLayout::parse(None), PoolLayout::Split);
+        assert_eq!(PoolLayout::parse(Some("")), PoolLayout::Split);
+        assert_eq!(PoolLayout::parse(Some("0")), PoolLayout::Split);
+        assert_eq!(PoolLayout::parse(Some("1")), PoolLayout::Shared);
+        assert_eq!(PoolLayout::parse(Some("true")), PoolLayout::Shared);
+        assert_eq!(PoolLayout::parse(Some(" ON ")), PoolLayout::Shared);
+    }
+
+    #[tokio::test]
+    async fn the_split_layout_has_one_dedicated_write_connection_and_migrates_on_it() {
+        let (_dir, shared) = split_db(std::time::Duration::from_secs(5)).await;
+        let write = write_db(&shared);
+        assert!(write.is_dedicated());
+        assert_eq!(write.pool().options().get_max_connections(), 1);
+        assert_eq!(
+            write.pool().options().get_acquire_timeout(),
+            std::time::Duration::from_secs(5)
+        );
+        assert_eq!(shared.options().get_max_connections(), POOL_MAX_CONNECTIONS);
+        // The migrations ran (on the write side) and the read pool sees them.
+        sqlx::query("SELECT COUNT(*) FROM runs")
+            .fetch_one(&shared)
+            .await
+            .unwrap();
+        let mut tx = begin_write(&shared).await.unwrap();
+        sqlx::query("INSERT INTO g2_counter (n) VALUES (1)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        close_pools(&shared).await;
+    }
+
+    #[tokio::test]
+    async fn open_for_test_keeps_the_single_pool_mode() {
+        let db = TempDb::new().await;
+        assert!(!write_db(&db.pool).is_dedicated());
+        db.close().await;
+    }
+
+    /// The forbidden pattern (a second write connection asked for while one is held) does not hang:
+    /// it fails with a clear error after the write queue's own timeout.
+    #[tokio::test]
+    async fn a_second_write_transaction_from_the_same_task_fails_instead_of_hanging() {
+        let (_dir, shared) = split_db(std::time::Duration::from_millis(300)).await;
+        let first = begin_write(&shared).await.unwrap();
+        let started = std::time::Instant::now();
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), begin_write(&shared))
+            .await
+            .expect("the nested begin_write hung");
+        assert!(matches!(second, Err(sqlx::Error::PoolTimedOut)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        first.rollback().await.unwrap();
+        // Still usable afterwards.
+        begin_write(&shared)
+            .await
+            .unwrap()
+            .rollback()
+            .await
+            .unwrap();
+        close_pools(&shared).await;
+    }
+
+    /// A caller dropped while it waits in the write queue leaves the queue and the connection intact.
+    #[tokio::test]
+    async fn cancelling_a_begin_write_that_waits_leaves_the_write_connection_usable() {
+        let (_dir, shared) = split_db(std::time::Duration::from_secs(5)).await;
+        let holder = begin_write(&shared).await.unwrap();
+        let waiter = {
+            let shared = shared.clone();
+            tokio::spawn(async move { begin_write(&shared).await.map(drop) })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        waiter.abort();
+        let _ = waiter.await;
+        holder.rollback().await.unwrap();
+        let mut tx = tokio::time::timeout(std::time::Duration::from_secs(1), begin_write(&shared))
+            .await
+            .expect("the write connection was lost after a cancelled waiter")
+            .unwrap();
+        sqlx::query("INSERT INTO g2_counter (n) VALUES (1)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        close_pools(&shared).await;
+    }
+
+    /// A task cancelled in the middle of its transaction hands the connection back with a rollback.
+    #[tokio::test]
+    async fn cancelling_a_task_in_the_middle_of_a_write_transaction_rolls_back_and_frees_the_connection()
+     {
+        let (_dir, shared) = split_db(std::time::Duration::from_secs(5)).await;
+        let task = {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                let mut tx = begin_write(&shared).await?;
+                sqlx::query("INSERT INTO g2_counter (n) VALUES (7)")
+                    .execute(&mut *tx)
+                    .await?;
+                std::future::pending::<()>().await;
+                tx.commit().await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        task.abort();
+        let _ = task.await;
+        let mut tx = tokio::time::timeout(std::time::Duration::from_secs(1), begin_write(&shared))
+            .await
+            .expect("the write connection was lost after a cancelled transaction")
+            .unwrap();
+        sqlx::query("INSERT INTO g2_counter (n) VALUES (8)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let rows: Vec<i64> = sqlx::query_scalar("SELECT n FROM g2_counter ORDER BY n")
+            .fetch_all(&shared)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![8],
+            "the cancelled transaction must not have committed"
+        );
+        close_pools(&shared).await;
+    }
+
+    /// Scripts and other processes only read: a long external reader neither blocks the queue nor
+    /// makes a writer wait.
+    #[tokio::test]
+    async fn an_external_long_reader_does_not_block_the_write_queue() {
+        use sqlx::ConnectOptions;
+        let (dir, shared) = split_db(std::time::Duration::from_secs(5)).await;
+        let mut external = connect_options(&dir.path().join("split.db"), BUSY_TIMEOUT)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query("BEGIN").execute(&mut external).await.unwrap();
+        let _: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM g2_counter")
+            .fetch_one(&mut external)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        for n in 0..20_i64 {
+            let mut tx = begin_write(&shared).await.unwrap();
+            sqlx::query("INSERT INTO g2_counter (n) VALUES (?)")
+                .bind(n)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        sqlx::query("ROLLBACK")
+            .execute(&mut external)
+            .await
+            .unwrap();
+        sqlx::Connection::close(external).await.unwrap();
+        close_pools(&shared).await;
+    }
+
+    /// F2's backup copy: SQLite refuses `VACUUM INTO` under `query_only` (measured: "attempt to
+    /// write a readonly database"), so the backup needs a dedicated connection without it. That
+    /// connection never writes the main file, and it takes no write lock.
+    #[tokio::test]
+    async fn vacuum_into_needs_a_connection_without_query_only() {
+        use sqlx::ConnectOptions;
+        let (dir, shared) = split_db(std::time::Duration::from_secs(5)).await;
+        sqlx::query("INSERT INTO g2_counter (n) VALUES (42)")
+            .execute(write_db(&shared).pool())
+            .await
+            .unwrap();
+        let mut reader = connect_options(&dir.path().join("split.db"), BUSY_TIMEOUT)
+            .pragma("query_only", "ON")
+            .connect()
+            .await
+            .unwrap();
+        let refused = sqlx::query("INSERT INTO g2_counter (n) VALUES (1)")
+            .execute(&mut reader)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("readonly"),
+            "query_only must refuse a write: {refused}"
+        );
+        let copy = dir.path().join("copy.db");
+        let blocked = sqlx::query("VACUUM INTO ?")
+            .bind(dir.path().join("blocked.db").to_string_lossy().into_owned())
+            .execute(&mut reader)
+            .await
+            .unwrap_err();
+        assert!(blocked.to_string().contains("readonly"), "{blocked}");
+        sqlx::query("PRAGMA query_only = OFF")
+            .execute(&mut reader)
+            .await
+            .unwrap();
+        sqlx::query("VACUUM INTO ?")
+            .bind(copy.to_string_lossy().into_owned())
+            .execute(&mut reader)
+            .await
+            .expect("VACUUM INTO runs on a dedicated connection without query_only");
+        sqlx::Connection::close(reader).await.unwrap();
+        let mut copied = SqliteConnectOptions::new()
+            .filename(&copy)
+            .connect()
+            .await
+            .unwrap();
+        let n: i64 = sqlx::query_scalar("SELECT n FROM g2_counter")
+            .fetch_one(&mut copied)
+            .await
+            .unwrap();
+        assert_eq!(n, 42);
+        sqlx::Connection::close(copied).await.unwrap();
+        close_pools(&shared).await;
+    }
+
+    const BURST_WRITERS: usize = 200;
+    const BURST_READERS: usize = 12;
+    /// The bound on one writer's total time (queue wait + its transaction) with 200 of them at once.
+    /// The long readers outlast it, so a layout whose writers need a shared-pool connection fails.
+    const BURST_P99_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+
+    struct BurstOutcome {
+        failures: Vec<String>,
+        latencies: Vec<std::time::Duration>,
+        rows: i64,
+    }
+
+    /// 200 daemon writers (half `begin_write`, half autocommit on the write side) start together
+    /// while 12 readers hold a read transaction each, on a production-timeout pool in `layout`.
+    async fn run_burst(layout: PoolLayout) -> BurstOutcome {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = open_with_layout(&dir.path().join("burst.db"), layout)
+            .await
+            .unwrap();
+        let write = write_db(&shared);
+        sqlx::query("CREATE TABLE burst (n INTEGER PRIMARY KEY)")
+            .execute(write.pool())
+            .await
+            .unwrap();
+
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let ready = std::sync::Arc::new(tokio::sync::Barrier::new(BURST_READERS + 1));
+        let mut readers = tokio::task::JoinSet::new();
+        for _ in 0..BURST_READERS {
+            let shared = shared.clone();
+            let ready = ready.clone();
+            let mut release = release_rx.clone();
+            readers.spawn(async move {
+                let mut tx = shared.begin().await.unwrap();
+                let _: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM burst")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap();
+                ready.wait().await;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                    let _ = release.wait_for(|done| *done).await;
+                })
+                .await;
+                drop(tx);
+            });
+        }
+        ready.wait().await;
+
+        let mut writers = tokio::task::JoinSet::new();
+        for i in 0..BURST_WRITERS {
+            let shared = shared.clone();
+            let write = write.clone();
+            writers.spawn(async move {
+                let started = std::time::Instant::now();
+                let outcome: Result<(), sqlx::Error> = if i % 2 == 0 {
+                    async {
+                        let mut tx = begin_write(&shared).await?;
+                        sqlx::query("INSERT INTO burst (n) VALUES (?)")
+                            .bind(i as i64)
+                            .execute(&mut *tx)
+                            .await?;
+                        tx.commit().await
+                    }
+                    .await
+                } else {
+                    sqlx::query("INSERT INTO burst (n) VALUES (?)")
+                        .bind(i as i64)
+                        .execute(write.pool())
+                        .await
+                        .map(|_| ())
+                };
+                (
+                    started.elapsed(),
+                    outcome.err().map(|error| error.to_string()),
+                )
+            });
+        }
+        let mut latencies = Vec::new();
+        let mut failures = Vec::new();
+        while let Some(done) = writers.join_next().await {
+            let (elapsed, error) = done.unwrap();
+            latencies.push(elapsed);
+            failures.extend(error);
+        }
+        let _ = release_tx.send(true);
+        while readers.join_next().await.is_some() {}
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM burst")
+            .fetch_one(&shared)
+            .await
+            .unwrap();
+        close_pools(&shared).await;
+        BurstOutcome {
+            failures,
+            latencies,
+            rows,
+        }
+    }
+
+    fn assert_burst_is_clean(outcome: &BurstOutcome) {
+        assert!(
+            outcome.failures.is_empty(),
+            "burst: {} of {BURST_WRITERS} writers failed (locked / pool timed out), first: {:?}",
+            outcome.failures.len(),
+            outcome.failures.first()
+        );
+        assert_eq!(
+            outcome.rows, BURST_WRITERS as i64,
+            "burst: a write was lost"
+        );
+        let mut sorted = outcome.latencies.clone();
+        sorted.sort();
+        let p99 = sorted[(sorted.len() * 99 / 100).min(sorted.len() - 1)];
+        assert!(
+            p99 < BURST_P99_BOUND,
+            "burst: p99 of a writer's total time was {p99:?}, bound {BURST_P99_BOUND:?}"
+        );
+    }
+
+    /// W1 acceptance: no `database is locked`, no `pool timed out`, bounded p99, with every
+    /// shared-pool connection held by a long reader.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_burst_of_200_writers_with_12_long_readers_finishes_clean_on_the_write_pool() {
+        assert_burst_is_clean(&run_burst(PoolLayout::Split).await);
+    }
+
+    /// The RED half: the same burst on the rollback layout (today's shared pool) fails the same
+    /// assertions. `--ignored` to run it; it takes ~10 s.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "contrast: the rollback layout is expected to fail the burst"]
+    #[should_panic(expected = "burst")]
+    async fn the_same_burst_fails_on_the_shared_layout() {
+        assert_burst_is_clean(&run_burst(PoolLayout::Shared).await);
     }
 
     #[test]

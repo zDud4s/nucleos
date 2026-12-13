@@ -170,6 +170,12 @@ pub enum NewAction {
     AnswerAction { action_ref: String, text: String },
     /// Immediate lane: a creation that is retrying must not hold back the home's messages.
     CreateTopic { name: String, category: String },
+    /// Immediate lane, like a creation. `thread_id` is the topic's thread in the chat.
+    RenameTopic {
+        thread_id: String,
+        name: String,
+        category: String,
+    },
 }
 
 /// Inserts a `pending` row, due now, inside the caller's transaction (the action and the mark that
@@ -184,6 +190,8 @@ pub async fn enqueue(
 ) -> sqlx::Result<i64> {
     // `verb` names what the `action` column cannot hold (see migration 0380).
     let verb = matches!(action, NewAction::CreateTopic { .. }).then_some("create_topic");
+    // `verb_ext` names what `verb` cannot hold either (see migration 0399).
+    let verb_ext = matches!(action, NewAction::RenameTopic { .. }).then_some("rename_topic");
     let (name, lane, payload, ttl) = match &action {
         NewAction::Send {
             reply_to,
@@ -227,6 +235,16 @@ pub async fn enqueue(
             serde_json::json!({ "name": name, "category": category }),
             None,
         ),
+        NewAction::RenameTopic {
+            thread_id,
+            name,
+            category,
+        } => (
+            "answer_action",
+            "immediate",
+            serde_json::json!({ "thread_id": thread_id, "name": name, "category": category }),
+            None,
+        ),
     };
     let ttl: Option<Duration> = ttl.or(match class {
         Class::Notification => Some(NOTIFICATION_TTL),
@@ -244,8 +262,8 @@ pub async fn enqueue(
     }
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO channel_outbox (channel, conversation, lane, action, payload, class, \
-         subject, state, due_at, expires_at, attempts, created_at, verb) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, 0, ?, ?) RETURNING id",
+         subject, state, due_at, expires_at, attempts, created_at, verb, verb_ext) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, 0, ?, ?, ?) RETURNING id",
     )
     .bind(key.channel)
     .bind(&key.reference)
@@ -258,6 +276,7 @@ pub async fn enqueue(
     .bind(expires_at)
     .bind(stamp(now))
     .bind(verb)
+    .bind(verb_ext)
     .fetch_one(&mut *conn)
     .await?;
     Ok(id)
@@ -669,6 +688,26 @@ mod tests {
             Some(Subject::CaptureDigest(3))
         );
         assert_eq!(Subject::CaptureDigest(3).to_text(), "capture_digest:3");
+    }
+
+    #[tokio::test]
+    async fn the_failed_count_searches_by_channel_state_and_settled_at() {
+        let pool = crate::testdb::fresh_pool().await;
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM channel_outbox \
+             WHERE channel = ? AND state = 'failed' AND settled_at >= ?",
+        )
+        .bind("telegram")
+        .bind("2026-01-01")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(
+            plan.iter().any(|step| step.3.starts_with("SEARCH")
+                && step.3.contains("INDEX channel_outbox_failed")
+                && step.3.contains("settled_at>?")),
+            "{plan:?}"
+        );
     }
 
     async fn insert(pool: &SqlitePool, channel: &str, state: &str, attempts: i64) -> i64 {

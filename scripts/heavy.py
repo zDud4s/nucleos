@@ -42,11 +42,48 @@ length of NUCLEOS_HEAVY_DISK_QUEUE (default off). A sample takes NUCLEOS_HEAVY_D
 still admitted when nothing is held; the light lane is not gated. NUCLEOS_HEAVY_FAKE_DISK is a
 JSON test hook (e.g. {"busy_pct": 97}). Each run's telemetry also records `write_mb`.
 
+Start marker: the verify executor sets NUCLEOS_START_MARKER (a base path) and NUCLEOS_START_GUARD
+for a unit it runs behind this broker. Each real command (never `hold-worktree`) writes
+`<base>.seen` when it enters the queue and `<base>.started` when it is admitted, just before it
+spawns the command; `.started` is then followed by a wait for the guard file to be gone (the
+executor's warm sweep raises it while it decides about, and removes, the unit's warm dir). Until
+`.started` exists the executor may remove that dir, since nothing of this unit uses it yet. Both
+steps are fail-open: without the variables, or when a file cannot be written, the command runs as
+it always did. See `mark_seen` and `mark_started`.
+
 VIP lane: priority -1 (`--prio -1` or NUCLEOS_HEAVY_PRIO=-1) orders before every other request and
 is never overtaken (aging only lifts down to 0). Its queue file is named `v-<epoch_ns>-<pid>`. At
 the head it gets ONE reserved slot above the ceiling (NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS + 1, never
 more) and ignores the suite cap and the disk-busy rule; the RAM, idle-core and settle checks still
 apply, so a VIP never starves the machine. `status` marks its entries `VIP`.
+
+Auto capacity limits (spec 2026-11-28-limites-auto-capacidade-design; logic in heavy_cost.py
+`auto_*`, shared with the Rust daemon through core/tests/vectors/capacity_auto.json). suite_cap,
+max_jobs, TARGET_SLOTS and CAP_MAX each have a mode, `fixed` (default, behaviour unchanged) or
+`auto`: config.json `<name>_mode` (suite_cap_mode, max_jobs_mode, target_slots_mode,
+cap_max_mode) or env NUCLEOS_HEAVY_<NAME>_MODE. In auto the configured number is the floor and
+the value floats up to a hardware ceiling H following the live slack f. Any failure gives `fixed`.
+`<state dir>/headroom.json`, written atomically (tmp + replace) on each dynamic admission sample
+(at most 1/s per process) and by `heavy.py probe` (one-shot, fail-open, always exit 0):
+  {"v": 1, "ts": <epoch s>, "ram_avail_gb", "ram_total_gb", "logical", "idle_cores",
+   "disk_busy_pct", "disk_queue", "write_mb" (the last three null when unknown),
+   "f": <slack 0..1>, "auto": {<number>: {"H", "f", "fixed", "last_change", "reason"}},
+   "ceiling_suite_cap", "ceiling_max_jobs", "ceiling_target_slots": <int>}
+`ceiling_*` is the controller's current value (>= fixed). A reader treats the file as unreadable,
+and every number as `fixed`, when it is absent, corrupt, lacks a numeric `ts`, or `ts` is older
+than 30 s. The controller state lives next to it in `auto.json` (broker-owned).
+
+NUCLEOS_HEAVY_MIN_FREE_GB (default 30, 0 = off; default 0 when NUCLEOS_HEAVY_TD_ROOT is set):
+free-space floor of the target-dir pool. Before cargo runs in a leased slot, below the floor the
+broker reclaims incremental dirs, then whole free slots (see heavy_disk.py), and builds anyway.
+
+Light lane: while the budget is full, a class that light.json (heavy_cost.build_light) learned as
+small starts without a token, as `light/<pid>`, at most NUCLEOS_HEAVY_LIGHT_MAX (default 2) at
+once, if the live probe has room for it (`light_fits`). Cargo never takes it, except `cargo fmt`
+(static entry); warm runs never do. `go test`/`go vet` and `npx`/`npm exec` vitest/tsc that have
+no qualifying learned entry use a static one (heavy_cost.tool_light_entry); those records carry
+`"tool": true` and count only against their own cap, NUCLEOS_HEAVY_LIGHT_TOOL_MAX (default 2), so
+they never take the places python/fmt steps use.
 
 Standard library only. Never `os.kill(pid, 0)` on Windows: CPython maps it to
 TerminateProcess.
@@ -54,6 +91,7 @@ TerminateProcess.
 
 from __future__ import annotations
 
+import collections
 import hashlib
 import json
 import os
@@ -109,7 +147,7 @@ GDB_FIXED_PATH = r"C:\Projects\mingw64\bin\gdb.exe"
 GDB_DEFAULT_TIMEOUT_S = 120.0
 GDB_MAX_PROCESSES = 6
 
-SUBCOMMANDS = ("status", "report", "hold-worktree", "warm", "idle", "gc", "config")
+SUBCOMMANDS = ("status", "report", "hold-worktree", "warm", "idle", "gc", "config", "probe")
 SWEEP_EVERY_S = 3600.0
 PROGRESS_LEGACY_STALE_S = 86400.0
 TMP_STALE_S = 3600.0
@@ -237,6 +275,11 @@ def _alive_c(pid, ctime=None) -> bool:
 # The mutex dirs this process holds right now; an owner record naming this process for a dir
 # not in here is a leftover of its own (see Mutex._stale).
 _MUTEX_HELD: set[str] = set()
+# Makes "the dir changes" and "_MUTEX_HELD changes" one step for the threads of this process:
+# mkdir+add (acquire), remove+discard (release), and _stale's owner read + set test (with the
+# stale rmtree). Without it a thread could mkdir between another's remove and discard, lose its
+# entry to that discard, and a third thread would call the live mutex its own leftover.
+_HELD_LOCK = threading.RLock()
 
 
 class _NoMutex:
@@ -353,6 +396,10 @@ class Mutex:
         self._trace(row)
 
     def _stale(self) -> bool:
+        with _HELD_LOCK:
+            return self._stale_locked()
+
+    def _stale_locked(self) -> bool:
         try:
             age = time.time() - self.path.stat().st_mtime
         except OSError:
@@ -385,8 +432,9 @@ class Mutex:
                 pass
             return False
         try:
-            if self._stale():
-                shutil.rmtree(self.path, ignore_errors=True)
+            with _HELD_LOCK:  # verdict and removal as one step against this process's threads
+                if self._stale():
+                    shutil.rmtree(self.path, ignore_errors=True)
             return True
         finally:
             shutil.rmtree(brk, ignore_errors=True)
@@ -400,7 +448,9 @@ class Mutex:
         perm_streak = 0
         while True:
             try:
-                self.path.mkdir()
+                with _HELD_LOCK:
+                    self.path.mkdir()
+                    _MUTEX_HELD.add(str(self.path))
                 break
             except (FileExistsError, PermissionError) as exc:
                 # Windows answers a mkdir on a directory whose delete is still pending
@@ -434,7 +484,6 @@ class Mutex:
         self.held = True
         global MUTEX_ACQUIRES
         MUTEX_ACQUIRES += 1
-        _MUTEX_HELD.add(str(self.path))
         hw = _wait_mod()
         if hw is not None:
             try:
@@ -458,8 +507,9 @@ class Mutex:
             self.held = False
             held = time.time() - self.t_held
             self.mark("release")
-            self._remove()
-            _MUTEX_HELD.discard(str(self.path))
+            with _HELD_LOCK:  # no thread may mkdir between the removal and the discard
+                self._remove()
+                _MUTEX_HELD.discard(str(self.path))
             if self._boost is not None:
                 hw = _wait_mod()
                 if hw is not None:
@@ -772,14 +822,15 @@ def capacity() -> int:
 
 
 def wait_max_s(opt, agent) -> float:
-    """--wait-max > NUCLEOS_HEAVY_WAIT_MAX > 540 s with an agent, 3600 s without."""
+    """--wait-max > NUCLEOS_HEAVY_WAIT_MAX > unbounded (inf). AGENT_WAIT_MAX_S and
+    CALLER_WAIT_MAX_S stay as constants for importers; they are no longer the default cap."""
     for raw in (opt, os.environ.get("NUCLEOS_HEAVY_WAIT_MAX")):
         try:
             if raw not in (None, "") and float(raw) > 0:
                 return float(raw)
         except ValueError:
             pass
-    return AGENT_WAIT_MAX_S if agent else CALLER_WAIT_MAX_S
+    return float("inf")
 
 
 def _unlink(path: Path) -> None:
@@ -887,7 +938,8 @@ def _wkey_aged(path: Path, now_ns: int | None = None) -> tuple[int, int]:
 def _effective_prios(state: Path, items: list[tuple[Path, dict]], alive=None
                      ) -> dict[str, int]:
     """Queue-file name -> effective priority: the entry's own, lifted to the best priority
-    of every waiter of any worktree lock its pid holds (priority inheritance)."""
+    of every waiter of any worktree lock held by its pid, or by the session it runs inside
+    (`held_by`) (priority inheritance). A queued entry holds no lock of its own."""
     own = {f.name: _int_prio(r.get("prio")) for f, r in items}
     wt = state / "wt"
     if not wt.is_dir():
@@ -902,12 +954,13 @@ def _effective_prios(state: Path, items: list[tuple[Path, dict]], alive=None
         for f, _ in _entries(wdir, reap=False, alive=alive):
             best[pid] = min(best.get(pid, 9), _wkey(f)[0])
     for f, r in items:
-        try:
-            lifted = best.get(int(r.get("pid")))
-        except (TypeError, ValueError):
-            lifted = None
-        if lifted is not None:
-            own[f.name] = min(own[f.name], lifted)
+        for key in ("pid", "held_by"):
+            try:
+                lifted = best.get(int(r.get(key)))
+            except (TypeError, ValueError):
+                continue
+            if lifted is not None:
+                own[f.name] = min(own[f.name], lifted)
     return own
 
 
@@ -920,7 +973,7 @@ def _queue_order(items: list[tuple[Path, dict]], state: Path | None = None, aliv
         step = QUEUE_AGE_STEP_S
     now = time.time_ns()  # once per call, so every entry is aged against the same instant
 
-    def key(it: tuple[Path, dict]) -> tuple[int, int]:
+    def base(it: tuple[Path, dict]) -> tuple[int, int]:
         prio = eff.get(it[0].name, _int_prio(it[1].get("prio")))
         arrival = _epoch_ns(it[0])
         # Aging comes after priority inheritance: the lifted priority is what ages.
@@ -928,7 +981,34 @@ def _queue_order(items: list[tuple[Path, dict]], state: Path | None = None, aliv
             prio = max(0, prio - int(max(0, now - arrival) / 1e9 // step))
         return prio, arrival
 
-    return sorted(items, key=key)
+    # Round-robin across trees: inside one effective priority, an entry's rank is its position
+    # among its own tree's entries (by arrival), so trees alternate and none can monopolise.
+    keyed = {id(it): base(it) for it in items}
+    rank: dict[int, int] = {}
+    seen: dict[tuple, int] = {}
+    for it in sorted(items, key=lambda i: (keyed[id(i)], i[0].name)):
+        grp = (keyed[id(it)][0], _tree_key(it[1]))
+        rank[id(it)] = seen.get(grp, 0)
+        seen[grp] = rank[id(it)] + 1
+    return sorted(items, key=lambda it: (keyed[id(it)][0], rank[id(it)], keyed[id(it)][1]))
+
+
+def _tree_key(rec: dict) -> str | None:
+    """The tree a queue record belongs to: its tree id when it has one, else its worktree
+    path cut at `.claude/worktrees/<name>`, else None (one shared group)."""
+    tree = rec.get("tree")
+    if tree:
+        return str(tree)
+    wt = rec.get("worktree")
+    if not wt:
+        return None
+    norm = str(wt).replace("\\", "/").rstrip("/")
+    marker = "/.claude/worktrees/"
+    i = norm.find(marker)
+    if i >= 0:
+        rest = norm[i + len(marker):].split("/", 1)[0]
+        return "wt:" + norm[: i + len(marker)] + rest
+    return "wt:" + norm
 
 
 def _disk_sample(hc, directory: Path, force: bool = False) -> dict | None:
@@ -1002,6 +1082,22 @@ def _write_shared_probe(directory: Path, p: dict, ts: float | None = None) -> No
             pass
 
 
+_LAST_SNAPSHOT = [0.0]
+
+
+def _auto_snapshot(hc, directory: Path, p: dict, dk: dict | None, force: bool = False):
+    """Write headroom.json (and advance the auto controllers) from one sample, at most once a
+    second per process unless `force`. Fail-open: returns the snapshot or None."""
+    try:
+        now = time.time()
+        if not force and now - _LAST_SNAPSHOT[0] < _env_float("NUCLEOS_HEAVY_SNAPSHOT_MIN_S", 1.0):
+            return None
+        _LAST_SNAPSHOT[0] = now
+        return hc.auto_tick(directory, p, dk)
+    except Exception:
+        return None
+
+
 def _poll_probe(hc, directory: Path, was_head: bool) -> tuple[dict | None, bool]:
     """(probe, probed) for one dynamic poll. A fresh shared sample is reused by anyone, so a
     waiter that has just become head decides at once; only a waiter that was the head on the
@@ -1038,6 +1134,282 @@ def _granted(held_dir: Path, me: int, rec: dict, qname: str) -> dict | None:
 # (DEFAULT_DYNAMIC_MAX_JOBS): admission never holds more than that many jobs anyway, so a larger
 # batch could not be used, and each grant is two small file operations that run under the Mutex.
 BATCH_MAX = 8
+
+
+# --- Lock at admission, queue dedup and fast lane (spec broker-espera-agnostica 3.6, 3.7) -----
+# A request that needs its worktree lock carries `rec["lock"]` and takes the lock only when it is
+# admitted: a queued entry holds none. It waits in `<hash>.waiters` while somebody else holds the
+# lock and in queue/ while it is free.
+
+LANE_FAST = "fast"
+FAST_LOG_TAIL_BYTES = 2 * 1024 * 1024
+
+
+def _sibling_mod(name: str):
+    """A module next to this file (heavy_dedup, heavy_fastlane), or None: without it the feature
+    is off, a run is never stopped."""
+    try:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        return __import__(name)
+    except Exception:
+        return None
+
+
+def _lock_busy(directory: Path, rec: dict) -> bool:
+    """Whether another LIVE process holds the lock `rec` needs. An unparsable lock file (being
+    written) counts as busy."""
+    spec = rec.get("lock")
+    if not spec:
+        return False
+    lock, _ = _lock_paths(directory, spec["h"])
+    try:
+        cur = json.loads(lock.read_text(encoding="utf-8"))
+        return cur["pid"] != rec.get("pid") and is_alive(cur["pid"], cur.get("ctime"))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, KeyError, TypeError):
+        return True
+
+
+def _take_lock(directory: Path, rec: dict) -> None:
+    """Write the lock record of an entry being admitted. Call under the Mutex, lock free."""
+    spec = rec.get("lock")
+    if not spec:
+        return
+    lock, _ = _lock_paths(directory, spec["h"])
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    held = dict(rec, worktree=spec["root"], hold=False, acquired=time.time(),
+                start=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+    held.pop("lock", None)
+    if spec.get("warm"):
+        held["warm"] = True
+    lock.write_text(json.dumps(held), encoding="utf-8")
+
+
+def _drop_lock(directory: Path, rec: dict) -> None:
+    """Take back the lock `_take_lock` wrote for an admission that did not happen."""
+    spec = rec.get("lock")
+    if not spec:
+        return
+    lock, _ = _lock_paths(directory, spec["h"])
+    try:
+        if json.loads(lock.read_text(encoding="utf-8"))["pid"] == rec.get("pid"):
+            _unlink(lock)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+
+
+def _to_waiters(directory: Path, rec: dict, qfile: Path) -> None:
+    """Move a queued entry to its lock's waiters (somebody else took the lock). Call under the
+    Mutex; the waiter file is written first so the request is never invisible."""
+    _, wdir = _lock_paths(directory, rec["lock"]["h"])
+    wdir.mkdir(parents=True, exist_ok=True)
+    (wdir / qfile.name).write_text(json.dumps(rec), encoding="utf-8")
+    try:
+        _unlink(qfile)
+    except OSError:
+        pass
+
+
+def _entry_name_id(name: str) -> str:
+    """`<prio>-<epoch_ns>-<pid>` -> the dedup entry id `<epoch_ns>-<pid>`."""
+    return name.split("-", 1)[1]
+
+
+def _superseded(directory: Path, name: str) -> bool:
+    """Whether a newer request for a changed tree replaced the queued entry `name`."""
+    dd = _sibling_mod("heavy_dedup")
+    if dd is None:
+        return False
+    try:
+        r = dd.read_result(directory, _entry_name_id(name), follow=False)
+        return bool(r and r.get("outcome") == dd.OUTCOME_SUPERSEDED)
+    except Exception:
+        return False
+
+
+def _dedup_enqueue(directory: Path, rec: dict, argv: list, arrival: int) -> str | None:
+    """Enqueue with dedup. Returns the id of an identical QUEUED entry to follow, or None when
+    this request queues itself (replacing the oldest queued entry of the same command whose tree
+    changed). Running entries are never looked at. NUCLEOS_HEAVY_DEDUP=0 turns it off."""
+    dd = _sibling_mod("heavy_dedup")
+    if dd is None or os.environ.get("NUCLEOS_HEAVY_DEDUP") == "0":
+        return None
+    cwd = os.getcwd()
+    try:
+        state = dd.tree_hash(cwd)  # runs git: outside the Mutex
+        rec.update(dd.stamp(rec, cwd, argv, state))
+    except Exception:
+        return None
+    if not rec.get("dedup_key"):
+        return None
+    name = f"{_prio_tag(rec['prio'])}-{arrival}-{os.getpid()}"
+    with Mutex(directory):
+        entries = list(_entries(directory / "queue"))
+        for wdir in (directory / "wt").glob("*.waiters"):
+            entries += _entries(wdir)
+        same = dd.find_identical(entries, rec["dedup_key"])
+        if same is not None:
+            eid = dd.entry_id(same)
+            dd.attach(directory, eid, os.getpid(), rec.get("ctime"))
+            return eid
+        old = dd.find_superseded(entries, cwd, argv, state)
+        if old is not None:
+            old_eid = dd.entry_id(old)
+            # Marked before it is removed: its owner must find the reason, never a bare gap.
+            dd.mark_superseded(directory, old_eid, _entry_name_id(name))
+            for f, _ in entries:
+                if _entry_name_id(f.name) == old_eid:
+                    try:
+                        _unlink(f)
+                    except OSError:
+                        pass
+        if _lock_busy(directory, rec):
+            _, target = _lock_paths(directory, rec["lock"]["h"])
+        else:
+            target = directory / "queue"
+        target.mkdir(parents=True, exist_ok=True)
+        (target / name).write_text(json.dumps(rec), encoding="utf-8")
+    return None
+
+
+def _drop_queued_entries(directory: Path | None) -> None:
+    """Remove every queue and lock-waiter entry of this process. Never raises."""
+    if directory is None:
+        return
+    for pattern in (f"queue/*-{os.getpid()}", f"wt/*.waiters/*-{os.getpid()}"):
+        try:
+            for f in directory.glob(pattern):
+                _unlink(f)
+        except OSError:
+            pass
+
+
+def _dedup_follow(directory: Path, eid: str, deadline: float) -> int | None:
+    """Wait for the result of entry `eid` and return its exit code; None when that run vanished
+    without one (the caller queues its own). A superseded entry is followed to its replacement;
+    with no result from it, the answer is the explicit superseded exit."""
+    dd = _sibling_mod("heavy_dedup")
+    poll = _env_float("NUCLEOS_HEAVY_POLL_S", 0.5)
+    sys.stderr.write(f"heavy: waiting for the result of queued run {eid} (same command, same "
+                     "worktree); its output is in that run, not here\n")
+    while True:
+        r = dd.read_result(directory, eid)
+        if r and r.get("outcome") == dd.OUTCOME_DONE:
+            sys.stderr.write(f"heavy: that run ended with exit {r['exit']}\n")
+            return int(r["exit"])
+        replaced = bool(r)
+        head = (r or {}).get("by") or eid
+        try:
+            alive = is_alive(int(head.rsplit("-", 1)[1]), None)
+        except (ValueError, IndexError):
+            alive = False
+        if not alive:
+            if dd.read_result(directory, eid) != r:
+                continue  # published between the two looks
+            if not replaced:
+                return None
+        if not alive or time.time() >= deadline:
+            if replaced:
+                sys.stderr.write(
+                    f"heavy: superseded (exit {dd.EXIT_SUPERSEDED}): a newer request for a "
+                    "changed tree replaced this one and has no result for it; nothing was run "
+                    "here\n")
+                return dd.EXIT_SUPERSEDED
+            sys.stderr.write(
+                f"heavy: QUEUE TIMEOUT (exit {EXIT_QUEUE_TIMEOUT}, infra, retryable): the "
+                "identical run this one waits on has not finished; try again\n")
+            return EXIT_QUEUE_TIMEOUT
+        time.sleep(poll)
+
+
+def _dedup_publish(directory: Path, rec: dict, arrival: int, code: int) -> None:
+    """Hand this run's exit code to whoever attached to it. Never raises."""
+    dd = _sibling_mod("heavy_dedup")
+    if dd is None or not rec.get("dedup_key"):
+        return
+    try:
+        dd.publish_result(directory, f"{arrival}-{rec['pid']}", code)
+        dd.prune(directory)
+    except Exception as exc:
+        sys.stderr.write(f"heavy: could not publish the result: {exc}\n")
+
+
+def _fast_log_rows(directory: Path) -> list[dict]:
+    """The rows with a real run time in the tail of log.jsonl."""
+    rows = []
+    with open(directory / "log.jsonl", "rb") as f:
+        size = f.seek(0, os.SEEK_END)
+        f.seek(max(0, size - FAST_LOG_TAIL_BYTES))
+        for line in f.read().splitlines():
+            if b'"run_s"' not in line:
+                continue
+            try:
+                row = json.loads(line.decode("utf-8"))
+            except ValueError:
+                continue
+            if isinstance(row, dict) and not (row.get("fp_hit") or row.get("stalled")):
+                rows.append(row)
+    return rows
+
+
+def _fast_classify(directory: Path, rec: dict, kind: str, argv: list) -> None:
+    """Mark `rec` fast when the history of this command predicts a short run."""
+    fl = _sibling_mod("heavy_fastlane")
+    if fl is None:
+        return
+    try:
+        key = fl.shape_key(kind, _log_argv(argv), os.getcwd())
+        pred = fl.predict_run_s(_fast_log_rows(directory), key)
+    except Exception:
+        return
+    if fl.is_fast(pred):
+        rec["fast"] = True
+        rec["pred_run_s"] = pred
+
+
+def _fast_split(held_ents: list) -> tuple[list, list]:
+    """(regular, fast-lane) held entries. The fast one is outside every regular count, so the
+    ceiling for regular jobs is what it was."""
+    return ([e for e in held_ents if e[1].get("lane") != LANE_FAST],
+            [e for e in held_ents if e[1].get("lane") == LANE_FAST])
+
+
+def _fast_candidate(order: list, name: str, held_ents: list) -> bool:
+    """Whether `name` is the first fast entry of the queue and the fast slot is free."""
+    fl = _sibling_mod("heavy_fastlane")
+    if fl is None or len(_fast_split(held_ents)[1]) >= fl.MAX_FAST_RUNNING:
+        return False
+    queued = fl.order_queue(order, lambda e: bool(e[1].get("fast")))
+    return bool(queued and queued[0][1].get("fast") and queued[0][0].name == name)
+
+
+def _fast_fits(hc, rec: dict, regular: list, fast_running: int, pr, dk) -> bool:
+    """Whether the reserved slot may start `rec` now: disk busy known and below the gate, and, in
+    dynamic mode, RAM and cores for one job more. False on any error."""
+    try:
+        fl = _sibling_mod("heavy_fastlane")
+        busy = dk.get("busy_pct") if isinstance(dk, dict) else None
+        try:
+            gate = float(os.environ.get("NUCLEOS_HEAVY_DISK_BUSY_PCT", ""))
+        except ValueError:
+            gate = fl.GATING_DEFAULT
+        if not fl.fast_slot_admissible(busy, gate, fast_running):
+            return False
+        if hc is None or hc.admission_mode() != "dynamic":
+            return True
+        n = max(1, len(regular))
+        ok, _ = hc.dynamic_fit(
+            n, pr, float("inf"), n + 1, True, disk=dk,
+            held_pred_cores=hc.held_pred_cores(regular), head_cls=rec.get("cls"),
+            reserved_mb=hc.held_reserved_mb(regular),
+            head_pred_mem_mb=rec.get("pred_mem_mb"), head_pred_cores=rec.get("pred_cores"),
+            suspended=hc.any_suspended(regular))
+        return bool(ok)
+    except Exception:
+        return False
 
 
 def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int, dyn: bool,
@@ -1080,6 +1452,8 @@ def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int,
         hpath = held_dir / str(fpid)
         if fpid == me or hpath.exists() or w + wt > capacity():
             break
+        if _lock_busy(directory, r):
+            continue  # it cannot start: it moves to its lock's waiters on its own poll
         adm = None
         if dyn:
             try:
@@ -1102,11 +1476,13 @@ def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int,
             frec["adm"] = adm
         frec["admitted_at"] = time.time()
         try:
+            _take_lock(directory, frec)
             if hw is not None:
                 hw.retry_io(lambda: hpath.write_text(json.dumps(frec), encoding="utf-8"))
             else:
                 hpath.write_text(json.dumps(frec), encoding="utf-8")
         except OSError:
+            _drop_lock(directory, frec)
             try:
                 hpath.unlink()
             except OSError:
@@ -1116,12 +1492,14 @@ def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int,
             _unlink(f)
         except FileNotFoundError:
             # The waiter is gone (reaped, or it left): nobody will claim this record.
+            _drop_lock(directory, frec)
             try:
                 _unlink(hpath)
             except OSError:
                 pass
             continue
         except OSError:
+            _drop_lock(directory, frec)
             try:
                 _unlink(hpath)
             except OSError:
@@ -1318,8 +1696,10 @@ def _note_wait_why(directory: Path, qfile: Path, rec: dict, why: list) -> bool:
 def acquire_token(directory: Path, rec: dict, wait_cap: float,
                   arrival_ns: int | None = None, light=None) -> tuple[bool, float]:
     """Queue, wait for the head position and room, then hold. Returns (admitted, waited_s).
-    Not admitted means the wait cap expired; the queue entry is gone either way (when
-    admitted it has become the holder file).
+    Not admitted means the wait cap expired, or `rec["bounced"]` (somebody else took the
+    worktree lock it needs: wait for it again) or `rec["superseded"]`. The queue entry is gone
+    from queue/ either way (when admitted it has become the holder file). Admission takes the
+    lock of `rec["lock"]`, and may use the reserved fast slot (`rec["lane"] == "fast"`).
 
     `light`, when given, is tried while queued (first right after the static check fails, then
     every NUCLEOS_HEAVY_LIGHT_RETRY_S), always OUTSIDE the Mutex hold since it takes the Mutex
@@ -1328,6 +1708,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
     queue_dir, held_dir = directory / "queue", directory / "held"
     # A re-queue (pool slot handed back) must not carry the previous admission's record.
     rec.pop("adm", None)
+    rec.pop("lane", None)
     me = os.getpid()
     poll = _env_float("NUCLEOS_HEAVY_POLL_S", 0.5)
     t0 = time.time()
@@ -1360,12 +1741,22 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
             queue_dir.mkdir(parents=True, exist_ok=True)
             held_dir.mkdir(parents=True, exist_ok=True)
             _sweep_held_tmp(directory)
+            if _superseded(directory, qfile.name):
+                rec["superseded"] = True
+                return False, 0.0
+            # The entry may have been written at enqueue (dedup) and granted since.
+            if (g := _granted(held_dir, me, rec, qfile.name)) is not None:
+                if g.get("adm"):
+                    rec["adm"] = g["adm"]
+                admitted = True
+                return True, 0.0
             qfile.write_text(json.dumps(rec), encoding="utf-8")
             queued = True
         last_pos = 1
         while True:
             position = 0
             cand = False  # first non-suite waiter behind a head the suite cap holds back
+            fast = False  # first fast entry, with the reserved slot free
             if shadow is not None:
                 shadow.tick()
             # Lock-free look first: a waiter that is not the head, or a head that does not
@@ -1409,8 +1800,15 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                         need = cand
                     elif shadow is None and not dyn:
                         lheld = sum(int(r.get("weight") or 1) for _, r in
-                                    _entries(held_dir, reap=False, alive=_alive_c))
+                                    _fast_split(_entries(held_dir, reap=False,
+                                                         alive=_alive_c))[0])
                         need = lheld + rec["weight"] <= capacity()
+                    if lpos and rec.get("fast"):
+                        fast = _fast_candidate(lorder, qfile.name,
+                                               _entries(held_dir, reap=False, alive=_alive_c))
+                        need = need or fast
+                    if lpos and _lock_busy(directory, rec):
+                        need = True  # move to the lock's waiters
                     if not need:
                         position = lpos
                         if position != 1:
@@ -1421,13 +1819,17 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
             # sleep to prime its CPU sample). A fresh shared sample (probe.json) is reused by
             # anyone, so a new head decides on this very poll; only a waiter that was the head
             # on the previous poll takes a new one, and only when it may need it.
-            pr, probed = (_poll_probe(hc, directory, last_pos <= 1 or cand) if dyn and need
-                          else (None, False))
-            dk = (_disk_sample(hc, directory, force=lqueued > 1) if probed else None)
+            pr, probed = (_poll_probe(hc, directory, last_pos <= 1 or cand or fast)
+                          if dyn and need else (None, False))
+            dk = (_disk_sample(hc, directory, force=lqueued > 1 or fast)
+                  if probed or (fast and hc is not None) else None)
+            if probed and pr is not None:
+                _auto_snapshot(hc, directory, pr, dk)
             with (Mutex(directory) if need else _NoMutex()) as mx:
               if need:
                 q_ents = _entries(queue_dir, alive=_alive_c)
-                held_ents = _entries(held_dir, alive=_alive_c)
+                all_held = _entries(held_dir, alive=_alive_c)
+                held_ents, fast_ents = _fast_split(all_held)
                 mx.mark("entries")
                 order = _queue_order(q_ents, directory, _alive_c)
                 mx.mark("order")
@@ -1450,19 +1852,30 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                     queued = False
                     admitted = True
                     return True, time.time() - t0
+                if _superseded(directory, qfile.name):
+                    rec["superseded"] = True
+                    return False, time.time() - t0
+                if position and _lock_busy(directory, rec):
+                    _to_waiters(directory, rec, qfile)
+                    queued = False
+                    rec["bounced"] = True
+                    return False, time.time() - t0
+                fast = bool(rec.get("fast") and _fast_candidate(order, qfile.name, all_held))
+                regular_turn = position == 1 or bypass_pos
                 if position == 0:
                     # Our own entry vanished (state wiped): put it back and carry on.
                     qfile.parent.mkdir(parents=True, exist_ok=True)
                     held_dir.mkdir(parents=True, exist_ok=True)
                     qfile.write_text(json.dumps(rec), encoding="utf-8")
-                elif position == 1 or bypass_pos:
+                elif regular_turn or fast:
                     static_fit = held + rec["weight"] <= capacity()
-                    if shadow is not None:
+                    if shadow is not None and regular_turn:
                         shadow.observe(held_recs, static_fit)
                     fit = static_fit
                     bp, blocked, why_now, res_adm = None, False, None, None
-                    if dyn and not probed:
-                        # Just reached the head: no fresh probe yet, decide on the next poll.
+                    if not regular_turn or (dyn and not probed):
+                        # Only the fast slot is open to it, or it just reached the head and
+                        # has no fresh probe yet (decide on the next poll).
                         fit = False
                     elif dyn:
                         adm = None
@@ -1541,9 +1954,14 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                                 denials.note(rec.get("cls"), adm)
                             except Exception:
                                 pass
+                    if (not fit and fast and (probed or not dyn)
+                            and _fast_fits(hc, rec, held_ents, len(fast_ents), pr, dk)):
+                        fit, hold = True, None
+                        rec["lane"] = LANE_FAST
                     mx.mark("decision")
                     if fit:
                         rec["admitted_at"] = time.time()
+                        _take_lock(directory, rec)
                         (held_dir / str(me)).write_text(json.dumps(rec), encoding="utf-8")
                         try:
                             _unlink(qfile)
@@ -1557,13 +1975,16 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                                 _unlink(held_dir / str(me))
                             except OSError:
                                 pass
+                            _drop_lock(directory, rec)
+                            rec.pop("lane", None)
                             fit = False
                         if fit:
                             mx.mark("write")
                             queued = False
                             admitted = True
                             try:
-                                if not bypass_pos:  # order[1:] is not behind a bypassing waiter
+                                # order[1:] is not behind a bypassing or fast-lane waiter
+                                if not bypass_pos and rec.get("lane") != LANE_FAST:
                                     _grant_followers(
                                         hc, directory, order, len(held_recs) + 1,
                                         held + int(rec["weight"]), dyn and probed, pr, dk,
@@ -1592,6 +2013,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                             _unlink(held_dir / str(me))  # granted too, in the same instant
                         except OSError:
                             pass
+                        _drop_lock(directory, rec)
                     queued = False
                     admitted = True
                     return True, time.time() - t0
@@ -1634,7 +2056,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
             if now - last_report >= 30:
                 last_report = now
                 sys.stderr.write(_wait_line(now - t0, position, hold))
-            time.sleep(bo.next(head=position <= 1 or cand) if bo is not None else poll)
+            time.sleep(bo.next(head=position <= 1 or cand or fast) if bo is not None else poll)
     finally:
         if queued:
             try:
@@ -1732,8 +2154,9 @@ _FMT_LIGHT_ENTRY = {"n": 0, "mem_mb": 300.0, "run_s": 10.0, "cores": 1.0, "light
 def try_light_lane(directory: Path, rec: dict, argv: list[str], verdict, kind: str,
                    warm: bool) -> bool:
     """Start a proven-small class without a token while the budget is full. On True the run
-    is registered in `light/<pid>` (counted against NUCLEOS_HEAVY_LIGHT_MAX, reaped like any
-    holder) and the caller must `release_light` when it ends. Never raises: any doubt is False,
+    is registered in `light/<pid>` (counted against NUCLEOS_HEAVY_LIGHT_MAX, or
+    NUCLEOS_HEAVY_LIGHT_TOOL_MAX for a static go/npx entry; reaped like any holder) and the
+    caller must `release_light` when it ends. Never raises: any doubt is False,
     which leaves the request in the ordinary queue. The light lane is not disk-gated: it only
     runs proven-small, non-build classes, which write little."""
     try:
@@ -1753,6 +2176,10 @@ def try_light_lane(directory: Path, rec: dict, argv: list[str], verdict, kind: s
         entry = hc.light_entry(hc.load_light(directory), cls)
         if entry is None and fmt:
             entry = dict(_FMT_LIGHT_ENTRY)  # nothing learned yet: rustfmt is small by nature
+        # go/npx with no qualifying learned entry: a static one, under its own cap (tool runs).
+        tool = entry is None and not fmt and hc.tool_light_entry(cls) is not None
+        if tool:
+            entry = hc.tool_light_entry(cls)
         if entry is None:
             return False
         p = hc.probe()
@@ -1765,10 +2192,14 @@ def try_light_lane(directory: Path, rec: dict, argv: list[str], verdict, kind: s
         light_dir = directory / "light"
         with Mutex(directory):
             light_dir.mkdir(parents=True, exist_ok=True)
-            if len(_entries(light_dir)) >= hc.light_max():
+            runs = _entries(light_dir)
+            n_tool = sum(1 for _, r in runs if r.get("tool"))
+            if (n_tool >= hc.light_tool_max() if tool
+                    else len(runs) - n_tool >= hc.light_max()):
                 return False
             (light_dir / str(os.getpid())).write_text(
-                json.dumps({"pid": os.getpid(), "ctime": rec.get("ctime"), "cls": cls}),
+                json.dumps({"pid": os.getpid(), "ctime": rec.get("ctime"), "cls": cls,
+                            "tool": tool}),
                 encoding="utf-8")
         return True
     except Exception:
@@ -1879,9 +2310,14 @@ def reap_dead_locks(directory: Path, timeout: float = 2.0) -> list[str]:
 
 def acquire_lock(directory: Path, h: str, rec: dict, wait_cap: float,
                  fail_on_hold: bool = False, *,
-                 why: dict | None = None) -> tuple[bool, float, int]:
+                 why: dict | None = None,
+                 arrival_ns: int | None = None) -> tuple[bool, float, int]:
     """Take the worktree lock, waiting in `<hash>.waiters` by (priority, arrival). Holds no
     token while it waits. Returns (acquired, waited_s, arrival_ns).
+
+    A `rec` with a "lock" key only WAITS: once the lock is free and it is first, its entry moves
+    to queue/ and True means "go queue for a token"; admission is what takes the lock. Such a
+    wait may also end with `waited_on` = superseded.
 
     `fail_on_hold` gives up at once when the holder is a `hold-worktree` session (a gate):
     it keeps the tree for its whole run, 30-50 min here, so an agent capped at 540 s can
@@ -1892,7 +2328,8 @@ def acquire_lock(directory: Path, h: str, rec: dict, wait_cap: float,
     me = os.getpid()
     poll = _env_float("NUCLEOS_HEAVY_POLL_S", 0.5)
     t0 = time.time()
-    arrival = time.time_ns()
+    arrival = arrival_ns or time.time_ns()
+    at_admission = bool(rec.get("lock"))
     wfile = wdir / f"{_prio_tag(rec['prio'])}-{arrival}-{me}"
     mine = (int(rec["prio"]), arrival)
     queued = False
@@ -1954,6 +2391,16 @@ def acquire_lock(directory: Path, h: str, rec: dict, wait_cap: float,
                         queued_reaped = True
                     holder = _read_lock(lock, _alive_c)
                     mx.mark("holder")
+                    if at_admission and _superseded(directory, wfile.name):
+                        _leave_waiters(wfile, wdir)
+                        queued = False
+                        if why is not None:
+                            why["waited_on"] = "superseded"
+                        return False, time.time() - t0, arrival
+                    if at_admission and holder is not None and holder.get("pid") == me:
+                        _leave_waiters(wfile, wdir)
+                        queued = False
+                        return True, time.time() - t0, arrival
                     if holder is not None and holder.get("pid") == me:
                         # Handed over by the previous holder on its release.
                         lock.write_text(json.dumps(dict(rec, acquired=time.time())),
@@ -1993,14 +2440,26 @@ def acquire_lock(directory: Path, h: str, rec: dict, wait_cap: float,
                         ahead = [f for f, _ in _entries(wdir, alive=_alive_c)
                                  if f.name != wfile.name and _wkey_aged(f) < _wkey_aged(wfile)]
                         if not ahead:
-                            lock.write_text(json.dumps(dict(rec, acquired=time.time())),
-                                            encoding="utf-8")
+                            if at_admission:
+                                qdir = directory / "queue"
+                                qdir.mkdir(parents=True, exist_ok=True)
+                                (qdir / wfile.name).write_text(json.dumps(rec),
+                                                               encoding="utf-8")
+                            else:
+                                lock.write_text(json.dumps(dict(rec, acquired=time.time())),
+                                                encoding="utf-8")
                             _leave_waiters(wfile, wdir)
                             queued = False
                             return True, time.time() - t0, arrival
                     if not queued or not wfile.exists():
+                        wdir.mkdir(parents=True, exist_ok=True)
                         wfile.write_text(json.dumps(rec), encoding="utf-8")
                         queued = True
+                        if at_admission:
+                            try:
+                                _unlink(directory / "queue" / wfile.name)
+                            except OSError:
+                                pass
             now = time.time()
             if now - t0 >= wait_cap:
                 sys.stderr.write(
@@ -2036,8 +2495,9 @@ def acquire_lock(directory: Path, h: str, rec: dict, wait_cap: float,
 
 
 def release_lock(directory: Path, h: str):
-    """Release, handing the lock straight to the first waiter. Returns (pid, ctime,
-    will_ask_token) of the successor, or None."""
+    """Release, handing the lock straight to the first waiter, unless that waiter takes it at
+    admission (it is only woken). Returns (pid, ctime, will_ask_token) of the successor, or
+    None."""
     lock, wdir = _lock_paths(directory, h)
     with Mutex(directory):
         try:
@@ -2055,6 +2515,8 @@ def release_lock(directory: Path, h: str):
         if not waiting:
             return None
         f, wrec = waiting[0]
+        if wrec.get("lock"):
+            return wrec["pid"], wrec.get("ctime"), True
         wrec = dict(wrec, start=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                     acquired=time.time())
         lock.write_text(json.dumps(wrec), encoding="utf-8")
@@ -2065,12 +2527,17 @@ def release_lock(directory: Path, h: str):
         return wrec["pid"], wrec.get("ctime"), not wrec.get("hold")
 
 
-def await_successor(directory: Path, succ, limit: float = 2.0) -> None:
+def await_successor(directory: Path, succ, limit: float | None = None) -> None:
     """Keep the token until the lock's new owner is in the machine queue (or holds a token),
-    so a request that was already queued cannot slip in between the two."""
+    so a request that was already queued cannot slip in between the two. The wait is bounded
+    (NUCLEOS_HEAVY_SUCCESSOR_WAIT_S, default 10 s): a successor on a loaded machine can need
+    more than the old 2 s to wake, poll and enqueue, and a shorter bound let an already-queued
+    lower-priority request take the token first (ticket #648)."""
     if not succ or not succ[2]:
         return
     pid, ctime, _ = succ
+    if limit is None:
+        limit = _env_float("NUCLEOS_HEAVY_SUCCESSOR_WAIT_S", 10.0)
     end = time.time() + limit
     queue_dir = directory / "queue"
     while time.time() < end:
@@ -2190,6 +2657,21 @@ def sweep(directory: Path, timeout: float = MUTEX_WAIT_S) -> dict:
     return counts
 
 
+def _warm_evict(directory: Path, floor: bool) -> None:
+    """Warm-dir eviction (scripts/heavy_warm_evict.py): `floor` runs the disk-floor pass now,
+    else the throttled detached pass. Outside the Mutex, fail-open, silent."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import heavy_warm_evict as we  # type: ignore
+
+        if floor:
+            we.floor_pass(directory, _dev_home(), is_alive)
+        else:
+            we.maybe_spawn_pass(directory, _dev_home())
+    except Exception:
+        pass
+
+
 def maybe_sweep(directory: Path) -> None:
     """Throttled sweep after a broker run: at most once per SWEEP_EVERY_S (the stamp), a
     short Mutex wait, silent, and never when the broker is bypassed."""
@@ -2197,6 +2679,7 @@ def maybe_sweep(directory: Path) -> None:
         if os.environ.get("NUCLEOS_HEAVY") == "0":
             return
         directory = Path(directory)
+        _warm_evict(directory, False)
         stamp = directory / SWEEP_STAMP
         try:
             if time.time() - stamp.stat().st_mtime < SWEEP_EVERY_S:
@@ -3290,6 +3773,29 @@ def apply_cargo_jobs(env: dict | None, argv: list[str], pred_cores,
         return None
 
 
+def apply_test_threads(env: dict | None, cls, logical: int, suites_held: int) -> int | None:
+    """Give a full-suite child its share of the CPUs through the environment: NEXTEST_TEST_THREADS
+    and RUST_TEST_THREADS = max(2, logical // suites_held), plus NUCLEOS_HEAVY_CPU_SHARE for the
+    record. A variable already in `env` is never overridden; NUCLEOS_HEAVY_CPU_SHARE=0 turns the
+    whole thing off. Returns the share, or None when nothing was set. Never raises."""
+    try:
+        if env is None:
+            return None
+        hc = _cost_mod()
+        if hc is None or not hc.is_suite_class(cls):
+            return None
+        if env.get("NUCLEOS_HEAVY_CPU_SHARE") == "0" or os.environ.get("NUCLEOS_HEAVY_CPU_SHARE") == "0":
+            return None
+        n = int(hc.cpu_share(logical, suites_held))
+        for k in ("NEXTEST_TEST_THREADS", "RUST_TEST_THREADS"):
+            if not env.get(k):
+                env[k] = str(n)
+        env.setdefault("NUCLEOS_HEAVY_CPU_SHARE", str(n))
+        return n
+    except Exception:
+        return None
+
+
 SCCACHE_DEFAULT_PORT = "4226"  # sccache's own default, pinned so every job meets one server
 
 
@@ -3297,10 +3803,20 @@ def pin_sccache_env(env: dict) -> dict:
     """Make every cargo child talk to ONE sccache server with ONE cache. The server is per port
     and takes its dir/size from whichever client starts it first, so jobs that differ in these
     vars (or in the user env they inherit) split the cache. Existing values win (override).
+
+    CARGO_INCREMENTAL=0: the dev profile compiles workspace members incrementally, and sccache
+    refuses every incremental compile (`CannotCache(incremental)` in its log, measured
+    2026-12-09 for nucleos_base). With it off the members become cacheable across target dirs.
+    The value is a constant, so it is byte-identical in every worktree.
+
+    SCCACHE_IDLE_TIMEOUT=0: the server stays up between jobs instead of exiting when idle and
+    being restarted by a rustc inside some job's kill-on-close job (see ensure_sccache_server).
     Edits env in place and returns it."""
+    env.setdefault("SCCACHE_IDLE_TIMEOUT", "0")
     env.setdefault("SCCACHE_DIR", str(_dev_home() / "sccache"))
     env.setdefault("SCCACHE_CACHE_SIZE", "10G")
     env.setdefault("SCCACHE_SERVER_PORT", SCCACHE_DEFAULT_PORT)
+    env.setdefault("CARGO_INCREMENTAL", "0")
     return env
 
 
@@ -3309,6 +3825,82 @@ def _sccache_exe(env: dict) -> str | None:
     if wrapper and "sccache" in os.path.basename(wrapper).lower() and os.path.exists(wrapper):
         return wrapper
     return shutil.which("sccache", path=env.get("PATH"))
+
+
+def _sccache_wrapper(env: dict) -> str | None:
+    """The sccache a cargo child will wrap rustc with, or None when it uses none. Cargo's own
+    precedence: RUSTC_WRAPPER (even empty), CARGO_BUILD_RUSTC_WRAPPER, then
+    `build.rustc-wrapper` in the user-level cargo config."""
+    wrapper = env.get("RUSTC_WRAPPER", env.get("CARGO_BUILD_RUSTC_WRAPPER"))
+    if wrapper is None:
+        import tomllib
+
+        home = Path(env.get("CARGO_HOME") or (_own_profile(env) + "/.cargo"))
+        cfg = home / "config.toml"
+        if not cfg.is_file():
+            cfg = home / "config"
+        if not cfg.is_file():
+            return None
+        data = tomllib.loads(cfg.read_text(encoding="utf-8"))
+        wrapper = (data.get("build") or {}).get("rustc-wrapper")
+    if not isinstance(wrapper, str) or "sccache" not in os.path.basename(wrapper).lower():
+        return None
+    return _sccache_exe(dict(env, RUSTC_WRAPPER=wrapper))
+
+
+def ensure_sccache_server(env: dict, timeout: float = 15.0) -> None:
+    """Start the shared sccache server OUTSIDE any job's kill-on-close job, before the child that
+    would otherwise start it is spawned.
+
+    WHY (#802, #811): the first rustc client starts the server, so it was born inside that run's
+    job object and died with it (normal exit, stall or pressure kill), cutting every other build's
+    connection ("error reading compile response from server ... os error 10054").
+
+    A non-zero exit means a server already runs. An isolated broker (NUCLEOS_HEAVY_DIR, the
+    tests) never starts one, since it would take over the machine's port with its own cache dir;
+    NUCLEOS_HEAVY_SCCACHE_START=1/0 forces it on or off. Best effort: never raises."""
+    try:
+        switch = env.get("NUCLEOS_HEAVY_SCCACHE_START")
+        if switch == "0" or (switch != "1" and env.get("NUCLEOS_HEAVY_DIR")):
+            return
+        exe = _sccache_wrapper(env)
+        if not exe:
+            return
+        # DEVNULL: a server that inherits a pipe keeps it open and the reader waits for ever.
+        # cwd: on Windows a long-lived server would pin the worktree it was started in.
+        kw: dict = dict(env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, timeout=timeout, cwd=tempfile.gettempdir())
+        cmd = [exe, "--start-server"]
+        if os.name != "nt":
+            subprocess.run(cmd, start_new_session=True, **kw)
+            return
+        no_window, breakaway = 0x08000000, 0x01000000  # CREATE_BREAKAWAY_FROM_JOB
+        try:
+            subprocess.run(cmd, creationflags=no_window | breakaway, **kw)
+        except OSError:
+            # An outer job that forbids breakaway refuses CreateProcess.
+            subprocess.run(cmd, creationflags=no_window, **kw)
+    except Exception:
+        pass
+
+
+def _ensure_sccache_wmi_fallback(env: dict) -> None:
+    """#805: start the shared sccache server outside our jobs (heavy_sccache_server.py). Fails
+    open: a missing module or any error changes nothing."""
+    try:
+        exe = _sccache_exe(env)
+        if not exe or os.name != "nt":
+            return
+        if os.environ.get("NUCLEOS_HEAVY_LOCAL") or os.environ.get("NUCLEOS_HEAVY_DIR"):
+            return  # the broker's tests / an isolated broker: never start a real server
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import heavy_sccache_server  # type: ignore
+
+        heavy_sccache_server.ensure_server(env, exe)
+    except Exception:
+        pass
 
 
 def sccache_counters(env: dict, timeout: float = 5.0) -> dict | None:
@@ -3527,6 +4119,25 @@ def _rehome(value: str, own: str) -> tuple[str, bool]:
     return _PROFILE_PATH_RE.sub(sub, value), changed
 
 
+REPRO_LINK_ARG = "link-arg=-Wl,--no-insert-timestamp"
+
+
+def with_reproducible_link(flags: list, triple: str) -> list:
+    """`flags` plus `-C link-arg=-Wl,--no-insert-timestamp` for a windows-gnu triple.
+
+    Why: sccache cannot cache proc-macro crates, so each target dir links its own proc-macro
+    DLL. The MinGW linker stamps the build time into the PE header (TimeDateStamp, offset 128
+    here). Measured 2026-12-09: serde_derive's DLL in three target dirs differed in that ONE
+    byte. sccache hashes every `--extern` file, so all crates that use a proc-macro
+    (serde, tokio, sqlx, ...: 53 of 303 units for nucleos-base) missed in every new target
+    dir. Without the stamp the DLL is byte-identical. Same flag as in .cargo/config.toml.
+    Returns a new list. Other triples, or a flag already present, are left as they were."""
+    flags = list(flags)
+    if "windows-gnu" in triple and REPRO_LINK_ARG not in flags:
+        flags += ["-C", REPRO_LINK_ARG]
+    return flags
+
+
 def foreign_profile_env(environ, config_path=None) -> dict:
     """Env overrides for a user-level cargo config that names ANOTHER user's profile.
 
@@ -3552,7 +4163,7 @@ def foreign_profile_env(environ, config_path=None) -> dict:
             if changed:
                 out["CARGO_BUILD_RUSTC_WRAPPER"] = new if Path(new).is_file() else ""
         if not any(k in environ for k in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")):
-            for tbl in (cfg.get("target") or {}).values():
+            for triple, tbl in (cfg.get("target") or {}).items():
                 flags = tbl.get("rustflags") if isinstance(tbl, dict) else None
                 if isinstance(flags, str):
                     flags = flags.split()
@@ -3560,7 +4171,10 @@ def foreign_profile_env(environ, config_path=None) -> dict:
                     continue
                 fixed = [_rehome(str(f), own) for f in flags]
                 if any(c for _, c in fixed):
-                    out["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(f for f, _ in fixed)
+                    # This env var replaces every config tier's rustflags, the repo's
+                    # .cargo/config.toml included, so it must carry the repo's flag too.
+                    flags = with_reproducible_link([f for f, _ in fixed], str(triple))
+                    out["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
                     break
         return out
     except Exception:
@@ -3712,6 +4326,41 @@ def _own_target_dir_config(argv: list[str], root: str, cwd: str | None) -> bool:
             return False
 
 
+MIN_FREE_GB_DEFAULT = 20.0  # gate_seed.py seeds from 10 GB; a debug build needs more headroom
+
+
+def disk_floor_check(argv: list[str], root: str | None = None) -> str | None:
+    """Free-disk preflight (#680): a cargo build/test job whose target dir sits on a drive with
+    less than NUCLEOS_HEAVY_MIN_FREE_GB (default 20, 0 = off) free must not start: it died
+    half-way with os error 112 / Errno 28 and corrupted the broker's own writes. Returns the
+    one-line refusal, or None. NUCLEOS_HEAVY_FAKE_FREE_GB fakes the free space (tests). Fails
+    open: a drive that cannot be measured never blocks."""
+    try:
+        if not _is_cargo(argv) or _cargo_subcommand(argv) in _NO_TD_SUBCOMMANDS:
+            return None
+        raw = os.environ.get("NUCLEOS_HEAVY_MIN_FREE_GB")
+        floor = float(raw) if raw not in (None, "") else MIN_FREE_GB_DEFAULT
+        if floor <= 0:
+            return None
+        flagged = _flag_values(_cargo_args(argv), "--target-dir")
+        td = ((flagged[-1] if flagged else None) or os.environ.get("CARGO_TARGET_DIR")
+              or os.environ.get("CARGO_BUILD_TARGET_DIR")
+              or injected_target_dir(argv, root or os.getcwd()) or os.getcwd())
+        probe = Path(td).absolute()
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        fake = os.environ.get("NUCLEOS_HEAVY_FAKE_FREE_GB")
+        free = float(fake) if fake else shutil.disk_usage(str(probe)).free / 1024 ** 3
+        if free >= floor:
+            return None
+        drive = probe.drive or str(probe)
+        return (f"heavy: only {free:.1f} GB free on {drive} (target dir {td}), below the "
+                f"{floor:g} GB floor; nothing was compiled - free space or set "
+                "NUCLEOS_HEAVY_MIN_FREE_GB (0 = off)")
+    except Exception:
+        return None
+
+
 def injected_target_dir(argv: list[str], root: str, cwd: str | None = None) -> str | None:
     """Whether a cargo child that named no target dir gets one from the broker's pool: the
     root the pool dirs live in when it does, else None. WHICH pool dir is decided by a lease
@@ -3741,17 +4390,50 @@ def injected_target_dir(argv: list[str], root: str, cwd: str | None = None) -> s
 # in the broker's state dir, never under the td root.
 
 
-def target_slots() -> int:
+def _derived_slots() -> int:
     try:
-        return max(1, int(os.environ.get("NUCLEOS_HEAVY_TARGET_SLOTS") or 4))
-    except ValueError:
+        return int(_cost_mod().derived_target_slots(os.cpu_count() or 1))
+    except Exception:
         return 4
 
 
+def _auto_value(name: str, fixed: int) -> tuple[int, dict | None]:
+    """(effective value, info) of an auto number: `fixed` when its mode is fixed or anything
+    fails (see heavy_cost.auto_effective)."""
+    try:
+        hc = _cost_mod()
+        if hc is not None:
+            return hc.auto_effective(name, fixed, state_dir())
+    except Exception:
+        pass
+    return fixed, None
+
+
+def target_slots_fixed() -> int:
+    try:
+        return max(1, int(os.environ.get("NUCLEOS_HEAVY_TARGET_SLOTS") or _derived_slots()))
+    except ValueError:
+        return _derived_slots()
+
+
+def target_slots() -> int:
+    """Pool slots in use: the fixed count (NUCLEOS_HEAVY_TARGET_SLOTS, default derived), or in
+    mode `auto` (config `target_slots_mode` / NUCLEOS_HEAVY_TARGET_SLOTS_MODE) the live value,
+    never below the fixed count, its ceiling H(max_jobs)."""
+    return _auto_value("target_slots", target_slots_fixed())[0]
+
+
 def target_slots_source() -> str:
-    """Where `target_slots()` read its value: `default` or `env NUCLEOS_HEAVY_TARGET_SLOTS=<raw>`."""
+    """Where `target_slots()` read its value: `derived` (from the CPU count) or
+    `env NUCLEOS_HEAVY_TARGET_SLOTS=<raw>`."""
     raw = os.environ.get("NUCLEOS_HEAVY_TARGET_SLOTS")
-    return f"env NUCLEOS_HEAVY_TARGET_SLOTS={raw}" if raw else "default"
+    if raw:
+        try:
+            int(raw)
+            return f"env NUCLEOS_HEAVY_TARGET_SLOTS={raw}"
+        except ValueError:
+            pass
+    return "derived"
 
 
 def _wait_split(wait_token: float, wait_slot: float) -> dict:
@@ -4139,6 +4821,19 @@ def registry_write(directory: Path, target_dir: str, fingerprint: str, worktree:
     os.replace(tmp, path)
 
 
+def _ensure_disk_floor(directory: Path, lease) -> None:
+    """Reclaim pool disk below the free-space floor (heavy_disk.py). Fail-open."""
+    try:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import heavy_disk  # type: ignore
+
+        heavy_disk.ensure_floor(directory, lease, globals())
+    except Exception as exc:
+        sys.stderr.write(f"heavy: disk floor check skipped: {exc}\n")
+
+
 def registry_forget(directory: Path, target_dir: str) -> None:
     try:
         _td_path(directory, target_dir).unlink()
@@ -4387,7 +5082,20 @@ def cap_prefix() -> str:
 
 
 def cap_max() -> int:
-    """Most concurrent brokers one prefix may have in flight; 0 turns the cap off."""
+    """Most concurrent brokers one prefix may have in flight; 0 turns the cap off. In mode `auto`
+    (config `cap_max_mode` / NUCLEOS_HEAVY_CAP_MAX_MODE) it follows the effective suite_cap - 1,
+    never below the fixed value: the last suite place stays free for the gate."""
+    fx = cap_max_fixed()
+    try:
+        hc = _cost_mod()
+        if fx > 0 and hc is not None and hc.auto_mode("cap_max") == "auto":
+            return max(fx, hc.suite_cap() - 1)
+    except Exception:
+        pass
+    return fx
+
+
+def cap_max_fixed() -> int:
     try:
         return max(0, int(os.environ.get("NUCLEOS_HEAVY_CAP_MAX", DEFAULT_CAP_MAX)))
     except ValueError:
@@ -4477,6 +5185,84 @@ def _broker_run(args: list[str], held: bool = False) -> int:
         time.sleep(_env_float("NUCLEOS_HEAVY_POLL_S", 0.5))
 
 
+START_MARKER_ENV = "NUCLEOS_START_MARKER"
+START_GUARD_ENV = "NUCLEOS_START_GUARD"
+# How long an admitted command waits for the executor's removal guard to drop before it spawns
+# anyway (NUCLEOS_START_GUARD_WAIT_S). The guard only outlives a removal that is still running.
+START_GUARD_WAIT_S = 1800.0
+
+
+def _touch(path: str) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    os.close(os.open(path, os.O_WRONLY | os.O_CREAT, 0o644))
+
+
+def mark_seen(held: bool = False) -> None:
+    """Tell the verify executor this command is queued: `<NUCLEOS_START_MARKER>.seen`. Until the
+    command is admitted nothing of it uses the unit's warm dir, so the executor may remove it. A
+    session that only holds the worktree (`hold-worktree`) is not a command and writes nothing.
+    Fail-open: no variable or no write means the executor keeps the dir pinned, as before."""
+    base = os.environ.get(START_MARKER_ENV)
+    if held or not base:
+        return
+    try:
+        _touch(base + ".seen")
+    except Exception:
+        pass
+
+
+def _guard_up(guard: str) -> bool:
+    """The executor's sweep is still deciding about, or removing, the warm dir: the guard file
+    exists and the process that raised it is alive. The content is `<pid>` or `<pid> <creation
+    time>`; with a creation time a reused pid is not the daemon. A guard a dead daemon left behind
+    does not count."""
+    if not os.path.exists(guard):
+        return False
+    try:
+        parts = Path(guard).read_text().split()
+        pid = int(parts[0])
+        ctime = int(parts[1]) if len(parts) > 1 else None
+    except (OSError, ValueError, IndexError):
+        return True  # being written or deleted right now: assume it is up
+    return is_alive(pid, ctime)
+
+
+def mark_started(held: bool = False) -> int | None:
+    """Tell the verify executor this command is admitted, before it spawns anything: create
+    `<NUCLEOS_START_MARKER>.started`, THEN wait while the removal guard exists. The sweep creates
+    the guard and THEN looks for `.started`, so whichever file is created second sees the other:
+    either the sweep keeps the dir, or this call returns only after the sweep finished with it
+    (the command then recreates what it needs). Fail-open: when `.started` cannot be written the
+    `.seen` mark is withdrawn, so the executor keeps the dir pinned rather than think it queued.
+    Returns None to go on and spawn, or EXIT_QUEUE_TIMEOUT (retry) when the command must not run:
+    the guard is still up at the deadline, or neither marker could be written or withdrawn."""
+    base = os.environ.get(START_MARKER_ENV)
+    if held or not base:
+        return None
+    try:
+        _touch(base + ".started")
+    except Exception:
+        try:
+            os.unlink(base + ".seen")
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return EXIT_QUEUE_TIMEOUT  # still looks queued, and would run under a removal
+        return None
+    guard = os.environ.get(START_GUARD_ENV)
+    if not guard:
+        return None
+    try:
+        deadline = time.time() + _env_float("NUCLEOS_START_GUARD_WAIT_S", START_GUARD_WAIT_S)
+        while time.time() < deadline and _guard_up(guard):
+            time.sleep(0.05)
+        if _guard_up(guard):
+            return EXIT_QUEUE_TIMEOUT
+    except Exception:
+        pass
+    return None
+
+
 def _spawn_failed(argv: list[str], exc: BaseException) -> int:
     """Report that the wrapped program could not be started; the caller returns the code."""
     sys.stderr.write(f"{SPAWN_FAILED_MARKER}{argv[0]}: {exc}\n")
@@ -4489,10 +5275,17 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
     if not argv:
         sys.stderr.write("heavy: no command given\n")
         return 2
+    refusal = disk_floor_check(argv)
+    if refusal:
+        sys.stderr.write(refusal + "\n")
+        return EXIT_QUEUE_TIMEOUT  # transient: the gate requeues the unit instead of failing it
     env = None
     warm = os.environ.get("NUCLEOS_HEAVY_WARM") == "1"
 
     if os.environ.get("NUCLEOS_HEAVY") == "0":
+        stop = mark_started(held)
+        if stop is not None:
+            return stop
         try:
             code, _ = run_child(argv, env, None)
         except OSError as exc:
@@ -4515,6 +5308,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
     light = False  # admitted through the light lane (light/<pid>, no token)
     lease = None  # (k, slot dir, previous owner) of a leased target-dir pool slot
     root = None
+    mark_seen(held)
     try:
         if held:
             # hold-worktree: the session's priority is --prio, default 0 (never the env's).
@@ -4540,6 +5334,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         agent = opts["agent"] or os.environ.get("NUCLEOS_HEAVY_AGENT")
         directory = state_dir()
         directory.mkdir(parents=True, exist_ok=True)
+        _warm_evict(directory, True)  # disk floor: free warm dirs before admitting
         wait_token = wait_lock = wait_slot = 0.0
         cap = wait_max_s(opts["wait-max"], opts["agent"])
         if deadline is not None:
@@ -4549,6 +5344,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         rec = {
             "pid": os.getpid(), "ctime": ctime, "weight": weight, "prio": prio,
             "agent": agent, "worktree": os.getcwd(), "argv": argv,
+            "tree": os.environ.get("NUCLEOS_TREE_ID") or None,
         }
         # Claude Code exports its session id to every command it runs; heavy_watch turns it
         # into the session's title. Absent for a terminal, the daemon's own gates, CI.
@@ -4574,9 +5370,14 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                 rec["pred_alt"] = [alt, *hc.predict(costs, alt, weight)]
         except Exception:
             pass
-        # Fixed order: worktree lock -> token. A cargo run takes the lock of its worktree
-        # (waiting without holding a token); a session already inside a held worktree or
-        # under a token holder does not retake it.
+        if in_held:
+            try:  # its queue entry inherits the priority of whoever waits on that session's lock
+                rec["held_by"] = int(os.environ["NUCLEOS_HEAVY_HELD"])
+            except (KeyError, ValueError):
+                pass
+        # A cargo run needs the lock of its worktree and takes it at admission, together with
+        # the token: while it queues it holds neither. A hold-worktree session takes the lock
+        # here; a session already inside a held worktree or under a token holder does not.
         # Only an explicit `--kind cargo` asks for the lock: a kind the classifier inferred does
         # not (test_heavy_queue.py runs classified cargo commands in one worktree, side by
         # side, and expects them to share the machine budget rather than serialise).
@@ -4613,20 +5414,21 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         # side by side expecting them to share the machine budget).
         if (held or opts["kind"] == "cargo" or (crate is not None and named))                 and not nested and not in_held:
             root = root or worktree_root(argv)
-            lock_hash = worktree_hash(root)
-            lrec = dict(rec, worktree=root, start=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                        hold=held)
-            if warm:
-                lrec["warm"] = True
-            why = {}
-            got, wait_lock, arrival = acquire_lock(directory, lock_hash, lrec, cap,
-                                                   fail_on_hold=bool(opts["agent"]) and not held,
-                                                   why=why)
-            if not got:
-                lock_hash = None
-                _log_timeout(directory, agent, prio, kind, weight, wait_lock, argv,
-                             waited_on=why.get("waited_on", "lock"))
-                return EXIT_QUEUE_TIMEOUT
+            if not held:
+                rec["lock"] = {"h": worktree_hash(root), "root": root, "warm": bool(warm)}
+            else:
+                lock_hash = worktree_hash(root)
+                lrec = dict(rec, worktree=root, start=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                            hold=held)
+                if warm:
+                    lrec["warm"] = True
+                why = {}
+                got, wait_lock, arrival = acquire_lock(directory, lock_hash, lrec, cap, why=why)
+                if not got:
+                    lock_hash = None
+                    _log_timeout(directory, agent, prio, kind, weight, wait_lock, argv,
+                                 waited_on=why.get("waited_on", "lock"))
+                    return EXIT_QUEUE_TIMEOUT
         cand = None
         if pool and crate is not None and not nested and not held:
             # A hit can only be in the slot this worktree used last.
@@ -4635,8 +5437,9 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             except Exception:
                 cand = None
         if crate is not None and not nested and not held and (cand is not None or not pool):
-            # Order: lock -> fingerprint -> token. Fail-open: no fingerprint, no hit. A pool run
-            # with no slot of its own yet gets its fingerprint once it has leased one.
+            # A first look without the lock: a hit takes it and looks again, a miss looks again
+            # once admitted. Fail-open: no fingerprint, no hit. A pool run with no slot of its
+            # own yet gets its fingerprint once it has leased one.
             try:
                 tdir = resolve_target_dir(argv, crate, root, os.getcwd(),
                                           str(slot_dir(cand)) if cand is not None else None)
@@ -4650,9 +5453,13 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                     lock_hash = worktree_hash(root)
                     lrec = dict(rec, worktree=root, hold=False,
                                 start=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+                    lrec.pop("lock", None)  # take it now, not at admission
+                    if warm:
+                        lrec["warm"] = True
                     why = {}
-                    got, wait_lock, arrival = acquire_lock(directory, lock_hash, lrec, cap,
-                                                           why=why)
+                    got, wait_lock, arrival = acquire_lock(
+                        directory, lock_hash, lrec, cap,
+                        fail_on_hold=bool(opts["agent"]) and bool(rec.get("lock")), why=why)
                     if not got:
                         lock_hash = None
                         _log_timeout(directory, agent, prio, kind, weight, wait_lock, argv,
@@ -4677,6 +5484,9 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                 release_slot(directory, lease)
                 lease = None
                 hit = False
+        if not hit and not held and lock_hash is not None:
+            release_lock(directory, lock_hash)  # not a hit after all: queue without the lock
+            lock_hash = None
         if hit:
             weight = 0
             # A weight-0 run never visits the queue, so it reaps dead entries itself.
@@ -4706,36 +5516,69 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             env = dict(os.environ)
             env.pop("NUCLEOS_HEAVY_TOKEN", None)
         else:
-            # Token first, then a slot. When every slot is busy the token is handed back while
-            # waiting (a slot waiter must not hold machine budget a slot holder's nested call
-            # may need), then the request re-queues at its original arrival.
+            # Lock free, then token (admission takes both), then a slot. When every slot is
+            # busy both are handed back while waiting (a slot waiter must not hold machine
+            # budget a slot holder's nested call may need), then the request re-queues at its
+            # original arrival.
             t_q = time.time()
             arrival_q = arrival or time.time_ns()
             poll = _env_float("NUCLEOS_HEAVY_POLL_S", 0.5)
+            lock_waited = 0.0  # the part of the time since t_q spent waiting for the lock
+            if not warm and not in_held:
+                _fast_classify(directory, rec, kind, argv)
+                while (twin := _dedup_enqueue(directory, rec, argv, arrival_q)) is not None:
+                    code = _dedup_follow(directory, twin, t_q + cap)
+                    if code is not None:
+                        return code
 
             def _light_attempt() -> bool:
                 # Only a plain command qualifies: one that takes the worktree lock or a
                 # target-dir slot is cargo work, whatever its class says.
                 nonlocal light
-                if lock_hash is not None or pool or crate is not None:
+                if rec.get("lock") or lock_hash is not None or pool or crate is not None:
                     return False
                 if try_light_lane(directory, rec, argv, verdict, kind, warm):
                     light = True
                 return light
 
             while True:
+                if rec.get("lock"):
+                    why = {}
+                    got, waited, _ = acquire_lock(
+                        directory, rec["lock"]["h"], rec, max(0.0, cap - (time.time() - t_q)),
+                        fail_on_hold=bool(opts["agent"]), why=why, arrival_ns=arrival_q)
+                    wait_lock += waited
+                    lock_waited += waited
+                    if not got:
+                        try:  # the entry written at enqueue, if it is still in queue/
+                            _unlink(directory / "queue"
+                                    / f"{_prio_tag(rec['prio'])}-{arrival_q}-{os.getpid()}")
+                        except OSError:
+                            pass
+                        if why.get("waited_on") == "superseded":
+                            code = _dedup_follow(directory, f"{arrival_q}-{os.getpid()}",
+                                                 t_q + cap)
+                            return EXIT_QUEUE_TIMEOUT if code is None else code
+                        _log_timeout(directory, agent, prio, kind, weight, wait_lock, argv,
+                                     waited_on=why.get("waited_on", "lock"))
+                        return EXIT_QUEUE_TIMEOUT
                 admitted, _ = acquire_token(directory, rec, max(0.0, cap - (time.time() - t_q)),
                                             arrival_q, light=_light_attempt)
+                if rec.pop("bounced", False):
+                    continue  # somebody took the lock first: wait for it again
                 if not admitted:
-                    _release_all(directory, lock_hash, False)
-                    lock_hash = None
+                    if rec.get("superseded"):
+                        code = _dedup_follow(directory, f"{arrival_q}-{os.getpid()}", t_q + cap)
+                        return EXIT_QUEUE_TIMEOUT if code is None else code
                     _log_timeout(directory, agent, prio, kind, weight,
                                  wait_lock, argv, waited_on="token",
-                                 wait_token=time.time() - t_q)
+                                 wait_token=max(0.0, time.time() - t_q - lock_waited))
                     return EXIT_QUEUE_TIMEOUT
                 if light:
                     break  # admitted by the light lane: no token to hold or hand back
                 holding = True
+                if rec.get("lock"):
+                    lock_hash = rec["lock"]["h"]  # taken by the admission
                 if not pool:
                     break
                 try:
@@ -4746,6 +5589,9 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                     break
                 if lease is not None:
                     break
+                if lock_hash is not None:
+                    release_lock(directory, lock_hash)
+                    lock_hash = None
                 release_token(directory)
                 holding = False
                 t_sw = time.time()
@@ -4755,16 +5601,16 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                             f"heavy: waited {int(time.time() - t_q)}s for a free cargo target "
                             "slot; nothing was compiled - try again, re-run with the Bash tool "
                             "timeout set to 600000\n")
-                        _release_all(directory, lock_hash, False)
-                        lock_hash = None
                         _log_timeout(directory, agent, prio, kind, weight,
                                      wait_lock, argv, waited_on="slot",
-                                     wait_token=time.time() - t_q,
+                                     wait_token=max(0.0, time.time() - t_q - lock_waited),
                                      wait_slot=wait_slot + time.time() - t_sw)
                         return EXIT_QUEUE_TIMEOUT
                     time.sleep(poll)
                 wait_slot += time.time() - t_sw
-            wait_token = time.time() - t_q
+            wait_token = max(0.0, time.time() - t_q - lock_waited)
+            if rec.get("lock"):
+                fp, cand = None, None  # looked at without the lock: computed again under it
             env = dict(os.environ)
             if light:
                 # A light-lane run holds no token, so its child must not look like a token
@@ -4794,6 +5640,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             try:
                 prepare_slot(directory, lease, wt, cargo_argv[0] if cargo_argv else "cargo",
                              os.getcwd(), cargo_argv or argv)
+                _ensure_disk_floor(directory, lease)
                 inject = lease[1]
                 if crate is not None and not nested and not held and (
                         fp is None or fp[1] != _real(inject)):
@@ -4810,6 +5657,20 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                 inject = None
         if fp is not None and cand is not None and lease is None:
             fp = None  # computed for a slot this run did not get: never record it
+        if rec.get("lock") and holding and crate is not None:
+            # Admitted, lock held: whoever held it before may have built exactly this.
+            try:
+                if fp is None and not pool:
+                    tdir = resolve_target_dir(argv, crate, root, os.getcwd(), None)
+                    fp = (crate, tdir, *fingerprint_pair(argv, crate, root, tdir))
+                if (fp is not None and (lease is None or _same_wt(lease[2], wt))
+                        and registry_hit(directory, fp[1], fp[2], root)):
+                    release_token(directory)
+                    holding, hit, weight = False, True, 0
+                    env.pop("NUCLEOS_HEAVY_TOKEN", None)
+            except Exception as exc:
+                fp = None
+                sys.stderr.write(f"heavy: no fingerprint: {exc}\n")
         run_argv = argv
         if inject and env is not None:
             # A direct cargo call gets the slot as a flag (see `with_target_dir`); a wrapper's
@@ -4825,8 +5686,12 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                     stripped[k] = env.pop(k)
         if env is not None:
             pin_sccache_env(env)  # one server, one cache for every job (also a wrapper's cargo)
+            _ensure_sccache_server(argv, env)  # before the job below, so it outlives this run
         if env is not None and _is_cargo(argv):
             env.update(foreign_profile_env(env))  # #112: another user's profile in the cargo config
+        if env is not None and (held or kind == "cargo" or cargo_argv):
+            ensure_sccache_server(env)  # #802: before the child joins the kill-on-close job
+            _ensure_sccache_wmi_fallback(env)  # #805: WMI fallback when the job forbids breakaway
         ff = _failfirst_plan(argv, run_argv, directory)
         run_argv = ff.run_argv
         facts = _test_facts(argv)
@@ -4852,6 +5717,8 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             row["warm"] = True
         if light:
             row["lane"] = "light"
+        elif rec.get("lane"):
+            row["lane"] = rec["lane"]
         if session:
             row["session"] = session
         if eff_td:
@@ -4879,11 +5746,17 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             env.update(stripped)  # the fallback re-runs the original argv: give back the dirs
         had_token = bool(holding)  # _release_all hands it back; the row says what it WAS
         _release_all(directory, lock_hash, holding, lease)
+        _drop_queued_entries(directory)  # the one written at enqueue must not block the queue
+        stop = mark_started(held)
+        if stop is not None:
+            return stop
+        tail = OutputTail()
         try:
-            code, stats = run_child(argv, env, None)
+            code, stats = run_child(argv, env, None, tap=tail.feed)
         except OSError as exc2:
             code, stats = _spawn_failed(argv, exc2), _new_stats()
-        append_log({
+            tail = None
+        fallback_row = {
             "v": LOG_VERSION, "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "token": had_token, "nested": nested, "in_held": in_held,
             "end": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -4892,9 +5765,15 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             "run_s": round(time.time() - t_start, 3), "compiled": stats["compiled"],
             "fp_hit": False, "fp_miss": False, "exit": code,
             "argv0": argv[0], "argv": _log_argv(argv), "broker_error": f"{type(exc).__name__}: {exc}",
-        }, _safe_state_dir())
+        }
+        _tail_save(tail, _safe_state_dir(), fallback_row)
+        append_log(fallback_row, _safe_state_dir())
         return code
 
+    stop = mark_started(held)  # admitted: the unit's warm dir is in use from here on
+    if stop is not None:
+        _release_all(directory, lock_hash, holding, lease)
+        return stop
     t_run = time.time()
     drop_at: list[float] = []
     try:
@@ -4916,16 +5795,30 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             if cj is not None:
                 held_extra = {"cargo_jobs": cj}
                 row["cargo_jobs"] = cj
+            try:
+                hc_t = _cost_mod()
+                if hc_t is not None and hc_t.is_suite_class(rec.get("cls")):
+                    n_suites = hc_t.held_suites(_entries(directory / "held", reap=False))
+                    share = apply_test_threads(env, rec.get("cls"), hc_t.logical_of(None),
+                                               n_suites)
+                    if share is not None:
+                        row["cpu_share"] = share
+            except Exception:
+                pass  # fail-open: no share, the child runs as before
+        if env is not None and (_is_cargo(argv) or kind == "cargo"):
+            ensure_sccache_server(env)  # before the child, so it is not born inside `job`
         sc_before = sccache_counters(env) if env is not None and _is_cargo(argv) else None
-        code, stats = run_child(run_argv, env, job, low=warm,
-                                progress=directory / "progress" / str(os.getpid()),
-                                yield_check=yield_check, on_test_phase=on_test_phase,
-                                tap=row_tap, facts=facts,
-                                held_dir=directory if own_held else None,
-                                held_extra=held_extra)
+        tail = OutputTail()
+        code, stats = _run_brokered(argv, run_argv, env, job, row, low=warm,
+                                    progress=directory / "progress" / str(os.getpid()),
+                                    yield_check=yield_check, on_test_phase=on_test_phase,
+                                    tap=_join_taps(row_tap, tail.feed), facts=facts,
+                                    held_dir=directory if own_held else None,
+                                    held_extra=held_extra)
     except OSError as exc:
         code, stats = _spawn_failed(argv, exc), _new_stats()
         row["broker_error"] = f"spawn: {exc}"
+        tail = None  # the command never ran: there is no output to keep
     except BaseException:
         _release_all(directory, lock_hash, holding, lease)
         raise
@@ -4979,9 +5872,15 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         row.pop("cls", None)
     # Register and log BEFORE releasing: the lock's next owner reads the registry the moment
     # it holds the lock, and must see what this run just built.
-    if fp is not None:
-        _record_fingerprint(directory, fp, root, code, stats)
+    try:
+        if fp is not None:
+            _record_fingerprint(directory, fp, root, code, stats)
+    except Exception as exc:  # a full disk must never change the job's exit code
+        sys.stderr.write(f"heavy: could not record the fingerprint: {exc}\n")
+    _tail_save(tail, directory, row)
     append_log(row, directory)
+    if rec.get("dedup_key") and not (stalled or preempted or pressure):
+        _dedup_publish(directory, rec, arrival_q, code)
     _release_all(directory, lock_hash, holding, lease)
     try:
         _cost_mod().rebuild_costs(directory)
@@ -5026,6 +5925,34 @@ class _InertCache:
         return {}
 
 
+def _sccache_retry_mod():
+    """scripts/heavy_tests/heavy_sccache_retry.py, or None: without it a run is untouched
+    (fail-open). It sits in that directory because the tests map claims all of it for `broker`."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from heavy_tests import heavy_sccache_retry  # type: ignore
+
+        return heavy_sccache_retry
+    except Exception:
+        return None
+
+
+def _ensure_sccache_server(argv: list[str], env: dict) -> None:
+    mod = _sccache_retry_mod()
+    if mod is not None and (_is_cargo(argv) or any(a.endswith("gates.sh") for a in argv)):
+        mod.ensure_server(_sccache_exe(env), env)
+
+
+def _run_brokered(argv: list[str], run_argv: list[str], env: dict | None, job, row: dict,
+                  **kw) -> tuple[int, dict]:
+    """run_child; a cargo run that lost the sccache server runs once more without it (#799). A
+    wrapper is never repeated whole: its inner cargo calls come through the broker themselves."""
+    mod = _sccache_retry_mod() if _is_cargo(argv) else None
+    if mod is None:
+        return run_child(run_argv, env, job, **kw)
+    return mod.run(run_child, run_argv, env, job, row, **kw)
+
+
 def _join_taps(*taps):
     taps = [t for t in taps if t is not None]
     if len(taps) < 2:
@@ -5035,6 +5962,93 @@ def _join_taps(*taps):
         for t in taps:
             t(seg)
     return both
+
+
+# The end of each job's output, kept in `<state dir>/tails/` where it can be read after the job
+# is gone; the job's log.jsonl row names the file.
+TAIL_DIR_NAME = "tails"
+TAIL_MAX_LINES = 200
+TAIL_MAX_BYTES = 64 * 1024
+TAIL_KEEP_FILES = 200
+TAIL_KEEP_S = 7 * 86400.0
+
+
+class OutputTail:
+    """The last TAIL_MAX_LINES output segments, never more than TAIL_MAX_BYTES of them."""
+
+    def __init__(self) -> None:
+        self._lines: collections.deque[bytes] = collections.deque()
+        self._size = 0
+        self._lock = threading.Lock()  # stdout and stderr are pumped by two threads
+
+    def feed(self, seg: bytes) -> None:
+        """One segment of either stream, terminator included. A segment ending in a lone `\\r`
+        is a progress bar redraw, about to be overwritten: keeping them would push the real
+        lines out."""
+        if seg.endswith(b"\r"):
+            return
+        seg = seg[-TAIL_MAX_BYTES:]  # one huge line keeps only its end
+        with self._lock:
+            self._lines.append(seg)
+            self._size += len(seg)
+            while len(self._lines) > TAIL_MAX_LINES or self._size > TAIL_MAX_BYTES:
+                self._size -= len(self._lines.popleft())
+
+    def data(self) -> bytes:
+        with self._lock:
+            return b"".join(self._lines)
+
+    def save(self, directory) -> str | None:
+        """Write the tail to a new file under `directory`/tails and prune the older ones.
+        Returns the file's path, or None when it could not be written."""
+        tails = Path(directory).absolute() / TAIL_DIR_NAME
+        # The pid tells concurrent jobs apart; the random part, a reused pid within a second.
+        name = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{os.urandom(4).hex()}.log"
+        path = tails / name
+        try:
+            tails.mkdir(parents=True, exist_ok=True)
+            with open(path, "xb") as f:
+                f.write(self.data())
+        except OSError:
+            return None
+        _prune_tails(tails, keep=path)
+        return str(path)
+
+
+def _prune_tails(tails: Path, keep: Path) -> None:
+    """Remove tail files older than TAIL_KEEP_S, then the oldest beyond TAIL_KEEP_FILES. `keep`
+    (the file just written) counts towards the limit and is never removed."""
+    found: list[tuple[float, Path]] = []
+    try:
+        for f in tails.glob("*.log"):
+            if f.name == keep.name:
+                continue
+            try:
+                found.append((f.stat().st_mtime, f))
+            except OSError:
+                pass  # another broker pruned it first
+    except OSError:
+        return
+    found.sort(reverse=True)  # newest first
+    now = time.time()
+    for i, (mtime, f) in enumerate(found):
+        if i >= TAIL_KEEP_FILES - 1 or now - mtime > TAIL_KEEP_S:
+            try:
+                f.unlink()
+            except OSError:
+                pass  # already gone, or open in a reader
+
+
+def _tail_save(tail: OutputTail | None, directory: Path, row: dict) -> None:
+    """Write the tail and note its path in the job's log row; never changes the job's outcome."""
+    if tail is None:
+        return
+    try:
+        path = tail.save(directory)
+        if path:
+            row["output_tail"] = path
+    except Exception:
+        pass
 
 
 def _cache_hit(plan, argv: list[str], opts: dict) -> int:
@@ -5250,6 +6264,47 @@ def cmd_status_json() -> int:
     return 0
 
 
+def _auto_status_lines(d: Path) -> list[str]:
+    """One line per auto number: effective value, mode, H, f, last change and reason. Reads the
+    snapshot only (status never samples). Never raises."""
+    out: list[str] = []
+    try:
+        hc = _cost_mod()
+        fx = hc.auto_fixed_values()
+        fx["cap_max"] = cap_max_fixed()
+        eff = {"suite_cap": hc.suite_cap(), "max_jobs": hc.dynamic_max_jobs(),
+               "target_slots": target_slots(), "cap_max": cap_max()}
+        for n in ("suite_cap", "max_jobs", "target_slots", "cap_max"):
+            if n == "cap_max":
+                m = hc.auto_mode(n)
+                info = {"mode": m, "H": None, "f": None, "last_change": None,
+                        "reason": "suite_cap - 1" if m == "auto" else "fixed mode"}
+            else:
+                _v, info = hc.auto_effective(n, fx[n], d)
+            lc = info.get("last_change")
+            when = f"{max(0, int(time.time() - lc))}s ago" if isinstance(lc, (int, float)) else "never"
+            f = info.get("f")
+            out.append(f"auto {n}: {eff[n]}  mode={info['mode']} fixed={fx[n]} H={info.get('H', '-')} "
+                       f"f={'-' if f is None else f} last change {when}  reason: {info['reason']}")
+    except Exception as exc:
+        out.append(f"auto: unreadable ({exc})")
+    return out
+
+
+def cmd_probe() -> int:
+    """One-shot: sample the machine, write headroom.json, print it. Fail-open: always exit 0, a
+    failed sample writes nothing (the old snapshot goes stale and every number is fixed)."""
+    try:
+        hc = _cost_mod()
+        p = hc.dynamic_probe()
+        dk = _disk_sample(hc, state_dir(), force=True)
+        snap = _auto_snapshot(hc, state_dir(), p, dk, force=True) if p else None
+        print(json.dumps(snap) if snap else "heavy: probe unavailable, auto limits stay fixed")
+    except Exception as exc:
+        print(f"heavy: probe failed ({exc}), auto limits stay fixed")
+    return 0
+
+
 def cmd_status() -> int:
     d = state_dir()
     print(f"state: {d}  capacity: {capacity()}")
@@ -5285,11 +6340,33 @@ def cmd_status() -> int:
         print(f"disk: unreadable ({exc})")
     try:
         hc = _cost_mod()
-        cap_n = hc.suite_cap()
-        state = "off" if cap_n <= 0 else f"rule suite_cap, max {cap_n}"
-        print(f"suites: {hc.held_suites(held)} held  ({state})")
+        cap_n, cap_src = hc.suite_cap_source(hc.dynamic_probe())
+
+        def _int_env(name: str, lo: int) -> bool:
+            try:
+                return int(os.environ.get(name, "")) >= lo
+            except ValueError:
+                return False
+
+        state = f"cap {cap_n}: {cap_src}" if cap_n > 0 else f"off, {cap_src}"
+        n_suites = hc.held_suites(held)
+        print(f"suites: {n_suites} held  ({state})")
+        if hc.config_max_jobs(d) is not None:
+            ceil_src = "file"
+        elif _int_env("NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS", 1):
+            ceil_src = "env"
+        else:
+            ceil_src = "derived"
+        print(f"ceiling: {hc.dynamic_max_jobs()} ({ceil_src})")
+        print(f"settle: {hc.settle_window(None, None):g}s")
+        if os.environ.get("NUCLEOS_HEAVY_CPU_SHARE") == "0":
+            print("cpu share: off")
+        else:
+            print(f"cpu share: {hc.cpu_share(hc.logical_of(None), max(1, n_suites))}")
     except Exception as exc:
         print(f"suites: unreadable ({exc})")
+    for line in _auto_status_lines(d):
+        print(line)
     light_runs = _entries(d / "light", reap=False)
     print(f"light: {len(light_runs)}")
     for f, rec in light_runs:
@@ -5592,6 +6669,8 @@ def main(argv: list[str]) -> int:
     try:
         if argv and argv[0] == "status":
             return cmd_status_json() if argv[1:] == ["--json"] else cmd_status()
+        if argv and argv[0] == "probe":
+            return cmd_probe()
         if argv and argv[0] == "report":
             return cmd_report(argv[1:])
         if argv and argv[0] == "warm":
