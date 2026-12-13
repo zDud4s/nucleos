@@ -2657,6 +2657,21 @@ def sweep(directory: Path, timeout: float = MUTEX_WAIT_S) -> dict:
     return counts
 
 
+def _warm_evict(directory: Path, floor: bool) -> None:
+    """Warm-dir eviction (scripts/heavy_warm_evict.py): `floor` runs the disk-floor pass now,
+    else the throttled detached pass. Outside the Mutex, fail-open, silent."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import heavy_warm_evict as we  # type: ignore
+
+        if floor:
+            we.floor_pass(directory, _dev_home(), is_alive)
+        else:
+            we.maybe_spawn_pass(directory, _dev_home())
+    except Exception:
+        pass
+
+
 def maybe_sweep(directory: Path) -> None:
     """Throttled sweep after a broker run: at most once per SWEEP_EVERY_S (the stamp), a
     short Mutex wait, silent, and never when the broker is bypassed."""
@@ -2664,6 +2679,7 @@ def maybe_sweep(directory: Path) -> None:
         if os.environ.get("NUCLEOS_HEAVY") == "0":
             return
         directory = Path(directory)
+        _warm_evict(directory, False)
         stamp = directory / SWEEP_STAMP
         try:
             if time.time() - stamp.stat().st_mtime < SWEEP_EVERY_S:
@@ -3868,7 +3884,7 @@ def ensure_sccache_server(env: dict, timeout: float = 15.0) -> None:
         pass
 
 
-def _ensure_sccache_server(env: dict) -> None:
+def _ensure_sccache_wmi_fallback(env: dict) -> None:
     """#805: start the shared sccache server outside our jobs (heavy_sccache_server.py). Fails
     open: a missing module or any error changes nothing."""
     try:
@@ -5318,6 +5334,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         agent = opts["agent"] or os.environ.get("NUCLEOS_HEAVY_AGENT")
         directory = state_dir()
         directory.mkdir(parents=True, exist_ok=True)
+        _warm_evict(directory, True)  # disk floor: free warm dirs before admitting
         wait_token = wait_lock = wait_slot = 0.0
         cap = wait_max_s(opts["wait-max"], opts["agent"])
         if deadline is not None:
@@ -5674,7 +5691,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             env.update(foreign_profile_env(env))  # #112: another user's profile in the cargo config
         if env is not None and (held or kind == "cargo" or cargo_argv):
             ensure_sccache_server(env)  # #802: before the child joins the kill-on-close job
-            _ensure_sccache_server(env)  # #805: WMI fallback when the job forbids breakaway
+            _ensure_sccache_wmi_fallback(env)  # #805: WMI fallback when the job forbids breakaway
         ff = _failfirst_plan(argv, run_argv, directory)
         run_argv = ff.run_argv
         facts = _test_facts(argv)

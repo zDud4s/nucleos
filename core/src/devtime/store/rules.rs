@@ -189,7 +189,7 @@ pub async fn write_rule_results(
     write: &RuleWrite,
     fingerprint: &str,
 ) -> sqlx::Result<()> {
-    let mut tx = pool.begin().await?;
+    let mut tx = super::writer(pool).begin().await?;
     sqlx::query("DELETE FROM devtime_findings WHERE session_id = ? AND scope = 'session'")
         .bind(&head.session_id)
         .execute(&mut *tx)
@@ -286,7 +286,7 @@ pub async fn replace_cross_findings(
     rule_ids: &[&str],
     rows: &[FindingRow],
 ) -> sqlx::Result<()> {
-    let mut tx = pool.begin().await?;
+    let mut tx = super::writer(pool).begin().await?;
     for rule_id in rule_ids {
         sqlx::query(
             "DELETE FROM devtime_findings WHERE project_id = ? AND scope = 'cross' AND rule_id = ?",
