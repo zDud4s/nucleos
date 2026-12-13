@@ -3,9 +3,11 @@
 //! A child is a branch whose `parent` names the branch, or a start still queued under
 //! `manifest.extra["pending_starts"]` with that `parent` (a start a slot or the disk kept out of
 //! the tree has no branch yet). `close` records a `split` report of a held top node only when it
-//! has a child; the driver keeps the branch waiting, with no rescue and no owner question, while a
-//! child is unsettled or still pending. The relaunch that follows a `handoff` report waits too
-//! (`wrap`, ticket #796): nothing is started or counted until the children settle.
+//! has a child. While a child is unsettled or still pending, the driver keeps the branch waiting,
+//! with no rescue and no owner question, and `wrap` does not relaunch a node whose run died without
+//! a report, nor one that reported `handoff` (ticket #796): nothing is started or counted until the
+//! children settle. An interrupted run (account limit, weekly quota, transient API error,
+//! watchdog) is still relaunched.
 
 use serde_json::Value;
 
