@@ -233,6 +233,75 @@ class FileSizeParity(unittest.TestCase):
         self.assertEqual(len(self.quietly(forged)), 1)
 
 
+class TxIo(unittest.TestCase):
+    def hits(self, body):
+        return ci.tx_io_hits("async fn f(pool: &SqlitePool) {\n" + body + "}\n")
+
+    def test_io_between_begin_and_commit_is_flagged(self):
+        body = (
+            "    let mut tx = storage::begin_write(pool).await?;\n"
+            "    let reply = client.post(url).send().await?;\n"
+            "    tx.commit().await?;\n"
+        )
+        self.assertEqual(self.hits(body), [3])
+
+    def test_each_kind_of_call_is_flagged(self):
+        for call in (
+            "reqwest::get(url).await?;",
+            "tokio::process::Command::new(\"git\").output().await?;",
+            "tokio::fs::read(path).await?;",
+            "tokio::time::sleep(pause).await;",
+            "provider.complete(prompt).await?;",
+            "let text = std::fs::read_to_string(path)?;",
+            "let out = Command::new(\"git\").output()?;",
+        ):
+            body = f"    let mut tx = pool.begin().await?;\n    {call}\n    tx.commit().await?;\n"
+            self.assertEqual(self.hits(body), [3], call)
+
+    def test_a_statement_split_over_lines_is_flagged(self):
+        body = (
+            "    let mut tx = begin_write(pool).await?;\n"
+            "    let reply = client\n        .get(url)\n        .send()\n        .await?;\n"
+            "    tx.commit().await?;\n"
+        )
+        self.assertEqual(self.hits(body), [3])
+
+    def test_io_before_begin_or_after_commit_is_fine(self):
+        body = (
+            "    let reply = client.post(url).send().await?;\n"
+            "    let mut tx = storage::begin_write(pool).await?;\n"
+            "    sqlx::query(\"INSERT INTO t VALUES (?)\").bind(reply).execute(&mut *tx).await?;\n"
+            "    tx.commit().await?;\n"
+            "    tokio::time::sleep(pause).await;\n"
+        )
+        self.assertEqual(self.hits(body), [])
+
+    def test_database_awaits_and_comments_are_fine(self):
+        body = (
+            "    let mut tx = storage::begin_write(pool).await?;\n"
+            "    // client.post(url).send().await would hold the lock\n"
+            "    sqlx::query(\"UPDATE t SET a = 1\").execute(&mut *tx).await?;\n"
+            "    tx.commit().await?;\n"
+        )
+        self.assertEqual(self.hits(body), [])
+
+    def test_a_new_fn_ends_the_region(self):
+        text = (
+            "fn a() { let tx = begin_write(p).await?; }\n"
+            "async fn b() { tokio::time::sleep(pause).await; }\n"
+        )
+        self.assertEqual(ci.tx_io_hits(text), [])
+
+    def test_counts_over_the_allowlist_are_refused(self):
+        self.assertEqual(ci.tx_io_problems_for({"a.rs": 1}, {"a.rs": 1}), [])
+        self.assertEqual(len(ci.tx_io_problems_for({"a.rs": 2}, {"a.rs": 1})), 1)
+        self.assertEqual(len(ci.tx_io_problems_for({"b.rs": 1}, {"a.rs": 1})), 1)
+
+    def test_a_missing_allowlist_is_a_problem(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(len(ci.tx_io_problems(root)), 1)
+
+
 class RealRepo(unittest.TestCase):
     def test_this_checkout_passes(self):
         out = io.StringIO()

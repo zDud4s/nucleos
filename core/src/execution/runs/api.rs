@@ -1043,3 +1043,51 @@ mod account_search_tests {
         assert_eq!(folded_turn.turns, Some(1));
     }
 }
+
+/// The page-of-ids step of `search` must read an index, never scan the table.
+#[cfg(test)]
+mod search_plan_tests {
+    use super::*;
+
+    fn filter(project_id: Option<&str>, status: Option<&str>) -> SearchFilter {
+        SearchFilter {
+            project_id: project_id.map(str::to_owned),
+            status: status.map(str::to_owned),
+            mode: None,
+            q: None,
+            since: None,
+            until: None,
+            limit: 50,
+            live: false,
+            chat_id: None,
+            group_by_chat: false,
+            hide_chat_turns: false,
+            before: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_id_page_of_a_search_never_scans_runs() {
+        let pool = crate::testdb::fresh_pool().await;
+        for filter in [
+            filter(None, None),
+            filter(Some("p1"), None),
+            filter(Some("p1"), Some("completed")),
+        ] {
+            let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "EXPLAIN QUERY PLAN SELECT id FROM runs WHERE 1 = 1",
+            );
+            push_search_filters(&mut query, &filter);
+            push_before_cursor(&mut query, filter.before, " AND ");
+            query
+                .push(" ORDER BY created_at DESC, id DESC LIMIT ")
+                .push_bind(filter.limit);
+            let plan: Vec<(i64, i64, i64, String)> =
+                query.build_query_as().fetch_all(&pool).await.unwrap();
+            assert!(
+                !plan.iter().any(|step| step.3.trim() == "SCAN runs"),
+                "{filter:?}: {plan:?}"
+            );
+        }
+    }
+}

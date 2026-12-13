@@ -541,7 +541,7 @@ async fn set_status(pool: &SqlitePool, key: &str, status: &str) {
         if known.is_some_and(|state| state.status == status) {
             return Ok(());
         }
-        let mut conn = pool.acquire().await?;
+        let mut conn = devtime_store::writer(pool).acquire().await?;
         devtime_store::mark_file_status(&mut conn, key, status).await?;
         Ok(())
     }
@@ -572,7 +572,9 @@ async fn ingest_file(
     if let (Some(agent), Some(link)) = (file.lane.strip_prefix("agent:"), file.meta.as_ref())
         && let Some(tool_use_id) = link.tool_use_id.as_deref()
     {
-        let mut conn = pool.acquire().await?;
+        // The write queue's only connection: dropped at the end of this block, before the next
+        // write asks for it.
+        let mut conn = devtime_store::writer(pool).acquire().await?;
         let changed = devtime_store::link_agent(
             &mut conn,
             &file.session,
@@ -936,7 +938,8 @@ fn accumulate(totals: &mut CycleStats, stats: &CycleStats) {
 pub async fn run_ingest_loop(pool: SqlitePool, cfg: DevtimeConfig, projects_dir: Option<PathBuf>) {
     let Some(projects_dir) = projects_dir.filter(|_| cfg.enabled) else {
         let off = status_row(false, &cfg, &CycleStats::default(), &CycleStats::default());
-        if let Err(error) = devtime_store::write_ingest_status(&pool, &off).await {
+        let writer = devtime_store::writer(&pool);
+        if let Err(error) = devtime_store::write_ingest_status(&writer, &off).await {
             tracing::warn!(%error, "devtime: could not write the ingest status");
         }
         return;
@@ -967,7 +970,8 @@ pub async fn run_ingest_loop(pool: SqlitePool, cfg: DevtimeConfig, projects_dir:
             }
         }
         let row = status_row(true, &cfg, &stats, &totals);
-        if let Err(error) = devtime_store::write_ingest_status(&pool, &row).await {
+        let writer = devtime_store::writer(&pool);
+        if let Err(error) = devtime_store::write_ingest_status(&writer, &row).await {
             tracing::warn!(%error, "devtime: could not write the ingest status");
         }
     }
@@ -1259,6 +1263,32 @@ mod tests {
 
     fn proj_file(h: &Harness, name: &str) -> PathBuf {
         h.projects.join("c--fixture-proj").join(name)
+    }
+
+    #[tokio::test]
+    async fn a_cycle_writes_to_the_write_pool_and_leaves_the_read_pool_untouched() {
+        let h = harness(&["parallel"]).await;
+        let writes = crate::testdb::fresh_pool().await;
+        devtime_store::TEST_WRITER
+            .scope(
+                writes.clone(),
+                ingest_cycle(&h.pool, &cycle_config(), &h.projects),
+            )
+            .await;
+        for table in [
+            "devtime_cwd_map",
+            "devtime_files",
+            "devtime_sessions",
+            "devtime_messages",
+            "devtime_attempts",
+        ] {
+            assert!(count(&writes, table).await > 0, "{table} was not written");
+            assert_eq!(
+                count(&h.pool, table).await,
+                0,
+                "{table} bypassed the writer"
+            );
+        }
     }
 
     #[tokio::test]

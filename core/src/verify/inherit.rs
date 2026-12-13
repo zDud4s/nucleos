@@ -642,7 +642,7 @@ pub async fn inherited_red(
 
 /// Every test id of a done, failed `ticket` whose failed units all printed ids; `None` when a unit
 /// errored, a failed unit has no ids, or nothing failed.
-fn failed_test_ids(ticket: &Ticket) -> Option<BTreeSet<String>> {
+pub(super) fn failed_test_ids(ticket: &Ticket) -> Option<BTreeSet<String>> {
     if !ticket.done
         || ticket.verdict.as_deref() != Some("failed")
         || ticket.units.iter().any(|unit| {
