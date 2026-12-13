@@ -3637,7 +3637,7 @@ mod tests {
             sqlx::query(
                 "INSERT INTO work_nodes (id, project_id, root_id, parent_id, depth, kind, title, goal,
                                          status, owned_paths, created_at, updated_at)
-                 VALUES (?, 'p', 'r', ?, ?, ?, 'Node', 'g', 'running', ?, ?, ?)",
+                 VALUES (?, 'p', 'r', ?, ?, ?, 'Tree work', 'g', 'running', ?, ?, ?)",
             )
             .bind(id)
             .bind(parent)

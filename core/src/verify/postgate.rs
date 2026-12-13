@@ -691,6 +691,22 @@ pub async fn abandon_unmeasured(
     Ok(done.rows_affected() > 0)
 }
 
+/// Schedules one more gate of the red tip `sha` after an unattributed red: the probes are dropped
+/// (the re-run bisects afresh) and `unmeasured_runs` is raised to the retry budget so the worker
+/// gates `sha` again, through the idle hold. Only once: a tip that already used its budget gets
+/// none, so a machine that stays loaded cannot loop. Returns whether a re-run was scheduled.
+pub async fn schedule_rerun(pool: &SqlitePool, project_id: &str, sha: &str) -> sqlx::Result<bool> {
+    let done = sqlx::query(
+        "UPDATE postgate_state SET unmeasured_runs = 1, probes = '[]',              updated_at = CURRENT_TIMESTAMP          WHERE project_id = ? AND last_attempted_sha = ? AND red_sha = ? AND unmeasured_runs = 0",
+    )
+    .bind(project_id)
+    .bind(sha)
+    .bind(sha)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
 /// Marks `sha` green without running a gate (`verify_batch`'s `MarkCovered`: the full gate
 /// already passed on exactly that sha before it was published). Starts nothing and leaves a
 /// running gate untouched. Writes the `→ green` transition in the same transaction when the
