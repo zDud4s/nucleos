@@ -148,7 +148,7 @@ Changes, cumulative and in the order measured (build_drift / test_slow / flaky /
 | Step | Total | bd / ts / fl / co / st |
 | --- | --- | --- |
 | Baseline | 124 | 56 / 20 / 45 / 2 / 1 |
-| Script runners (the gate) leave `D1`/`D3`; `D1`/`D3` baselines split compiled vs warm; firing samples held out of the baseline; contention reads `wait_token_s` | 245 | 152 / 43 / 45 / 4 / 1 |
+| Script runners (the gate) leave `D1`/`D3`; `D1`/`D3` baselines split compiled vs warm; firing samples held out of the baseline; contention reads wait_token_s | 245 | 152 / 43 / 45 / 4 / 1 |
 | Entry must also clear 1.25 x the series p90 | 150 | 63 / 38 / 45 / 3 / 1 |
 | A test/file filter marks the series `filtered`; hold applies only to a firing streak | 72 | 10 / 13 / 45 / 3 / 1 |
 | `D4` red-then-green pair is informational only | 27 | 10 / 13 / 0 / 3 / 1 |
@@ -161,11 +161,11 @@ The first step grew the count: splitting and holding made series smaller and str
 Why each change:
 
 - **Gate runner out of `D1`/`D3`:** one long mixed series (median 12 s to 500 s, p90 4300 s). `D7` covers the gate.
-- **Compiled vs warm, `D1` only when compiled:** a run that compiled nothing has no build to drift; its `cpu_s` is test time. The 7 warm alerts had a median of 1 s against 5000 s runs.
+- **Compiled vs warm, `D1` only when compiled:** a run that compiled nothing has no build to drift; its cpu_s is test time. The 7 warm alerts had a median of 1 s against 5000 s runs.
 - **p90 floor (1.5x):** series are heavy-tailed (p10 to p90 spans 10x). Without it the replay gives 57 alerts (29 build, 23 test). The MAD floor of 10% does not see the tail; the series' own p90 does. 2.0 would give 21 but is closer to hiding real regressions.
 - **`filtered` marker:** `npx vitest run <file>` takes seconds, the whole suite minutes, and both were one series.
 - **Hold out of the baseline:** without it a permanent regression is the new normal after ~15 runs. Samples that judge Firing wait in a pending list: if the signal goes Quiet they join the baseline (an excursion that ended), and past 30 held samples the level is accepted as normal. On this log it adds 8 alerts (15 without it), all test_slow/build excursions that last several runs. No permanent regression occurs in these 30 days, so its benefit is not shown here, only its cost.
-- **`D4` pair informational:** `src_state` is the commit, so red then green on one commit is the ordinary fail-first loop. Asking for 3, 6, 10 or 20 different commits a week still gave 12, 7, 3 and 0 alerts. The pair is kept for `report`/`explain`; the flaky-name rule (runner retries, `tests_flaky_names`) speaks. The log has no names yet (slice 1 is recent), so flaky is 0 until they accrue.
-- **Contention:** the wait was read from `wait_slot_s + wait_lock_s`, but the exit-75 runs wait in the token queue (`wait_token_s`, 540 s each). With the right field the p50 is real. The exit-75 burst rule stays: the 2 hours it fires in (60 of 138 and 14 of 49 runs timed out after 540 s) are real contention even when the p50 is 0. The message now says how many runs timed out.
+- **`D4` pair informational:** src_state is the commit, so red then green on one commit is the ordinary fail-first loop. Asking for 3, 6, 10 or 20 different commits a week still gave 12, 7, 3 and 0 alerts. The pair is kept for `report`/`explain`; the flaky-name rule (runner retries, tests_flaky_names) speaks. The log has no names yet (slice 1 is recent), so flaky is 0 until they accrue.
+- **Contention:** the wait was read from `wait_slot_s + wait_lock_s`, but the exit-75 runs wait in the token queue (wait_token_s, 540 s each). With the right field the p50 is real. The exit-75 burst rule stays: the 2 hours it fires in (60 of 138 and 14 of 49 runs timed out after 540 s) are real contention even when the p50 is 0. The message now says how many runs timed out.
 
 Not justified: the test_slow alerts on the full nextest series (11 of 16) still have medians that move 3x between weeks (the suite grew); a per-test duration would separate that, and the spec leaves it out of v1.
