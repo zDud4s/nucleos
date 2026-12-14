@@ -21,7 +21,7 @@ mod checkpoint_ctx;
 mod claim_release;
 pub mod close;
 pub mod commands;
-mod decision_kind;
+pub(crate) mod decision_kind;
 pub mod decision_tools;
 pub mod decisions;
 mod decisions_view;
