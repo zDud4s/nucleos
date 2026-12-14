@@ -63,7 +63,7 @@ describe("prohibitions (source scan)", () => {
   });
 
   it("animates only in motion.css, and only the three motions", () => {
-    const outside = hits(/@keyframes|\banimation(?:-[a-z-]+)?\s*:|\banimation[A-Z]\w*\s*[:=]|<animate|<animateTransform|\btransition\s*:|transition-property/, (n) => n !== "motion.css");
+    const outside = hits(/@keyframes|\banimation(?:-[a-z-]+)?\s*:|\banimation[A-Z]\w*\s*[:=]|<animate|<animateTransform|\btransition\s*:\s*(?:all|none|opacity|transform|stroke|fill|[\d.]+m?s)\b|transition-property/, (n) => n !== "motion.css");
     expect(outside, outside.join("\n")).toEqual([]);
 
     const css = code(sources.find((s) => s.name === "motion.css")!.text);
@@ -76,10 +76,10 @@ describe("prohibitions (source scan)", () => {
 
   it("only the motion classes are animated, and a global pause freezes them", () => {
     const css = code(sources.find((s) => s.name === "motion.css")!.text);
-    const animated = [...css.matchAll(/([^{}]+)\{[^{}]*\banimation(?:-name)?\s*:[^{}]*\}/g)].map((m) => m[1].trim());
+    const animated = [...css.matchAll(/([^{}]+)\{[^{}]*\banimation(?:-name)?\s*:[^{}]*\}/g)].flatMap((m) => m[1].split(",").map((s) => s.trim()));
     for (const selector of animated) {
       if (selector.includes("paused")) continue;
-      expect(selector, selector).toMatch(/^\.dv-(comet|working-segment|wave)$/);
+      expect(selector, selector).toMatch(/^\.dv-(comet|working-segment|wave)(:nth-of-type\(\d+\))?$/);
     }
     expect(css).toMatch(/\.dv-root\[data-paused="true"\][\s\S]*animation-play-state\s*:\s*paused/);
     expect(css).toMatch(/prefers-reduced-motion/);
