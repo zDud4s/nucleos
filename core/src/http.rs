@@ -46,6 +46,7 @@ mod chats;
 mod commands;
 mod common;
 mod context_fit;
+mod decision_events;
 mod email;
 mod engines;
 mod files;
@@ -146,6 +147,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(chats::routes())
         .merge(commands::routes())
         .merge(context_fit::routes())
+        .merge(decision_events::routes())
         .merge(tree_diff::routes())
         .merge(email::routes())
         .merge(files::routes())
