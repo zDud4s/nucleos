@@ -129,7 +129,7 @@ class DetectorTests(unittest.TestCase):
         rows = steady(5) + [row(5 + i, 900.0) for i in range(4)]
         st, alerts = da.evaluate(rows, None, end(rows))
         self.assertEqual(alerts, [])
-        self.assertEqual(st["signals"][f"build_drift|{da.series_key(rows[0])}"]["verdict"], "undecidable")
+        self.assertEqual(st["signals"][f"build_drift|{da.series_key(rows[0])}|compiled"]["verdict"], "undecidable")
 
     def test_silence_window_and_ack(self):
         rows = steady() + [row(15 + i, 400.0) for i in range(3)]
@@ -173,10 +173,17 @@ class DetectorTests(unittest.TestCase):
         _, alerts = da.evaluate(one, None, end(one))
         self.assertEqual(alerts, [])
 
-    def test_flaky_red_then_green_same_src(self):
-        rows = [row(0, exit=1, tests_total=5, src_state="s" * 40), row(1, exit=0, tests_total=5, src_state="s" * 40)]
-        _, alerts = da.evaluate(rows, None, end(rows))
-        self.assertEqual([a["signal"] for a in alerts], ["flaky"])
+    def test_red_then_green_on_one_commit_never_speaks(self):
+        # src_state is the commit: red-then-green is the ordinary RED/GREEN retest loop
+        rows = []
+        for i in range(12):
+            sha = f"{i:040d}"
+            rows += [row(2 * i, exit=1, tests_total=5, src_state=sha),
+                     row(2 * i + 1, exit=0, tests_total=5, src_state=sha)]
+        st, alerts = da.evaluate(rows, None, end(rows))
+        self.assertEqual(alerts, [])
+        pair = next(v for k, v in st["signals"].items() if k.startswith("flaky|argv:"))
+        self.assertEqual(pair["info"]["commits"], 12)   # still kept as evidence
 
     def test_stall_immediate_and_high_on_repeat(self):
         s1 = row(0, exit=76, run_s=0.0)
@@ -192,11 +199,11 @@ class DetectorTests(unittest.TestCase):
         rows = []
         for h in range(24 * 3):
             for k in range(4):
-                rows.append(row(0, ts=iso(T0 + h * 3600 + k * 600), wait_slot_s=1.0, wait_lock_s=0.0,
+                rows.append(row(0, ts=iso(T0 + h * 3600 + k * 600), wait_token_s=1.0, wait_lock_s=0.0,
                                 argv=["cargo", "check"]))
         for h in range(24 * 3, 24 * 3 + 4):
             for k in range(4):
-                rows.append(row(0, ts=iso(T0 + h * 3600 + k * 600), wait_slot_s=200.0, wait_lock_s=50.0,
+                rows.append(row(0, ts=iso(T0 + h * 3600 + k * 600), wait_token_s=200.0, wait_lock_s=50.0,
                                 argv=["cargo", "check"]))
         now = T0 + (24 * 3 + 6) * 3600
         _, alerts = da.evaluate(rows, None, now)
@@ -216,6 +223,81 @@ class DetectorTests(unittest.TestCase):
         rows = steady()
         da.evaluate(rows, st0, end(rows))
         self.assertEqual(st0, da.new_state())
+
+class CalibrationTests(unittest.TestCase):
+    """Behaviour changes of the 30 d replay calibration (docs/develop/autonomy-measurements.md)."""
+
+    def test_script_runner_series_is_not_a_drift_series(self):
+        gate = dict(argv=["bash", "scripts/gate_runner.sh"], kind="auto")
+        rows = [row(i, 100.0 + i % 3, **gate) for i in range(15)] + [row(15 + i, 900.0, **gate) for i in range(5)]
+        _, alerts = da.evaluate(rows, None, end(rows))
+        self.assertEqual(alerts, [])
+
+    def test_compiled_and_warm_runs_have_separate_baselines(self):
+        # 15 no-op runs of 5 s, then 3 compiling runs of 100 s: not a drift of the same population
+        rows = [row(i, 5.0 + i % 2, compiled=False) for i in range(15)]
+        rows += [row(15 + i, 100.0, compiled=True) for i in range(3)]
+        _, alerts = da.evaluate(rows, None, end(rows))
+        self.assertEqual([a for a in alerts if a["signal"] == "build_drift"], [])
+
+    def test_build_drift_ignores_runs_that_compiled_nothing(self):
+        rows = [row(i, 5.0 + i % 2, compiled=False) for i in range(15)]
+        rows += [row(15 + i, 900.0, compiled=False) for i in range(5)]
+        st, alerts = da.evaluate(rows, None, end(rows))
+        self.assertEqual(alerts, [])
+        self.assertFalse([k for k in st["signals"] if k.startswith("build_drift|")])
+
+    def test_entry_must_clear_the_series_own_p90(self):
+        # bimodal series: 20 runs near 100 s and 5 near 600 s. 700 s x3 is above median + 5 dispersions
+        # (150) but inside 1.25 x p90 (750): the series' normal tail, not a regression.
+        rows = [row(i, 600.0 if i % 5 == 4 else 100.0 + i % 3) for i in range(25)]
+        rows += [row(25 + i, 700.0) for i in range(3)]
+        _, alerts = da.evaluate(rows, None, end(rows))
+        self.assertEqual([a for a in alerts if a["signal"] == "build_drift"], [])
+        self.assertGreater(da.thresholds([100.0] * 20 + [600.0] * 5)["entry"], 700.0)
+
+    def test_filtered_runs_are_a_separate_series(self):
+        a = da.series_key({"kind": "node", "argv": ["npx", "vitest", "run"]})
+        b = da.series_key({"kind": "node", "argv": ["npx", "vitest", "run", "src/a.test.ts"]})
+        c = da.series_key({"kind": "node", "argv": ["npx", "vitest", "run", "--root", "C:/wt/shell"]})
+        self.assertNotEqual(a, b)
+        self.assertEqual(a, c)           # a flag value is not a filter
+        n1 = da.series_key({"kind": "cargo", "argv": ["cargo", "nextest", "run", "-p", "x"]})
+        n2 = da.series_key({"kind": "cargo", "argv": ["cargo", "nextest", "run", "-p", "x", "t"]})
+        self.assertNotEqual(n1, n2)
+        cl = da.series_key({"kind": "cargo", "argv": ["cargo", "clippy", "-p", "x", "--", "-D", "warnings"]})
+        self.assertNotIn("filtered", cl)
+
+    def test_permanent_regression_stays_out_of_the_baseline_until_the_cap(self):
+        rows = steady() + [row(15 + i, 400.0) for i in range(25)]
+        st, alerts = da.evaluate(rows, None, end(rows))
+        sig = st["signals"][f"build_drift|{da.series_key(rows[0])}|compiled"]
+        self.assertTrue(sig["firing"])                       # without the hold it re-baselined by now
+        self.assertEqual(len(alerts), 1)
+        rows = steady() + [row(15 + i, 400.0) for i in range(da.HOLD_MAX + 40)]
+        st, _ = da.evaluate(rows, None, end(rows))
+        sig = st["signals"][f"build_drift|{da.series_key(rows[0])}|compiled"]
+        self.assertFalse(sig["firing"])                      # past the cap the level is the new normal
+
+    def test_a_single_outlier_still_enters_the_baseline(self):
+        rows = steady() + [row(15, 400.0)] + steady(5)
+        st, _ = da.evaluate(rows, None, end(rows))
+        ser = st["series"][f"{da.series_key(rows[0])}|compiled"]
+        self.assertIn(400.0, [v for _, v in ser["cpu_s"]])
+
+    def test_contention_counts_the_token_queue_wait(self):
+        # the exit-75 runs wait in the token queue (wait_token_s); slot and lock stay near zero
+        rows = []
+        for h in range(24 * 3):
+            for k in range(4):
+                rows.append(row(0, ts=iso(T0 + h * 3600 + k * 600), wait_token_s=1.0, argv=["cargo", "check"]))
+        for h in range(24 * 3, 24 * 3 + 4):
+            for k in range(4):
+                rows.append(row(0, ts=iso(T0 + h * 3600 + k * 600), wait_token_s=540.0, wait_slot_s=0.0,
+                                wait_lock_s=0.005, argv=["cargo", "check"]))
+        _, alerts = da.evaluate(rows, None, T0 + (24 * 3 + 6) * 3600)
+        self.assertEqual([a["signal"] for a in alerts], ["contention"])
+        self.assertIn("p50 queue wait 540s", alerts[0]["message"])
 
 
 class IoTests(unittest.TestCase):
