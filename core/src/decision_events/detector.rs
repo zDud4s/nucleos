@@ -69,7 +69,7 @@ pub async fn run_once(pool: &SqlitePool) -> sqlx::Result<usize> {
             )
         };
         let seq = store::insert(
-            &mut *tx,
+            &mut tx,
             &NewEvent {
                 event,
                 decision_id: &row.id,
@@ -87,7 +87,7 @@ pub async fn run_once(pool: &SqlitePool) -> sqlx::Result<usize> {
         last = Some(seq);
     }
     if let Some(seq) = last {
-        store::set_cursor(&mut *tx, store::DETECTOR_CURSOR, seq).await?;
+        store::set_cursor(&mut tx,store::DETECTOR_CURSOR, seq).await?;
     }
     tx.commit().await?;
     if last.is_some() {
