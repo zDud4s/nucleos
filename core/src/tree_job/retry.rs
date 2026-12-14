@@ -12,7 +12,7 @@ use sqlx::SqlitePool;
 use super::decisions::{ROOT_PARK_KEY, STATUS_OPEN};
 use super::driver::{GateVerdict, NotMeasured, Park, RESOLVER_GRACE};
 use super::final_verify::{FINAL_FIX_KEY, is_gate_red};
-use super::ladder::{self, Kind, Spent, Step};
+use super::ladder::{self, AutonomyLimits, Kind, Spent, Step};
 use super::land_conflict;
 use super::landing::{LandSettlement, apply_gate_verdict};
 use super::model::JOB_TERMINAL_STATE;
@@ -30,7 +30,12 @@ pub(super) const GATE_FAILURES: &str = "gate_failures";
 /// Landings of one job that may fail in the queue or be refused before the owner is asked: the
 /// first, and the ladder's retries of it. The landing queue paces its own retries, and there is no
 /// per-job "not before" for them, so this kind has no backoff of its own.
+/// `final_verify` and `superseded` (outside this change) still use it as the default.
 pub(super) const LAND_ATTEMPTS: i64 = ladder::retry_cap(Kind::Land) + 1;
+/// The landings the project allows (`land_attempts` of its `speed.yaml`), read per call.
+pub(super) fn land_cap(job: &TreeJob) -> i64 {
+    AutonomyLimits::load(&job.manifest.project_root).land_attempts
+}
 /// The key of `Manifest.extra` that counts them: `{count, at, reason, decision_id?}`.
 pub(super) const LAND_ATTEMPTS_KEY: &str = "land_attempts";
 /// How many conflict-gone landings are re-submitted without counting an attempt; reset with a
@@ -447,6 +452,7 @@ pub(super) async fn apply_gate_answer(
     let Some(mut job) = store::load(pool, job_id).await.map_err(|e| e.to_string())? else {
         return Ok(None);
     };
+    let limits = AutonomyLimits::load(&job.manifest.project_root);
     let Some(held) = job.manifest.branches.get_mut(branch) else {
         return Ok(None);
     };
@@ -574,7 +580,7 @@ pub(super) async fn apply_gate_answer(
                 .unwrap_or(0)
                 + 1;
             // `count` includes the gate that just ended; the retries so far are one fewer.
-            let step = ladder::next_step(
+            let step = limits.next_step(
                 Kind::Gate,
                 Spent {
                     retries: count - 1,
@@ -717,11 +723,11 @@ pub(super) async fn count_land_attempt(
         + 1;
     // The owner said no: submitting again would only ask the same thing, so the root asks now.
     if reason.contains(crate::execution::vcs::OWNER_REFUSED_REASON) {
-        count = count.max(LAND_ATTEMPTS);
+        count = count.max(land_cap(job));
     }
     set_land_record(job, count, reason);
     persist(pool, job).await?;
-    if count >= LAND_ATTEMPTS {
+    if count >= land_cap(job) {
         parks.push((job.root_node_id.clone(), land_question(count, reason)));
     }
     Ok(())
@@ -763,7 +769,7 @@ pub(super) async fn land_allowed(
 ) -> Result<bool, String> {
     let mut record = land_record(job);
     let count = record.get("count").and_then(Value::as_i64).unwrap_or(0);
-    if count < LAND_ATTEMPTS {
+    if count < land_cap(job) {
         return Ok(true);
     }
     let reason = record

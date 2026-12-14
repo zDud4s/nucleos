@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 use super::driver::{Park, persist};
 use super::engine::apply_transition;
-use super::ladder::{self, Kind, Spent, Step};
+use super::ladder::{AutonomyLimits, Kind, Spent, Step};
 use super::relaunch::{BUDGET_UNREADABLE, BudgetGate, RESOLVE_PREFIX, budget_gate, relaunch_node};
 use super::retry::{is_load_reason, is_permanent_spawn_error};
 use super::store::TreeJob;
@@ -109,7 +109,7 @@ pub(super) async fn on_not_merged(
         .and_then(Value::as_i64)
         .unwrap_or(0);
     // No agent can diagnose a lock: the rung after the retries is the park.
-    match ladder::next_step(
+    match AutonomyLimits::load(&job.manifest.project_root).next_step(
         Kind::Merge,
         Spent {
             retries,
@@ -180,7 +180,7 @@ pub(super) async fn resolve_in_tree(
         .and_then(Value::as_i64)
         .unwrap_or(attempts);
     // `attempts` counts merge requests, the first included: the retries are one fewer.
-    let step = ladder::next_step(
+    let step = AutonomyLimits::load(&job.manifest.project_root).next_step(
         Kind::Conflict,
         Spent {
             retries: (attempts - 1).max(0),
@@ -286,7 +286,7 @@ mod tests {
 
         let mut retries = 1;
         while matches!(
-            ladder::next_step(
+            AutonomyLimits::default().next_step(
                 Kind::Merge,
                 Spent {
                     retries,
