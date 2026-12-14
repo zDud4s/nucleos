@@ -527,7 +527,7 @@ pub async fn release_awaiting_gate(pool: &sqlx::SqlitePool, project_id: &str) ->
             .await?;
         }
         tx.commit().await?;
-        sqlx::Result::Ok(rows.len() as u64)
+        Ok::<u64, sqlx::Error>(rows.len() as u64)
     }
     .await;
     match released {
