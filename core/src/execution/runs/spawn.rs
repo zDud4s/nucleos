@@ -713,6 +713,9 @@ pub(super) fn spawn_run(
                     .execute(&pool)
                     .await;
                     warn_on_terminal_write_err(&completed, id, terminal_status);
+                    if completed.is_ok() {
+                        super::run_events::wake(id);
+                    }
                     let terminal_write_won =
                         matches!(&completed, Ok(result) if result.rows_affected() == 1);
                     // The router hears how this run ended, under the same CAS as every other
