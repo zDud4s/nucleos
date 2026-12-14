@@ -57,7 +57,11 @@ async fn open_decision_emits_created_once() {
     let pool = pool().await;
     put(&pool, "d1", "Which crate?", "open", None).await;
     assert_eq!(run_once(&pool).await.unwrap(), 1);
-    assert_eq!(run_once(&pool).await.unwrap(), 0, "a second pass is idempotent");
+    assert_eq!(
+        run_once(&pool).await.unwrap(),
+        0,
+        "a second pass is idempotent"
+    );
     let events = all(&pool).await;
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].event, CREATED);
@@ -103,7 +107,14 @@ async fn reopen_emits_created_with_reopened() {
 async fn obsolete_and_unseen_answered_rows_emit_nothing() {
     let pool = pool().await;
     put(&pool, "d1", "Old", "obsolete", None).await;
-    put(&pool, "d2", "Answered before ever seen", "answered", Some("ok")).await;
+    put(
+        &pool,
+        "d2",
+        "Answered before ever seen",
+        "answered",
+        Some("ok"),
+    )
+    .await;
     assert_eq!(run_once(&pool).await.unwrap(), 0);
     assert!(all(&pool).await.is_empty());
 }
@@ -144,7 +155,9 @@ async fn read_since_filters_and_advances_over_dropped_events() {
     let page = store::read_since(&pool, 0, 10, &by_kind).await.unwrap();
     assert_eq!(page.events.len(), 1);
     assert_eq!(page.events[0].decision_id, "d1");
-    let page = store::read_since(&pool, 0, 1, &Filter::default()).await.unwrap();
+    let page = store::read_since(&pool, 0, 1, &Filter::default())
+        .await
+        .unwrap();
     assert_eq!(page.events.len(), 1, "limit is honoured");
 }
 
@@ -160,13 +173,27 @@ async fn cursors_are_independent_and_never_go_backwards() {
     store::advance(&pool, "working", 1).await.unwrap();
     assert_eq!(store::cursor(&pool, "working").await.unwrap(), 2);
     assert_eq!(store::cursor(&pool, "failing").await.unwrap(), 0);
-    let redo = store::read_since(&pool, store::cursor(&pool, "failing").await.unwrap(), 10, &Filter::default())
-        .await
-        .unwrap();
-    assert_eq!(redo.events.len(), 3, "the failing subscriber re-reads everything");
-    let rest = store::read_since(&pool, store::cursor(&pool, "working").await.unwrap(), 10, &Filter::default())
-        .await
-        .unwrap();
+    let redo = store::read_since(
+        &pool,
+        store::cursor(&pool, "failing").await.unwrap(),
+        10,
+        &Filter::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        redo.events.len(),
+        3,
+        "the failing subscriber re-reads everything"
+    );
+    let rest = store::read_since(
+        &pool,
+        store::cursor(&pool, "working").await.unwrap(),
+        10,
+        &Filter::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(rest.events.len(), 1);
 }
 
@@ -176,7 +203,10 @@ async fn detector_watermark_follows_the_last_event() {
     put(&pool, "d1", "Plain question", "open", None).await;
     run_once(&pool).await.unwrap();
     let last = store::latest_seq(&pool).await.unwrap();
-    assert_eq!(store::cursor(&pool, store::DETECTOR_CURSOR).await.unwrap(), last);
+    assert_eq!(
+        store::cursor(&pool, store::DETECTOR_CURSOR).await.unwrap(),
+        last
+    );
 }
 
 #[tokio::test]
@@ -269,7 +299,10 @@ async fn prune_keeps_the_last_created_of_a_live_decision() {
     }
     store::prune(&pool, Utc::now()).await.unwrap();
     let kept = all(&pool).await.iter().any(|e| e.seq == seq);
-    assert!(kept, "the detector's memory of a live decision survives retention");
+    assert!(
+        kept,
+        "the detector's memory of a live decision survives retention"
+    );
     // So the detector does not re-announce it.
     assert_eq!(run_once(&pool).await.unwrap(), 0);
 }
@@ -285,8 +318,12 @@ async fn truncated_is_reported_when_since_fell_off_the_log() {
         .await
         .unwrap();
     // The log now starts at 3; a reader at 1 lost event 2.
-    let lost = store::read_since(&pool, 1, 10, &Filter::default()).await.unwrap();
+    let lost = store::read_since(&pool, 1, 10, &Filter::default())
+        .await
+        .unwrap();
     assert!(lost.truncated);
-    let fine = store::read_since(&pool, 2, 10, &Filter::default()).await.unwrap();
+    let fine = store::read_since(&pool, 2, 10, &Filter::default())
+        .await
+        .unwrap();
     assert!(!fine.truncated);
 }
