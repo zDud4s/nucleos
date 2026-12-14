@@ -2194,10 +2194,15 @@ mod tests {
                 let sid = format!("s-perf-{bound}-{n}");
                 let file = write_rules_session(&h, &sid, 10);
                 let run = 100 + n;
-                let under = if bound { "/.nucleos/worktrees" } else { "" };
+                // A plain cwd must not end in `run-<n>`: that alone marks a daemon worktree.
+                let under = if bound {
+                    ".nucleos/worktrees/run"
+                } else {
+                    "dir"
+                };
                 let body = std::fs::read_to_string(&file).unwrap().replace(
                     &format!("\"cwd\":\"{ROOT}\""),
-                    &format!("\"cwd\":\"{ROOT}{under}/run-{run}\""),
+                    &format!("\"cwd\":\"{ROOT}/{under}-{run}\""),
                 );
                 std::fs::write(&file, body).unwrap();
                 if !bound {
@@ -2223,6 +2228,12 @@ mod tests {
             let stats = ingest_cycle(&h.pool, &cycle_config(), &h.projects).await;
             let took = started.elapsed();
             assert_eq!(stats.files_failed, 0);
+            // A side that skips its sessions would be timing nothing.
+            assert_eq!(
+                count(&h.pool, "devtime_sessions").await,
+                12,
+                "bound={bound}"
+            );
             took
         }
         let (mut plain, mut bound) = (std::time::Duration::MAX, std::time::Duration::MAX);
