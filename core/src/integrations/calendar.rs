@@ -1331,7 +1331,8 @@ mod tests {
         assert_eq!(closing, Some(local("2026-08-03T17:00:00")));
     }
 
-    /// A slot must not overlap a booked event, but may begin where one ends (half-open).
+    /// A slot must not overlap a booked event, but may end where one starts or begin where one
+    /// ends (half-open).
     #[tokio::test]
     async fn a_slot_may_begin_exactly_where_an_event_ends() {
         let pool = test_pool().await;
@@ -1342,14 +1343,17 @@ mod tests {
         };
         one_off(&pool, "2026-08-03T10:00:00", 60).await;
 
-        let slot = next_free_slot(&pool, &runtime, 60, utc("2026-08-03T08:50:00Z"))
+        // 08:50 local: 09:00-10:00 ends exactly where the event starts.
+        let before = next_free_slot(&pool, &runtime, 60, utc("2026-08-03T07:50:00Z"))
             .await
             .expect("the read to succeed");
-        assert_eq!(
-            slot,
-            Some(local("2026-08-03T09:00:00")),
-            "09:00-10:00 ends where the event starts"
-        );
+        assert_eq!(before, Some(local("2026-08-03T09:00:00")));
+
+        // 09:50 local: 10:00 is taken, and the next slot begins exactly where the event ends.
+        let after = next_free_slot(&pool, &runtime, 60, utc("2026-08-03T08:50:00Z"))
+            .await
+            .expect("the read to succeed");
+        assert_eq!(after, Some(local("2026-08-03T11:00:00")));
     }
 
     /// Migration 0046: columns, UNIQUE (event_id, occurrence_local) and ON DELETE CASCADE.
@@ -1393,7 +1397,8 @@ mod tests {
             ),
         ] {
             let mut found: Vec<String> =
-                sqlx::query_scalar(&format!("SELECT name FROM pragma_table_info('{table}')"))
+                sqlx::query_scalar("SELECT name FROM pragma_table_info(?)")
+                    .bind(table)
                     .fetch_all(&pool)
                     .await
                     .expect("table info");
