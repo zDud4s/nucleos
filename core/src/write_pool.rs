@@ -1,4 +1,6 @@
-//! The one write queue of the verify executor and the quota history (autonomy-trees spec A1).
+//! The one write queue of the verify executor, the quota history and devtime's background writes
+//! (autonomy-trees spec A1). Devtime picks it in one place, `devtime::store::writer`; its reads stay
+//! on the pool it was handed.
 //!
 //! Their writes are small and frequent, and on the shared pool each held a connection (and then the
 //! SQLite write lock) while runs and trees were reading through the same twelve: under load a gate
@@ -19,7 +21,8 @@ pub fn install(pool: SqlitePool) {
     let _ = WRITES.set(pool);
 }
 
-/// The pool the verify and quota writes go through: the installed write queue, else `fallback`.
+/// The pool the verify, quota and devtime writes go through: the installed write queue, else
+/// `fallback`.
 pub fn for_writes(fallback: &SqlitePool) -> SqlitePool {
     WRITES.get().unwrap_or(fallback).clone()
 }

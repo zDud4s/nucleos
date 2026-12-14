@@ -4,7 +4,7 @@
 
 ## AI workflow integration
 
-This repository uses an AI workflow. See `.nucleos/workflow/workflow.md` for full pipeline details.
+This repository uses an AI workflow. Controllers see `.nucleos/workflow/workflow.md` for the pipeline; a leaf reads neither it nor `dispatch.md` (and never `core/AGENTS.md`): for the module map it reads `core/MODULE_MAP_SUMMARY.md` and Greps `core/MODULE_MAP.md`, never whole.
 
 Roles: configured in `models.yaml` under the project state directory (`state_dir` in `.nucleos/workflow/project.json`)
 

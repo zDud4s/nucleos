@@ -272,7 +272,8 @@ pub async fn revalidate_parked(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::R
                 let loaded = Coverage::load(pool, &row.project_id).await;
                 coverage.insert(row.project_id.clone(), loaded);
             }
-            match coverage[&row.project_id].covering(&paths) {
+            match coverage[&row.project_id].covering(&paths, &format!("{} {}", row.title, row.key))
+            {
                 Some(owner) => format!("covered by {owner}"),
                 None => continue,
             }
@@ -692,12 +693,13 @@ mod tests {
             sqlx::query(
                 "INSERT INTO work_nodes (id, project_id, root_id, parent_id, depth, kind, title, goal,
                                          status, owned_paths, created_at, updated_at)
-                 VALUES (?, 'proj', 'r', ?, ?, ?, 'Node', 'g', 'running', ?, ?, ?)",
+                 VALUES (?, 'proj', 'r', ?, ?, ?, ?, 'g', 'running', ?, ?, ?)",
             )
             .bind(id)
             .bind(parent)
             .bind(i64::from(parent.is_some()))
             .bind(if parent.is_some() { "leaf" } else { "root" })
+            .bind("Topic work")
             .bind(paths)
             .bind(&now)
             .bind(&now)

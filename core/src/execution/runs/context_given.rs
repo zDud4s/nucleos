@@ -129,18 +129,51 @@ mod tests {
         assert_eq!(row.1.as_deref(), tools_given_from_stream(INIT).as_deref());
     }
 
-    /// Criterion 5: the stored value is what `scripts/leaf_initial_context.py` computes, the first
-    /// assistant usage summed over the three input counters.
+    /// Criterion 6: the stored value is what `scripts/leaf_initial_context.py` computes. Both read
+    /// the same stream and the same expected number; the Python side is
+    /// `LeafContext.test_shared_fixture_matches_the_value_the_daemon_stores`.
     #[test]
-    fn initial_context_reads_the_same_counters_as_the_leaf_script() {
-        let script = include_str!("../../../../scripts/leaf_initial_context.py");
-        for key in [
-            "input_tokens",
-            "cache_creation_input_tokens",
-            "cache_read_input_tokens",
-        ] {
-            assert!(script.contains(key), "script no longer reads {key}");
-        }
+    fn initial_context_equals_what_the_leaf_script_computes_for_the_shared_fixture() {
+        let stream = include_str!(
+            "../../../../scripts/metrics_tests/fixtures/leaf_initial_context_stream.jsonl"
+        );
+        let expected: i64 = include_str!(
+            "../../../../scripts/metrics_tests/fixtures/leaf_initial_context_expected.txt"
+        )
+        .trim()
+        .parse()
+        .expect("the expected value is a number");
+        assert_eq!(initial_context_from_stream(stream), Some(expected));
+    }
+
+    /// Criterion 5: a run that is killed keeps what was mirrored: dropping the guard (an abort or
+    /// a cancel) stops the mirror but does not clear the row.
+    #[tokio::test]
+    async fn a_killed_run_keeps_the_context_it_had_mirrored() {
+        let pool = crate::channels::testkit::state().await.pool;
+        let id = sqlx::query(
+            "INSERT INTO runs (prompt, status, mode, created_at)
+             VALUES ('x', 'running', 'real', '2026-11-13T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let transcript = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let guard = mirror(&pool, id, std::sync::Arc::clone(&transcript));
+        *transcript.lock().unwrap() = [INIT, FIRST].join("\n");
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        drop(guard);
+        *transcript.lock().unwrap() = [INIT, FIRST, LATER].join("\n");
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        let row: (Option<i64>, Option<String>) =
+            sqlx::query_as("SELECT initial_context, tools_given FROM runs WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(row.0, Some(12_106), "written while the run was alive");
+        assert_eq!(row.1.as_deref(), tools_given_from_stream(INIT).as_deref());
     }
 
     const INIT: &str = r#"{"type":"system","subtype":"init","model":"m","tools":["Read","Edit","mcp__nucleos__node_open"]}"#;

@@ -934,8 +934,9 @@ pub(super) fn spawn_run(
                 }
                 Ok(Err(e)) => {
                     // A launch failure means the CLI never ran — no work happened — so retrying
-                    // cannot double-apply a mutation.
-                    if attempt < max_attempts {
+                    // cannot double-apply a mutation. A 206/267 would only fail again.
+                    let permanent = super::transient::is_permanent_launch_error(&e.to_string());
+                    if attempt < max_attempts && !permanent {
                         let _ = crate::feed::append(
                             &pool,
                             feed_project_id.as_deref(),
