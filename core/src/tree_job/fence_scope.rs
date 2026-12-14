@@ -1,11 +1,14 @@
 //! What the path fence counts against a branch, and what it may let through on its own.
 //!
-//! Three filters sit in front of [`super::path_fence::check_leaf_diff`], and one rule behind it:
+//! Four filters sit in front of [`super::path_fence::check_leaf_diff`], and one rule behind it:
 //!
 //! - **Files that came from the integration branch.** A branch cut from a stale base, or one that
 //!   merged `master`, shows master's own diff in `target...branch`. A file whose content on the
 //!   branch equals the project's default branch is not the branch's work, so it is dropped before
 //!   the fence looks at it.
+//! - **Files no own commit touched.** Only files a non-merge commit on the branch's first-parent
+//!   line touched (and no other ref has) count; the rest arrived by merging master, the feature
+//!   branch or another branch, even if those moved on since.
 //! - **Formatter-only changes.** The daemon's `nucleos: autoformat` commit runs `cargo fmt` over the
 //!   whole crate, so it rewrites files the leaf never touched. A file whose two versions differ
 //!   only in layout (whitespace outside string/char/comment text, trailing commas) is formatting,
