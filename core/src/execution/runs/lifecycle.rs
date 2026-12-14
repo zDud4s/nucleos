@@ -976,6 +976,16 @@ async fn run_retention_sweeps(
                 .step_if_due(&state.pool, now, &mut last_consolidated)
                 .await;
         }
+        // Hands back a slice of the freelist (G12) when the pool is idle; a no-op until a requested
+        // compaction has switched the file to incremental auto-vacuum. Before the checkpoint, so
+        // its pages are folded in with the rest.
+        match nucleos_base::maintenance::vacuum::incremental_vacuum_step(&state.pool).await {
+            Ok(nucleos_base::maintenance::vacuum::VacuumStep::Freed(pages)) => {
+                tracing::info!(pages, "storage: incremental vacuum returned free pages")
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "storage: incremental vacuum failed"),
+        }
         // Last, so the pass's deletes are in the file before the log is folded back into it.
         // Best-effort: a reader holding the log open just means the next hour tries again.
         match crate::storage::truncate_wal(&state.pool).await {
