@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 /**
- * The prohibitions of the living diagrams (spec 2026-12-13-diagramas-vivos-design.md §0.1/§0.2),
+ * The prohibitions of the living diagrams (the "diagramas vivos" design spec, §0.1/§0.2),
  * enforced by reading the source of this folder (test files excluded):
  * no colour gradient on links, no fixed glow, no animation on static things.
  */

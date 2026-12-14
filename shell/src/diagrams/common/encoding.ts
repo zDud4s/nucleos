@@ -1,5 +1,5 @@
 /**
- * The visual encoding of the living diagrams (spec 2026-12-13-diagramas-vivos-design.md §0.1).
+ * The visual encoding of the living diagrams (the "diagramas vivos" design spec, §0.1).
  *
  * One channel, one meaning. Everything here is a pure function or a constant so a view never
  * invents a style: hue = state, opacity = age, arc = completeness, dash = not real yet,
@@ -38,7 +38,7 @@ export function linkColor(blocked: boolean): string {
   return blocked ? LINK_BLOCKED : LINK_NEUTRAL;
 }
 
-/** Never below this: at 0.35 the past vanished into the dark background (owner, 2026-12-14). */
+/** Never below this: at 0.35 the past vanished into the dark background (owner decision). */
 export const MIN_OPACITY = 0.5;
 
 /** States that always render at full opacity, whatever their age: alive or asking for the owner. */
@@ -71,7 +71,7 @@ const SCALE_SPAN = DAY;
 
 /**
  * Age -> 0..1 on a logarithmic scale (0 = now, 1 = a day or older). Monotonic, so order is always
- * preserved; the recent is spread out, the old compressed. Time is never linear (owner, 2026-12-14).
+ * preserved; the recent is spread out, the old compressed. Time is never linear (owner decision).
  */
 export function logPosition(ageMs: number): number {
   const age = Number.isFinite(ageMs) ? Math.max(0, ageMs) : 0;

@@ -69,7 +69,7 @@ describe("ops store", () => {
     expect(fired.map((r) => r.seq)).toEqual([4]);
   });
 
-  it("after a reconnect snapshot the old seq no longer blocks new rows, and nothing replays", () => {
+  it("after a reconnect snapshot the old seq does not block new rows, and nothing replays", () => {
     const { store, fired } = setup();
     store.apply({ t: "snapshot", snapshot: snap(50) });
     store.apply({ t: "transition", transition: tr(51) });

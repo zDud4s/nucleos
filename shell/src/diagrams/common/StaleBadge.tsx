@@ -1,7 +1,7 @@
 import "./badge.css";
 import type { OpsSnapshot } from "./opsTypes";
 
-/** True when the diagram's skeleton no longer matches the code: the snapshot says so, or its fingerprint differs from the one the diagram was drawn from. */
+/** True when the diagram's skeleton does not match the code: the snapshot says so, or its fingerprint differs from the one the diagram was drawn from. */
 export function isSkeletonStale(snapshot: OpsSnapshot | null, drawnFrom?: string): boolean {
   if (snapshot === null) return false;
   if (snapshot.skeleton_stale === true) return true;
