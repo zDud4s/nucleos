@@ -57,7 +57,8 @@ class Base(unittest.TestCase):
         self.addCleanup(p.stop)
         for k in list(os.environ):
             if k.startswith("NUCLEOS_HEAVY") or k in ("NUCLEOS_TREE_ID", "NEXTEST_TEST_THREADS",
-                                                       "RUST_TEST_THREADS"):
+                                                       "RUST_TEST_THREADS", "BASH_DEFAULT_TIMEOUT_MS",
+                                                       "BASH_MAX_TIMEOUT_MS"):
                 os.environ.pop(k, None)
         self.tmp = Path(tempfile.mkdtemp(prefix="heavy-tp-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -76,6 +77,21 @@ class WaitMax(Base):
         # The old constants stay importable.
         self.assertEqual(heavy.AGENT_WAIT_MAX_S, 540.0)
         self.assertEqual(heavy.CALLER_WAIT_MAX_S, 3600.0)
+
+    def test_the_child_bash_timeout_bounds_the_wait_so_exit_75_comes_first(self):
+        """D6: with the daemon's BASH_DEFAULT_TIMEOUT_MS (600000) the wait ends at 570 s, before
+        the Bash tool would kill the call; an explicit cap still wins; garbage means no cap."""
+        os.environ["BASH_DEFAULT_TIMEOUT_MS"] = "600000"
+        self.assertEqual(heavy.wait_max_s(None, "leaf-x"), 570.0)
+        self.assertEqual(heavy.wait_max_s("30", "leaf-x"), 30.0)
+        os.environ["NUCLEOS_HEAVY_WAIT_MAX"] = "45"
+        self.assertEqual(heavy.wait_max_s(None, None), 45.0)
+        del os.environ["NUCLEOS_HEAVY_WAIT_MAX"]
+        # The stall watchdog (76) fires at 600 s, inside BASH_MAX_TIMEOUT_MS (720000).
+        self.assertLess(heavy.stall_secs(), 720.0)
+        for bad in ("abc", "0", "-5", "", "inf", "nan"):
+            os.environ["BASH_DEFAULT_TIMEOUT_MS"] = bad
+            self.assertEqual(heavy.wait_max_s(None, None), INF, bad)
 
     def test_flag_and_env_still_cap(self):
         self.assertEqual(heavy.wait_max_s("30", True), 30.0)
