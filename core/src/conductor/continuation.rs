@@ -9,15 +9,13 @@ use crate::conductor::unresolved;
 use crate::context_fit::learn::{self, Suggestion};
 use crate::state::AppState;
 use crate::tree_cost::budget::{self, Permit};
+use crate::tree_job::auto_default::Config;
 use crate::tree_job::close::tree_job_of;
 use crate::tree_job::model::JOB_TERMINAL_STATE;
 use crate::tree_job::node_run::NodeRunError;
 use crate::tree_job::open::{StoredLaunch, latest_launch};
 use crate::tree_job::store;
 use crate::work_nodes::{self, Node, NodeError, NodeLimits, OpenArgs, OpenLinks};
-
-/// How many continuations one chain may hold. The original node does not count.
-const MAX_CONTINUATIONS: usize = 3;
 
 /// The sentence that names the handoff file, in a goal and in a prompt.
 const HANDOFF_MARK: &str = "\n\nContinue from the handoff at ";
@@ -93,11 +91,31 @@ pub(crate) async fn awaiting_continuation(pool: &SqlitePool) -> sqlx::Result<Vec
     .await
 }
 
-/// How many continuations stand behind `node_id`, counted no further than the cap.
-async fn continuations_behind(pool: &SqlitePool, node_id: &str) -> sqlx::Result<usize> {
+/// How many continuations one chain of `project_id` may hold (`autonomy.max_handoffs`, default 3).
+/// The original node does not count.
+async fn max_handoffs_for(pool: &SqlitePool, project_id: Option<&str>) -> usize {
+    let Some(project_id) = project_id else {
+        return Config::default().max_handoffs;
+    };
+    match crate::inspect::project_root(pool, project_id).await {
+        Ok(Some(root)) => Config::load(&root).max_handoffs,
+        Ok(None) => Config::default().max_handoffs,
+        Err(error) => {
+            tracing::warn!(project = project_id, %error, "could not read the project root");
+            Config::default().max_handoffs
+        }
+    }
+}
+
+/// How many continuations stand behind `node_id`, counted no further than `cap`.
+async fn continuations_behind(
+    pool: &SqlitePool,
+    node_id: &str,
+    cap: usize,
+) -> sqlx::Result<usize> {
     let mut count = 0;
     let mut current = node_id.to_owned();
-    while count < MAX_CONTINUATIONS {
+    while count < cap {
         let previous: Option<Option<String>> =
             sqlx::query_scalar("SELECT continues_node_id FROM work_nodes WHERE id = ?")
                 .bind(&current)
@@ -276,6 +294,19 @@ pub async fn continue_node(
     state: &AppState,
     node_id: &str,
 ) -> Result<Continuation, ContinuationError> {
+    let source = work_nodes::get(&state.pool, node_id)
+        .await
+        .map_err(node_error)?;
+    let cap = max_handoffs_for(&state.pool, source.project_id.as_deref()).await;
+    continue_node_capped(state, node_id, cap).await
+}
+
+/// [`continue_node`] with the chain cap given.
+async fn continue_node_capped(
+    state: &AppState,
+    node_id: &str,
+    cap: usize,
+) -> Result<Continuation, ContinuationError> {
     let pool = &state.pool;
     let source = work_nodes::get(pool, node_id).await.map_err(node_error)?;
     if source.status != "handoff" {
@@ -296,10 +327,10 @@ pub async fn continue_node(
     }
 
     if existing.is_none()
-        && continuations_behind(pool, node_id)
+        && continuations_behind(pool, node_id, cap)
             .await
             .map_err(db_error)?
-            >= MAX_CONTINUATIONS
+            >= cap
     {
         return Err(ContinuationError::TooManyContinuations);
     }
@@ -590,6 +621,23 @@ mod tests {
             continue_node(&state, &third.node_id).await,
             Err(ContinuationError::TooManyContinuations)
         );
+    }
+
+    #[tokio::test]
+    async fn the_configured_cap_ends_the_chain() {
+        let state = state().await;
+        seed_node(&state, "root", None, "root", 0, "running", None, None).await;
+        seed_handoff(&state, "handoff-0", "root", "root").await;
+
+        assert_eq!(max_handoffs_for(&state.pool, None).await, 3);
+        let first = continue_node_capped(&state, "handoff-0", 1).await.unwrap();
+        hand_off(&state, &first.node_id, "handoff-1").await;
+
+        assert_eq!(
+            continue_node_capped(&state, &first.node_id, 1).await,
+            Err(ContinuationError::TooManyContinuations)
+        );
+        assert!(continue_node_capped(&state, &first.node_id, 2).await.is_ok());
     }
 
     async fn hand_off(state: &AppState, id: &str, name: &str) {
