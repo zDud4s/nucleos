@@ -4468,7 +4468,11 @@ mod tests {
         commit_file(&other.path, "other.txt");
         assert!(merge_branch(&job.path, &other.branch).await.expect("merge"));
         assert!(branch_is_merged(&job.path, &other.branch).await);
-        assert_eq!(parents(&job.path), 3, "a moved parent keeps the merge commit");
+        assert_eq!(
+            parents(&job.path),
+            3,
+            "a moved parent keeps the merge commit"
+        );
     }
 
     /// A merge that starts and is then refused — here by a `pre-merge-commit` hook — leaves
