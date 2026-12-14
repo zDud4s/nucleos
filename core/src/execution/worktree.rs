@@ -1095,18 +1095,21 @@ pub async fn checkpoint_with_message(worktree_path: &Path, message: &str) -> io:
 /// Brings `branch` into whatever this checkout stands on. `Ok(false)` means it conflicts.
 ///
 /// A conflict is a value, not an error, and is aborted before returning so the checkout is left as
-/// found. `--no-ff`, so the history shows that a merge happened.
+/// found. `--ff-only` when the checkout's HEAD is an ancestor of `branch` (the parent has not
+/// moved, so no merge commit is needed), otherwise `--no-ff` so the history shows a merge happened.
 pub async fn merge_branch(worktree_path: &Path, branch: &str) -> io::Result<bool> {
-    let merged = git()
-        .arg("-C")
-        .arg(worktree_path)
-        .arg("merge")
-        .arg("--no-ff")
-        .arg("-m")
-        .arg(format!("merge {branch}"))
-        .arg(branch)
-        .output()
-        .await?;
+    let fast_forward = is_ancestor(worktree_path, "HEAD", branch).await;
+    let mut merge = git();
+    merge.arg("-C").arg(worktree_path).arg("merge");
+    if fast_forward {
+        merge.arg("--ff-only");
+    } else {
+        merge
+            .arg("--no-ff")
+            .arg("-m")
+            .arg(format!("merge {branch}"));
+    }
+    let merged = merge.arg(branch).output().await?;
     if merged.status.success() {
         return Ok(true);
     }
@@ -4431,6 +4434,41 @@ mod tests {
             "the queue's own merge was refused by the queue guard"
         );
         assert!(job.path.join("item.txt").exists());
+    }
+
+    /// The job's tree has not moved, so bringing the item in fast-forwards (no merge commit); once
+    /// the job's tree has its own commit the merge is `--no-ff` again. Either way the item reads
+    /// as merged afterwards.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_item_merge_fast_forwards_only_when_the_job_has_not_moved() {
+        let repo = init_repo();
+        let root = space_free_tempdir();
+        let _env = WorktreeRootOverride::set(repo.path(), root.path());
+
+        let job = create(repo.path(), Owner::Job(1)).await.expect("job");
+        let item = create(repo.path(), Owner::Item(2)).await.expect("item");
+        commit_file(&item.path, "item.txt");
+        assert!(merge_branch(&job.path, &item.branch).await.expect("ff"));
+        assert!(branch_is_merged(&job.path, &item.branch).await);
+        let parents = |tree: &Path| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(tree)
+                .args(["rev-list", "--parents", "-n", "1", "HEAD"])
+                .output()
+                .expect("git");
+            String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .count()
+        };
+        assert_eq!(parents(&job.path), 2, "a fast-forward adds no merge commit");
+
+        let other = create(repo.path(), Owner::Item(3)).await.expect("item");
+        commit_file(&job.path, "job.txt");
+        commit_file(&other.path, "other.txt");
+        assert!(merge_branch(&job.path, &other.branch).await.expect("merge"));
+        assert!(branch_is_merged(&job.path, &other.branch).await);
+        assert_eq!(parents(&job.path), 3, "a moved parent keeps the merge commit");
     }
 
     /// A merge that starts and is then refused — here by a `pre-merge-commit` hook — leaves
