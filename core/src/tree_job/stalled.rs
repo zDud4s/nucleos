@@ -10,6 +10,9 @@
 //! - then one rescue run (`rescue::attempt`) on the node the job waits for;
 //! - then the owner is asked (`decisions::park_or_ask`). Its answer is a fresh allowance.
 //!
+//! The question is asked once per stall episode, with the blockers named; an unchanged stall is
+//! asked again only after a doubling back-off (see [`ASKED_KEY`]).
+//!
 //! Each action rewrites the job, which restarts the quiet time, so the rungs are `STALL_SECS` apart.
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -33,6 +36,123 @@ const RECORD_KEY: &str = "stalled";
 /// Marks the episode announced on the feed: `{"at": <updated_at the check left>}`. While the job
 /// carries that `updated_at` only the detector has touched it, so the episode goes on.
 const ANNOUNCED_KEY: &str = "stalled_announced";
+
+/// The question the owner was asked about this stall episode, on `manifest.extra`:
+/// `{"at": <updated_at the job carries after the ask>, "asks": n, "sig": <blocker signature>,
+/// "decision_id": ...}`. While the job still carries that `updated_at` only the detector has
+/// touched it: the owner is not asked again until `STALL_SECS * 2^asks` (at most a day) have passed.
+const ASKED_KEY: &str = "stalled_asked";
+/// The longest back-off between two questions about one unchanged stall.
+const MAX_ASK_BACKOFF_SECS: i64 = 24 * 60 * 60;
+/// The longest "Blockers: ..." text appended to the question.
+const BLOCKERS_CAP: usize = 400;
+
+/// The back-off before the question asked `asks` times is asked once more.
+fn ask_backoff(asks: i64) -> chrono::Duration {
+    let factor = 1_i64 << asks.clamp(0, 16);
+    chrono::Duration::seconds(STALL_SECS.saturating_mul(factor).min(MAX_ASK_BACKOFF_SECS))
+}
+
+/// The question mark of this job, when it has one: `(at, asks, sig)`.
+fn asked_mark(job: &TreeJob) -> Option<(String, i64, String)> {
+    let mark = job.manifest.extra.get(ASKED_KEY)?;
+    Some((
+        mark["at"].as_str()?.to_owned(),
+        mark["asks"].as_i64().unwrap_or(1),
+        mark["sig"].as_str().unwrap_or("").to_owned(),
+    ))
+}
+
+/// Whether the back-off after the last question has passed at `now`. An unreadable time counts as
+/// passed.
+fn backoff_over(at: &str, asks: i64, now: DateTime<Utc>) -> bool {
+    !DateTime::parse_from_rfc3339(at)
+        .is_ok_and(|at| now - at.with_timezone(&Utc) < ask_backoff(asks))
+}
+
+/// The gate tickets of `progress` that finished red: `(branch, ticket key)`.
+fn red_tickets(progress: &[(String, serde_json::Value)]) -> Vec<(&str, &str)> {
+    progress
+        .iter()
+        .filter(|(_, view)| view["done"] == json!(true) && view["verdict"] == json!("failed"))
+        .map(|(name, view)| (name.as_str(), view["key"].as_str().unwrap_or("gate")))
+        .collect()
+}
+
+/// What the tree waits on, as short clauses: the branches still in play with their state (a parked
+/// one with the state it left), the starts queued for room and the red gate tickets. No timestamps,
+/// so the same blockers always read the same.
+fn blocker_parts(job: &TreeJob, progress: &[(String, serde_json::Value)]) -> Vec<String> {
+    let mut parts = Vec::new();
+    for (name, branch) in &job.manifest.branches {
+        if matches!(branch.state.as_str(), "merged" | "dropped") {
+            continue;
+        }
+        let mut part = format!("branch {name} {}", branch.state);
+        if let Some(prev) = branch
+            .park
+            .as_ref()
+            .and_then(|park| park["prev_state"].as_str())
+        {
+            part.push_str(&format!(" (was {prev})"));
+        }
+        parts.push(part);
+    }
+    let pending = job
+        .manifest
+        .extra
+        .get("pending_starts")
+        .and_then(serde_json::Value::as_object);
+    for name in pending.into_iter().flat_map(|names| names.keys()) {
+        let reason = super::pending_start::pending_record(&job.manifest, name)
+            .and_then(|record| record["reason"].as_str())
+            .unwrap_or("queued");
+        parts.push(format!("pending start {name} ({reason})"));
+    }
+    for (name, key) in red_tickets(progress) {
+        parts.push(format!("branch {name} {key} red"));
+    }
+    parts
+}
+
+/// A stable string of the blockers (names, states, needs), for telling a new stall from the old one.
+fn blocker_signature(job: &TreeJob, progress: &[(String, serde_json::Value)]) -> String {
+    blocker_parts(job, progress).join(";")
+}
+
+/// The blockers as the question names them, at most [`BLOCKERS_CAP`] characters.
+fn blockers(
+    job: &TreeJob,
+    progress: &[(String, serde_json::Value)],
+    note: Option<&str>,
+) -> String {
+    let mut parts = blocker_parts(job, progress);
+    parts.extend(note.map(str::to_owned));
+    let text = parts.join("; ");
+    if text.chars().count() <= BLOCKERS_CAP {
+        return text;
+    }
+    let mut cut: String = text.chars().take(BLOCKERS_CAP - 3).collect();
+    cut.push_str("...");
+    cut
+}
+
+/// The tree's latest decision that is not one of these stall questions, as a short clause. `None`
+/// when it has none.
+async fn last_decision_note(state: &AppState, job: &TreeJob) -> Option<String> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT question, status FROM decisions WHERE tree_id = ? ORDER BY at DESC, rowid DESC LIMIT 5",
+    )
+    .bind(&job.id)
+    .fetch_all(&state.pool)
+    .await
+    .ok()?;
+    let (question, status) = rows
+        .into_iter()
+        .find(|(question, _)| !question.starts_with("The tree has not moved"))?;
+    let short: String = question.chars().take(100).collect();
+    Some(format!("last decision ({status}): {short}"))
+}
 
 /// Whether the job has been quiet for [`STALL_SECS`] at `now`.
 fn quiet(job: &TreeJob, now: DateTime<Utc>) -> bool {
@@ -316,8 +436,32 @@ pub(super) async fn check(
         let spent = nudges_spent(&job);
         let node = subject_node(&job);
         let minutes = STALL_SECS / 60;
+        // The owner is asked once per stall episode, then again only after a growing back-off.
+        let signature = blocker_signature(&job, &progress);
+        let mut asks = 0;
+        let mut reask = false;
+        let mut hold_ask = false;
+        match asked_mark(&job) {
+            Some((at, marked, _)) if at == job.updated_at => {
+                // Only the detector has touched the job since the question.
+                if !backoff_over(&at, marked, now) {
+                    return Ok(());
+                }
+                asks = marked;
+                reask = true;
+            }
+            Some((at, marked, sig)) if sig == signature => {
+                // The tree moved but waits on the same things: the back-off goes on.
+                asks = marked;
+                hold_ask = !backoff_over(&at, marked, now);
+            }
+            Some(_) => {
+                job.manifest.extra.remove(ASKED_KEY);
+            }
+            None => {}
+        }
         // One feed line per stall episode, not one per rung.
-        if !announced(&job) {
+        if !reask && !announced(&job) {
             let line = format!(
                 "{}: the tree has not moved for {minutes} minutes: nothing runs and nobody is asked",
                 super::store::short_name(pool, &job).await
@@ -336,15 +480,24 @@ pub(super) async fn check(
             }
         }
         let decides_itself = auto_resolve::Config::load(&job.manifest.project_root).enabled;
-        let step = ladder::next_step(
-            Kind::Stalled,
-            Spent {
-                retries: spent,
-                ..Spent::default()
-            },
-        );
+        let step = if reask {
+            // Not a new ladder: the nudges and the diagnose run were spent before the first question.
+            Step::Park
+        } else {
+            ladder::next_step(
+                Kind::Stalled,
+                Spent {
+                    retries: spent,
+                    ..Spent::default()
+                },
+            )
+        };
         let mut question = None;
         match step {
+            Step::Diagnose | Step::Park if hold_ask => {
+                // Same blockers, back-off not over: no question, and the ladder stays where it is.
+                record(&mut job, spent, now);
+            }
             Step::Retry { .. } => {
                 let names: Vec<String> = job.manifest.branches.keys().cloned().collect();
                 for name in names {
@@ -360,10 +513,26 @@ pub(super) async fn check(
             Step::Diagnose | Step::Park => {
                 // The owner's answer is a fresh allowance.
                 job.manifest.extra.remove(RECORD_KEY);
-                question = Some(format!(
+                let note = last_decision_note(state, &job).await;
+                let mut text = format!(
                     "The tree has not moved for {minutes} minutes: nothing runs, nobody is asked, and nudging and a diagnose run did not move it. What should it do?"
-                ));
+                );
+                let named = blockers(&job, &progress, note.as_deref());
+                if !named.is_empty() {
+                    text.push_str(" Blockers: ");
+                    text.push_str(&named);
+                }
+                question = Some(text);
                 job.updated_at = now.to_rfc3339_opts(SecondsFormat::Secs, false);
+                job.manifest.extra.insert(
+                    ASKED_KEY.to_owned(),
+                    json!({
+                        "at": job.updated_at,
+                        "asks": asks + 1,
+                        "sig": signature,
+                        "decision_id": null,
+                    }),
+                );
             }
         }
         mark_announced(&mut job);
@@ -371,11 +540,44 @@ pub(super) async fn check(
         question.map(|question| (node, question))
     };
     if let Some((node, question)) = park {
-        decisions::park_or_ask(pool, job_id, &node, &question)
+        let asked = decisions::park_or_ask(pool, job_id, &node, &question)
             .await
             .map_err(|e| e.to_string())?;
+        if let Some(decision) = asked {
+            adopt_decision_time(state, job_id, &decision).await?;
+        }
     }
     Ok(())
+}
+
+/// Asking writes the job again, stamped with the decision's own time. Carry the question mark and the
+/// feed mark over to that `updated_at`, so the detector's own write does not read as the tree moving.
+async fn adopt_decision_time(
+    state: &AppState,
+    job_id: &str,
+    decision: &decisions::Decision,
+) -> Result<(), String> {
+    let lock = job_lock(job_id);
+    let _held = lock.lock().await;
+    let Some(mut job) = store::load(&state.pool, job_id)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(());
+    };
+    // Anything else wrote the job since: it moved, and the marks stay as they are.
+    if job.updated_at != decision.at || !job.manifest.extra.contains_key(ASKED_KEY) {
+        return Ok(());
+    }
+    let at = job.updated_at.clone();
+    if let Some(mark) = job.manifest.extra.get_mut(ASKED_KEY) {
+        mark["at"] = json!(at);
+        mark["decision_id"] = json!(decision.id);
+    }
+    mark_announced(&mut job);
+    store::update(&state.pool, &job)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Appended to a stalled tree's diagnose run when the tree decides itself: it settles what the tree
@@ -734,6 +936,149 @@ mod tests {
         assert_eq!(fx.launches("stall-api", "rescue-").await, 1);
         assert_eq!(fx.open_questions(JOB, "stall-api").await.len(), 1);
         assert_eq!(feed_lines(&fx).await, 1, "one line for the whole episode");
+    }
+
+    fn mins(from: &str, minutes: i64) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(from).unwrap().with_timezone(&Utc)
+            + chrono::Duration::minutes(minutes)
+    }
+
+    async fn decision_count(fx: &Fixture) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM decisions WHERE tree_id = ?")
+            .bind(JOB)
+            .fetch_one(&fx.state.pool)
+            .await
+            .unwrap()
+    }
+
+    /// Walks the ladder of a quiet tree with no node of its own until the root is asked, then
+    /// closes that decision unanswered, long enough ago for `ask_root`'s own window not to matter.
+    async fn asked_and_closed(fx: &Fixture) {
+        fx.seed_job(JOB, vec![code_branch("api", "green", None)], None)
+            .await;
+        let mut at = Utc::now();
+        for _ in 0..8 {
+            at += chrono::Duration::minutes(STALL_SECS / 60 + 1);
+            check(&fx.state, JOB, at).await.unwrap();
+            if decision_count(fx).await > 0 {
+                break;
+            }
+        }
+        assert_eq!(decision_count(fx).await, 1, "the owner is asked");
+        sqlx::query("UPDATE decisions SET status = 'closed', at = '2020-01-01T00:00:00Z'")
+            .execute(&fx.state.pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_closed_unanswered_stall_question_is_not_asked_again_until_the_backoff() {
+        let fx = Fixture::new().await;
+        asked_and_closed(&fx).await;
+        let asked = fx.job(JOB).await;
+        let (mark_at, asks, _) = asked_mark(&asked).unwrap();
+        assert_eq!(mark_at, asked.updated_at, "the mark follows the detector's own write");
+        assert_eq!(asks, 1);
+
+        // Past the stall time but inside the back-off: nothing is asked, nothing is written.
+        for minutes in [31, 45] {
+            check(&fx.state, JOB, mins(&mark_at, minutes)).await.unwrap();
+        }
+        assert_eq!(decision_count(&fx).await, 1);
+        assert_eq!(fx.job(JOB).await.updated_at, asked.updated_at);
+        assert_eq!(nudges_spent(&fx.job(JOB).await), 0, "no ladder rerun");
+
+        // Past `STALL_SECS * 2^asks`: asked once more, without a new nudge or diagnose run.
+        check(&fx.state, JOB, mins(&mark_at, 61)).await.unwrap();
+        assert_eq!(decision_count(&fx).await, 2);
+        let again = fx.job(JOB).await;
+        assert_eq!(asked_mark(&again).unwrap().1, 2);
+        assert_eq!(nudges_spent(&again), 0);
+    }
+
+    #[tokio::test]
+    async fn a_tree_that_moves_with_a_new_blocker_starts_a_fresh_episode() {
+        let fx = Fixture::new().await;
+        asked_and_closed(&fx).await;
+        let mut job = fx.job(JOB).await;
+        let (mark_at, _, _) = asked_mark(&job).unwrap();
+        // Somebody else moves the tree, and its branch is now in another state.
+        job.manifest.branches.get_mut("api").unwrap().state = "fixing".to_owned();
+        job.updated_at = mins(&mark_at, 1).to_rfc3339_opts(SecondsFormat::Secs, false);
+        store::update(&fx.state.pool, &job).await.unwrap();
+
+        check(&fx.state, JOB, mins(&mark_at, 32)).await.unwrap();
+
+        let after = fx.job(JOB).await;
+        assert!(asked_mark(&after).is_none(), "the old mark is dropped");
+        assert_eq!(nudges_spent(&after), 1, "the normal ladder starts again");
+        assert_eq!(decision_count(&fx).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_tree_that_moves_with_the_same_blockers_keeps_its_backoff() {
+        let fx = Fixture::new().await;
+        asked_and_closed(&fx).await;
+        let mut job = fx.job(JOB).await;
+        let (mark_at, _, _) = asked_mark(&job).unwrap();
+        job.updated_at = mins(&mark_at, 1).to_rfc3339_opts(SecondsFormat::Secs, false);
+        store::update(&fx.state.pool, &job).await.unwrap();
+
+        // The ladder walks on, but the question waits for the back-off.
+        for minutes in [32, 63, 94, 125, 156, 187] {
+            check(&fx.state, JOB, mins(&mark_at, minutes)).await.unwrap();
+            if minutes < 60 {
+                assert_eq!(decision_count(&fx).await, 1);
+            }
+        }
+        assert!(asked_mark(&fx.job(JOB).await).is_some());
+    }
+
+    #[tokio::test]
+    async fn the_stall_question_names_parked_branches_and_pending_starts() {
+        let fx = Fixture::new().await;
+        fx.seed_job(
+            JOB,
+            vec![
+                code_branch("api", "parked", None),
+                code_branch("web", "fixing", None),
+            ],
+            None,
+        )
+        .await;
+        let mut job = fx.job(JOB).await;
+        job.manifest.branches.get_mut("api").unwrap().park =
+            Some(json!({ "prev_state": "fixing", "decision_id": "d1" }));
+        job.manifest.extra.insert(
+            "pending_starts".to_owned(),
+            json!({ "docs": { "reason": "no free slot" } }),
+        );
+
+        let text = blockers(&job, &[], Some("last decision (closed): which one?"));
+        assert!(text.contains("branch api parked (was fixing)"), "{text}");
+        assert!(text.contains("branch web fixing"), "{text}");
+        assert!(text.contains("pending start docs (no free slot)"), "{text}");
+        assert!(text.contains("last decision (closed): which one?"), "{text}");
+        let red = [("web".to_owned(), json!({ "key": "gate", "done": true, "verdict": "failed" }))];
+        assert!(blockers(&job, &red, None).contains("branch web gate red"));
+        assert!(
+            blockers(&job, &[], Some(&"x".repeat(900))).chars().count() <= BLOCKERS_CAP,
+            "the blockers are capped"
+        );
+        assert_eq!(
+            blocker_signature(&job, &[]),
+            blocker_signature(&job, &[]),
+            "the signature is stable"
+        );
+
+        // And the question that reaches the owner carries them.
+        let fx = Fixture::new().await;
+        asked_and_closed(&fx).await;
+        let question: String = sqlx::query_scalar("SELECT question FROM decisions")
+            .fetch_one(&fx.state.pool)
+            .await
+            .unwrap();
+        assert!(question.contains(" Blockers: branch api green"), "{question}");
     }
 
     /// A quiet tree whose dead node could get a diagnose run; `extra` goes on its manifest.
