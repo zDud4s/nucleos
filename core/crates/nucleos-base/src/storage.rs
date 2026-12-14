@@ -133,8 +133,10 @@ pub const WRITE_POOL_LABEL: &str = "write";
 /// To be removed 7 days after W1 lands with no regression measured by M3.
 pub const SHARED_WRITES_ENV: &str = "NUCLEOS_DB_SHARED_WRITES";
 
-/// How many pages the WAL may hold before the committing connection checkpoints it (PASSIVE).
-/// SQLite's own default, stated so it is a decision here and not an inheritance.
+/// Pages of WAL after which a committing connection runs a passive checkpoint. Stated rather than
+/// inherited: it is SQLite's default (1000 pages, ~4 MiB) and stays so, because the maintenance
+/// loop ([`run_maintenance_loop`]) does the truncating checkpoints and a larger value only grows
+/// the WAL that every reader has to search.
 pub const WAL_AUTOCHECKPOINT_PAGES: i64 = 1000;
 
 /// The shape of the pools [`open`] builds.
