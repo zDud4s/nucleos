@@ -2994,9 +2994,16 @@ mod tests {
             "grep deploy notes.md",
             "echo deploy",
             "git commit -m \"fix deploy\"",
-            "./deploy.sh",
+            "grep deploy docs/x.md",
+            "cat deploy.sh",
             "git log --oneline",
             "echo git tag",
+            "npm test",
+            "npm run build",
+            "yarn add deployer",
+            "python -m pytest",
+            "make",
+            "./deployer.sh",
         ] {
             let got = classify("Bash", &json!({"command": command}), None);
             assert_ne!(got.action_class, "push-merge-deploy", "{command}");
@@ -3006,7 +3013,45 @@ mod tests {
         assert!(!names_approval_command_word(""));
     }
 
-    /// `package.json` is guarded like `Cargo.toml`, in every tool that writes.
+    /// D2 / AC26: a deploy SCRIPT runs a deploy whatever spelling launches it, and a tree leaf may
+    /// not run it as a confined command just because `./deploy.sh` points inside its worktree.
+    #[test]
+    fn a_deploy_script_is_still_push_merge_deploy() {
+        let worktree = Path::new("C:/work/repo");
+        for command in [
+            "./deploy.sh",
+            "scripts/deploy.sh prod",
+            "bash ./deploy.sh",
+            "sh -x scripts/deploy.sh",
+            "pwsh -File deploy.ps1",
+            "python deploy.py",
+            "npm run deploy",
+            "npm run-script deploy:prod",
+            "pnpm deploy",
+            "yarn deploy:staging",
+            "make deploy",
+            "just deploy",
+            "cargo test && ./deploy.sh",
+            "FOO=1 ./deploy.sh",
+        ] {
+            for unrecognized in [Unrecognized::AsksAPerson, Unrecognized::MayBeConfined] {
+                assert_classification(
+                    super::classify(
+                        "Bash",
+                        &json!({ "command": command }),
+                        Some(worktree),
+                        &crate::integrations::github::Policy::empty(),
+                        &shell_rules(&[], &[]),
+                        unrecognized,
+                    ),
+                    "pending_approval",
+                    "push-merge-deploy",
+                );
+            }
+        }
+    }
+
+    /// D4: `package.json` stays guarded like `Cargo.toml`, in every tool that writes.
     #[test]
     fn package_json_is_guarded_for_every_writing_tool() {
         let cwd = Some(Path::new(r"C:\work\repo"));
@@ -3019,12 +3064,44 @@ mod tests {
         }
     }
 
-    /// Every refusal of an unrecognized line says what to do instead, naming only tools a worktree
-    /// run always has.
+    /// D4 / AC26: a tree leaf (the `MayBeConfined` caller) runs `npm test` and `npx vitest run`
+    /// while a write to `package.json` still asks: running the tests is not editing the manifest.
+    #[test]
+    fn a_leaf_runs_the_js_tests_while_package_json_stays_guarded() {
+        let worktree = Path::new("C:/work/repo");
+        let leaf = |tool: &str, input: serde_json::Value| {
+            super::classify(
+                tool,
+                &input,
+                Some(worktree),
+                &crate::integrations::github::Policy::empty(),
+                &shell_rules(&[], &[]),
+                Unrecognized::MayBeConfined,
+            )
+        };
+        for command in ["npm test", "npx vitest run", "npx vitest run src/a.test.ts"] {
+            assert_classification(
+                leaf("Bash", json!({ "command": command })),
+                "allow",
+                "read-local",
+            );
+        }
+        for (tool, path) in [("Edit", "package.json"), ("Write", "Cargo.toml")] {
+            assert_classification(
+                leaf(tool, json!({ "file_path": path })),
+                "pending_approval",
+                "executes-on-next-command",
+            );
+        }
+    }
+
+    /// D1: every refusal of an unrecognized line says what to do instead, and names only tools a
+    /// worktree run always has.
     #[test]
     fn an_unrecognized_refusal_names_the_allowed_alternative() {
         for (command, alternative) in [
             ("pip install requests", "Allowed instead"),
+            ("sed -i 's/a/b/' f", "Edit/Write"),
             ("PATH=/x ls", "Do not set PATH"),
             ("LD_PRELOAD=/x ls", "Run without it"),
         ] {
@@ -3721,7 +3798,7 @@ mod tests {
         assert_classification(
             classify(
                 "Bash",
-                &json!({"command": "cargo test && ./deploy.sh"}),
+                &json!({"command": "cargo test && ./frobnicate.sh"}),
                 None,
             ),
             "pending_approval",
@@ -5415,6 +5492,9 @@ mod tests {
     /// Bumped once per policy change. The version is stamped onto every `shadow_decisions` row, so
     /// it is the only thing that tells two differently-classified decisions apart after the fact.
     /// It means the code; `shadow_decisions.policy_digest` covers the policy files.
+    ///
+    /// 27: a deploy SCRIPT (`./deploy.sh`, `bash deploy.sh`, `npm run deploy`, `make deploy`) is
+    /// push-merge-deploy, so a leaf's `./deploy.sh` is not a confined command.
     #[test]
     fn exposes_current_classifier_version() {
         assert_eq!(CLASSIFIER_VERSION, 27);
