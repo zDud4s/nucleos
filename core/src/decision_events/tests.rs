@@ -1,0 +1,333 @@
+//! Tests of the decision trigger: detector, store (filters, cursors, retention) and the migration.
+
+use std::time::Duration;
+
+use chrono::Utc;
+use sqlx::SqlitePool;
+
+use super::detector::run_once;
+use super::store::{self, Filter};
+use super::{ANSWERED, CREATED, kick};
+
+async fn pool() -> SqlitePool {
+    crate::testdb::fresh_pool().await
+}
+
+async fn put(pool: &SqlitePool, id: &str, question: &str, status: &str, answer: Option<&str>) {
+    sqlx::query(
+        "INSERT INTO decisions (id, tree_id, node_id, question, answer, origin, at, status)
+         VALUES (?, 'tree-1', 'node-1', ?, ?, 'test', ?, ?)",
+    )
+    .bind(id)
+    .bind(question)
+    .bind(answer)
+    .bind(Utc::now().to_rfc3339())
+    .bind(status)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn set_status(pool: &SqlitePool, id: &str, status: &str, answer: Option<&str>) {
+    sqlx::query("UPDATE decisions SET status = ?, answer = ? WHERE id = ?")
+        .bind(status)
+        .bind(answer)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn all(pool: &SqlitePool) -> Vec<store::Event> {
+    store::read_since(pool, 0, 1000, &Filter::default())
+        .await
+        .unwrap()
+        .events
+}
+
+#[tokio::test]
+async fn migration_creates_the_log_and_the_cursors() {
+    let pool = pool().await;
+    assert_eq!(store::latest_seq(&pool).await.unwrap(), 0);
+    assert_eq!(store::cursor(&pool, "anyone").await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn open_decision_emits_created_once() {
+    let pool = pool().await;
+    put(&pool, "d1", "Which crate?", "open", None).await;
+    assert_eq!(run_once(&pool).await.unwrap(), 1);
+    assert_eq!(
+        run_once(&pool).await.unwrap(),
+        0,
+        "a second pass is idempotent"
+    );
+    let events = all(&pool).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event, CREATED);
+    assert_eq!(events[0].decision_id, "d1");
+    assert_eq!(events[0].tree_id.as_deref(), Some("tree-1"));
+    assert_eq!(events[0].question, "Which crate?");
+    assert!(!events[0].reopened);
+    assert!(events[0].branch.is_none());
+}
+
+#[tokio::test]
+async fn answer_emits_answered_and_a_bypassing_update_is_still_seen() {
+    let pool = pool().await;
+    put(&pool, "d1", "Which crate?", "open", None).await;
+    run_once(&pool).await.unwrap();
+    // A raw UPDATE, not through any writer of `tree_job::decisions`.
+    set_status(&pool, "d1", "answered", Some("OWNER: yours")).await;
+    run_once(&pool).await.unwrap();
+    let events = all(&pool).await;
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].event, ANSWERED);
+    assert!(events[1].owner_bound, "an OWNER answer is owner-bound");
+    assert!(events[1].seq > events[0].seq);
+}
+
+#[tokio::test]
+async fn reopen_emits_created_with_reopened() {
+    let pool = pool().await;
+    put(&pool, "d1", "Which crate?", "open", None).await;
+    run_once(&pool).await.unwrap();
+    set_status(&pool, "d1", "answered", Some("core")).await;
+    run_once(&pool).await.unwrap();
+    set_status(&pool, "d1", "open", None).await;
+    run_once(&pool).await.unwrap();
+    let events = all(&pool).await;
+    let kinds: Vec<_> = events.iter().map(|e| e.event.as_str()).collect();
+    assert_eq!(kinds, [CREATED, ANSWERED, CREATED]);
+    assert!(events[2].reopened);
+    assert!(!events[0].reopened);
+}
+
+#[tokio::test]
+async fn obsolete_and_unseen_answered_rows_emit_nothing() {
+    let pool = pool().await;
+    put(&pool, "d1", "Old", "obsolete", None).await;
+    put(
+        &pool,
+        "d2",
+        "Answered before ever seen",
+        "answered",
+        Some("ok"),
+    )
+    .await;
+    assert_eq!(run_once(&pool).await.unwrap(), 0);
+    assert!(all(&pool).await.is_empty());
+}
+
+#[tokio::test]
+async fn owner_bound_and_kind_follow_the_classification() {
+    let pool = pool().await;
+    put(&pool, "d1", "Plain question", "open", None).await;
+    put(&pool, "d2", "Raise the budget for this node", "open", None).await;
+    run_once(&pool).await.unwrap();
+    let events = all(&pool).await;
+    let d1 = events.iter().find(|e| e.decision_id == "d1").unwrap();
+    let d2 = events.iter().find(|e| e.decision_id == "d2").unwrap();
+    assert_eq!(d1.kind, "ordinary");
+    assert!(!d1.owner_bound);
+    assert_eq!(d2.kind, "budget_raise");
+    assert!(d2.owner_bound);
+}
+
+#[tokio::test]
+async fn read_since_filters_and_advances_over_dropped_events() {
+    let pool = pool().await;
+    put(&pool, "d1", "Plain question", "open", None).await;
+    put(&pool, "d2", "Raise the budget for this node", "open", None).await;
+    run_once(&pool).await.unwrap();
+    let owner = Filter {
+        owner_only: true,
+        kinds: Vec::new(),
+    };
+    let page = store::read_since(&pool, 0, 10, &owner).await.unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].decision_id, "d2");
+    assert_eq!(page.last_seq, store::latest_seq(&pool).await.unwrap());
+    let by_kind = Filter {
+        owner_only: false,
+        kinds: vec!["ordinary".to_owned()],
+    };
+    let page = store::read_since(&pool, 0, 10, &by_kind).await.unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].decision_id, "d1");
+    let page = store::read_since(&pool, 0, 1, &Filter::default())
+        .await
+        .unwrap();
+    assert_eq!(page.events.len(), 1, "limit is honoured");
+}
+
+#[tokio::test]
+async fn cursors_are_independent_and_never_go_backwards() {
+    let pool = pool().await;
+    for n in 0..3 {
+        put(&pool, &format!("d{n}"), "Plain question", "open", None).await;
+    }
+    run_once(&pool).await.unwrap();
+    // "failing" handled nothing and never advanced; "working" advanced to the second event.
+    store::advance(&pool, "working", 2).await.unwrap();
+    store::advance(&pool, "working", 1).await.unwrap();
+    assert_eq!(store::cursor(&pool, "working").await.unwrap(), 2);
+    assert_eq!(store::cursor(&pool, "failing").await.unwrap(), 0);
+    let redo = store::read_since(
+        &pool,
+        store::cursor(&pool, "failing").await.unwrap(),
+        10,
+        &Filter::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        redo.events.len(),
+        3,
+        "the failing subscriber re-reads everything"
+    );
+    let rest = store::read_since(
+        &pool,
+        store::cursor(&pool, "working").await.unwrap(),
+        10,
+        &Filter::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rest.events.len(), 1);
+}
+
+#[tokio::test]
+async fn detector_watermark_follows_the_last_event() {
+    let pool = pool().await;
+    put(&pool, "d1", "Plain question", "open", None).await;
+    run_once(&pool).await.unwrap();
+    let last = store::latest_seq(&pool).await.unwrap();
+    assert_eq!(
+        store::cursor(&pool, store::DETECTOR_CURSOR).await.unwrap(),
+        last
+    );
+}
+
+#[tokio::test]
+async fn wait_returns_at_once_with_events_and_times_out_empty() {
+    let pool = pool().await;
+    let empty = store::wait_for_events(&pool, 0, 10, &Filter::default(), Duration::from_millis(50))
+        .await
+        .unwrap();
+    assert!(empty.events.is_empty());
+    put(&pool, "d1", "Plain question", "open", None).await;
+    run_once(&pool).await.unwrap();
+    let page = store::wait_for_events(&pool, 0, 10, &Filter::default(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+}
+
+#[tokio::test]
+async fn wait_wakes_when_the_detector_publishes() {
+    let pool = pool().await;
+    let waiter = {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            store::wait_for_events(&pool, 0, 10, &Filter::default(), Duration::from_secs(10)).await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    put(&pool, "d1", "Plain question", "open", None).await;
+    run_once(&pool).await.unwrap();
+    let page = waiter.await.unwrap().unwrap();
+    assert_eq!(page.events.len(), 1);
+}
+
+#[tokio::test]
+async fn kick_notify_is_a_permit_that_a_later_waiter_consumes() {
+    kick::notify();
+    tokio::time::timeout(Duration::from_secs(1), kick::kicked())
+        .await
+        .expect("a notify before the wait is not lost");
+}
+
+async fn aged_event(pool: &SqlitePool, id: &str, event: &str, days: i64) -> i64 {
+    let at = Utc::now() - chrono::Duration::days(days);
+    sqlx::query(
+        "INSERT INTO decision_events
+           (event, decision_id, kind, owner_bound, question_head, reopened, created_at)
+         VALUES (?, ?, 'ordinary', 0, 'q', 0, ?)",
+    )
+    .bind(event)
+    .bind(id)
+    .bind(store::stamp(at))
+    .execute(pool)
+    .await
+    .unwrap()
+    .last_insert_rowid()
+}
+
+#[tokio::test]
+async fn prune_respects_age_and_the_newest_floor() {
+    let pool = pool().await;
+    aged_event(&pool, "old", ANSWERED, 90).await;
+    aged_event(&pool, "recent", ANSWERED, 1).await;
+    // Fewer than KEEP_MIN events: nothing goes, however old.
+    assert_eq!(store::prune(&pool, Utc::now()).await.unwrap(), 0);
+    assert_eq!(all(&pool).await.len(), 2);
+}
+
+#[tokio::test]
+async fn prune_deletes_old_events_beyond_the_floor_but_not_a_lagging_cursor() {
+    let pool = pool().await;
+    let first = aged_event(&pool, "old", ANSWERED, 90).await;
+    for n in 0..store::KEEP_MIN {
+        aged_event(&pool, &format!("n{n}"), ANSWERED, 1).await;
+    }
+    // A subscriber still behind the old event holds it.
+    store::advance(&pool, "slow", first - 1).await.unwrap();
+    assert_eq!(store::prune(&pool, Utc::now()).await.unwrap(), 0);
+    store::advance(&pool, "slow", first + 1).await.unwrap();
+    assert_eq!(store::prune(&pool, Utc::now()).await.unwrap(), 1);
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM decision_events")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, store::KEEP_MIN);
+}
+
+#[tokio::test]
+async fn prune_keeps_the_last_created_of_a_live_decision() {
+    let pool = pool().await;
+    put(&pool, "live", "Plain question", "open", None).await;
+    let seq = aged_event(&pool, "live", CREATED, 90).await;
+    for n in 0..store::KEEP_MIN {
+        aged_event(&pool, &format!("n{n}"), ANSWERED, 1).await;
+    }
+    store::prune(&pool, Utc::now()).await.unwrap();
+    let kept = all(&pool).await.iter().any(|e| e.seq == seq);
+    assert!(
+        kept,
+        "the detector's memory of a live decision survives retention"
+    );
+    // So the detector does not re-announce it.
+    assert_eq!(run_once(&pool).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn truncated_is_reported_when_since_fell_off_the_log() {
+    let pool = pool().await;
+    for n in 0..3 {
+        aged_event(&pool, &format!("d{n}"), ANSWERED, 1).await;
+    }
+    sqlx::query("DELETE FROM decision_events WHERE seq <= 2")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // The log now starts at 3; a reader at 1 lost event 2.
+    let lost = store::read_since(&pool, 1, 10, &Filter::default())
+        .await
+        .unwrap();
+    assert!(lost.truncated);
+    let fine = store::read_since(&pool, 2, 10, &Filter::default())
+        .await
+        .unwrap();
+    assert!(!fine.truncated);
+}
