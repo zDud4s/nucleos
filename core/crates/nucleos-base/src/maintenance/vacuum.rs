@@ -62,9 +62,11 @@ async fn slice(pool: &SqlitePool, pages: u32) -> Result<VacuumStep, sqlx::Error>
         return Ok(VacuumStep::NothingFree);
     }
     // The pragma is stepped to completion by `fetch_all`; `pages` is a number, not user input.
-    sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA incremental_vacuum({pages})")))
-        .fetch_all(pool)
-        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "PRAGMA incremental_vacuum({pages})"
+    )))
+    .fetch_all(pool)
+    .await?;
     let after: i64 = sqlx::query_scalar("PRAGMA freelist_count")
         .fetch_one(pool)
         .await?;
