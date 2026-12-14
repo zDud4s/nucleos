@@ -108,11 +108,7 @@ async fn max_handoffs_for(pool: &SqlitePool, project_id: Option<&str>) -> usize 
 }
 
 /// How many continuations stand behind `node_id`, counted no further than `cap`.
-async fn continuations_behind(
-    pool: &SqlitePool,
-    node_id: &str,
-    cap: usize,
-) -> sqlx::Result<usize> {
+async fn continuations_behind(pool: &SqlitePool, node_id: &str, cap: usize) -> sqlx::Result<usize> {
     let mut count = 0;
     let mut current = node_id.to_owned();
     while count < cap {
@@ -637,7 +633,11 @@ mod tests {
             continue_node_capped(&state, &first.node_id, 1).await,
             Err(ContinuationError::TooManyContinuations)
         );
-        assert!(continue_node_capped(&state, &first.node_id, 2).await.is_ok());
+        assert!(
+            continue_node_capped(&state, &first.node_id, 2)
+                .await
+                .is_ok()
+        );
     }
 
     async fn hand_off(state: &AppState, id: &str, name: &str) {
