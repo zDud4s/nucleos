@@ -276,6 +276,7 @@ pub async fn finalize_termination(state: &AppState, id: i64, status: &str) -> bo
             let won = matches!(&result, Ok(done) if done.rows_affected() == 1);
             // After the CAS and only for the winner: a woken reader finds the new status.
             if won {
+                super::run_events::wake(id);
                 nucleos_base::wake::bump(nucleos_base::wake::Topic::Runs);
             }
             if won && let Some(stream) = stream {
