@@ -21,6 +21,7 @@ mod replica_search;
 mod resolution;
 mod resume;
 mod retention;
+pub(crate) mod run_events;
 pub mod run_output;
 mod run_stream;
 mod spawn;
