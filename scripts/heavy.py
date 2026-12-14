@@ -123,6 +123,10 @@ MUTEX_WAIT_CAP_X = 4.0
 # Measurement (2026-10-07, "broker mutex busy" fail-opens): an acquisition that waits or
 # holds longer than this, and every timeout, gets a row in `mutex.jsonl`.
 MUTEX_TRACE_S = 1.0
+# A lock dir younger than this is never reclaimable (the ownerless fallback needs > 5 s and a
+# live-owner check needs a dead owner), so _stale() answers without opening `owner`: on Windows
+# that open lacks FILE_SHARE_DELETE and stalls the holder's unlink (~1 s of retries) once per poll.
+MUTEX_FRESH_S = 1.0
 STILL_ACTIVE = 259
 DEFAULT_CAPACITY = 4
 # Predicted peak memory (p90 of the class, costs.json) from which a request weighs
@@ -345,9 +349,10 @@ class Mutex:
     for over 5 s; age alone never condemns a live owner), or when the owner is this very process and it does not hold it; a stale one is
     removed and the acquisition retried."""
 
-    def __init__(self, state_dir: Path, timeout: float = MUTEX_WAIT_S):
+    def __init__(self, state_dir: Path, timeout: float = MUTEX_WAIT_S, quiet: bool = False):
         self.path = Path(state_dir) / ".mutex"
         self.timeout = timeout
+        self.quiet = quiet  # a skippable caller: MutexBusy without a `timeout` trace row
         self.held = False
         try:
             self.site = sys._getframe(1).f_code.co_name
@@ -406,6 +411,9 @@ class Mutex:
             age = time.time() - self.path.stat().st_mtime
         except OSError:
             return False  # vanished meanwhile: the retry will take it
+        if age < MUTEX_FRESH_S:
+            # Not reading `owner` also defers the own-pid rule below by under MUTEX_FRESH_S.
+            return False
         try:
             owner = json.loads((self.path / "owner").read_text())
             if owner.get("pid") == os.getpid() and str(self.path) not in _MUTEX_HELD:
@@ -480,7 +488,8 @@ class Mutex:
                 attempts = self.n_exists + self.n_perm
                 if (now > deadline and attempts >= min_attempts) or now > hard_cap:
                     self.waited = now - t0
-                    self._trace_timeout()
+                    if not self.quiet:
+                        self._trace_timeout()
                     raise MutexBusy("broker mutex busy")
                 time.sleep(MUTEX_POLL_S)
         self.held = True
@@ -3227,18 +3236,19 @@ def _watch_stall(proc, job, in_job: bool, stats: dict, limit: float, stop,
         return
 
 
-def _update_own_held(directory: Path, me_ctime, fields: dict) -> bool:
+def _update_own_held(directory: Path, me_ctime, fields: dict, wait: float = 1.0) -> bool:
     """Merge `fields` into this process's own `held/<pid>` record, atomically and under the Mutex
     (drop_token_weight rewrites the same file). Never creates a record: it needs the one this
     very process wrote (same pid and creation time). The replacement keeps the original's
     mtime/atime, because the settle window and status read the admission time from it. Never
-    raises; False when nothing was written."""
+    raises; False when nothing was written. `wait` 0 tries the Mutex once and skips quietly
+    (no timeout trace row) when it is busy."""
     # Its own tmp name (not drop_token_weight's `.held-<pid>.tmp`), and only a tmp this call
     # wrote is ever unlinked: a Mutex timeout must not delete the other writer's file.
     tmp = Path(directory) / f".held-{os.getpid()}.upd.tmp"
     created = False
     try:
-        with Mutex(directory, 1.0):
+        with Mutex(directory, wait, quiet=wait <= 0):
             path = Path(directory) / "held" / str(os.getpid())
             rec = json.loads(path.read_text(encoding="utf-8"))
             if rec.get("pid") != os.getpid() or rec.get("ctime") != me_ctime:
@@ -3535,7 +3545,8 @@ def _watch_held_peak(directory: Path, job, stop: threading.Event, extra: dict | 
             peak = hc.job_peak_mem_mb(job) if (hc is not None and job is not None) else None
             if peak is not None and peak != last:
                 fields["peak_mb_so_far"] = peak
-            if fields and _update_own_held(directory, me_ctime, fields):
+            # try-once: a busy Mutex skips this tick, `pending` stays and the next tick retries
+            if fields and _update_own_held(directory, me_ctime, fields, wait=0):
                 pending = {}
                 if "peak_mb_so_far" in fields:
                     last = fields["peak_mb_so_far"]
