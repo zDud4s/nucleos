@@ -101,6 +101,7 @@ tests:
         # Writes .githooks/ (gitignored); the post-checkout hook it writes is run by the test.
         - scripts/install-hooks.sh
         - scripts/test-post-checkout.py
+        - scripts/test-commit-msg.py
         - scripts/test-reference-transaction.py
         - scripts/migrate-ai-layout.py
         - scripts/test-migrate-ai-layout.py
@@ -178,6 +179,7 @@ tests:
         - scripts/test-refresh-models.py
         - scripts/install-hooks.sh
         - scripts/test-post-checkout.py
+        - scripts/test-commit-msg.py
         - scripts/test-reference-transaction.py
         - scripts/migrate-ai-layout.py
         - scripts/test-migrate-ai-layout.py
