@@ -98,17 +98,15 @@ pub fn scrub_local_paths(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < chars.len() {
-        let boundary = i == 0 || !(chars[i - 1].is_alphanumeric() || "/\\.:_-".contains(chars[i - 1]));
+        let boundary =
+            i == 0 || !(chars[i - 1].is_alphanumeric() || "/\\.:_-".contains(chars[i - 1]));
         if !boundary || !local_path_starts(&chars, i) {
             out.push(chars[i]);
             i += 1;
             continue;
         }
         let mut end = i;
-        while end < chars.len()
-            && !chars[end].is_whitespace()
-            && !")]}>\"'`".contains(chars[end])
-        {
+        while end < chars.len() && !chars[end].is_whitespace() && !")]}>\"'`".contains(chars[end]) {
             end += 1;
         }
         while end > i && ".,;:".contains(chars[end - 1]) {
@@ -151,19 +149,33 @@ mod scrub_tests {
     #[test]
     fn drive_paths_become_a_placeholder() {
         assert_eq!(
-            scrub_local_paths("Implement the spec C:/Users/someone/.nucleos/specs/2026-12-14-foo-design.md now"),
+            scrub_local_paths(
+                "Implement the spec C:/Users/someone/.nucleos/specs/2026-12-14-foo-design.md now"
+            ),
             "Implement the spec <path>/2026-12-14-foo-design.md now"
         );
-        assert_eq!(scrub_local_paths("see C:\\Users\\x\\y and go"), "see <path> and go");
-        assert_eq!(scrub_local_paths("log (C:/nucleos-dev/scratch/a.log)."), "log (<path>/a.log).");
+        assert_eq!(
+            scrub_local_paths("see C:\\Users\\x\\y and go"),
+            "see <path> and go"
+        );
+        assert_eq!(
+            scrub_local_paths("log (C:/nucleos-dev/scratch/a.log)."),
+            "log (<path>/a.log)."
+        );
     }
 
     #[test]
     fn unix_and_bash_paths_become_a_placeholder() {
-        assert_eq!(scrub_local_paths("at /c/Users/x/f.txt, then"), "at <path>/f.txt, then");
+        assert_eq!(
+            scrub_local_paths("at /c/Users/x/f.txt, then"),
+            "at <path>/f.txt, then"
+        );
         assert_eq!(scrub_local_paths("in /Users/x/code"), "in <path>");
         assert_eq!(scrub_local_paths("in `/home/x/code`"), "in `<path>`");
-        assert_eq!(scrub_local_paths("cfg ~/.nucleos/a.toml"), "cfg <path>/a.toml");
+        assert_eq!(
+            scrub_local_paths("cfg ~/.nucleos/a.toml"),
+            "cfg <path>/a.toml"
+        );
     }
 
     #[test]
