@@ -161,23 +161,41 @@ pub async fn gather_occurrences(
 
     // Only the tails are read (the verdict and the error live at the end), and only the most recent
     // failures: a long-lived install must not pull every big blob of the window into memory.
-    let failed: Vec<FailedItemRow> = sqlx::query_as(
-        "SELECT i.team_run_id, i.agent_id, a.area, r.id,
-                substr(r.stdout, -?1), substr(r.stderr, -?1)
+    let failed_ids: Vec<(String, String, String, i64)> = sqlx::query_as(
+        "SELECT i.team_run_id, i.agent_id, a.area, r.id
            FROM team_items i
            JOIN runs r ON r.id = i.run_id
            JOIN agents a ON a.id = i.agent_id
            JOIN team_runs t ON t.id = i.team_run_id
           WHERE i.state = 'failed' AND r.status = 'failed' AND a.area IS NOT NULL
-            AND t.finished_at >= ?2
+            AND t.finished_at >= ?1
           ORDER BY t.finished_at DESC, i.team_run_id, i.ordinal
-          LIMIT ?3",
+          LIMIT ?2",
     )
-    .bind(TAIL_READ_CHARS)
     .bind(&cutoff)
     .bind(MAX_FAILED_ITEMS)
     .fetch_all(pool)
     .await?;
+    // The tails come from the run-output reader, one run at a time.
+    let tail_of = |text: Option<String>| {
+        text.map(|t| {
+            crate::execution::runs::run_output::tail(&t, TAIL_READ_CHARS as usize).to_owned()
+        })
+    };
+    let mut failed: Vec<FailedItemRow> = Vec::with_capacity(failed_ids.len());
+    for (team_run_id, agent_id, area, run_id) in failed_ids {
+        let output = crate::execution::runs::run_output::get(pool, run_id)
+            .await?
+            .unwrap_or_default();
+        failed.push((
+            team_run_id,
+            agent_id,
+            area,
+            run_id,
+            tail_of(output.stdout),
+            tail_of(output.stderr),
+        ));
+    }
     for (team_run_id, agent_id, area, run_id, stdout, stderr) in failed {
         if is_infra_failure(stdout.as_deref()) {
             continue;

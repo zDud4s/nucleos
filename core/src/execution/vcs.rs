@@ -2152,6 +2152,78 @@ mod tests {
         );
     }
 
+    /// D9(a): a quoted `-C`/`cd` directory with a space is one directory, followed as cwd, and the
+    /// verb after it is read as plainly as without it. An unterminated quote stays unfollowable.
+    #[test]
+    fn a_quoted_dash_c_or_cd_directory_with_a_space_is_followed_as_one() {
+        let one = |command: &str| {
+            let segments = directed_segments(command);
+            segments
+                .into_iter()
+                .find(|segment| segment.command.starts_with("git"))
+                .expect(command)
+        };
+        let segment = one("git -C \"C:/My Repo/wt\" merge --no-ff aut/s6");
+        assert_eq!(
+            segment.dir,
+            SegmentDir::Steps(vec!["C:/My Repo/wt".to_owned()])
+        );
+        assert!(merge_from_command(&segment.command, "feat/x").is_some());
+        let segment = one("git -C 'C:/My Repo/wt' rebase master 2>&1");
+        assert_eq!(
+            segment.dir,
+            SegmentDir::Steps(vec!["C:/My Repo/wt".to_owned()])
+        );
+        assert!(rebase_from_command(&segment.command, "feat/x").is_some());
+        let segment = one("cd \"C:/My Repo/wt\" && git rebase master");
+        assert_eq!(
+            segment.dir,
+            SegmentDir::Steps(vec!["C:/My Repo/wt".to_owned()])
+        );
+        // Unterminated: never a merge queued against a directory guessed from half a path.
+        assert!(
+            directed_segments("git -C \"C:/My Repo merge master")
+                .iter()
+                .all(|segment| matches!(segment.dir, SegmentDir::Unfollowable(_))
+                    || merge_from_command(&segment.command, "feat/x").is_none())
+        );
+    }
+
+    /// D9(c): every refusal of an unreadable queue spelling hands back a spelling the queue reads.
+    #[test]
+    fn every_unreadable_queue_spelling_is_refused_with_the_accepted_one() {
+        for (command, accepted) in [
+            ("git merge --no-ff a -m x", "git merge --no-ff <branch>"),
+            (
+                "git -C wt merge -X ours a",
+                "git -C <worktree> merge --no-ff <branch>",
+            ),
+            ("git rebase -i a", "git rebase <onto>"),
+            (
+                "git -C wt rebase --onto a b",
+                "git -C <worktree> rebase <onto>",
+            ),
+            ("git rebase", "git rebase <onto>"),
+            ("git push --force origin master", "git push <remote>"),
+            ("git pull origin master", "git fetch <remote>"),
+            ("git fetch --all", "git fetch <remote>"),
+            ("git tag -a v1", "git tag <name>"),
+            ("git branch -D x", "git branch -d <branch>"),
+            ("git branch -d x 2>&1", "git branch -d <branch>"),
+            // An escaped quote opens nothing, so the `-D` after it is still seen.
+            ("git branch \\\"x -D y", "git branch -d <branch>"),
+            // A quoted directory with a space is one `-C` value, not the verb.
+            (
+                "git -C \"C:/My Repo\" merge --no-ff a -m x",
+                "git -C <worktree> merge --no-ff <branch>",
+            ),
+            ("git -C 'C:/My Repo' rebase -i a", "git rebase <onto>"),
+        ] {
+            let refusal = unqueueable_but_shared(command).expect(command);
+            assert!(refusal.contains(accepted), "{command}: {refusal}");
+        }
+    }
+
     /// `git fetch <remote>` exactly, and every neighbouring spelling is a different operation.
     #[test]
     fn only_a_git_fetch_from_one_named_remote_becomes_a_queued_operation() {
@@ -4303,6 +4375,76 @@ mod tests {
             started.elapsed() < Duration::from_secs(300),
             "wait_for must return once the request finishes, not hold the caller to the full \
              deadline: took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A settle that signals wakes the waiter at once: well under the 1 s fallback tick.
+    #[tokio::test]
+    async fn a_signalled_settle_wakes_the_waiter_before_the_fallback_tick() {
+        let pool = test_pool().await;
+        let id = submit(&pool, &repo(), &merge_op(), Origin::Human)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let (ticket, ()) = tokio::join!(wait_for(&pool, id, Duration::from_secs(600)), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            sqlx::query(
+                "UPDATE vcs_requests SET status = 'succeeded', result_sha = 'abc' WHERE id = ?",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            wake_ticket_waiters();
+        });
+        assert_eq!(ticket.unwrap().status, "succeeded");
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "a signalled settle must not wait for the fallback tick: took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A write that never signals is still found, by the fallback poll.
+    #[tokio::test]
+    async fn an_unsignalled_settle_is_found_by_the_fallback_poll() {
+        let pool = test_pool().await;
+        let id = submit(&pool, &repo(), &merge_op(), Origin::Human)
+            .await
+            .unwrap();
+        let (ticket, ()) = tokio::join!(wait_for(&pool, id, Duration::from_secs(600)), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            sqlx::query(
+                "UPDATE vcs_requests SET status = 'failed', failure_reason = 'x' WHERE id = ?",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        });
+        let ticket = ticket.unwrap();
+        assert_eq!(ticket.status, "failed");
+        assert_eq!(ticket.failure_reason.as_deref(), Some("x"));
+    }
+
+    /// The deadline still ends the wait with the row's current, non-terminal status, and a sleep
+    /// never overshoots it by a whole fallback tick.
+    #[tokio::test]
+    async fn the_deadline_still_ends_the_wait_without_a_signal() {
+        let pool = test_pool().await;
+        let id = submit(&pool, &repo(), &merge_op(), Origin::Human)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let ticket = wait_for(&pool, id, Duration::from_millis(100))
+            .await
+            .unwrap();
+        assert_eq!(ticket.status, "queued");
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "took {:?}",
             started.elapsed()
         );
     }

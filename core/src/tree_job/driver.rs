@@ -30,7 +30,7 @@ use super::decisions;
 use super::engine::{apply_transition, branch_node_may_close};
 use super::fix_prompt::{fix_suffix, last_findings};
 use super::http::job_lock;
-use super::ladder::{self, Kind, Spent, Step};
+use super::ladder::{AutonomyLimits, Kind, Spent, Step};
 use super::landing::{
     self, LandingError, MergeSettlement, check_may_land, check_may_merge, land_job, settle_land,
     settle_merge, submit_merge,
@@ -580,6 +580,8 @@ async fn at_work(
     // The deletions the leaf listed are carried out before the checkpoint commits its worktree.
     if let Some(branch) = job.manifest.branches.get(name) {
         super::pending_deletions::apply_for_branch(pool, branch).await;
+        // The test groups the leaf declared are added to the governed tests manifest for it.
+        super::shared_rows::apply_for_branch(pool, branch).await;
     }
     // Rust the branch owns is formatted before its gate, so a rustfmt red does not happen.
     let owned_ctx = super::checkpoint_ctx::for_branch(job, name, false);
@@ -803,7 +805,7 @@ async fn red(
     // The key being replayed is not a prior link. Only fixes after the owner's last answer
     // (a `decision-<id>` launch of an owner answer) count: an answer is a fresh allowance.
     let prior = decisions::links_since_owner_answer(pool, &node, FIX_PREFIX, &key).await?;
-    let step = ladder::next_step(
+    let step = AutonomyLimits::load(&job.manifest.project_root).next_step(
         Kind::Fix,
         Spent {
             retries: prior,
@@ -927,7 +929,7 @@ async fn merge(
                 }
                 // `attempts` counts merge requests, the first included, so the retries are one
                 // fewer. The resolver is an external run: the ladder's diagnose rung is a park.
-                let conflict_step = ladder::next_step(
+                let conflict_step = AutonomyLimits::load(&job.manifest.project_root).next_step(
                     Kind::Conflict,
                     Spent {
                         retries: attempts - 1,
@@ -1197,10 +1199,11 @@ pub(crate) mod tests {
     use tokio::sync::Notify;
 
     use super::super::fix_prompt::findings_show_fmt_failure;
+    use super::super::ladder;
     use super::*;
 
     /// Fix relaunches before the rescue run, and conflict merge requests before the park, as the
-    /// ladder sets them.
+    /// default limits (no `autonomy:` section) set them.
     const FIX_CAP: i64 = ladder::retry_cap(Kind::Fix);
     const CONFLICT_ATTEMPTS: i64 = ladder::retry_cap(Kind::Conflict) + 1;
 

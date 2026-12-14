@@ -4,7 +4,7 @@ pub mod after;
 #[cfg(test)]
 mod agnostic_tree_tests;
 mod already_landed;
-mod auto_default;
+pub(crate) mod auto_default;
 pub mod auto_resolve;
 mod autofmt;
 #[cfg(test)]
@@ -15,8 +15,10 @@ pub(crate) mod branch_dropped;
 mod branch_size;
 pub mod branch_start;
 pub mod budget;
+mod capped_notice;
 pub mod checklist;
 mod checkpoint_ctx;
+mod claim_release;
 pub mod close;
 pub mod commands;
 mod decision_kind;
@@ -83,6 +85,7 @@ pub mod root_pending;
 pub mod run_end;
 pub mod self_check;
 pub mod session_wake;
+mod shared_rows;
 pub(crate) mod slots;
 mod spawn_death;
 mod split_wait;

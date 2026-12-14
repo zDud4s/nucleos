@@ -144,6 +144,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "confirm_knowledge_trial",
     },
     RouteEntry {
+        method: "PATCH",
+        path: "/knowledge/{id}/folder",
+        purpose: "Move lesson.",
+        body: Body::Shapeless("ItemFolderBody"),
+        handler: "move_lesson",
+    },
+    RouteEntry {
         method: "POST",
         path: "/knowledge/{id}/retire-trial",
         purpose: "Retire knowledge trial.",
@@ -352,6 +359,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Patch owner note.",
         body: Body::Shapeless("PatchOwnerNoteRequest"),
         handler: "patch_owner_note",
+    },
+    RouteEntry {
+        method: "PATCH",
+        path: "/owner-notes/{id}/folder",
+        purpose: "Move note.",
+        body: Body::Shapeless("ItemFolderBody"),
+        handler: "move_note",
     },
     RouteEntry {
         method: "POST",

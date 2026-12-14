@@ -383,13 +383,10 @@ pub fn feed_summary(node: &Node, card: &Card) -> String {
 pub async fn record_close(pool: &SqlitePool, node: &Node) {
     // The lines first: the card's o3 reads them.
     record_changed_lines(pool, node).await;
-    let card = match compute(pool, node).await {
-        Ok(card) => card,
-        Err(error) => {
-            tracing::warn!(node = %node.id, %error, "could not store the context-fit card");
-            return;
-        }
-    };
+    if let Err(error) = compute(pool, node).await {
+        tracing::warn!(node = %node.id, %error, "could not store the context-fit card");
+        return;
+    }
     // Learning reads the stored cards and is fail-open: it never changes the close.
     super::learn::run(pool, node).await;
     // Cards of an older `rules_version` catch up a batch at a time, on the closes that happen.
@@ -397,13 +394,56 @@ pub async fn record_close(pool: &SqlitePool, node: &Node) {
     if batch > 0 {
         recompute_outdated(pool, i64::from(batch)).await;
     }
-    if card.is_fit() {
-        return;
+    // One line per tree, when the tree finishes: the root is the last node to close.
+    if node.id == node.root_id {
+        record_tree_finish(pool, node).await;
     }
-    let summary = feed_summary(node, &card);
+}
+
+/// The summary of the `work_tree_context_fit` line of a finished tree: the fit fraction and the
+/// worst node.
+pub fn tree_feed_summary(
+    node: &Node,
+    agg: &super::aggregate::TreeAggregate,
+    worst_title: Option<&str>,
+) -> String {
+    let worst = match (&agg.worst_node, worst_title) {
+        (Some(w), title) => format!(
+            "; worst node {} ({})",
+            title.unwrap_or(&w.node_id),
+            w.verdicts.join(", ")
+        ),
+        (None, _) => String::new(),
+    };
+    format!(
+        "{}: {:.0}% of {} nodes fit{}",
+        node.title,
+        agg.fit_fraction * 100.0,
+        agg.nodes,
+        worst
+    )
+}
+
+/// Writes the one `work_tree_context_fit` feed line of the tree `root` closes. Fail-open.
+async fn record_tree_finish(pool: &SqlitePool, root: &Node) {
+    let agg = match super::aggregate::tree_aggregate(pool, &root.id).await {
+        Ok(agg) => agg,
+        Err(error) => {
+            tracing::warn!(node = %root.id, %error, "could not read the context-fit aggregate");
+            return;
+        }
+    };
+    let worst_title = match &agg.worst_node {
+        Some(w) => work_nodes::get(pool, &w.node_id)
+            .await
+            .ok()
+            .map(|n| n.title),
+        None => None,
+    };
+    let summary = tree_feed_summary(root, &agg, worst_title.as_deref());
     if let Err(error) = crate::feed::append(
         pool,
-        node.project_id.as_deref(),
+        root.project_id.as_deref(),
         FEED_KIND,
         &summary,
         None,
@@ -411,7 +451,7 @@ pub async fn record_close(pool: &SqlitePool, node: &Node) {
     )
     .await
     {
-        tracing::warn!(node = %node.id, %error, "could not write the context-fit feed line");
+        tracing::warn!(node = %root.id, %error, "could not write the context-fit feed line");
     }
 }
 
@@ -673,6 +713,8 @@ pub struct Analytics {
     pub nodes: u32,
     pub by_verdict: VerdictCounts,
     pub by_layer: Vec<LayerCounts>,
+    /// Criteria 12 (initial context) and 31 (autonomy) of the tree-autonomy spec, over the window.
+    pub criteria: super::aggregate::Criteria,
     pub recent: Vec<Row>,
 }
 
@@ -710,6 +752,7 @@ pub async fn analytics(pool: &SqlitePool, days: u32) -> Result<Analytics, sqlx::
             .into_iter()
             .map(|(layer, counts)| LayerCounts { layer, counts })
             .collect(),
+        criteria: super::aggregate::criteria(pool, &since).await?,
         recent: recent.into_iter().map(row_of).collect(),
     })
 }
@@ -870,11 +913,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn closing_a_node_with_a_fence_refusal_stores_under_and_one_feed_line() {
+    async fn closing_a_node_with_a_fence_refusal_stores_under_and_no_line_until_the_tree_finishes()
+    {
         let (pool, root, leaf) = pool_with_leaf(&["core/src/a.rs"], &[]).await;
         refuse_fence(&pool, &leaf, 42).await;
 
         close_leaf(&pool, &leaf, "done").await;
+        assert!(
+            feed_lines(&pool).await.is_empty(),
+            "a node closing is not a tree finishing"
+        );
+        close_leaf(&pool, &root, "done").await;
 
         let rows = tree_rows(&pool, &root).await.unwrap();
         assert_eq!(rows[0].verdicts, vec!["under".to_owned()]);
@@ -883,7 +932,23 @@ mod tests {
         assert_eq!(rows[0].evidence[0].value, 1.0);
         assert_eq!(rows[0].used["fence_refusals"], 1);
         assert_eq!(rows[0].given["owned_paths"], 1);
-        assert_eq!(feed_lines(&pool).await, vec!["Leaf: under (u2)".to_owned()]);
+        // Criterion 14: one line for the tree, with the fit fraction and the worst node.
+        assert_eq!(
+            feed_lines(&pool).await,
+            vec!["Root: 50% of 2 nodes fit; worst node Leaf (under)".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_root_also_finishes_the_tree_with_one_line_and_a_clean_tree_says_so() {
+        let (pool, root, leaf) = pool_with_leaf(&["core/src/a.rs"], &[]).await;
+        close_leaf(&pool, &leaf, "done").await;
+        close_leaf(&pool, &root, "failed").await;
+
+        assert_eq!(
+            feed_lines(&pool).await,
+            vec!["Root: 100% of 2 nodes fit".to_owned()]
+        );
     }
 
     #[tokio::test]
@@ -1053,6 +1118,126 @@ mod tests {
             "{:?}",
             card.evidence
         );
+    }
+
+    /// Criterion 9 end to end: nothing is written by hand but the job's manifest (which the daemon
+    /// writes when it opens the branch). Closing the node measures its branch with real git, stores
+    /// the lines in `work_nodes.changed_lines`, and the card computed right after fires o3.
+    #[tokio::test]
+    async fn closing_a_node_measures_its_branch_with_git_and_o3_fires_from_the_stored_lines() {
+        use crate::execution::git_exec::testkit::{git_ok, repo_with_a_branch_to_merge};
+        use crate::tree_job::model::{Branch, Manifest};
+        use crate::tree_job::store::{TreeJob, save};
+        use std::ffi::OsStr;
+
+        let (_container, repo) = repo_with_a_branch_to_merge("cf-lines-");
+        assert!(git_ok(
+            &repo,
+            &[OsStr::new("checkout"), OsStr::new("feat/x")]
+        ));
+        let body: String = (0..40).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(repo.join("added.txt"), body).unwrap();
+        assert!(git_ok(&repo, &[OsStr::new("add"), OsStr::new("-A")]));
+        assert!(git_ok(
+            &repo,
+            &[OsStr::new("commit"), OsStr::new("-m"), OsStr::new("forty")]
+        ));
+
+        let (pool, root, leaf) = pool_with_leaf(&["core/src/a.rs"], &[]).await;
+        let worktree = repo.to_string_lossy().into_owned();
+        let mut manifest = Manifest::new("job-lines", "feat/x", "g", &worktree, &[]);
+        let mut branch = Branch::new(
+            "leaf-branch",
+            &owned(&["core/src/a.rs"]),
+            "core",
+            Some("master"),
+        );
+        branch.node_id = Some(leaf.clone());
+        branch.worktree = Some(worktree.clone());
+        manifest.branches.insert("leaf-branch".into(), branch);
+        let now = chrono::Utc::now().to_rfc3339();
+        save(
+            &pool,
+            &TreeJob {
+                id: "job-lines".into(),
+                root_node_id: root.clone(),
+                project_id: None,
+                feature_branch: Some("feat/x".into()),
+                goal: "g".into(),
+                state: "open".into(),
+                manifest,
+                contract: None,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE work_nodes SET tree_job_id = 'job-lines' WHERE id = ?")
+            .bind(&leaf)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Tokens far above what any plausible number of lines justifies, against peers at 5 per line.
+        give_tokens(&pool, &leaf, 10_000_000).await;
+        let cfg = Thresholds::default();
+        layer_cards(&pool, i64::from(cfg.o3_min_nodes), 5.0).await;
+        assert_eq!(stored_changed_lines(&pool, &leaf).await, None);
+
+        close_leaf(&pool, &leaf, "done").await;
+
+        let lines = stored_changed_lines(&pool, &leaf)
+            .await
+            .expect("close recorded the changed lines");
+        assert!(lines >= 40, "the 40 added lines are counted, got {lines}");
+        let row = tree_rows(&pool, &root)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.node_id == leaf)
+            .expect("the leaf's card");
+        assert!(
+            row.evidence.iter().any(|e| e.signal == "o3"),
+            "o3 fires from the stored rows: {:?}",
+            row.evidence
+        );
+        assert!(
+            row.verdicts.contains(&"over".to_owned()),
+            "{:?}",
+            row.verdicts
+        );
+        assert!(row.used["tokens_per_line"].as_f64().unwrap() > 5.0);
+    }
+
+    #[tokio::test]
+    async fn a_card_is_one_row_per_node_and_stays_one_across_a_rules_version_change() {
+        let (pool, root, leaf) = pool_with_leaf(&["core/src/a.rs"], &[]).await;
+        close_leaf(&pool, &leaf, "done").await;
+        async fn count(pool: &SqlitePool, node: &str) -> i64 {
+            sqlx::query_scalar("SELECT COUNT(*) FROM node_context_fit WHERE node_id = ?")
+                .bind(node)
+                .fetch_one(pool)
+                .await
+                .unwrap()
+        }
+        assert_eq!(count(&pool, &leaf).await, 1, "the close wrote exactly one");
+        sqlx::query("UPDATE node_context_fit SET rules_version = 1, verdicts = '[\"over\"]'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // The next close recomputes the older card in place: still one row, the current version,
+        // and the card is the recomputed one (the stale verdict is gone).
+        close_leaf(&pool, &root, "done").await;
+
+        assert_eq!(count(&pool, &leaf).await, 1);
+        let rows = tree_rows(&pool, &root).await.unwrap();
+        assert!(
+            rows.iter().all(|r| r.rules_version == RULES_VERSION),
+            "{rows:?}"
+        );
+        let card = rows.iter().find(|r| r.node_id != root).unwrap();
+        assert!(card.verdicts.is_empty(), "{card:?}");
     }
 
     #[tokio::test]

@@ -1,0 +1,4 @@
+{"type":"system","subtype":"init","model":"m","tools":["Read","Edit","Write","mcp__nucleos__node_close"]}
+{"type":"user","message":{"content":"goal"}}
+{"type":"assistant","message":{"usage":{"input_tokens":6,"cache_read_input_tokens":100,"cache_creation_input_tokens":12000,"output_tokens":3}}}
+{"type":"assistant","message":{"usage":{"input_tokens":9,"cache_read_input_tokens":50000,"cache_creation_input_tokens":0}}}

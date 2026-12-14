@@ -101,7 +101,8 @@ pub(super) async fn check_branch(
     let root = &job.manifest.project_root;
     let range = format!("{target}...{git_branch}");
     let changed = lines(&git(root, &["diff", "--name-only", &range]).await?);
-    let changed = own_changes(root, target, git_branch, &branch.paths, changed).await;
+    let feature = job.manifest.feature_branch.as_str();
+    let changed = own_changes(root, target, git_branch, feature, &branch.paths, changed).await;
     if changed.is_empty() {
         return Ok(None);
     }
@@ -144,6 +145,7 @@ async fn own_changes(
     root: &str,
     target: &str,
     git_branch: &str,
+    feature: &str,
     paths: &[String],
     changed: Vec<String>,
 ) -> Vec<String> {
@@ -166,6 +168,7 @@ async fn own_changes(
         }
         changed = fence_scope::own_work(&changed, &differing, &vs_merge_base);
     }
+    changed = touched_by_own_commits(root, target, git_branch, feature, changed).await;
     let mut kept = Vec::with_capacity(changed.len());
     for file in changed {
         let candidate = !is_shared_append_only(&file)
@@ -177,6 +180,43 @@ async fn own_changes(
         kept.push(file);
     }
     kept
+}
+
+/// `changed` reduced to the files a non-merge commit on the branch's own first-parent line touched,
+/// counting only commits no other ref has (`target`, the default branch, the tree's feature
+/// branch). A file merged in from master or the feature branch, or arrived with a merge of another
+/// branch, was touched by no such commit even when those refs moved on since. A ref that does not
+/// exist is skipped; a git failure keeps every file.
+async fn touched_by_own_commits(
+    root: &str,
+    target: &str,
+    git_branch: &str,
+    feature: &str,
+    changed: Vec<String>,
+) -> Vec<String> {
+    let mut args = vec![
+        "log".to_owned(),
+        "--first-parent".to_owned(),
+        "--no-merges".to_owned(),
+        "--format=".to_owned(),
+        "--name-only".to_owned(),
+        git_branch.to_owned(),
+    ];
+    let default = default_branch(root).await;
+    for base in [Some(target), default, Some(feature)].into_iter().flatten() {
+        if !base.is_empty()
+            && git(root, &["rev-parse", "--verify", "--quiet", base])
+                .await
+                .is_ok()
+        {
+            args.push(format!("^{base}"));
+        }
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match git(root, &refs).await {
+        Ok(listing) => fence_scope::not_from_integration(&changed, &lines(&listing)),
+        Err(_) => changed,
+    }
 }
 
 /// Whether `file` differs between the merge base with `target` and the branch in layout only.
@@ -517,6 +557,59 @@ mod tests {
 
     fn owned() -> Vec<String> {
         s(&["core/src/execution/**", "core/tests/**", "core/AGENTS.md"])
+    }
+
+    fn run_git(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn only_files_the_branchs_own_commits_touched_are_its_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let root = dir.to_str().unwrap().replace('\\', "/");
+        run_git(dir, &["init", "-q", "-b", "master"]);
+        std::fs::write(dir.join("own.rs"), "a\n").unwrap();
+        std::fs::write(dir.join("other.rs"), "a\n").unwrap();
+        run_git(dir, &["add", "."]);
+        run_git(dir, &["commit", "-q", "-m", "init"]);
+        run_git(dir, &["branch", "feat"]);
+        run_git(dir, &["branch", "parent"]);
+        // The feature branch changes an out-of-path file; the leaf merges it, then it moves on.
+        run_git(dir, &["checkout", "-q", "feat"]);
+        std::fs::write(dir.join("other.rs"), "feature v1\n").unwrap();
+        run_git(dir, &["commit", "-q", "-am", "feature v1"]);
+        run_git(dir, &["checkout", "-q", "-b", "leaf", "parent"]);
+        run_git(dir, &["merge", "-q", "--no-edit", "feat"]);
+        std::fs::write(dir.join("own.rs"), "mine\n").unwrap();
+        run_git(dir, &["commit", "-q", "-am", "own"]);
+        run_git(dir, &["checkout", "-q", "feat"]);
+        std::fs::write(dir.join("other.rs"), "feature v2\n").unwrap();
+        run_git(dir, &["commit", "-q", "-am", "feature v2"]);
+
+        let paths = s(&["own.rs"]);
+        let changed = s(&["own.rs", "other.rs"]);
+        let kept = own_changes(&root, "parent", "leaf", "feat", &paths, changed.clone()).await;
+        assert_eq!(kept, s(&["own.rs"]));
+
+        // A real leaf commit to the out-of-path file is still flagged.
+        run_git(dir, &["checkout", "-q", "leaf"]);
+        std::fs::write(dir.join("other.rs"), "edited by the leaf\n").unwrap();
+        run_git(dir, &["commit", "-q", "-am", "real edit"]);
+        let kept = own_changes(&root, "parent", "leaf", "feat", &paths, changed.clone()).await;
+        assert_eq!(kept, s(&["own.rs", "other.rs"]));
+
+        // An unknown feature branch is skipped; an unknown leaf branch (git failure) keeps all.
+        let kept = own_changes(&root, "parent", "leaf", "no/such", &paths, changed.clone()).await;
+        assert_eq!(kept, s(&["own.rs", "other.rs"]));
+        let kept = own_changes(&root, "parent", "no/such", "feat", &paths, s(&["other.rs"])).await;
+        assert_eq!(kept, s(&["other.rs"]));
     }
 
     #[test]

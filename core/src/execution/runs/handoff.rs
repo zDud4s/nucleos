@@ -367,12 +367,13 @@ pub(super) async fn record_time_approx_cost(pool: &sqlx::SqlitePool, id: i64) {
     };
 
     let approximated = crate::governance::budget::time_approx_usd(created_at, end, rate);
-    if let Err(error) =
+    if let Err(error) = crate::storage::retry_write(|| {
         sqlx::query("UPDATE runs SET cost_usd = ? WHERE id = ? AND cost_usd IS NULL")
             .bind(approximated)
             .bind(id)
             .execute(pool)
-            .await
+    })
+    .await
     {
         tracing::warn!(
             run_id = id,
@@ -514,15 +515,14 @@ pub(super) async fn prepare_handoff_successor_bounded(
     run_timeout: Option<std::time::Duration>,
     max_turns: Option<i64>,
 ) -> sqlx::Result<Option<HandoffSuccessor>> {
-    let (status, context_fill, existing_successor, job_id, transcript, steerable): (
+    let (status, context_fill, existing_successor, job_id, steerable): (
         String,
         Option<i64>,
         Option<i64>,
         Option<i64>,
-        Option<String>,
         i64,
     ) = sqlx::query_as(
-        "SELECT status, context_fill, successor_run_id, job_id, stdout, steerable
+        "SELECT status, context_fill, successor_run_id, job_id, steerable
          FROM runs WHERE id = ?",
     )
     .bind(run_id)
@@ -575,6 +575,7 @@ pub(super) async fn prepare_handoff_successor_bounded(
     // Read from the row rather than from memory: both callers reach here AFTER the terminal write,
     // so `stdout` is the finished stream, and `extract_reply` is the same parse the rest of the
     // daemon uses to turn one into a reply.
+    let transcript = super::run_output::stdout(pool, run_id).await?;
     let reply = transcript
         .as_deref()
         .and_then(crate::execution::runner::extract_reply);
@@ -596,11 +597,13 @@ pub(super) async fn prepare_handoff_successor_bounded(
     let adopted: sqlx::Result<bool> = async {
     // The item follows its node: left pointing at the predecessor, the job's next pass reads a
     // terminal node that did not complete and stops the whole chain.
-    sqlx::query("UPDATE job_nodes SET run_id = ? WHERE run_id = ?")
-        .bind(successor_id)
-        .bind(run_id)
-        .execute(pool)
-        .await?;
+    crate::storage::retry_write(|| {
+        sqlx::query("UPDATE job_nodes SET run_id = ? WHERE run_id = ?")
+            .bind(successor_id)
+            .bind(run_id)
+            .execute(pool)
+    })
+    .await?;
 
     if !record_handoff_if_needed(pool, run_id, successor_id).await? {
         let settled = crate::storage::settle_write("run (interrupted)", successor_id, || {
@@ -651,14 +654,18 @@ pub(super) async fn prepare_handoff_successor_bounded(
         Ok(true) => {}
         Ok(false) => return Ok(None),
         Err(error) => {
-            let failed = sqlx::query(
-                "UPDATE runs SET status = 'failed', stderr = ?, completed_at = ?
-                 WHERE id = ? AND status = 'running'",
-            )
-            .bind(format!("context handoff could not be completed: {error}"))
-            .bind(chrono::Utc::now().to_rfc3339())
-            .bind(successor_id)
-            .execute(pool)
+            let stderr = format!("context handoff could not be completed: {error}");
+            let completed_at = chrono::Utc::now().to_rfc3339();
+            let failed = crate::storage::retry_write(|| {
+                sqlx::query(
+                    "UPDATE runs SET status = 'failed', stderr = ?, completed_at = ?
+                     WHERE id = ? AND status = 'running'",
+                )
+                .bind(&stderr)
+                .bind(&completed_at)
+                .bind(successor_id)
+                .execute(pool)
+            })
             .await;
             warn_on_terminal_write_err(&failed, successor_id, "failed");
             // After the write, and only if it won the compare-and-set.

@@ -12,12 +12,16 @@
 //!   the state it was parked from as soon as its sibling is `merged` (or a done docs branch), and
 //!   starts its node again from its stored launch with a sentence saying the sibling landed. A
 //!   sibling that is dropped or gone resumes the branch without a relaunch, so the next pass takes
-//!   the normal path.
+//!   the normal path. A merged sibling has landed only once every branch under it in the manifest is
+//!   merged, done or dropped too ([`outstanding`]): until then the work it delegated is still out.
 //!
 //! A `waits-for:` that names no sibling but git branches that exist and are not in the landing
 //! branch yet parks the same way, with `waits_for_git: [..]` in the record ([`begin_git`]). Nothing
 //! rescues it and no decision opens; [`release_git`] looks again only when the landing branch tip
-//! moved, and resumes the node once every named branch is landed or deleted.
+//! moved, and resumes the node once every named branch is landed or deleted. A branch with no
+//! commits of its own ([`has_own_commits`]) is an ancestor of the landing branch without having
+//! landed anything, so it stays pending; once the wait is older than [`STALE_WAIT_SECS`] the node
+//! starts again and is told so.
 //!
 //! The park record is `{prev_state, waits_for}` with no `decision_id`: `park_heal` leaves such a park
 //! alone and no answer can resume it.
@@ -30,6 +34,7 @@ use super::driver::{git, persist};
 use super::engine::apply_transition;
 use super::http::job_lock;
 use super::model::{Branch, JOB_TERMINAL_STATE, Manifest};
+use super::pending_start::pending_record;
 use super::relaunch::{BudgetGate, budget_gate, relaunch_node, run_is_live};
 use super::rescue;
 use super::store;
@@ -44,7 +49,8 @@ pub(super) const GIT_KEY: &str = "waits_for_git";
 const SEEN_KEY: &str = "master_seen";
 /// The key in the park record holding when the wait began (RFC 3339).
 const SINCE_KEY: &str = "since";
-/// A wait older than this is counted as the owner's by the stale rollup.
+/// A wait older than this is counted as the owner's by the stale rollup, and a git wait stops
+/// holding for a branch with no commits of its own.
 const STALE_WAIT_SECS: i64 = 24 * 60 * 60;
 /// How many times a branch was put in a wait (a branch extra key).
 const COUNT_KEY: &str = "waits_for_count";
@@ -114,6 +120,55 @@ fn landed(branch: &Branch) -> bool {
     matches!(branch.state.as_str(), "merged" | "done")
 }
 
+/// Whether `branch` sits under `ancestor` through the manifest's `parent` links.
+fn descends_from(manifest: &Manifest, branch: &Branch, ancestor: &str) -> bool {
+    let mut parent = branch.parent.as_deref();
+    for _ in 0..manifest.branches.len() {
+        match parent {
+            Some(name) if name == ancestor => return true,
+            Some(name) => {
+                parent = manifest
+                    .branches
+                    .get(name)
+                    .and_then(|found| found.parent.as_deref());
+            }
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Whether the chain of waits of `branch` reaches `me` or `target`: it cannot finish before they do.
+fn waits_back(manifest: &Manifest, branch: &Branch, me: &str, target: &str) -> bool {
+    let mut next = waits_on(branch);
+    for _ in 0..manifest.branches.len() {
+        match next {
+            Some(name) if name == me || name == target => return true,
+            Some(name) => next = manifest.branches.get(name).and_then(waits_on),
+            None => return false,
+        }
+    }
+    false
+}
+
+/// The branches under `target` whose work `me` still waits for: not merged, done or dropped. `me`,
+/// the branches under it and those waiting on `me` or `target` do not count, as waiting for them
+/// would never end.
+fn outstanding<'a>(
+    manifest: &'a Manifest,
+    me: &'a str,
+    target: &'a str,
+) -> impl Iterator<Item = &'a Branch> {
+    manifest.branches.values().filter(move |branch| {
+        branch.name != me
+            && !landed(branch)
+            && branch.state != "dropped"
+            && descends_from(manifest, branch, target)
+            && !descends_from(manifest, branch, me)
+            && !waits_back(manifest, branch, me, target)
+    })
+}
+
 fn parked_with_decision(branch: &Branch) -> bool {
     branch.state == PARKED
         && branch
@@ -129,17 +184,49 @@ fn waits_on(branch: &Branch) -> Option<&str> {
     branch.park.as_ref()?.get(PARK_KEY)?.as_str()
 }
 
+/// The base the pending start `name` is held behind.
+fn pending_base<'a>(manifest: &'a Manifest, name: &str) -> Option<&'a str> {
+    pending_record(manifest, name)?["base"].as_str()
+}
+
+/// The branch that holds `target` back: `target` itself, or the first branch down the bases of a
+/// pending start. `None` when there is none.
+fn holding_branch<'a>(manifest: &'a Manifest, target: &str) -> Option<&'a Branch> {
+    let mut current = target.to_owned();
+    let mut seen = std::collections::BTreeSet::new();
+    while seen.insert(current.clone()) {
+        if let Some(branch) = manifest.branches.get(&current) {
+            return Some(branch);
+        }
+        current = pending_base(manifest, &current)?.to_owned();
+    }
+    None
+}
+
 /// Follows the `waits_for` chain from `target`. `true` when it loops back to `me` or ends in a
 /// branch that is itself stuck (parked with a decision, or parked by hand): waiting there would
 /// never be released.
 fn chain_is_stuck(manifest: &Manifest, me: &str, target: &str) -> bool {
     let mut current = target.to_owned();
-    for _ in 0..=manifest.branches.len() {
+    let pending = manifest
+        .extra
+        .get("pending_starts")
+        .and_then(Value::as_object)
+        .map_or(0, serde_json::Map::len);
+    for _ in 0..=manifest.branches.len() + pending {
         if current == me {
             return true;
         }
         let Some(branch) = manifest.branches.get(&current) else {
-            return false;
+            let Some(base) = pending_base(manifest, &current) else {
+                return false;
+            };
+            // A merged base holds nothing back.
+            if manifest.branches.get(base).is_some_and(landed) {
+                return false;
+            }
+            current = base.to_owned();
+            continue;
         };
         if let Some(next) = waits_on(branch) {
             current = next.to_owned();
@@ -147,41 +234,53 @@ fn chain_is_stuck(manifest: &Manifest, me: &str, target: &str) -> bool {
         }
         return branch.state == PARKED;
     }
-    // Longer than the number of branches: a loop that does not pass through `me`.
+    // Longer than the number of branches and pending starts: a loop that does not pass through `me`.
     true
 }
 
-/// Whether the wait of `branch` can no longer end by itself: its sibling is parked (with a decision,
-/// waiting itself or by hand), or the wait is older than [`STALE_WAIT_SECS`]. Such a wait is the
-/// owner's to hear about.
+/// Whether the park record's wait began at least [`STALE_WAIT_SECS`] before `now`.
+fn is_stale(park: &Value, now: DateTime<Utc>) -> bool {
+    park.get(SINCE_KEY)
+        .and_then(Value::as_str)
+        .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+        .is_some_and(|at| {
+            now - at.with_timezone(&Utc) >= chrono::Duration::seconds(STALE_WAIT_SECS)
+        })
+}
+
+/// Whether the wait of `branch` can no longer end by itself: its sibling, or an outstanding branch
+/// under a merged sibling, is parked (with a decision, waiting itself or by hand), or the wait is
+/// older than [`STALE_WAIT_SECS`]. Such a wait is the owner's to hear about.
 pub(super) fn wait_is_stuck(manifest: &Manifest, branch: &Branch, now: DateTime<Utc>) -> bool {
     let Some(park) = branch.park.as_ref() else {
         return false;
     };
-    let since = park
-        .get(SINCE_KEY)
-        .and_then(Value::as_str)
-        .and_then(|at| DateTime::parse_from_rfc3339(at).ok());
-    if since.is_some_and(|at| {
-        now - at.with_timezone(&Utc) >= chrono::Duration::seconds(STALE_WAIT_SECS)
-    }) {
+    if is_stale(park, now) {
         return true;
     }
     waits_on(branch)
-        .and_then(|target| manifest.branches.get(target))
-        .is_some_and(|target| target.state == PARKED)
+        .and_then(|target| holding_branch(manifest, target))
+        .is_some_and(|target| {
+            target.state == PARKED
+                || (landed(target)
+                    && outstanding(manifest, &branch.name, &target.name)
+                        .any(|under| under.state == PARKED))
+        })
 }
 
 /// Puts `name` in a wait on `target`. `false` (nothing changed) when the branch is not at work,
-/// the sibling is unknown or dropped, or the branch already waited [`MAX_WAITS`] times.
+/// the sibling (a branch, or by name a pending start) is unknown or dropped, a branch under a
+/// merged sibling is parked on a decision, or the branch already waited [`MAX_WAITS`] times.
 pub(super) fn begin(manifest: &mut Manifest, name: &str, target: &str) -> bool {
-    let Some(sibling_name) = sibling(manifest, name, target)
-        .filter(|sibling| sibling.state != "dropped")
-        .map(|sibling| sibling.name.clone())
-    else {
-        return false;
+    let sibling_name = match sibling(manifest, name, target) {
+        Some(sibling) if sibling.state != "dropped" => sibling.name.clone(),
+        None if target != name && pending_record(manifest, target).is_some() => target.to_owned(),
+        _ => return false,
     };
-    if chain_is_stuck(manifest, name, &sibling_name) {
+    if chain_is_stuck(manifest, name, &sibling_name)
+        || (manifest.branches.get(&sibling_name).is_some_and(landed)
+            && outstanding(manifest, name, &sibling_name).any(parked_with_decision))
+    {
         return false;
     }
     let Some(branch) = manifest.branches.get_mut(name) else {
@@ -232,11 +331,26 @@ pub(super) fn plan_release(manifest: &mut Manifest) -> Vec<Resumed> {
     let mut resumed = Vec::new();
     for (name, target) in waiting {
         let landed_now = match manifest.branches.get(&target) {
-            Some(sibling) if landed(sibling) => true,
+            Some(sibling) if landed(sibling) => {
+                let mut under = outstanding(manifest, &name, &sibling.name).peekable();
+                if under.peek().is_none() {
+                    true
+                } else if under.any(parked_with_decision) {
+                    false
+                } else {
+                    continue;
+                }
+            }
             // A sibling that is itself stuck on a decision is not worth waiting for: the blocked
             // report takes the normal path (the decision run).
             Some(sibling) if parked_with_decision(sibling) => false,
             Some(sibling) if sibling.state != "dropped" => continue,
+            // Still pending: keep waiting, unless what holds it back is stuck on a decision.
+            None if pending_record(manifest, &target).is_some()
+                && !holding_branch(manifest, &target).is_some_and(parked_with_decision) =>
+            {
+                continue;
+            }
             _ => false,
         };
         let Some(branch) = manifest.branches.get_mut(&name) else {
@@ -492,7 +606,12 @@ pub(super) async fn close_decided(state: &AppState, job_id: &str) -> Result<(), 
             else {
                 continue;
             };
-            if !sibling(&job.manifest, &me, &target).is_some_and(landed) {
+            if !sibling(&job.manifest, &me, &target).is_some_and(|found| {
+                landed(found)
+                    && outstanding(&job.manifest, &me, &found.name)
+                        .next()
+                        .is_none()
+            }) {
                 continue;
             }
             // Refused or unreadable: no paid start, and the decision stays as it is.
@@ -560,7 +679,31 @@ async fn branch_exists(root: &str, branch: &str) -> bool {
         .is_ok()
 }
 
+/// Whether `branch` ever moved by something other than being created, reset or fast-forwarded, as
+/// its reflog tells it. A branch with no reflog to read counts as having commits.
+async fn has_own_commits(root: &str, branch: &str) -> bool {
+    let reference = format!("refs/heads/{branch}");
+    let Ok(log) = git(root, &["reflog", "show", "--format=%gs", &reference]).await else {
+        return true;
+    };
+    let mut entries = log
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .peekable();
+    entries.peek().is_none()
+        || entries.any(|entry| {
+            !(entry.starts_with("branch: Created from")
+                || entry.starts_with("branch: Reset to")
+                || entry.ends_with(": Fast-forward"))
+        })
+}
+
+/// Whether the work of `branch` is in `target`: it has commits of its own and `target` holds them.
 async fn is_landed(root: &str, branch: &str, target: &str) -> bool {
+    is_ancestor(root, branch, target).await && has_own_commits(root, branch).await
+}
+
+async fn is_ancestor(root: &str, branch: &str, target: &str) -> bool {
     git(
         root,
         &[
@@ -616,8 +759,9 @@ async fn begin_git(
 }
 
 /// One step for one job: a branch parked on git branches (`waits-for: <branch>` naming no sibling)
-/// is looked at only when the landing branch moved since the last look. When every named branch is
-/// in it, or deleted, the branch goes back to work and its node starts again with that fact.
+/// is looked at only when the landing branch moved since the last look, a named branch was deleted
+/// or the wait is stale. When every named branch is landed or deleted (or, once stale, still has no
+/// commits of its own), the branch goes back to work and its node starts again with that fact.
 /// Takes the job lock itself: the caller must not hold it.
 pub(super) async fn release_git(state: &AppState, job_id: &str) -> Result<(), String> {
     let pool = &state.pool;
@@ -630,7 +774,8 @@ pub(super) async fn release_git(state: &AppState, job_id: &str) -> Result<(), St
         if job.state == JOB_TERMINAL_STATE || super::after::is_waiting(&job) {
             return Ok(());
         }
-        let waiting: Vec<(String, Vec<String>, Option<String>)> = job
+        let now = Utc::now();
+        let waiting: Vec<(String, Vec<String>, Option<String>, bool)> = job
             .manifest
             .branches
             .values()
@@ -647,7 +792,7 @@ pub(super) async fn release_git(state: &AppState, job_id: &str) -> Result<(), St
                     .get(SEEN_KEY)
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                Some((branch.name.clone(), targets, seen))
+                Some((branch.name.clone(), targets, seen, is_stale(park, now)))
             })
             .collect();
         if waiting.is_empty() {
@@ -660,10 +805,11 @@ pub(super) async fn release_git(state: &AppState, job_id: &str) -> Result<(), St
         };
         let mut changed = false;
         let mut resumed = Vec::new();
-        for (name, targets, seen) in waiting {
-            // A deletion does not move the landing branch, so an unchanged tip skips the full look
-            // only while every named branch still exists.
-            if seen.as_deref() == Some(tip.as_str()) {
+        for (name, targets, seen, stale) in waiting {
+            // Neither a deletion nor time passing moves the landing branch, so an unchanged tip
+            // skips the full look only while the wait is young and every named branch exists.
+            let unmoved = seen.as_deref() == Some(tip.as_str());
+            if unmoved && !stale {
                 let mut all_exist = true;
                 for target in &targets {
                     if !branch_exists(&root, target).await {
@@ -691,6 +837,12 @@ pub(super) async fn release_git(state: &AppState, job_id: &str) -> Result<(), St
                     .await
                     .unwrap_or_else(|_| tip.clone());
                     facts.push(format!("`{target}` landed at {sha}"));
+                } else if stale && is_ancestor(&root, target, &landing).await {
+                    // An ancestor that is not landed has no commits of its own.
+                    facts.push(format!(
+                        "`{target}` still has no commits of its own after a day of waiting; check \
+                         whether its work is in `{landing}` under another branch"
+                    ));
                 } else {
                     pending = true;
                 }
@@ -699,7 +851,8 @@ pub(super) async fn release_git(state: &AppState, job_id: &str) -> Result<(), St
                 continue;
             };
             if pending {
-                if let Some(park) = branch.park.as_mut().and_then(Value::as_object_mut) {
+                if !unmoved && let Some(park) = branch.park.as_mut().and_then(Value::as_object_mut)
+                {
                     park.insert(SEEN_KEY.to_owned(), json!(tip));
                     changed = true;
                 }
@@ -774,7 +927,7 @@ async fn start_node_again(
 
 #[cfg(test)]
 mod tests {
-    use super::super::driver::tests::{FakeGate, Fixture, code_branch, git_in};
+    use super::super::driver::tests::{FakeGate, Fixture, code_branch, commit_file, git_in};
     use super::*;
 
     const HANDOFF: &str = "# Handoff\n\nStatus: blocked\n\n## Blocked reason\nwaits-for: db\n";
@@ -820,6 +973,43 @@ mod tests {
         assert_eq!(park["prev_state"], "building");
         assert_eq!(park[PARK_KEY], "db");
         assert!(park.get("decision_id").is_none());
+    }
+
+    #[test]
+    fn a_pending_sibling_is_waited_for_until_it_lands_or_goes() {
+        let mut m = manifest(vec![code_branch("api", "building", Some("api-node"))]);
+        m.extra
+            .insert("pending_starts".to_owned(), json!({ "db": {} }));
+        assert!(begin(&mut m, "api", "db"));
+        assert!(plan_release(&mut m).is_empty());
+        assert!(!wait_is_stuck(&m, &m.branches["api"], Utc::now()));
+
+        m.branches.insert(
+            "db".to_owned(),
+            code_branch("db", "merged", Some("db-node")),
+        );
+        assert!(plan_release(&mut m)[0].landed);
+
+        m.branches.remove("db");
+        assert!(begin(&mut m, "api", "db"));
+        m.extra.remove("pending_starts");
+        assert!(!plan_release(&mut m)[0].landed);
+    }
+
+    #[test]
+    fn a_pending_sibling_held_behind_the_waiter_or_a_parked_base_is_stuck() {
+        let mut m = manifest(vec![
+            code_branch("api", "building", Some("api-node")),
+            code_branch("db", "building", Some("db-node")),
+        ]);
+        m.extra.insert(
+            "pending_starts".to_owned(),
+            json!({ "ui": { "base": "api" }, "cli": { "base": "db" } }),
+        );
+        assert!(!begin(&mut m, "api", "ui"), "ui waits for api to merge");
+        assert!(begin(&mut m, "api", "cli"));
+        m.branches.get_mut("db").unwrap().state = "parked".to_owned();
+        assert!(wait_is_stuck(&m, &m.branches["api"], Utc::now()));
     }
 
     #[test]
@@ -949,6 +1139,66 @@ mod tests {
         let resumed = plan_release(&mut m);
         assert_eq!(resumed.len(), 1);
         assert!(!resumed[0].landed);
+    }
+
+    fn under(parent: &str, name: &str, state: &str) -> Branch {
+        let mut branch = code_branch(name, state, None);
+        branch.parent = Some(parent.to_owned());
+        branch
+    }
+
+    #[test]
+    fn a_merged_sibling_is_waited_for_until_the_branches_under_it_land() {
+        let mut m = manifest(vec![
+            code_branch("api", "building", Some("api-node")),
+            code_branch("db", "building", Some("db-node")),
+            under("db", "db-schema", "merged"),
+            under("db-schema", "db-module", "building"),
+        ]);
+        assert!(begin(&mut m, "api", "db"));
+        m.branches.get_mut("db").unwrap().state = "merged".to_owned();
+        assert!(plan_release(&mut m).is_empty(), "db-module is still out");
+        assert_eq!(m.branches["api"].state, "parked");
+
+        m.branches.get_mut("db-module").unwrap().state = "merged".to_owned();
+        let resumed = plan_release(&mut m);
+        assert_eq!(resumed.len(), 1);
+        assert!(resumed[0].landed);
+    }
+
+    #[test]
+    fn a_branch_stuck_under_a_merged_sibling_ends_the_wait_without_a_relaunch() {
+        let mut m = manifest(vec![
+            code_branch("api", "building", Some("api-node")),
+            code_branch("db", "building", Some("db-node")),
+            under("db", "db-module", "building"),
+        ]);
+        assert!(begin(&mut m, "api", "db"));
+        m.branches.get_mut("db").unwrap().state = "merged".to_owned();
+        assert!(!wait_is_stuck(&m, &m.branches["api"], Utc::now()));
+        let module = m.branches.get_mut("db-module").unwrap();
+        module.state = "parked".to_owned();
+        module.park = Some(json!({ "prev_state": "building", "decision_id": "d-1" }));
+        assert!(wait_is_stuck(&m, &m.branches["api"], Utc::now()));
+        let resumed = plan_release(&mut m);
+        assert_eq!(resumed.len(), 1);
+        assert!(!resumed[0].landed);
+        assert!(!begin(&mut m, "api", "db"));
+    }
+
+    #[test]
+    fn a_branch_under_the_merged_sibling_does_not_wait_for_itself_or_its_waiters() {
+        let mut m = manifest(vec![
+            code_branch("db", "merged", Some("db-node")),
+            under("db", "api", "building"),
+            under("db", "web", "building"),
+        ]);
+        assert!(begin(&mut m, "web", "api"));
+        assert!(begin(&mut m, "api", "db"));
+        let resumed = plan_release(&mut m);
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].branch, "api");
+        assert!(resumed[0].landed);
     }
 
     #[test]
@@ -1132,6 +1382,62 @@ waits-for: tree/web
         assert_eq!(fx.branch(JOB, "api").await.state, "building");
         let prompt = fx.prompt_of(fx.current_run("api-node").await).await;
         assert!(prompt.contains("was deleted"), "{prompt:?}");
+    }
+
+    /// `blocked_on_git`, with `tree/web` re-created at `master` with no commit of its own: an
+    /// ancestor of the landing branch that carries nothing.
+    async fn blocked_on_empty(fx: &Fixture, job: &str) {
+        assert!(git_in(&fx.repo, &["branch", "-D", "tree/web"]));
+        assert!(git_in(&fx.repo, &["branch", "tree/web", "master"]));
+        blocked_on_git(fx, job).await;
+    }
+
+    #[tokio::test]
+    async fn a_git_wait_on_a_branch_with_no_commits_holds_until_its_work_lands() {
+        const JOB: &str = "wf-git-empty";
+        let fx = Fixture::new().await;
+        blocked_on_empty(&fx, JOB).await;
+        let gate = FakeGate::answering(vec![]);
+        for _ in 0..3 {
+            fx.tick(JOB, &gate).await;
+        }
+        assert_eq!(fx.branch(JOB, "api").await.state, "parked");
+        assert_eq!(fx.launches("api-node", "waits-for-").await, 0);
+
+        assert!(git_in(&fx.repo, &["checkout", "-q", "tree/web"]));
+        commit_file(&fx.repo, "late.txt", "the work\n", "late");
+        assert!(git_in(&fx.repo, &["checkout", "-q", "master"]));
+        assert!(git_in(
+            &fx.repo,
+            &["merge", "-q", "--no-ff", "-m", "land web", "tree/web"]
+        ));
+        assert!(git_in(&fx.repo, &["checkout", "-q", "feat/tree"]));
+        fx.tick(JOB, &gate).await;
+
+        assert_eq!(fx.branch(JOB, "api").await.state, "building");
+        let prompt = fx.prompt_of(fx.current_run("api-node").await).await;
+        assert!(prompt.contains("`tree/web` landed at"), "{prompt:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stale_git_wait_on_a_branch_with_no_commits_is_released_with_that_fact() {
+        const JOB: &str = "wf-git-empty-stale";
+        let fx = Fixture::new().await;
+        blocked_on_empty(&fx, JOB).await;
+        let gate = FakeGate::answering(vec![]);
+        fx.tick(JOB, &gate).await;
+        fx.tick(JOB, &gate).await;
+
+        let mut job = store::load(&fx.state.pool, JOB).await.unwrap().unwrap();
+        let api = job.manifest.branches.get_mut("api").unwrap();
+        let long_ago = Utc::now() - chrono::Duration::seconds(STALE_WAIT_SECS + 60);
+        api.park.as_mut().unwrap()[SINCE_KEY] = json!(long_ago.to_rfc3339());
+        persist(&fx.state.pool, &mut job).await.unwrap();
+        fx.tick(JOB, &gate).await;
+
+        assert_eq!(fx.branch(JOB, "api").await.state, "building");
+        let prompt = fx.prompt_of(fx.current_run("api-node").await).await;
+        assert!(prompt.contains("no commits of its own"), "{prompt:?}");
     }
 
     #[test]

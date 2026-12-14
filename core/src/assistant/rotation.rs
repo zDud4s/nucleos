@@ -352,20 +352,40 @@ impl<'a> LlmSummarizer<'a> {
             Some((run, prefix)) => (run, Some(prefix)),
             None => (0, None),
         };
-        let mut rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT prompt, stdout FROM runs
-              WHERE chat_id = ? AND mode = 'assistant' AND status = 'completed'
-                AND stdout IS NOT NULL AND stdout <> ''
-                AND id > max(?, COALESCE((SELECT cleared_after_run_id FROM chats
-                                           WHERE chat_id = ?), 0))
-              ORDER BY id DESC LIMIT ?",
-        )
-        .bind(chat_id)
-        .bind(since)
-        .bind(chat_id)
-        .bind(INPUT_EXCHANGES)
-        .fetch_all(pool)
-        .await?;
+        // Replies come from the run-output reader; an empty one is skipped and the next page of
+        // ids fills the window, as the SQL filter on the column did.
+        let mut rows: Vec<(String, String)> = Vec::new();
+        let mut before = i64::MAX;
+        while (rows.len() as i64) < INPUT_EXCHANGES {
+            let page: Vec<(i64, String)> = sqlx::query_as(
+                "SELECT id, prompt FROM runs
+                  WHERE chat_id = ? AND mode = 'assistant' AND status = 'completed'
+                    AND id < ?
+                    AND id > max(?, COALESCE((SELECT cleared_after_run_id FROM chats
+                                               WHERE chat_id = ?), 0))
+                  ORDER BY id DESC LIMIT ?",
+            )
+            .bind(chat_id)
+            .bind(before)
+            .bind(since)
+            .bind(chat_id)
+            .bind(INPUT_EXCHANGES)
+            .fetch_all(pool)
+            .await?;
+            let Some((last, _)) = page.last() else {
+                break;
+            };
+            before = *last;
+            for (id, prompt) in page {
+                if (rows.len() as i64) >= INPUT_EXCHANGES {
+                    break;
+                }
+                let answer = crate::execution::runs::run_output::stdout(pool, id).await?;
+                if let Some(answer) = answer.filter(|text| !text.is_empty()) {
+                    rows.push((prompt, answer));
+                }
+            }
+        }
         rows.reverse();
         Ok((prior, rows))
     }

@@ -200,6 +200,13 @@ pub async fn watch_model_request(
     Some(request_tx)
 }
 
+/// PURE. A launch error no retry can cure: Windows os error 206 (command line or file name too
+/// long) and 267 (invalid directory name). Matched on the text, case-insensitively.
+pub(super) fn is_permanent_launch_error(e: &std::io::Error) -> bool {
+    let text = e.to_string().to_lowercase();
+    text.contains("os error 206") || text.contains("os error 267")
+}
+
 /// Whether a run can be a conflict resolution, decided from what the spawner already holds. A
 /// resolution is created never steerable (`NewRun::provisioned`) and its resume and handoff
 /// successors copy `steerable` from it, nothing ever sets it later, so a steerable run is never
@@ -678,13 +685,18 @@ pub(super) fn spawn_run(
                         }
                         o.cost_usd.or(priced)
                     };
+                    // Large streams go to a blob file BEFORE the row that points at it.
+                    let out =
+                        super::run_output::prepare_both(&pool, id, &o.stdout, &o.stderr).await;
                     let completed = sqlx::query(
-                        "UPDATE runs SET status = ?, exit_code = ?, stdout = ?, stderr = ?, session_id = COALESCE(?, session_id), cost_usd = ?, input_tokens = ?, output_tokens = ?, cache_read_tokens = ?, cache_creation_tokens = ?, num_turns = ?, context_fill = ?, context_peak = ?, compacted = ?, model_requested_at = COALESCE(model_requested_at, CASE WHEN ? THEN ? END), tools_used = ?, completed_at = ?, attempt = ?, gate_status = ?, gate_exit_code = ?, gate_output = ? WHERE id = ? AND status = 'running'",
+                        "UPDATE runs SET status = ?, exit_code = ?, stdout = ?, stderr = ?, stdout_ref = ?, stderr_ref = ?, session_id = COALESCE(?, session_id), cost_usd = ?, input_tokens = ?, output_tokens = ?, cache_read_tokens = ?, cache_creation_tokens = ?, num_turns = ?, context_fill = ?, context_peak = ?, compacted = ?, model_requested_at = COALESCE(model_requested_at, CASE WHEN ? THEN ? END), tools_used = ?, completed_at = ?, attempt = ?, gate_status = ?, gate_exit_code = ?, gate_output = ? WHERE id = ? AND status = 'running'",
                     )
                     .bind(terminal_status)
                     .bind(o.exit_code)
-                    .bind(&o.stdout)
-                    .bind(&o.stderr)
+                    .bind(&out.stdout)
+                    .bind(&out.stderr)
+                    .bind(&out.stdout_ref)
+                    .bind(&out.stderr_ref)
                     .bind(&o.session_id)
                     .bind(stored_cost)
                     .bind(o.input_tokens)
@@ -708,6 +720,9 @@ pub(super) fn spawn_run(
                     .execute(&pool)
                     .await;
                     warn_on_terminal_write_err(&completed, id, terminal_status);
+                    if completed.is_ok() {
+                        super::run_events::wake(id);
+                    }
                     let terminal_write_won =
                         matches!(&completed, Ok(result) if result.rows_affected() == 1);
                     // The router hears how this run ended, under the same CAS as every other
@@ -929,8 +944,11 @@ pub(super) fn spawn_run(
                 }
                 Ok(Err(e)) => {
                     // A launch failure means the CLI never ran — no work happened — so retrying
-                    // cannot double-apply a mutation.
-                    if attempt < max_attempts {
+                    // cannot double-apply a mutation. A permanent launch error (Windows
+                    // 206/267) cannot be cured by another try.
+                    let permanent = is_permanent_launch_error(&e)
+                        || super::transient::is_permanent_launch_error(&e.to_string());
+                    if attempt < max_attempts && !permanent {
                         let _ = crate::feed::append(
                             &pool,
                             feed_project_id.as_deref(),
@@ -1001,10 +1019,20 @@ pub(super) fn spawn_run(
                     append_run_events(&pool, id, &seen).await;
                     super::context_given::record(&pool, id, &seen).await;
                     // A timeout is not a launch failure — retrying would likely time out again.
+                    let (seen_col, seen_ref) = {
+                        let store = if seen.len() >= nucleos_base::blob_store::BLOB_THRESHOLD_BYTES
+                        {
+                            super::run_output::store_for(&pool).await
+                        } else {
+                            None
+                        };
+                        super::run_output::prepare(store.as_ref(), id, "stdout", &seen)
+                    };
                     let timed_out = sqlx::query(
-                        "UPDATE runs SET status = 'timed_out', stdout = ?, context_fill = ?, context_peak = ?, tools_used = ?, completed_at = ?, attempt = ? WHERE id = ? AND status = 'running'",
+                        "UPDATE runs SET status = 'timed_out', stdout = ?, stdout_ref = ?, context_fill = ?, context_peak = ?, tools_used = ?, completed_at = ?, attempt = ? WHERE id = ? AND status = 'running'",
                     )
-                    .bind(&seen)
+                    .bind(&seen_col)
+                    .bind(&seen_ref)
                     .bind(context_fill)
                     .bind(context_peak)
                     .bind(&tools_used)

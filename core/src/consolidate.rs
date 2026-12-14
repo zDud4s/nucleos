@@ -308,12 +308,14 @@ async fn insert_measurement(
     event_note: &str,
 ) -> sqlx::Result<i64> {
     let now = now.to_rfc3339();
+    let folder_id = crate::brain_folders::default_for(connection, scope.0, scope.1).await?;
     let result = sqlx::query(
         "INSERT INTO knowledge (layer, scope_kind, scope_id, source, generator, evidence,
              observations, fingerprint, expires_after_runs, last_confirmed_at, kind, title, body,
-             status, proposal_id, supersedes, origin_run_id, created_at, activated_at, ended_at)
+             status, proposal_id, supersedes, origin_run_id, created_at, activated_at, ended_at,
+             folder_id)
          VALUES ('episodic', ?, ?, 'consolidator', ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                 'active', NULL, NULL, NULL, ?, ?, NULL)",
+                 'active', NULL, NULL, NULL, ?, ?, NULL, ?)",
     )
     .bind(scope.0)
     .bind(scope.1)
@@ -328,6 +330,7 @@ async fn insert_measurement(
     .bind(&measurement.body)
     .bind(&now)
     .bind(&now)
+    .bind(folder_id)
     .execute(&mut *connection)
     .await?;
     let id = result.last_insert_rowid();
