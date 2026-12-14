@@ -26,17 +26,14 @@ use crate::execution::git_exec::GitExecutor;
 use crate::execution::git_exec::tests::sha_of;
 use crate::execution::vcs::drain_once;
 
-/// The child tip a recorded merge sha landed: the second parent of a `--no-ff` merge commit, or the
-/// sha itself when the parent was fast-forwarded onto the child.
-fn landed_tip(repo: &Path, sha: &str) -> String {
-    if git_in(
-        repo,
-        &["rev-parse", "--verify", "--quiet", &format!("{sha}^2")],
-    ) {
-        sha_of(repo, &format!("{sha}^2"))
-    } else {
-        sha.to_owned()
-    }
+/// Whether a recorded merge sha landed `tip`: the second parent of a `--no-ff` merge commit, or the
+/// sha itself when the parent was fast-forwarded onto the child (the tip may itself be a merge).
+fn landed_tip(repo: &Path, sha: &str, tip: &str) -> bool {
+    sha == tip
+        || (git_in(
+            repo,
+            &["rev-parse", "--verify", "--quiet", &format!("{sha}^2")],
+        ) && sha_of(repo, &format!("{sha}^2")) == tip)
 }
 
 /// `speed.yaml` of the test repository: `master` as the integration branch (the main checkout
@@ -306,7 +303,7 @@ async fn a_small_task_is_a_two_level_tree_identical_to_today() {
     // Both merged straight into the feature branch, which is the only ref that moved.
     for (name, tip) in [("a", tip_a), ("b", tip_b)] {
         let sha = tree.merge_sha(name).await;
-        assert_eq!(landed_tip(&tree.fx.repo, &sha), tip, "{name}");
+        assert!(landed_tip(&tree.fx.repo, &sha, &tip), "{name}");
         assert!(tree.reachable(&sha, "feat/tree"), "{name}");
     }
     assert!(tree.feature_has("a/one.txt") && tree.feature_has("b/one.txt"));
@@ -378,11 +375,11 @@ async fn one_oversized_piece_becomes_an_orchestrator_whose_leaves_merge_into_it(
     let b_ref = tree.git_branch("b");
     for name in ["b-1", "b-2"] {
         let sha = tree.merge_sha(name).await;
-        assert_eq!(landed_tip(&tree.fx.repo, &sha), tree.tip(name));
+        assert!(landed_tip(&tree.fx.repo, &sha, &tree.tip(name)));
         assert!(tree.reachable(&sha, &b_ref), "{name} merged into b");
     }
     let b_sha = tree.merge_sha("b").await;
-    assert_eq!(landed_tip(&tree.fx.repo, &b_sha), tree.tip("b"));
+    assert!(landed_tip(&tree.fx.repo, &b_sha, &tree.tip("b")));
     assert!(tree.reachable(&b_sha, "feat/tree"));
     let a_sha = tree.merge_sha("a").await;
     // b's own history may hold a's merge as the feature branch merged into it just before b was
