@@ -213,8 +213,8 @@ pub fn derived_branch(spec_path: &str) -> String {
 
 pub use super::daemon::{
     ProjectPaths, audit_one, extract_one, finish, no_tools_run_request, project_id_for_root,
-    record_extraction_run, resolve_project, resume_finishes, run_sweep_loop, settle_intent,
-    sweep_finishes,
+    record_extraction_run, resolve_project, resume_finishes, reviewer_run_request, run_sweep_loop,
+    settle_intent, sweep_finishes,
 };
 
 /// The runs that extracted the spec, oldest first.
@@ -4281,6 +4281,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn only_the_reviewer_run_goes_without_the_machine_briefing() {
+        let reviewer = reviewer_run_request("review this", Some("proj"), Some("/repo"));
+        let other = no_tools_run_request("review this", Some("proj"), Some("/repo"));
+
+        assert!(!reviewer.briefing);
+        assert!(other.briefing);
+        assert_eq!(reviewer.tool_policy, ToolPolicy::None);
+        assert!(reviewer.wait_for_final_text);
     }
 
     #[test]
