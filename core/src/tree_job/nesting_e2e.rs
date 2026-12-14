@@ -29,7 +29,10 @@ use crate::execution::vcs::drain_once;
 /// The child tip a recorded merge sha landed: the second parent of a `--no-ff` merge commit, or the
 /// sha itself when the parent was fast-forwarded onto the child.
 fn landed_tip(repo: &Path, sha: &str) -> String {
-    if git_in(repo, &["rev-parse", "--verify", "--quiet", &format!("{sha}^2")]) {
+    if git_in(
+        repo,
+        &["rev-parse", "--verify", "--quiet", &format!("{sha}^2")],
+    ) {
         sha_of(repo, &format!("{sha}^2"))
     } else {
         sha.to_owned()
