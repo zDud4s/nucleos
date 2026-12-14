@@ -83,7 +83,7 @@ pub(super) async fn requeue_after_moved_target(
     pool: &sqlx::SqlitePool,
     id: i64,
 ) -> sqlx::Result<MovedTargetRetry> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     let attempts: Option<(i64, Option<i64>)> = sqlx::query_as(
         "UPDATE vcs_requests SET attempts = attempts + 1 WHERE id = ? AND status = 'running' \
          RETURNING attempts, run_id",
@@ -505,7 +505,7 @@ pub(super) fn wake_worker() {
 /// again. Best-effort, logged and not propagated; `sweep_awaiting_gate` finds a row this missed.
 pub async fn release_awaiting_gate(pool: &sqlx::SqlitePool, project_id: &str) -> u64 {
     let released = async {
-        let mut tx = pool.begin().await?;
+        let mut tx = crate::storage::begin_write(pool).await?;
         let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
             "UPDATE vcs_requests SET status = 'queued', failure_reason = NULL, started_at = NULL
               WHERE project_id = ? AND status = 'awaiting_gate'

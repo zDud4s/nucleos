@@ -236,11 +236,11 @@ async fn write_terminal_status(
     status: &str,
     now: &str,
 ) -> sqlx::Result<sqlx::sqlite::SqliteQueryResult> {
-    // One autocommit statement, and a compare-and-set: a busy attempt did not apply it, and a
-    // repeat after a landed one would match no row, so retrying on a busy database is safe.
+    // A compare-and-set: a busy attempt did not apply it, and a repeat after a landed one would
+    // match no row, so retrying on a busy database is safe.
     crate::storage::retry_write(|| async move {
         // A transaction, so the pause's transition row commits with the CAS or not at all.
-        let mut tx = pool.begin().await?;
+        let mut tx = crate::storage::begin_write(pool).await?;
         let done = sqlx::query(
             "UPDATE runs SET status = ?, completed_at = ? WHERE id = ? AND status = 'running'",
         )

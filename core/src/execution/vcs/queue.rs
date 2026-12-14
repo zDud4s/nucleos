@@ -500,7 +500,7 @@ mod transition_tests {
     #[tokio::test]
     async fn an_admit_inside_a_rolled_back_transaction_leaves_no_row() {
         let pool = crate::testdb::fresh_pool().await;
-        let mut tx = pool.begin().await.unwrap();
+        let mut tx = crate::storage::begin_write(&pool).await.unwrap();
         submit_on(&mut *tx, &repo(), &merge_op(), Origin::Human)
             .await
             .unwrap();

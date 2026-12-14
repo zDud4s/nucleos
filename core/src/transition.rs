@@ -104,7 +104,7 @@ mod tests {
     #[tokio::test]
     async fn a_rolled_back_transaction_leaves_no_row() {
         let pool = pool().await;
-        let mut tx = pool.begin().await.unwrap();
+        let mut tx = crate::storage::begin_write(&pool).await.unwrap();
         record(
             &mut *tx,
             "run",

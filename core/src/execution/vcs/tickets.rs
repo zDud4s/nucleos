@@ -319,7 +319,7 @@ pub async fn dismiss(pool: &sqlx::SqlitePool, id: i64) -> Result<(), DismissErro
 /// The owner approves the map change a paused merge carries: back to `queued`, with the blob it
 /// paused on recorded as the one approved. 404/409 as for `dismiss`.
 pub async fn approve_for_owner(pool: &sqlx::SqlitePool, id: i64) -> Result<(), DismissError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     let approved: Option<Option<i64>> = sqlx::query_scalar(
         "UPDATE vcs_requests
             SET status = 'queued', approved_map_blob = pending_map_blob, started_at = NULL
@@ -351,7 +351,7 @@ pub const OWNER_REFUSED_REASON: &str = "the owner refused the change to the test
 /// The owner refuses it: `rejected`, terminal, and the target never sees the change.
 pub async fn refuse_for_owner(pool: &sqlx::SqlitePool, id: i64) -> Result<(), DismissError> {
     let finished_at = chrono::Utc::now().to_rfc3339();
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     let refused: Option<Option<i64>> = sqlx::query_scalar(
         "UPDATE vcs_requests
             SET status = 'rejected', finished_at = ?,
@@ -402,7 +402,7 @@ pub async fn cancel_request(pool: &sqlx::SqlitePool, id: i64) -> Result<(), Dism
         _ => return Err(DismissError::NotOpen),
     };
     // `guard` is one of the two fixed literals above, never caller input.
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     let cancelled: Option<Option<i64>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "UPDATE vcs_requests SET status = 'cancelled', finished_at = ?, failure_reason = ?
           WHERE id = ? AND {guard} AND started_at IS ?
