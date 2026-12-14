@@ -245,6 +245,7 @@ tests:
         - scripts/heavy_dedup.py
         - scripts/tree_view.py
         - scripts/broker_view.py
+        - scripts/dev_anomalies.py
         - scripts/heavy_tests/
         # The gate script runs the broker's unittest line itself.
         - scripts/gates.sh
@@ -270,6 +271,7 @@ tests:
         - scripts/heavy_dedup.py
         - scripts/tree_view.py
         - scripts/broker_view.py
+        - scripts/dev_anomalies.py
         - scripts/heavy_tests/
         - scripts/gates.sh
       command: bash scripts/gates.sh broker

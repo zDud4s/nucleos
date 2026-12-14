@@ -70,5 +70,34 @@ class QueueAgingTests(unittest.TestCase):
         self.assertEqual(self.order(c, b, a), [1, 2, 3])
 
 
+class TreeAgeTests(QueueAgingTests):
+    def entry(self, prio: int, waited_s: float, pid: int, **rec):
+        arrival = self.now - int(waited_s * S)
+        return (self.tmp / f"{prio}-{arrival}-{pid}", {"prio": prio, "pid": pid, **rec})
+
+    def test_older_tree_beats_younger_trees_earlier_request(self) -> None:
+        self.heavy._queue_order([self.entry(1, 300, 9, tree="old")], self.tmp)  # seen 300 s ago
+        young = self.entry(1, 100, 1, tree="young")  # arrived before old's second request
+        old = self.entry(1, 50, 2, tree="old")
+        self.assertEqual(self.order(young, old), [2, 1])
+        self.assertTrue((self.tmp / "tree_seen.json").is_file())  # first-seen is persisted
+
+    def test_feature_branch_gate_ahead_of_leaf_gate(self) -> None:
+        leaf = self.entry(1, 100, 1, tree="t1", branch="tree/t1/leaf")
+        final = self.entry(1, 10, 2, tree="t2", branch="spec/x")
+        self.assertEqual(self.order(leaf, final), [2, 1])
+
+    def test_starved_waiter_served_in_arrival_order(self) -> None:
+        stale = self.entry(0, self.heavy.TREE_STARVE_S + 60, 1, tree="young")
+        old_final = self.entry(0, 100, 2, tree="old", branch="spec/x")
+        self.assertEqual(self.order(old_final, stale), [1, 2])
+        fresh = self.entry(0, self.heavy.TREE_STARVE_S - 60, 1, tree="young")
+        self.assertEqual(self.order(old_final, fresh), [2, 1])
+
+    def test_branch_tree_id(self) -> None:
+        self.assertEqual(self.heavy._branch_tree_id("tree/abc/leaf-1"), "abc")
+        self.assertIsNone(self.heavy._branch_tree_id("spec/abc"))
+
+
 if __name__ == "__main__":
     unittest.main()
