@@ -121,11 +121,7 @@ fn blocker_signature(job: &TreeJob, progress: &[(String, serde_json::Value)]) ->
 }
 
 /// The blockers as the question names them, at most [`BLOCKERS_CAP`] characters.
-fn blockers(
-    job: &TreeJob,
-    progress: &[(String, serde_json::Value)],
-    note: Option<&str>,
-) -> String {
+fn blockers(job: &TreeJob, progress: &[(String, serde_json::Value)], note: Option<&str>) -> String {
     let mut parts = blocker_parts(job, progress);
     parts.extend(note.map(str::to_owned));
     let text = parts.join("; ");
@@ -939,7 +935,9 @@ mod tests {
     }
 
     fn mins(from: &str, minutes: i64) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(from).unwrap().with_timezone(&Utc)
+        DateTime::parse_from_rfc3339(from)
+            .unwrap()
+            .with_timezone(&Utc)
             + chrono::Duration::minutes(minutes)
     }
 
@@ -977,12 +975,17 @@ mod tests {
         asked_and_closed(&fx).await;
         let asked = fx.job(JOB).await;
         let (mark_at, asks, _) = asked_mark(&asked).unwrap();
-        assert_eq!(mark_at, asked.updated_at, "the mark follows the detector's own write");
+        assert_eq!(
+            mark_at, asked.updated_at,
+            "the mark follows the detector's own write"
+        );
         assert_eq!(asks, 1);
 
         // Past the stall time but inside the back-off: nothing is asked, nothing is written.
         for minutes in [31, 45] {
-            check(&fx.state, JOB, mins(&mark_at, minutes)).await.unwrap();
+            check(&fx.state, JOB, mins(&mark_at, minutes))
+                .await
+                .unwrap();
         }
         assert_eq!(decision_count(&fx).await, 1);
         assert_eq!(fx.job(JOB).await.updated_at, asked.updated_at);
@@ -1026,7 +1029,9 @@ mod tests {
 
         // The ladder walks on, but the question waits for the back-off.
         for minutes in [32, 63, 94, 125, 156, 187] {
-            check(&fx.state, JOB, mins(&mark_at, minutes)).await.unwrap();
+            check(&fx.state, JOB, mins(&mark_at, minutes))
+                .await
+                .unwrap();
             if minutes < 60 {
                 assert_eq!(decision_count(&fx).await, 1);
             }
@@ -1058,8 +1063,14 @@ mod tests {
         assert!(text.contains("branch api parked (was fixing)"), "{text}");
         assert!(text.contains("branch web fixing"), "{text}");
         assert!(text.contains("pending start docs (no free slot)"), "{text}");
-        assert!(text.contains("last decision (closed): which one?"), "{text}");
-        let red = [("web".to_owned(), json!({ "key": "gate", "done": true, "verdict": "failed" }))];
+        assert!(
+            text.contains("last decision (closed): which one?"),
+            "{text}"
+        );
+        let red = [(
+            "web".to_owned(),
+            json!({ "key": "gate", "done": true, "verdict": "failed" }),
+        )];
         assert!(blockers(&job, &red, None).contains("branch web gate red"));
         assert!(
             blockers(&job, &[], Some(&"x".repeat(900))).chars().count() <= BLOCKERS_CAP,
@@ -1070,15 +1081,20 @@ mod tests {
             blocker_signature(&job, &[]),
             "the signature is stable"
         );
+    }
 
-        // And the question that reaches the owner carries them.
+    #[tokio::test]
+    async fn the_question_that_reaches_the_owner_carries_the_blockers() {
         let fx = Fixture::new().await;
         asked_and_closed(&fx).await;
         let question: String = sqlx::query_scalar("SELECT question FROM decisions")
             .fetch_one(&fx.state.pool)
             .await
             .unwrap();
-        assert!(question.contains(" Blockers: branch api green"), "{question}");
+        assert!(
+            question.contains(" Blockers: branch api green"),
+            "{question}"
+        );
     }
 
     /// A quiet tree whose dead node could get a diagnose run; `extra` goes on its manifest.
