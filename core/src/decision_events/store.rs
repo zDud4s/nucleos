@@ -125,9 +125,6 @@ pub(super) async fn insert(
     Ok(res.last_insert_rowid())
 }
 
-const COLUMNS: &str = "seq, event, decision_id, tree_id, branch, node_id, kind, owner_bound, \
-                       origin, question_head, reopened, created_at";
-
 /// Highest `seq` in the log (0 when empty). `since` omitted means "from here".
 pub async fn latest_seq(pool: &SqlitePool) -> sqlx::Result<i64> {
     let max: Option<i64> = sqlx::query_scalar("SELECT MAX(seq) FROM decision_events")
@@ -148,9 +145,11 @@ pub async fn read_since(
     let mut last_seq = since;
     let mut events = Vec::new();
     'scan: loop {
-        let rows: Vec<Event> = sqlx::query_as(&format!(
-            "SELECT {COLUMNS} FROM decision_events WHERE seq > ? ORDER BY seq LIMIT ?"
-        ))
+        let rows: Vec<Event> = sqlx::query_as(
+            "SELECT seq, event, decision_id, tree_id, branch, node_id, kind, owner_bound, \
+             origin, question_head, reopened, created_at \
+             FROM decision_events WHERE seq > ? ORDER BY seq LIMIT ?",
+        )
         .bind(last_seq)
         .bind(batch)
         .fetch_all(pool)
