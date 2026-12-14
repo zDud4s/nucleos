@@ -120,6 +120,16 @@ if grep -qiE '^co-authored-by:' "$msg_file"; then
   echo "remove the trailer and retry the commit." >&2
   exit 1
 fi
+
+# Reject a message that names a path on the owner's machine: this repo is public and the history is
+# permanent. Comment lines (git strips them) are not part of the message.
+leak="$(grep -v '^#' "$msg_file" | grep -oiE \
+  '[a-z]:[/\\](users|projects|nucleos-dev)[/\\][^[:space:]]*|/c/(users|projects|nucleos-dev)/[^[:space:]]*|/users/[^/[:space:]]+/[^[:space:]]*|/home/[^/[:space:]]+/[^[:space:]]*|[^[:space:]]*appdata[^[:space:]]*' \
+  | head -n 1)"
+if [ -n "$leak" ]; then
+  echo "commit blocked: message names a local path ($leak); drop it or write <path> instead." >&2
+  exit 1
+fi
 HOOK_EOF
 
 cat > "$target/pre-merge-commit" <<'HOOK_EOF'
