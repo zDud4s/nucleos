@@ -26,12 +26,13 @@ export function SuggestionChip({
   if (target === undefined) return null;
   const busy = accept.isPending || dismiss.isPending;
   const ref = { kind: suggestion.item_kind, id: suggestion.item_id };
+  const acceptRef = { ...ref, folderId: suggestion.folder_id };
   return (
     <span className="folders-suggestion">
       <span className="folders-chip" title={`Suggested folder for ${title}`}>
         → {folderName(target)}
       </span>
-      <Button variant="approve" disabled={busy} aria-label={`Move ${title} to ${folderName(target)}`} onClick={() => accept.mutate(ref)}>
+      <Button variant="approve" disabled={busy} aria-label={`Move ${title} to ${folderName(target)}`} onClick={() => accept.mutate(acceptRef)}>
         Move
       </Button>
       <Disclosure label="More">
