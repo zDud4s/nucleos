@@ -15,9 +15,9 @@ import { keys } from "./keys";
  * | agent visibility      | `PUT /brain/folders/{id}/agent-visible`        |
  * | what agents touched   | `GET /brain/folders/{id}/events`               |
  * | file a note / lesson  | `PATCH /owner-notes/{id}/folder`, `PATCH /knowledge/{id}/folder` |
- * | suggestions           | `GET /brain/folders/suggestions`, `POST .../suggestions/{kind}/{id}/accept`, `DELETE .../suggestions/{kind}/{id}` |
  *
- * The suggestion routes live on the `brain-suggestions` branch; their shape here follows the spec.
+ * Folder suggestions have no daemon routes: the list is empty client-side, accepting files the item
+ * with the move route above, and dismissing does nothing.
  */
 
 export type FolderKind = "user" | "inbox" | "root";
@@ -89,16 +89,11 @@ export function useFolderEvents(id: number, enabled: boolean) {
   });
 }
 
+/** The daemon serves no suggestion routes yet, so the list is empty and no request is made. */
 export function useFolderSuggestions() {
   return useQuery({
     queryKey: keys.brainFolders.suggestions,
-    queryFn: async () => {
-      const raw = await apiFetch<FolderSuggestion[] | { suggestions: FolderSuggestion[] }>(
-        "/brain/folders/suggestions",
-      );
-      if (Array.isArray(raw)) return raw;
-      return raw?.suggestions ?? [];
-    },
+    queryFn: (): Promise<FolderSuggestion[]> => Promise.resolve([]),
     retry: false,
   });
 }
@@ -156,11 +151,13 @@ export const useMoveItem = () =>
 
 /** "Move": the suggested folder becomes the item's, in one call. */
 export const useAcceptSuggestion = () =>
-  useFolderMutation((v: { kind: ItemKind; id: number }) =>
-    apiFetch<void>(`/brain/folders/suggestions/${v.kind}/${v.id}/accept`, { method: "POST" }),
+  useFolderMutation((v: { kind: ItemKind; id: number; folderId: number }) =>
+    apiFetch<void>(
+      v.kind === "note" ? `/owner-notes/${v.id}/folder` : `/knowledge/${v.id}/folder`,
+      json("PATCH", { folder_id: v.folderId }),
+    ),
   );
 
+/** The daemon keeps no suggestions, so there is nothing to forget: dismissing is a client-side no-op. */
 export const useDismissSuggestion = () =>
-  useFolderMutation((v: { kind: ItemKind; id: number }) =>
-    apiFetch<void>(`/brain/folders/suggestions/${v.kind}/${v.id}`, { method: "DELETE" }),
-  );
+  useFolderMutation((_v: { kind: ItemKind; id: number }) => Promise.resolve());
