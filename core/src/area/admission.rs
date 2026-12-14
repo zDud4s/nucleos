@@ -533,11 +533,12 @@ async fn insert_rejected(
 ) -> sqlx::Result<()> {
     let now = Utc::now().to_rfc3339();
     let mut tx = pool.begin().await?;
+    let folder_id = crate::brain_folders::default_for(&mut tx, "area", Some(area)).await?;
     let id = sqlx::query(
         "INSERT INTO knowledge
            (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status,
-            created_at, ended_at, gate_signature)
-         VALUES ('procedural', 'area', ?, 'admission', 'memory', ?, ?, ?, 'rejected', ?, ?, ?)",
+            created_at, ended_at, gate_signature, folder_id)
+         VALUES ('procedural', 'area', ?, 'admission', 'memory', ?, ?, ?, 'rejected', ?, ?, ?, ?)",
     )
     .bind(area)
     .bind(title)
@@ -546,6 +547,7 @@ async fn insert_rejected(
     .bind(&now)
     .bind(&now)
     .bind(gate_signature)
+    .bind(folder_id)
     .execute(&mut *tx)
     .await?
     .last_insert_rowid();

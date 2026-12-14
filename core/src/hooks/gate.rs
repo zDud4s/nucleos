@@ -388,6 +388,10 @@ mod tests {
     }
 
     async fn outcome_event(state: &AppState, run_id: i64) -> Option<String> {
+        // Outcomes go through the batched telemetry writer; drain it before reading.
+        crate::telemetry_writer::writer_for(&state.pool)
+            .flush()
+            .await;
         sqlx::query_scalar("SELECT outcome_event FROM shadow_decisions WHERE run_id = ?")
             .bind(run_id)
             .fetch_one(&state.pool)

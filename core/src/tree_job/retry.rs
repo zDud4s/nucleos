@@ -12,7 +12,7 @@ use sqlx::SqlitePool;
 use super::decisions::{ROOT_PARK_KEY, STATUS_OPEN};
 use super::driver::{GateVerdict, NotMeasured, Park, RESOLVER_GRACE};
 use super::final_verify::{FINAL_FIX_KEY, is_gate_red};
-use super::ladder::{self, Kind, Spent, Step};
+use super::ladder::{self, AutonomyLimits, Kind, Spent, Step};
 use super::land_conflict;
 use super::landing::{LandSettlement, apply_gate_verdict};
 use super::model::JOB_TERMINAL_STATE;
@@ -30,7 +30,12 @@ pub(super) const GATE_FAILURES: &str = "gate_failures";
 /// Landings of one job that may fail in the queue or be refused before the owner is asked: the
 /// first, and the ladder's retries of it. The landing queue paces its own retries, and there is no
 /// per-job "not before" for them, so this kind has no backoff of its own.
+/// `final_verify` and `superseded` (outside this change) still use it as the default.
 pub(super) const LAND_ATTEMPTS: i64 = ladder::retry_cap(Kind::Land) + 1;
+/// The landings the project allows (`land_attempts` of its `speed.yaml`), read per call.
+pub(super) fn land_cap(job: &TreeJob) -> i64 {
+    AutonomyLimits::load(&job.manifest.project_root).land_attempts
+}
 /// The key of `Manifest.extra` that counts them: `{count, at, reason, decision_id?}`.
 pub(super) const LAND_ATTEMPTS_KEY: &str = "land_attempts";
 /// How many conflict-gone landings are re-submitted without counting an attempt; reset with a
@@ -121,6 +126,10 @@ pub(super) fn is_load_reason(reason: &str) -> bool {
         // `crate::verify`'s not-measured reasons for heavy.py exit 75 / 76.
         "broker gave up its queue wait",
         "broker killed a stalled command",
+        // heavy.py's own line when the wait for a build slot or the worktree lock ran out.
+        "heavy: queue timeout",
+        // The verify wait ran out with units still queued or running.
+        "scope verification did not finish in time",
         // The verify queue's own storage and verdict plumbing: the code was not measured,
         // so the gate is neither attempted nor counted.
         "database is locked",
@@ -180,6 +189,7 @@ fn is_sccache_reset(line: &str) -> bool {
         && [
             "error reading compile response from server",
             "failed to read response header",
+            "failed to send data to server",
             "os error 10054",
         ]
         .iter()
@@ -212,7 +222,9 @@ pub(crate) fn infrastructure_failure(output: &str) -> Option<String> {
             || line.contains("FAILED")
             || (line.starts_with("error:")
                 && !line.contains("could not compile")
-                && !line.contains("process didn't exit successfully"))
+                && !line.contains("process didn't exit successfully")
+                // nextest wrapping the failed build; gates.sh may cut off its exit code.
+                && !(line.starts_with("error: command `") && line.contains("--no-run")))
     });
     if diagnosed {
         return None;
@@ -444,6 +456,7 @@ pub(super) async fn apply_gate_answer(
     let Some(mut job) = store::load(pool, job_id).await.map_err(|e| e.to_string())? else {
         return Ok(None);
     };
+    let limits = AutonomyLimits::load(&job.manifest.project_root);
     let Some(held) = job.manifest.branches.get_mut(branch) else {
         return Ok(None);
     };
@@ -571,7 +584,7 @@ pub(super) async fn apply_gate_answer(
                 .unwrap_or(0)
                 + 1;
             // `count` includes the gate that just ended; the retries so far are one fewer.
-            let step = ladder::next_step(
+            let step = limits.next_step(
                 Kind::Gate,
                 Spent {
                     retries: count - 1,
@@ -714,11 +727,11 @@ pub(super) async fn count_land_attempt(
         + 1;
     // The owner said no: submitting again would only ask the same thing, so the root asks now.
     if reason.contains(crate::execution::vcs::OWNER_REFUSED_REASON) {
-        count = count.max(LAND_ATTEMPTS);
+        count = count.max(land_cap(job));
     }
     set_land_record(job, count, reason);
     persist(pool, job).await?;
-    if count >= LAND_ATTEMPTS {
+    if count >= land_cap(job) {
         parks.push((job.root_node_id.clone(), land_question(count, reason)));
     }
     Ok(())
@@ -760,7 +773,7 @@ pub(super) async fn land_allowed(
 ) -> Result<bool, String> {
     let mut record = land_record(job);
     let count = record.get("count").and_then(Value::as_i64).unwrap_or(0);
-    if count < LAND_ATTEMPTS {
+    if count < land_cap(job) {
         return Ok(true);
     }
     let reason = record
@@ -1197,6 +1210,47 @@ mod tests {
         }
     }
 
+    const SCCACHE_DROP: &str = "      Compiling nucleos-core v0.1.0\n      sccache: error: failed to execute compile\n      sccache: caused by: error reading compile response from server\n      sccache: caused by: Failed to read response header\n      sccache: caused by: An existing connection was forcibly closed by the remote host. (os error 10054)\n      error: could not compile `nucleos-core` (lib)";
+    const NEXTEST_WRAPPER: &str =
+        "      error: command `cargo test --no-run --message-format json-render-diagnostics";
+
+    #[test]
+    fn a_dropped_sccache_server_is_infrastructure() {
+        assert!(infrastructure_failure(SCCACHE_DROP).is_some());
+        let wrapped = format!("{SCCACHE_DROP}\n{NEXTEST_WRAPPER}` exited with code 101");
+        let out = gates_output(&[("core: test", &wrapped)]);
+        assert!(infrastructure_failure(&out).is_some());
+        assert!(is_infra_findings(&out));
+        // The kept tail lost the `could not compile` line and the end of nextest's.
+        let tail =
+            format!("      sccache: caused by: Failed to read response header\n{NEXTEST_WRAPPER}");
+        assert!(is_infra_findings(&gates_output(&[("core: test", &tail)])));
+    }
+
+    #[test]
+    fn a_real_failure_beside_a_dropped_sccache_server_stays_red() {
+        for other in [
+            "      error[E0308]: mismatched types",
+            "      thread 'x' panicked at src/lib.rs:1",
+            "      test a::b ... FAILED",
+        ] {
+            let same_step = format!("{SCCACHE_DROP}\n{other}");
+            assert!(!is_infra_findings(&same_step), "{other}");
+            let out = gates_output(&[("core: test", SCCACHE_DROP), ("b: other", other)]);
+            assert!(!is_infra_findings(&out), "{other}");
+        }
+        let fmt = "      Diff in src/lib.rs:1:";
+        let out = gates_output(&[("core: test", SCCACHE_DROP), ("core: fmt", fmt)]);
+        assert!(!is_infra_findings(&out));
+    }
+
+    #[test]
+    fn the_os_error_number_alone_is_not_a_dropped_sccache_server() {
+        let counter = "error: could not compile `x` (lib)\ntests run: 10054 (os error 10054)";
+        assert!(infrastructure_failure(counter).is_none());
+        assert!(!is_infra_findings(counter));
+    }
+
     /// What gates.sh keeps of a lost sccache server: the tail, without cargo's own two lines.
     const SCCACHE_EVIDENCE: &str = "         Compiling nucleos-core v0.1.0 (C:\\wt\\core)\n      sccache: error: failed to execute compile\n      sccache: caused by: error reading compile response from server\n      sccache: caused by: Failed to read response header\n      sccache: caused by: An existing connection was forcibly closed by the remote host. (os error 10054)";
 
@@ -1377,6 +1431,21 @@ mod tests {
         assert!(!is_load_reason("the scope gate could not be submitted"));
         assert!(!is_load_reason(
             "scope verification ended errored (os error 206)"
+        ));
+    }
+
+    #[test]
+    fn a_verify_timeout_and_a_build_slot_wait_are_load_reasons() {
+        for reason in [
+            "scope verification did not finish in time (3 of 9 units still queued)",
+            "heavy: QUEUE TIMEOUT (exit 75, infra, retryable, not a build or test failure): in queue for 900s (position 2); nothing was compiled",
+            "heavy: QUEUE TIMEOUT (exit 75, not a build or test failure): waited 900s for the worktree lock; nothing was compiled",
+        ] {
+            assert!(is_load_reason(reason), "{reason}");
+        }
+        // A failing test that talks about timeouts is the code's own red.
+        assert!(!is_load_reason(
+            "assertion failed: the request timed out in the queue before the slot was free"
         ));
     }
 

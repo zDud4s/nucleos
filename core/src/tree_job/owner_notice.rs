@@ -1,8 +1,9 @@
 //! Tells the owner a tree is waiting for them.
 //!
-//! `decisions::park*` writes the decision and a feed line of its own kind, but nothing announces
-//! it through the notification path (`integrations::notify`), which is what honours the calendar
-//! and what the forwarders read. The driver calls `announce_park` once per newly created decision.
+//! `decisions::park*` writes the decision and a feed line of its own kind, but not the notice for
+//! the owner. The notice is written straight to the feed, which is what the forwarders read: only
+//! mail notifications wait for the calendar (local calendar spec, D14). The driver calls
+//! `announce_park` once per newly created decision.
 
 use sqlx::SqlitePool;
 
@@ -21,7 +22,7 @@ pub(super) async fn announce_park(pool: &SqlitePool, tree_id: &str, question: &s
         return;
     }
     if let Err(error) =
-        crate::integrations::notify::deliver_or_defer(pool, TREE_PARKED_KIND, &summary).await
+        crate::feed::append(pool, None, TREE_PARKED_KIND, &summary, None, None).await
     {
         tracing::warn!(tree = tree_id, %error, "could not announce a tree waiting for the owner");
     }
@@ -157,7 +158,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_busy_calendar_defers_the_notice() {
+    async fn a_busy_calendar_does_not_hold_the_notice() {
         let pool = crate::testdb::fresh_pool().await;
         let lisbon = chrono_tz::Europe::Lisbon;
         let local: NaiveDateTime = Utc::now()
@@ -181,15 +182,15 @@ mod tests {
         announce_park(&pool, "t1", "q").await;
 
         assert_eq!(
-            count(&pool, "SELECT COUNT(*) FROM pending_notifications").await,
-            1
-        );
-        assert_eq!(
             count(
                 &pool,
                 "SELECT COUNT(*) FROM feed WHERE kind = 'tree_needs_owner'"
             )
             .await,
+            1
+        );
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM pending_notifications").await,
             0
         );
     }

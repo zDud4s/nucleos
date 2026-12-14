@@ -74,26 +74,47 @@ pub(super) async fn window(
     chat_id: &str,
     up_to: i64,
 ) -> sqlx::Result<Vec<Turn>> {
-    let rows: Vec<(i64, String, String)> = sqlx::query_as(
-        "SELECT id, prompt, stdout FROM runs
-          WHERE chat_id = ?1 AND mode = 'assistant' AND status = 'completed'
-            AND from_relay_id IS NULL AND stdout IS NOT NULL AND stdout <> '' AND id <= ?2
-            AND id > max(
-                  (SELECT COALESCE(MAX(id), 0) FROM runs WHERE chat_id = ?1 AND read_untrusted = 1),
-                  COALESCE((SELECT cleared_after_run_id FROM chats WHERE chat_id = ?1), 0),
-                  (SELECT COALESCE(MAX(run_id), 0) FROM distill_queue
-                    WHERE cause = 'chat_exchanges' AND chat_id = ?1 AND run_id < ?2),
-                  -- P8: the history cut, unless the owner seeded this chat (then its window starts at the floor above)
-                  CASE WHEN EXISTS (SELECT 1 FROM distill_queue WHERE cause = 'chat_exchanges'
-                                      AND chat_id = ?1 AND error = 'ingest') THEN 0 ELSE ?4 END)
-          ORDER BY id LIMIT ?3",
-    )
-    .bind(chat_id)
-    .bind(up_to)
-    .bind(BATCH_EXCHANGES)
-    .bind(super::sources::chat_floor(pool).await)
-    .fetch_all(pool)
-    .await?;
+    // The reply is read through the run-output reader, so a run with none is skipped below; the
+    // pages of ids top the batch up to `BATCH_EXCHANGES` as the filter on the column did.
+    let mut rows: Vec<(i64, String, String)> = Vec::new();
+    let mut after = 0_i64;
+    let floor = super::sources::chat_floor(pool).await;
+    while (rows.len() as i64) < BATCH_EXCHANGES {
+        let page: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT id, prompt FROM runs
+              WHERE chat_id = ?1 AND mode = 'assistant' AND status = 'completed'
+                AND from_relay_id IS NULL AND id <= ?2 AND id > ?5
+                AND id > max(
+                      (SELECT COALESCE(MAX(id), 0) FROM runs WHERE chat_id = ?1 AND read_untrusted = 1),
+                      COALESCE((SELECT cleared_after_run_id FROM chats WHERE chat_id = ?1), 0),
+                      (SELECT COALESCE(MAX(run_id), 0) FROM distill_queue
+                        WHERE cause = 'chat_exchanges' AND chat_id = ?1 AND run_id < ?2),
+                      -- P8: the history cut, unless the owner seeded this chat (then its window starts at the floor above)
+                      CASE WHEN EXISTS (SELECT 1 FROM distill_queue WHERE cause = 'chat_exchanges'
+                                          AND chat_id = ?1 AND error = 'ingest') THEN 0 ELSE ?4 END)
+              ORDER BY id LIMIT ?3",
+        )
+        .bind(chat_id)
+        .bind(up_to)
+        .bind(BATCH_EXCHANGES)
+        .bind(floor)
+        .bind(after)
+        .fetch_all(pool)
+        .await?;
+        let Some((last, _)) = page.last() else {
+            break;
+        };
+        after = *last;
+        for (id, prompt) in page {
+            if (rows.len() as i64) >= BATCH_EXCHANGES {
+                break;
+            }
+            let answer = crate::execution::runs::run_output::stdout(pool, id).await?;
+            if let Some(answer) = answer.filter(|text| !text.is_empty()) {
+                rows.push((id, prompt, answer));
+            }
+        }
+    }
     let clip = |t: String| t.chars().take(SIDE_CHARS).collect::<String>();
     Ok(rows
         .into_iter()
