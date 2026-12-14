@@ -758,6 +758,7 @@ the contract, not a snapshot.
 | `http/commands.rs` | A project's commands, rules and limits (`/projects/{id}/commands*`, `/rules`, `/shell-rules`, `/wip-limit`). |
 | `http/common.rs` | Query shapes, resolvers and refusals shared by more than one route family. |
 | `http/context_fit.rs` | `GET /trees/{id}/context-fit` and `GET /analytics/context-fit?days=N` over `context_fit::store` (both readable with a read-only key). |
+| `http/decision_events.rs` | `GET /decisions/events`: long-poll (default, wait max 55s, `last_seq` advances over filtered events, `truncated`) and SSE (`id:`/`data:`, `: ping` every 20s, `Last-Event-ID` = `since`) over `decision_events::store`; filters `since`/`owner_only`/`kind`. Behind `require_token`; in no scope table. |
 | `http/email.rs` | Mail, contacts and calendar (`/email/*`, `/contacts/*`, `/calendar/*`). |
 | `http/engines.rs` | The acknowledged opt-in of the agy engine (`GET|PUT /engines/agy`): the warning text, the installed probe, and a write that needs `acknowledged: true` to enable. In no scope table of `auth.rs`: control token and Admin key only. |
 | `http/files.rs` | The shared files area (`/files/*`). |
