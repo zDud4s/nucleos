@@ -1,5 +1,6 @@
 //! The project-wide order of pending starts: when a start competes for a slot of a project-wide
-//! cap, the oldest one across every unfinished tree of the project goes first. An older record counts
+//! cap, the oldest tree goes first, and every pending start of an earlier-launched tree is served
+//! before those of a later one, whenever each was queued. An earlier record counts
 //! only while it could take the slot itself, and a start yields to older ones for a bounded time, so
 //! one that never starts does not hold the others back. Writes on each held record why it waits, and
 //! tells the owner, once per record, of a start that has waited for days.
@@ -27,20 +28,28 @@ const YIELD_LIMIT_SECS: i64 = 5 * 60;
 /// The record key saying since when the start has been yielding to older ones.
 const YIELDING_SINCE: &str = "yielding_since";
 /// The reason of a start that yields to older ones.
-const ORDER_REASON: &str = "cross-tree order: older pending starts of other trees go first";
+const ORDER_REASON: &str = "cross-tree order: pending starts of older trees go first";
 /// Starts the reason of a start there is no room for.
 const CAPACITY_PREFIX: &str = "capacity:";
 /// The most characters kept of what refused a start.
 const MAX_DETAIL_CHARS: usize = 400;
 
 /// The place of a record in the project-wide queue, see [`queue_key`].
-type QueueKey<'a> = (bool, &'a str, u64, &'a str, &'a str);
+type QueueKey<'a> = (bool, &'a str, &'a str, u64, &'a str, &'a str);
 
 /// PURE: the place of a record in the project-wide queue: VIP trees first (`!vip` sorts them
-/// ahead), then `queued_at` (absent is oldest), `queue_seq`, tree id and branch name.
-fn queue_key<'a>(vip: bool, tree: &'a str, name: &'a str, record: &'a Value) -> QueueKey<'a> {
+/// ahead), then the tree's launch time (`created_at`, so an older tree is served whole before a
+/// younger one), then `queued_at` (absent is oldest), `queue_seq`, tree id and branch name.
+fn queue_key<'a>(
+    vip: bool,
+    launched_at: &'a str,
+    tree: &'a str,
+    name: &'a str,
+    record: &'a Value,
+) -> QueueKey<'a> {
     (
         !vip,
+        launched_at,
         record["queued_at"].as_str().unwrap_or(""),
         record["queue_seq"].as_u64().unwrap_or(0),
         tree,
@@ -78,7 +87,7 @@ pub(super) async fn older_takes_the_slot(
     let root = &job.manifest.project_root;
     let normalized = super::slots::normalize_root(root);
     let vip = super::slots::is_vip(&job.manifest);
-    let mine = queue_key(vip, &job.id, name, record);
+    let mine = queue_key(vip, &job.created_at, &job.id, name, record);
     let mut older = 0;
     for other in &jobs {
         if other.id != job.id
@@ -121,7 +130,7 @@ async fn eligible_older(pool: &SqlitePool, job: &TreeJob, mine: QueueKey<'_>) ->
     };
     let mut count = 0;
     for (name, record) in fifo_order(pending) {
-        if queue_key(vip, &job.id, name, record) >= mine {
+        if queue_key(vip, &job.created_at, &job.id, name, record) >= mine {
             break;
         }
         if !is_due(record) {
@@ -449,12 +458,33 @@ mod tests {
         let old = json!({"queued_at": "2026-01-01T10:00:00+00:00", "queue_seq": 1});
         let young = json!({"queued_at": "2026-01-02T10:00:00+00:00", "queue_seq": 9});
 
-        let plain_old = queue_key(false, "tree-a", "first", &old);
-        let vip_young = queue_key(true, "tree-b", "second", &young);
-        let vip_older = queue_key(true, "tree-c", "third", &old);
+        let plain_old = queue_key(false, "2026-01-01", "tree-a", "first", &old);
+        let vip_young = queue_key(true, "2026-01-02", "tree-b", "second", &young);
+        let vip_older = queue_key(true, "2026-01-01", "tree-c", "third", &old);
 
         assert!(vip_young < plain_old);
         assert!(vip_older < vip_young);
+    }
+
+    #[tokio::test]
+    async fn an_older_tree_queued_later_goes_ahead_of_a_younger_tree_queued_earlier() {
+        let (state, _repo, old, young) = two_trees().await;
+        // The younger tree's start was queued first, the older tree's a minute later.
+        queue(&state, OLD_TREE, "first", &old, "2026-01-01T10:01:00+00:00").await;
+        queue(
+            &state,
+            YOUNG_TREE,
+            "second",
+            &young,
+            "2026-01-01T10:00:00+00:00",
+        )
+        .await;
+
+        retry_pending_starts(&state, YOUNG_TREE).await.unwrap();
+        assert!(!started(&state, YOUNG_TREE, "second").await);
+
+        retry_pending_starts(&state, OLD_TREE).await.unwrap();
+        assert!(started(&state, OLD_TREE, "first").await);
     }
 
     #[tokio::test]

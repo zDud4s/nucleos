@@ -151,27 +151,27 @@ class Fairness(Base):
     def setUp(self):
         super().setUp()
         os.environ["NUCLEOS_HEAVY_QUEUE_AGE_S"] = "0"  # no aging: only priority and rank count
-        self.base = time.time_ns() - 3600 * S
+        self.base = time.time_ns() - 60 * S  # younger than TREE_STARVE_S
 
     def order(self, *items) -> list[int]:
         out = heavy._queue_order(list(items), self.tmp)
         return [int(f.name.rsplit("-", 1)[1]) for f, _ in out]
 
-    def test_round_robin_across_trees_same_priority(self):
+    def test_oldest_tree_first_same_priority(self):
         e = lambda off, pid, tree: entry(self.base, 1, off, pid, tree=tree)  # noqa: E731
         items = [e(0, 1, "A"), e(1, 2, "A"), e(2, 3, "A"),   # tree A queued three
                  e(3, 4, "B"), e(4, 5, "B"),                 # tree B two, later
                  e(5, 6, "C")]                               # tree C one, last
-        # One from each tree in arrival order, then the second of each, and so on.
-        self.assertEqual(self.order(*items), [1, 4, 6, 2, 5, 3])
-        self.assertEqual(self.order(*reversed(items)), [1, 4, 6, 2, 5, 3])  # input order is moot
+        # The oldest tree (first seen earliest) is served whole, then the next one.
+        self.assertEqual(self.order(*items), [1, 2, 3, 4, 5, 6])
+        self.assertEqual(self.order(*reversed(items)), [1, 2, 3, 4, 5, 6])  # input order is moot
 
     def test_arrival_order_kept_inside_one_tree(self):
         e = lambda off, pid, tree: entry(self.base, 1, off, pid, tree=tree)  # noqa: E731
         self.assertEqual(self.order(e(2, 3, "A"), e(0, 1, "A"), e(1, 2, "A")), [1, 2, 3])
-        # Another tree arriving between two of A's entries slots in at its own rank.
+        # A younger tree never overtakes an older one's entries.
         items = [e(0, 1, "A"), e(1, 2, "A"), e(5, 3, "B")]
-        self.assertEqual(self.order(*items), [1, 3, 2])
+        self.assertEqual(self.order(*items), [1, 2, 3])
         # No tree information at all (no tree id, no worktree): plain arrival order.
         bare = [entry(self.base, 1, off, pid) for off, pid in ((2, 3), (0, 1), (1, 2))]
         self.assertEqual(self.order(*bare), [1, 2, 3])
@@ -180,8 +180,8 @@ class Fairness(Base):
         items = [entry(self.base, 1, 0, 1, tree="A"), entry(self.base, 1, 1, 2, tree="A"),
                  entry(self.base, 1, 2, 3, tree="B"),
                  entry(self.base, 0, 3, 4, tree="C")]  # arrived last, but priority 0
-        # Priority first; then round-robin inside priority 1 (A, B, then A's second).
-        self.assertEqual(self.order(*items), [4, 1, 3, 2])
+        # Priority first; then the older tree A before B inside priority 1.
+        self.assertEqual(self.order(*items), [4, 1, 2, 3])
 
     def test_tree_key_env_over_worktree_path(self):
         wt = "C:/proj/.claude/worktrees/foo"

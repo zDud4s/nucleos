@@ -138,6 +138,9 @@ tests:
         # The offline database measurement script and its hermetic test.
         - scripts/db_measure.py
         - scripts/tests/test_db_measure.py
+        # The decision-event watcher and its test.
+        - scripts/decision_watch.py
+        - scripts/tests/test_decision_watch.py
       reads:
         - core/
         - sidecars/
@@ -213,6 +216,9 @@ tests:
         # The offline database measurement script and its hermetic test.
         - scripts/db_measure.py
         - scripts/tests/test_db_measure.py
+        # The decision-event watcher and its test.
+        - scripts/decision_watch.py
+        - scripts/tests/test_decision_watch.py
       command: bash scripts/gates.sh hooks
     broker:
       # The machine-wide build broker, its classifier and hook, and their tests.
@@ -239,6 +245,7 @@ tests:
         - scripts/heavy_dedup.py
         - scripts/tree_view.py
         - scripts/broker_view.py
+        - scripts/dev_anomalies.py
         - scripts/heavy_tests/
         # The gate script runs the broker's unittest line itself.
         - scripts/gates.sh
@@ -264,6 +271,7 @@ tests:
         - scripts/heavy_dedup.py
         - scripts/tree_view.py
         - scripts/broker_view.py
+        - scripts/dev_anomalies.py
         - scripts/heavy_tests/
         - scripts/gates.sh
       command: bash scripts/gates.sh broker
