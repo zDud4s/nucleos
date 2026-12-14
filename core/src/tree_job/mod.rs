@@ -85,6 +85,7 @@ pub mod root_pending;
 pub mod run_end;
 pub mod self_check;
 pub mod session_wake;
+mod shared_rows;
 pub(crate) mod slots;
 mod spawn_death;
 mod split_wait;
