@@ -4,7 +4,7 @@ pub mod after;
 #[cfg(test)]
 mod agnostic_tree_tests;
 mod already_landed;
-mod auto_default;
+pub(crate) mod auto_default;
 pub mod auto_resolve;
 mod autofmt;
 #[cfg(test)]
