@@ -51,6 +51,7 @@ pub mod council;
 pub mod daemon_client;
 pub mod data_dir;
 pub mod db;
+pub mod decision_events;
 pub use nucleos_base::detect;
 pub mod distill;
 pub mod door;
