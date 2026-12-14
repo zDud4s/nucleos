@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -567,6 +568,30 @@ class Pure(unittest.TestCase):
         path.unlink()
         self.assertFalse(heavy._update_own_held(tmp, 7, {"peak_mb_so_far": 1}))
         self.assertFalse(path.exists())
+
+    def test_update_own_held_try_once_skips_quietly_while_suspended_path_waits(self) -> None:
+        spec = importlib.util.spec_from_file_location("heavy_tryonce_under_test", HEAVY)
+        heavy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(heavy)
+        tmp = Path(tempfile.mkdtemp(prefix="heavy-tryonce-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "held").mkdir()
+        path = tmp / "held" / str(os.getpid())
+        path.write_text(json.dumps({"pid": os.getpid(), "ctime": 7, "weight": 2}))
+        with heavy.Mutex(tmp):  # another holder
+            t0 = time.time()
+            self.assertFalse(heavy._update_own_held(tmp, 7, {"peak_mb_so_far": 9}, wait=0))
+            self.assertLess(time.time() - t0, 0.5)
+        self.assertNotIn("peak_mb_so_far", json.loads(path.read_text()))
+        self.assertFalse((tmp / "mutex.jsonl").exists())  # no `timeout` row for the skip
+        # The default (suspended path) still waits for the holder and then writes.
+        gate = heavy.Mutex(tmp)
+        gate.acquire()
+        threading.Timer(0.3, gate.release).start()
+        t0 = time.time()
+        self.assertTrue(heavy._update_own_held(tmp, 7, {"suspended": True}))
+        self.assertGreaterEqual(time.time() - t0, 0.2)
+        self.assertTrue(json.loads(path.read_text())["suspended"])
 
     def test_dynamic_fit_adm_reports_why(self) -> None:
         c = self.load()
