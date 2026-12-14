@@ -181,7 +181,9 @@ pub async fn run_owner(
         ),
         _ => return Ok(OwnerState::Live),
     };
-    let row: Option<(i64, Option<String>)> = sqlx::query_as(&sql)
+    // The text is assembled from the constant status lists above and fixed table names; the only
+    // caller-supplied value, `owner_id`, is bound.
+    let row: Option<(i64, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(owner_id)
         .fetch_optional(pool)
         .await?;
