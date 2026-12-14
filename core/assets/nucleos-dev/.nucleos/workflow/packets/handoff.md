@@ -37,3 +37,6 @@ Contract used: <!-- ids from contract.md, e.g. A3, E2; or none -->
 
 ## Blocked reason
 <!-- for `blocked` or `failed`: what stopped the node and the decision or input needed, from whom; otherwise `none` -->
+
+## Shared rows
+<!-- only a leaf that adds files needing a test group: never edit nucleos.tests.yaml, put each new group here as a fenced yaml block exactly as it sits under `tests.groups` (its `paths` must be existing files you own); the daemon adds it before the gate. Otherwise `none`. -->
