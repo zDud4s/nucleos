@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { ApiRefusal } from "../../data/client";
-import type { FolderEvent, FolderNode, FolderSuggestion, FolderTree as Tree } from "../../data/brain-folders";
+import type { FolderEvent, FolderNode, FolderTree as Tree } from "../../data/brain-folders";
 import { renderWithQuery } from "../../test/harness";
 import { FolderTree } from "./FolderTree";
 import { ProposedFolder } from "./ProposedFolder";
@@ -45,11 +45,6 @@ const TREE: Tree = {
   inbox_id: 2,
 };
 
-const SUGGESTIONS: FolderSuggestion[] = [
-  { item_kind: "note", item_id: 12, folder_id: 3, theme_id: null, score: 0.9, created_at: "2026-12-06T10:00:00Z" },
-  { item_kind: "lesson", item_id: 13, folder_id: 4, theme_id: null, score: 0.8, created_at: "2026-12-06T10:00:00Z" },
-];
-
 const EVENTS: FolderEvent[] = [
   { id: 1, event: "moved", who: "agent:brain", at: "2026-12-06T09:00:00Z", item_kind: "note", item_id: 10, detail: null },
   { id: 2, event: "renamed", who: "owner", at: "2026-12-06T09:30:00Z", item_kind: null, item_id: null, detail: null },
@@ -63,7 +58,6 @@ function serve(overrides: Record<string, unknown> = {}) {
       return value;
     }
     if (path === "/brain/folders") return TREE;
-    if (path === "/brain/folders/suggestions") return SUGGESTIONS;
     if (path.startsWith("/brain/folders/3/events")) return EVENTS;
     return undefined;
   });
@@ -139,27 +133,11 @@ describe("FolderTree", () => {
     await waitFor(() => expect(calls("PATCH", "/knowledge/11/folder")).toHaveLength(1));
   });
 
-  it("accepts a suggestion in one click", async () => {
-    renderWithQuery(<FolderTree />);
-    expect(await screen.findByText("→ Work")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Move Loose thought to Work" }));
-    await waitFor(() => expect(calls("POST", "/brain/folders/suggestions/note/12/accept")).toHaveLength(1));
-  });
-
-  it("dismisses a suggestion from the More disclosure", async () => {
-    renderWithQuery(<FolderTree />);
-    await screen.findByText("→ Work");
-    const row = screen.getByRole("button", { name: "Loose thought" }).closest("li") as HTMLElement;
-    fireEvent.click(within(row).getByRole("button", { name: "More" }));
-    fireEvent.click(within(row).getByRole("button", { name: "Dismiss suggestion for Loose thought" }));
-    await waitFor(() => expect(calls("DELETE", "/brain/folders/suggestions/note/12")).toHaveLength(1));
-  });
-
-  it("still draws the tree when the suggestion routes are not there", async () => {
-    serve({ "/brain/folders/suggestions": new ApiRefusal(404, "not_found", "no such route") });
+  it("draws the tree with no suggestion chips and asks the daemon for no suggestions", async () => {
     renderWithQuery(<FolderTree />);
     expect(await screen.findByRole("button", { name: "Loose thought" })).toBeTruthy();
     expect(screen.queryByText(/^→/)).toBeNull();
+    expect(daemon.apiFetch.mock.calls.some(([p]) => String(p).includes("suggestions"))).toBe(false);
   });
 
   it("toggles what agents can see", async () => {
@@ -245,24 +223,8 @@ describe("FolderTree", () => {
 });
 
 describe("ProposedFolder", () => {
-  it("shows the proposed folder for a lesson and lets the owner change it", async () => {
-    renderWithQuery(<ProposedFolder lessonId={13} title="Lesson to approve" />);
-    expect(await screen.findByText("→ Home")).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: "Change folder" }));
-    fireEvent.change(screen.getByRole("combobox", { name: "Change folder of Lesson to approve to" }), {
-      target: { value: "3" },
-    });
-
-    await waitFor(() => expect(calls("PATCH", "/knowledge/13/folder")).toHaveLength(1));
-    expect(JSON.parse((calls("PATCH", "/knowledge/13/folder")[0][1] as RequestInit).body as string)).toEqual({
-      folder_id: 3,
-    });
-  });
-
   it("draws nothing for a lesson with no suggestion", async () => {
     const { container } = renderWithQuery(<ProposedFolder lessonId={99} title="Other" />);
-    await waitFor(() => expect(daemon.apiFetch).toHaveBeenCalledWith("/brain/folders/suggestions"));
     await waitFor(() => expect(daemon.apiFetch).toHaveBeenCalledWith("/brain/folders"));
     expect(container.textContent).not.toContain("→");
   });
