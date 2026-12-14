@@ -15,13 +15,11 @@ use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
 use super::driver::{Park, RESOLVER_GRACE, now, persist};
-use super::ladder::{self, Kind, Spent, Step};
+use super::ladder::{AutonomyLimits, Kind, Spent, Step};
 use super::landing::{LandSettlement, claim_land};
 use super::merge_recovery::resolve_suffix;
 use super::relaunch::{BUDGET_UNREADABLE, BudgetGate, RESOLVE_PREFIX, budget_gate, relaunch_node};
-use super::retry::{
-    LAND_ATTEMPTS, LAND_ESCALATED_SINCE, land_question, land_record, set_land_record,
-};
+use super::retry::{LAND_ESCALATED_SINCE, land_cap, land_question, land_record, set_land_record};
 use super::store::TreeJob;
 use super::ticket_end::landed_target;
 use crate::execution::concurrency;
@@ -198,18 +196,15 @@ pub(super) async fn on_overdue(
                 + 1;
             set_land_record(job, count, &reason);
             persist(pool, job).await?;
-            if count < LAND_ATTEMPTS && resolve_landing(state, job, request, count, &reason).await?
-            {
+            let land_cap = land_cap(job);
+            if count < land_cap && resolve_landing(state, job, request, count, &reason).await? {
                 return Ok(());
             }
             // No resolver can start (or the attempts are spent): the allowance is spent, so the
             // landing is not queued again behind the owner's back.
-            set_land_record(job, LAND_ATTEMPTS, &reason);
+            set_land_record(job, land_cap, &reason);
             persist(pool, job).await?;
-            parks.push((
-                job.root_node_id.clone(),
-                land_question(LAND_ATTEMPTS, &reason),
-            ));
+            parks.push((job.root_node_id.clone(), land_question(land_cap, &reason)));
             Ok(())
         }
         // The resolver claimed it first, or it landed meanwhile.
@@ -230,7 +225,7 @@ async fn resolve_landing(
     reason: &str,
 ) -> Result<bool, String> {
     let pool = &state.pool;
-    let step = ladder::next_step(
+    let step = AutonomyLimits::load(&job.manifest.project_root).next_step(
         Kind::Conflict,
         Spent {
             retries: (attempts - 1).max(0),
@@ -299,6 +294,7 @@ mod tests {
     use crate::tree_job::driver::tests::{
         FakeGate, Fixture, end_the_landing, land_attempts, landable_job, root_node_of,
     };
+    use crate::tree_job::retry::LAND_ATTEMPTS;
     use crate::tree_job::store;
 
     /// A landing the queue escalated, seen waiting. Returns its request id.
