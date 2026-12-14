@@ -33,7 +33,10 @@ const CLIP_BYTES: usize = 64 * 1024;
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
 pub struct RunRow {
     pub prompt: String,
+    // Not columns of the row query: `collect` fills both through the run-output reader.
+    #[sqlx(default)]
     pub stdout: Option<String>,
+    #[sqlx(default)]
     pub stderr: Option<String>,
     pub status: String,
     pub exit_code: Option<i64>,
@@ -93,8 +96,7 @@ async fn collect(
 ) -> sqlx::Result<History> {
     // The floor's id means nothing on the destination, so nothing at or below it is exported.
     let sizes: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT id, length(CAST(prompt AS BLOB)) + length(CAST(COALESCE(stdout, '') AS BLOB))
-                + length(CAST(COALESCE(stderr, '') AS BLOB))
+        "SELECT id, length(CAST(prompt AS BLOB))
                 + length(CAST(COALESCE(thought, '') AS BLOB))
                 + length(CAST(COALESCE(tools_used, '') AS BLOB))
                 + length(CAST(COALESCE(origin, '') AS BLOB))
@@ -115,7 +117,13 @@ async fn collect(
     let mut oldest = None;
     let mut truncated = false;
     for (index, (id, size)) in sizes.iter().enumerate() {
-        let size = usize::try_from(*size).unwrap_or(0);
+        // The two output columns count too, read through the run-output reader.
+        let output = crate::execution::runs::run_output::get(pool, *id)
+            .await?
+            .unwrap_or_default();
+        let size = usize::try_from(*size).unwrap_or(0)
+            + output.stdout.as_ref().map_or(0, String::len)
+            + output.stderr.as_ref().map_or(0, String::len);
         // An oversized row will be clipped to four text columns of `CLIP_BYTES` (`tools_used` is
         // dropped); the slack covers the small `origin` and `answered_by` columns.
         let counted = if size > max_bytes {
@@ -134,8 +142,8 @@ async fn collect(
         return Ok(History::default());
     };
 
-    let mut rows: Vec<RunRow> = sqlx::query_as(
-        "SELECT prompt, stdout, stderr, status, exit_code, cost_usd, answered_by, session_id,
+    let found = sqlx::query(
+        "SELECT id, prompt, status, exit_code, cost_usd, answered_by, session_id,
                 created_at, completed_at, model, cache_ttl, context_fill, tools_used, thought,
                 thought_tokens, compacted, origin, read_untrusted, input_tokens, output_tokens,
                 cache_read_tokens, cache_creation_tokens, num_turns
@@ -147,6 +155,16 @@ async fn collect(
     .bind(oldest)
     .fetch_all(pool)
     .await?;
+    let mut rows: Vec<RunRow> = Vec::with_capacity(found.len());
+    for found_row in &found {
+        let mut row = <RunRow as sqlx::FromRow<_>>::from_row(found_row)?;
+        let id: i64 = sqlx::Row::try_get(found_row, "id")?;
+        if let Some(output) = crate::execution::runs::run_output::get(pool, id).await? {
+            row.stdout = output.stdout;
+            row.stderr = output.stderr;
+        }
+        rows.push(row);
+    }
     for row in &mut rows {
         if row.text_bytes() > max_bytes {
             clip(row);

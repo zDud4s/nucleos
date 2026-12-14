@@ -20,6 +20,9 @@ mod provisioning;
 mod replica_search;
 mod resolution;
 mod resume;
+mod retention;
+pub(crate) mod run_events;
+pub mod run_output;
 mod run_stream;
 mod spawn;
 pub mod transient;
@@ -10354,8 +10357,37 @@ tests:
         kinds
     }
 
+    #[tokio::test]
+    async fn the_automatic_backup_starts_only_once_settled_idle_and_alone() {
+        let db = crate::storage::TempDb::new().await;
+        let lock = nucleos_base::maintenance::MaintenanceLock::new();
+        {
+            let _busy = db.pool.acquire().await.unwrap();
+            assert!(auto_backup_gate(&db.pool, &lock, true).is_none(), "busy");
+        }
+        let mut guard = None;
+        for _ in 0..200 {
+            assert!(
+                auto_backup_gate(&db.pool, &lock, false).is_none(),
+                "startup has not settled"
+            );
+            guard = auto_backup_gate(&db.pool, &lock, true);
+            if guard.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(guard.is_some(), "settled and idle: the copy starts");
+        assert!(
+            auto_backup_gate(&db.pool, &lock, true).is_none(),
+            "another maintenance task is running"
+        );
+        db.close().await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_automatic_backup_waits_out_the_startup_grace() {
+        assert!(AUTO_BACKUP_STARTUP_GRACE >= std::time::Duration::from_secs(30 * 60));
         let start = tokio::time::Instant::now();
         let slack = std::time::Duration::from_secs(1);
         let mut ticker = auto_backup_ticker();
@@ -10669,6 +10701,68 @@ tests:
         assert_eq!(status, "failed");
         assert_eq!(attempt, 2); // capped at the autonomous retry limit
         assert_eq!(*runner.calls.lock().unwrap(), 2);
+    }
+
+    /// A runner whose launch always fails with a permanent Windows error. The text says
+    /// "os error 206" on every platform, since the number's own message is OS dependent.
+    struct PermanentLaunchFailure {
+        calls: std::sync::Mutex<u32>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::execution::runner::CommandRunner for PermanentLaunchFailure {
+        async fn run_prompt(
+            &self,
+            _request: crate::execution::runner::RunRequest,
+            _session_tx: tokio::sync::mpsc::UnboundedSender<String>,
+            _transcript: Arc<std::sync::Mutex<String>>,
+        ) -> std::io::Result<crate::execution::runner::RunOutcome> {
+            *self.calls.lock().unwrap() += 1;
+            Err(std::io::Error::other(
+                "The filename or extension is too long. (os error 206)",
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn autonomous_run_does_not_retry_a_permanent_launch_failure() {
+        let (mut state, _fake) = test_state_with_runner(None, Duration::from_secs(5)).await;
+        let runner = Arc::new(PermanentLaunchFailure {
+            calls: std::sync::Mutex::new(0),
+        });
+        state.runner = runner.clone();
+
+        let id = create_run_inner(&state, "go".into(), None, None, "shadow", false)
+            .await
+            .unwrap();
+
+        let (status, attempt) = poll_run(&state, id, "failed").await;
+        assert_eq!(status, "failed");
+        assert_eq!(
+            attempt, 1,
+            "os error 206 fails the branch on the first occurrence"
+        );
+        assert_eq!(*runner.calls.lock().unwrap(), 1);
+        let stderr: Option<String> = sqlx::query_scalar("SELECT stderr FROM runs WHERE id = ?")
+            .bind(id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert!(stderr.unwrap_or_default().contains("os error 206"));
+    }
+
+    #[test]
+    fn permanent_launch_errors_are_206_and_267_only() {
+        let err = |m: &str| std::io::Error::other(m.to_string());
+        assert!(spawn::is_permanent_launch_error(&err(
+            "boom (OS Error 206)"
+        )));
+        assert!(spawn::is_permanent_launch_error(&err(
+            "bad dir (os error 267)"
+        )));
+        assert!(!spawn::is_permanent_launch_error(&err(
+            "fake launch failure"
+        )));
     }
 
     #[tokio::test]

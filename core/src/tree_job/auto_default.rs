@@ -87,7 +87,12 @@ pub struct Config {
     pub deadline_secs: i64,
     pub per_node: i64,
     pub per_job: i64,
+    /// `autonomy.max_handoffs`: how many continuations one handoff chain may hold.
+    pub max_handoffs: usize,
 }
+
+/// The default of `autonomy.max_handoffs`.
+pub const DEFAULT_MAX_HANDOFFS: usize = 3;
 
 impl Default for Config {
     fn default() -> Self {
@@ -96,6 +101,7 @@ impl Default for Config {
             deadline_secs: DEFAULT_DEADLINE_SECS,
             per_node: DEFAULT_PER_NODE,
             per_job: DEFAULT_PER_JOB,
+            max_handoffs: DEFAULT_MAX_HANDOFFS,
         }
     }
 }
@@ -127,6 +133,12 @@ impl Config {
                 * 60,
             per_node: number("auto_default_per_node", defaults.per_node),
             per_job: number("auto_default_per_job", defaults.per_job),
+            max_handoffs: section
+                .get("max_handoffs")
+                .and_then(serde_yaml::Value::as_i64)
+                .filter(|value| *value > 0)
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(defaults.max_handoffs),
         }
     }
 
@@ -690,13 +702,10 @@ async fn collect_decision_run(
     let Ok(number) = run_id.parse::<i64>() else {
         return set_run_result(pool, node_id, id, RUN_FAILED).await;
     };
-    let run: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT status, stdout FROM runs WHERE id = ?")
-            .bind(number)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-    let Some(answer) = run.and_then(|(status, stdout)| answer_of(&status, stdout.as_deref()))
+    let run = crate::execution::runs::run_output::get_with_status(pool, number)
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(answer) = run.and_then(|(status, out)| answer_of(&status, out.stdout.as_deref()))
     else {
         return set_run_result(pool, node_id, id, RUN_FAILED).await;
     };
@@ -1261,9 +1270,16 @@ mod tests {
                 enabled: false,
                 deadline_secs: 1800,
                 per_node: 2,
-                per_job: 5
+                per_job: 5,
+                max_handoffs: 3
             }
         );
+        let five = Config::from_yaml("autonomy:\n  max_handoffs: 5\n");
+        assert_eq!(five.max_handoffs, 5);
+        for bad in ["0", "-2", "many", "1.5"] {
+            let text = format!("autonomy:\n  max_handoffs: {bad}\n");
+            assert_eq!(Config::from_yaml(&text).max_handoffs, 3, "{bad}");
+        }
         assert_eq!(
             Config::from_yaml("nodes:\n  max_depth: 3\n"),
             Config::default()

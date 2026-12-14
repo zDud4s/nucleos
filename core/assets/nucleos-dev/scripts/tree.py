@@ -299,6 +299,8 @@ def configure_prompt(p) -> None:
     goal.add_argument("--goal-file", default=None, help="read the goal from this file (UTF-8)")
     p.add_argument("--paths", nargs="*", default=[], help="owned globs (leaf and orchestrator)")
     p.add_argument("--pointers", nargs="*", default=[], help="`<path>:<start>-<end> - why`, one per argument")
+    p.add_argument("--opened", default=None,
+                   help="the node_open answer as JSON: its pointer_suggestions change the pointer list")
     p.add_argument("--sections", nargs="*", default=[], help="contract ids to read, e.g. A3 E2")
     p.add_argument("--title", default=None)
     p.add_argument("--parent", default=None, help="parent node id (default: the root)")
@@ -459,6 +461,29 @@ def pointer_paths(pointers) -> list[str]:
     return paths
 
 
+def learned_pointers(pointers: list[str], opened: str | None) -> list[str]:
+    """`pointers` with the daemon's learned changes, read from the `node_open` answer saved at
+    `opened`: a `remove` suggestion drops its pointer, an `add` the daemon put on the node joins the
+    list. An answer with no suggestions (the pair is not live) changes nothing."""
+    if not opened:
+        return pointers
+    try:
+        answer = json.loads(Path(opened).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise TreeError(f"--opened {opened}: {error}") from error
+    if not isinstance(answer, dict):
+        raise TreeError("--opened must hold a node_open answer: a JSON object")
+    suggestions = answer.get("pointer_suggestions") or []
+    dropped = {s["path"] for s in suggestions if s["change"] == "remove"}
+    merged = [p for p in pointers if not dropped.intersection(pointer_paths([p]))]
+    stored = answer.get("pointers") or []
+    for suggestion in suggestions:
+        path = suggestion["path"]
+        if suggestion["change"] == "add" and path in stored and path not in pointer_paths(merged):
+            merged.append(f"{path} - learned: read by {suggestion['nodes']} earlier nodes")
+    return merged
+
+
 def run_prompt(args) -> dict:
     tree_id, manifest = open_manifest(args)
     branch = ts.get_branch(manifest, args.branch)
@@ -489,6 +514,7 @@ def run_prompt(args) -> dict:
         "Current depth": prompt_depth(args, tree_id), "Max depth": limits["max_depth"], "Max width": limits["max_width"],
         "Leaf budget": limits["leaf_budget"], "Orchestrator budget": limits["orchestrator_budget"],
         "Ceiling": limits["ceiling"], "Subtree verify": str(bool(limits["subtree_verify"])).lower()}
+    given = learned_pointers(args.pointers or [], args.opened)
     pre, sections = split_sections(_COMMENT.sub("", fill_fields(template, values)))
     rules = role_rules(sections, kind)
     lines = list(pre)
@@ -498,7 +524,7 @@ def run_prompt(args) -> dict:
         if title == "Goal":
             body = [goal, ""]
         elif title == "Pointers":
-            body = [*(args.pointers or ["none"]), ""]
+            body = [*(given or ["none"]), ""]
         lines += [f"## {title}", *body]
     report = report_block(sections, kind, cfg["report_max_lines"], handoff, node_id, tree_id)
     lines += [
@@ -512,7 +538,7 @@ def run_prompt(args) -> dict:
     target = ts.tree_dir(tree_id) / "prompts" / f"{node_id}.md"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(text, encoding="utf-8")
-    pointers = pointer_paths(args.pointers)
+    pointers = pointer_paths(given)
     # The node exists already (the controller opened it before asking for the prompt), so the pointers
     # reach its record through the `node_update` the controller makes from this payload.
     mcp = [{"tool": "node_update", "args": {"id": node_id, "pointers": pointers}}] if pointers else []

@@ -44,6 +44,19 @@ pub(super) async fn revert_step(
         return fix_branch_step(executor, project_id, project_root, state, revert_sha).await;
     }
     let Some(request) = state.revert_request_id else {
+        // Rules that cannot be read hold the revert (and say so) before any re-run is started:
+        // the re-run needs the same rules, and its failure would read as "not reproduced".
+        if crate::project::rules::autopilot(project_id).is_err() {
+            return queue_revert(executor, project_id, state, merge_sha).await;
+        }
+        // Before anything is queued, the failing step must fail again at the culprit.
+        match repro::reproduce(executor, project_id, project_root, state, merge_sha).await {
+            repro::Repro::Reproduced => {}
+            repro::Repro::Pending(step) => return step,
+            repro::Repro::NotReproduced(note) => {
+                return repro::drop_revert(executor, project_id, project_root, state, &note).await;
+            }
+        }
         return queue_revert(executor, project_id, state, merge_sha).await;
     };
     let ticket = match vcs::wait_for(pool, request, Duration::ZERO).await {

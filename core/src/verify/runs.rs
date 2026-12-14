@@ -104,12 +104,15 @@ pub struct Row<'a> {
     pub output_tail: Option<&'a str>,
 }
 
+/// A `failed` row gets the unnamed marker in `failed_tests`: no red row leaves the column empty.
 pub async fn record(pool: &SqlitePool, row: &Row<'_>) -> Result<i64, sqlx::Error> {
+    let unnamed = (row.status == STATUS_FAILED)
+        .then(|| crate::verify::failures::unnamed_json(row.group_name.unwrap_or(row.argv)));
     let id = sqlx::query(
         "INSERT INTO verify_runs (project_id, worktree, sha, scope, origin, origin_id, ordinal, \
          requested_by, group_name, kind, argv, fingerprint, status, exit_code, duration_ms, \
-         started_at, finished_at, output_tail) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         started_at, finished_at, output_tail, failed_tests) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(row.project_id)
     .bind(row.worktree)
@@ -129,6 +132,7 @@ pub async fn record(pool: &SqlitePool, row: &Row<'_>) -> Result<i64, sqlx::Error
     .bind(row.started_at)
     .bind(row.finished_at)
     .bind(row.output_tail)
+    .bind(unnamed)
     .execute(pool)
     .await?
     .last_insert_rowid();
@@ -560,7 +564,8 @@ pub async fn claim(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<Claimed>> 
     ))
 }
 
-/// Records how a running row ended.
+/// Records how a running row ended. A row that ends `failed` without ids from
+/// [`set_failed_tests`] gets the unnamed marker, in the same statement.
 pub async fn finish(
     pool: &SqlitePool,
     id: i64,
@@ -572,8 +577,11 @@ pub async fn finish(
     let finished_at = chrono::Utc::now().to_rfc3339();
     let output_tail = output_tail.map(tail);
     sqlx::query(
-        "UPDATE verify_runs SET status = ?, exit_code = ?, duration_ms = ?, finished_at = ?, \
-         output_tail = ? WHERE id = ? AND status = 'running'",
+        "UPDATE verify_runs SET status = ?1, exit_code = ?2, duration_ms = ?3, finished_at = ?4, \
+         output_tail = ?5, failed_tests = CASE WHEN ?1 = 'failed' AND failed_tests IS NULL \
+         THEN json_object('tests', json_array(?7 || COALESCE(group_name, argv)), \
+         'files', json_array()) ELSE failed_tests END \
+         WHERE id = ?6 AND status = 'running'",
     )
     .bind(status)
     .bind(exit_code)
@@ -581,6 +589,7 @@ pub async fn finish(
     .bind(finished_at)
     .bind(output_tail)
     .bind(id)
+    .bind(crate::verify::failures::UNNAMED_PREFIX)
     .execute(pool)
     .await?;
     Ok(())
@@ -836,7 +845,8 @@ pub async fn get_many(
                     duration_ms,
                     output_tail,
                     interruptions,
-                    failed_tests: failed_tests.and_then(|json| serde_json::from_str(&json).ok()),
+                    failed_tests: failed_tests
+                        .and_then(|json| crate::verify::failures::named_from_json(&json)),
                 },
             );
         }
@@ -871,7 +881,8 @@ pub async fn get(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<State>> {
             duration_ms,
             output_tail,
             interruptions,
-            failed_tests: failed_tests.and_then(|json| serde_json::from_str(&json).ok()),
+            failed_tests: failed_tests
+                .and_then(|json| crate::verify::failures::named_from_json(&json)),
         },
     ))
 }
@@ -1117,6 +1128,26 @@ mod tests {
 
     async fn test_pool() -> SqlitePool {
         crate::testdb::fresh_pool().await
+    }
+
+    #[tokio::test]
+    async fn the_running_reads_search_the_partial_running_index() {
+        let pool = test_pool().await;
+        for sql in [
+            "SELECT id, started_at, timeout_ms FROM verify_runs WHERE status = 'running'",
+            "SELECT COUNT(*) FROM verify_runs WHERE status = 'running'",
+        ] {
+            let plan: Vec<(i64, i64, i64, String)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert!(
+                plan.iter().any(|step| step.3.starts_with("SEARCH")
+                    && step.3.contains("INDEX verify_runs_running")),
+                "{sql}: {plan:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1549,6 +1580,110 @@ mod tests {
         assert_eq!(state.exit_code, Some(0));
         assert_eq!(state.duration_ms, Some(1234));
         assert_eq!(state.output_tail.as_deref(), Some("ok"));
+    }
+
+    async fn stored_failed_tests(pool: &SqlitePool, id: i64) -> Option<serde_json::Value> {
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT failed_tests FROM verify_runs WHERE id = ?")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        stored.map(|json| serde_json::from_str(&json).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_red_unit_that_named_no_test_stores_the_marker_and_reads_as_none() {
+        let pool = test_pool().await;
+        let id = enqueue(&pool, &queue_request(ORIGIN_VERIFY, 1, "/w", &["x"]), 100)
+            .await
+            .unwrap()
+            .id;
+        claim(&pool, id).await.unwrap().unwrap();
+        finish(&pool, id, STATUS_FAILED, Some(1), 1, Some("error: clippy"))
+            .await
+            .unwrap();
+        assert_eq!(
+            stored_failed_tests(&pool, id).await,
+            Some(serde_json::json!({ "tests": ["unnamed:core"], "files": [] }))
+        );
+        assert!(
+            get(&pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .failed_tests
+                .is_none()
+        );
+        assert!(
+            get_many(&pool, &[id]).await.unwrap()[&id]
+                .failed_tests
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_red_unit_keeps_the_ids_it_parsed() {
+        let pool = test_pool().await;
+        let id = enqueue(&pool, &request(None, 1), 100).await.unwrap().id;
+        claim(&pool, id).await.unwrap().unwrap();
+        let parsed = crate::verify::failures::Failures {
+            tests: ["a::t".to_owned()].into(),
+            files: Default::default(),
+        };
+        set_failed_tests(&pool, id, &parsed).await.unwrap();
+        finish(&pool, id, STATUS_FAILED, Some(1), 1, None)
+            .await
+            .unwrap();
+        let read = get(&pool, id).await.unwrap().unwrap().failed_tests;
+        assert_eq!(read.unwrap().tests, parsed.tests);
+    }
+
+    #[tokio::test]
+    async fn a_unit_that_is_not_red_stores_no_failed_tests() {
+        let pool = test_pool().await;
+        for (n, status) in [(1, STATUS_PASSED), (2, STATUS_ERRORED)] {
+            let id = enqueue(&pool, &queue_request(ORIGIN_VERIFY, n, "/w", &["x"]), 100)
+                .await
+                .unwrap()
+                .id;
+            claim(&pool, id).await.unwrap().unwrap();
+            finish(&pool, id, status, None, 1, None).await.unwrap();
+            assert_eq!(stored_failed_tests(&pool, id).await, None, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recorded_red_stores_the_marker() {
+        let pool = test_pool().await;
+        let mut row = Row {
+            project_id: Some("alpha"),
+            worktree: "/w",
+            sha: None,
+            scope: SCOPE_FULL,
+            origin: ORIGIN_VERIFY,
+            origin_id: Some(1),
+            ordinal: None,
+            requested_by: "agent",
+            group_name: None,
+            kind: Some("lint"),
+            argv: "npm run lint",
+            fingerprint: None,
+            status: STATUS_FAILED,
+            exit_code: Some(1),
+            duration_ms: 1,
+            started_at: "2026-11-22T02:00:00+00:00",
+            finished_at: "2026-11-22T02:00:01+00:00",
+            output_tail: None,
+        };
+        let red = record(&pool, &row).await.unwrap();
+        assert_eq!(
+            stored_failed_tests(&pool, red).await,
+            Some(serde_json::json!({ "tests": ["unnamed:npm run lint"], "files": [] }))
+        );
+        row.status = STATUS_PASSED;
+        let green = record(&pool, &row).await.unwrap();
+        assert_eq!(stored_failed_tests(&pool, green).await, None);
     }
 
     #[tokio::test]

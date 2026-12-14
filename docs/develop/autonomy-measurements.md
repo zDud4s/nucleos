@@ -78,6 +78,25 @@ The self-check-ab subcommand prints the four criteria, a review of the gate and 
 
 To turn it off, the owner sets the leaf self-check flag to false in speed.yaml. An inconclusive verdict extends the A/B by another 7 days.
 
+### The review queries (q30/q31) and the broker log
+
+The first measurement (2026-11-09) used two throwaway queries, `q30` and `q31`, that lived in a temp folder and were never kept. Their two readings are now part of `self-check-ab`, so nothing outside `scripts/` is needed:
+
+- **q30, the gate's slot wait:** `review.mean_wait_slot_s` (wait_slot_s of the `scripts/gates.sh` runs in the broker log), this window against the previous 7 days.
+- **q31, reds per branch:** `review.red_rate` (the share of gate runs that exited non-zero), same two windows. The rate is the broker-log proxy for reds per branch.
+
+Both are read together with the heavy log, so the one command above is the whole 7-day review. Procedure:
+
+1. Note the time the flag went on. Wait 7 days.
+2. Run `python scripts/tree_autonomy_rate.py self-check-ab --since <that time, ISO>`. The output is the four criteria, the review line and the verdict.
+3. `off`: set the flag to false. `keep`: leave it on. `inconclusive` (fewer than 5 samples in any class): extend the A/B by 7 days and run it again.
+
+## Broker limits a leaf meets
+
+- **At most 2 leaf checks in flight:** `heavy.py` counts brokers whose `--agent` starts with `leaf-` (NUCLEOS_HEAVY_CAP_MAX, default 2) so one target slot stays free for the gate. A third leaf waits for a place, then exits 75 with the message "nothing was compiled - try again". The leaf closes without the check and records that in its report.
+- **Exit 75 and the Bash timeout:** the daemon sets `BASH_DEFAULT_TIMEOUT_MS=600000` and `BASH_MAX_TIMEOUT_MS=720000` for its child runs. With no `--wait-max` and no NUCLEOS_HEAVY_WAIT_MAX, `heavy.py` now ends its wait 30 s before the Bash default timeout (570 s) with exit 75, so the answer arrives before the Bash tool kills the call. Without that variable the wait is unbounded as before.
+- **Exit 76:** the stall watchdog fires after 600 s without CPU, inside the 720 s Bash maximum, so its thread dump is written before the Bash tool could kill the call.
+
 ## Leaf initial context
 
 The leaf prompt was trimmed so a leaf starts with less context. The measure is the context tokens at a leaf run's first usage report:
@@ -110,3 +129,47 @@ The module map and file-size checks have a fallback that needs no compile: `scri
 - a moved file's row follows it to the new path, keeping its description;
 - a new file gets a TODO row;
 - stale rows are reported, not deleted.
+
+## Dev anomalies calibration
+
+`python scripts/dev_anomalies.py replay --since 30d` on the real heavy log (2026-12-14), alerts per signal. Before: 124. After: 23.
+
+| Signal | Before | After |
+| --- | --- | --- |
+| build_drift | 56 | 3 |
+| test_slow | 20 | 16 |
+| flaky | 45 | 0 |
+| contention | 2 | 3 |
+| stall | 1 | 1 |
+| **Total** | **124** | **23** |
+
+Changes, cumulative and in the order measured (build_drift / test_slow / flaky / contention / stall):
+
+| Step | Total | bd / ts / fl / co / st |
+| --- | --- | --- |
+| Baseline | 124 | 56 / 20 / 45 / 2 / 1 |
+| Script runners (the gate) leave the build-drift and slow-test signals; their baselines split compiled vs warm; firing samples held out of the baseline; contention reads wait_token_s | 245 | 152 / 43 / 45 / 4 / 1 |
+| Entry must also clear 1.25 x the series p90 | 150 | 63 / 38 / 45 / 3 / 1 |
+| A test/file filter marks the series `filtered`; hold applies only to a firing streak | 72 | 10 / 13 / 45 / 3 / 1 |
+| The flaky red-then-green pair is informational only | 27 | 10 / 13 / 0 / 3 / 1 |
+| Run-up samples of a streak held too (pending list), flushed when it ends | 40 | 18 / 18 / 0 / 3 / 1 |
+| p90 factor 1.25 to 1.5 | 31 | 11 / 16 / 0 / 3 / 1 |
+| Build drift only on runs that compiled | 23 | 3 / 16 / 0 / 3 / 1 |
+
+The first step grew the count: splitting and holding made series smaller and stricter before the p90 floor and the filter marker removed the mixed populations.
+
+Why each change:
+
+- **Gate runner out of the build-drift and slow-test signals:** one long mixed series (median 12 s to 500 s, p90 4300 s). The gate red-share signal covers the gate.
+- **Compiled vs warm, build drift only when compiled:** a run that compiled nothing has no build to drift; its cpu_s is test time. The 7 warm alerts had a median of 1 s against 5000 s runs.
+- **p90 floor (1.5x):** series are heavy-tailed (p10 to p90 spans 10x). Without it the replay gives 57 alerts (29 build, 23 test). The MAD floor of 10% does not see the tail; the series' own p90 does. 2.0 would give 21 but is closer to hiding real regressions.
+- **`filtered` marker:** `npx vitest run <file>` takes seconds, the whole suite minutes, and both were one series.
+- **Hold out of the baseline:** without it a permanent regression is the new normal after ~15 runs. Samples that judge Firing wait in a pending list: if the signal goes Quiet they join the baseline (an excursion that ended), and past 30 held samples the level is accepted as normal. On this log it adds 8 alerts (15 without it), all test_slow/build excursions that last several runs. No permanent regression occurs in these 30 days, so its benefit is not shown here, only its cost.
+- **Flaky pair informational:** src_state is the commit, so red then green on one commit is the ordinary fail-first loop. Asking for 3, 6, 10 or 20 different commits a week still gave 12, 7, 3 and 0 alerts. The pair is kept for `report`/`explain`; the flaky-name rule (runner retries, tests_flaky_names) speaks. The log has no names yet (slice 1 is recent), so flaky is 0 until they accrue.
+- **Contention:** the wait was read from `wait_slot_s + wait_lock_s`, but the exit-75 runs wait in the token queue (wait_token_s, 540 s each). With the right field the p50 is real. The exit-75 burst rule stays: the 2 hours it fires in (60 of 138 and 14 of 49 runs timed out after 540 s) are real contention even when the p50 is 0. The message now says how many runs timed out.
+
+Not justified: the test_slow alerts on the full nextest series (11 of 16) still have medians that move 3x between weeks (the suite grew); a per-test duration would separate that, and the spec leaves it out of v1.
+
+### Gate red share, failed nodes and free disk (slice 5)
+
+`replay --since 30d` on the real log, before and after adding the gate red-share, failed-node and free-disk signals: 23 alerts both times (3 build_drift, 3 contention, 1 stall, 16 test_slow); the three new signals added none, so no calibration was needed. Their windows are evaluated once at replay time (7 d vs the previous 7 d), so replay shows only the current state: gate red share quiet (57% vs 48%), failed nodes quiet (8% vs 28%), free disk quiet (393 GiB free). Not justified: the gate red-share signal counts every gate outside the main checkout, including the post-gate integration trees, and a history of its alerts and of the failed-node alerts cannot be replayed until `tick` has run for a few weeks.
