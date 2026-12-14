@@ -169,3 +169,7 @@ Why each change:
 - **Contention:** the wait was read from `wait_slot_s + wait_lock_s`, but the exit-75 runs wait in the token queue (wait_token_s, 540 s each). With the right field the p50 is real. The exit-75 burst rule stays: the 2 hours it fires in (60 of 138 and 14 of 49 runs timed out after 540 s) are real contention even when the p50 is 0. The message now says how many runs timed out.
 
 Not justified: the test_slow alerts on the full nextest series (11 of 16) still have medians that move 3x between weeks (the suite grew); a per-test duration would separate that, and the spec leaves it out of v1.
+
+### `D7`-`D9` (slice 5)
+
+`replay --since 30d` on the real log, before and after adding `D7`-`D9`: 23 alerts both times (3 build_drift, 3 contention, 1 stall, 16 test_slow); `D7`, `D8` and `D9` added none, so no calibration was needed. Their windows are evaluated once at replay time (7 d vs the previous 7 d), so replay shows only the current state: `D7` quiet (red share 57% vs 48%), `D8` quiet (failed nodes 8% vs 28%), `D9` quiet (393 GiB free). Not justified: `D7` counts every gate outside the main checkout, including the post-gate integration trees, and a history of `D7`/`D8` alerts cannot be replayed until `tick` has run for a few weeks.

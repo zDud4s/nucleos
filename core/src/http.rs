@@ -20887,6 +20887,132 @@ mod tests {
         assert_eq!(counted["approvals"], 1, "only the pending approval counts");
     }
 
+    async fn decision_row(pool: &sqlx::SqlitePool, id: &str, status: &str) {
+        sqlx::query(
+            "INSERT INTO decisions (id, tree_id, question, at, status)
+             VALUES (?, 'tree-x', 'q?', '2026-12-14T10:00:00Z', ?)",
+        )
+        .bind(id)
+        .bind(status)
+        .execute(pool)
+        .await
+        .expect("insert the decision");
+    }
+
+    /// Each of the five families is counted, in `families` and in `total`, and the legacy fields
+    /// stay where they were.
+    #[tokio::test]
+    async fn the_waiting_count_reports_each_of_the_five_families() {
+        let state = test_state().await;
+        let pool = state.pool.clone();
+
+        let (status, empty) = waiting_call(&state, "GET", "/waiting/count").await;
+        assert_eq!(status, StatusCode::OK);
+        for family in [
+            "asks",
+            "proposals",
+            "runs_awaiting_approval",
+            "tree_decisions",
+            "vcs_owner_merges",
+        ] {
+            assert_eq!(
+                empty["families"][family], 0,
+                "{family} on an empty database"
+            );
+        }
+        assert_eq!(empty["total"], 0);
+
+        // Family 1: a chat ask (the row, as the writer task leaves it).
+        let chat = "waiting-count-chat";
+        crate::hooks::ask_about(chat, 9_400_001, "Bash", Some("rm x".to_owned()));
+        let ask = crate::hooks::asks_for(chat).pop().expect("the ask stands");
+        crate::hooks::persist_ask(&pool, &ask).await.unwrap();
+
+        // Family 2: a pending proposal, whose run is in flight and counts once, not twice.
+        sqlx::query(
+            "INSERT INTO runs (id, prompt, status, mode, created_at)
+             VALUES (30, 'r', 'awaiting_approval', 'worktree', '2026-12-14T10:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        proposals::create_action_approval(&pool, 30, Some("s"), Some("p"), "Bash", "x", None)
+            .await
+            .unwrap();
+
+        // Family 3: a run paused for approval with no proposal behind it.
+        sqlx::query(
+            "INSERT INTO runs (id, prompt, status, mode, created_at)
+             VALUES (31, 'r', 'awaiting_approval', 'worktree', '2026-12-14T10:01:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Family 4: an open decision, and a closed one that does not count.
+        decision_row(&pool, "d-open", "open").await;
+        decision_row(&pool, "d-closed", "answered").await;
+
+        // Family 5: a merge waiting for the owner, with its twin `land-owner-*` decision.
+        vcs_row_in(&pool, "feat/a", "awaiting_owner").await;
+        decision_row(&pool, "land-owner-feat-a", "open").await;
+
+        let (_, counted) = waiting_call(&state, "GET", "/waiting/count").await;
+        let families = &counted["families"];
+        assert_eq!(families["asks"], 1);
+        assert_eq!(families["proposals"], 1);
+        assert_eq!(
+            families["runs_awaiting_approval"], 1,
+            "the run with a proposal is not twice"
+        );
+        assert_eq!(
+            families["tree_decisions"], 1,
+            "the land-owner decision is the merge's twin"
+        );
+        assert_eq!(families["vcs_owner_merges"], 1);
+        assert_eq!(counted["total"], 5);
+        // The legacy fields keep their meaning.
+        assert_eq!(counted["approvals"], 1);
+        assert_eq!(counted["git"], 1);
+
+        // A land-owner decision with no merge behind it is a stale wait and still shows.
+        decision_row(&pool, "land-owner-stale", "open").await;
+        let (_, stale) = waiting_call(&state, "GET", "/waiting/count").await;
+        assert_eq!(stale["families"]["tree_decisions"], 2);
+        assert_eq!(stale["total"], 6);
+
+        crate::hooks::forget_asks_for_chat(chat);
+    }
+
+    /// A pending ask written before a restart is counted again after the memory is lost and the
+    /// rows are reloaded, and answering it stops the count.
+    #[tokio::test]
+    async fn the_waiting_count_keeps_asks_across_a_restart() {
+        let state = test_state().await;
+        let pool = state.pool.clone();
+        let chat = "waiting-restart-chat";
+        let id = crate::hooks::ask_about(chat, 9_400_002, "Edit", None);
+        let ask = crate::hooks::asks_for(chat).pop().expect("the ask stands");
+        crate::hooks::persist_ask(&pool, &ask).await.unwrap();
+
+        // The restart: memory gone, rows kept.
+        crate::hooks::forget_asks_for_chat(chat);
+        assert!(crate::hooks::asks_for(chat).is_empty());
+        let (_, before) = waiting_call(&state, "GET", "/waiting/count").await;
+        assert_eq!(before["families"]["asks"], 1, "the row outlives the memory");
+        assert_eq!(crate::hooks::reload_pending_asks(&pool).await.unwrap(), 1);
+        assert_eq!(crate::hooks::asks_for(chat).len(), 1);
+
+        sqlx::query("UPDATE chat_asks SET status = 'answered', allowed = 1 WHERE id = ?")
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (_, after) = waiting_call(&state, "GET", "/waiting/count").await;
+        assert_eq!(after["families"]["asks"], 0);
+        crate::hooks::forget_asks_for_chat(chat);
+    }
+
     /// A git-queue row admitted through the real INSERT and moved to `status`.
     async fn vcs_row_in(pool: &sqlx::SqlitePool, source: &str, status: &str) -> i64 {
         let repo = vcs::ResolvedRepo::synthetic("proj", "C:/repo", "proj");
