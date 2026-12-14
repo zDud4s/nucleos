@@ -76,10 +76,10 @@ class AnomalyTriggerTests(unittest.TestCase):
         kw = popen.call_args.kwargs
         self.assertEqual(kw["stdin"], subprocess.DEVNULL)
         self.assertEqual(kw["stdout"], subprocess.DEVNULL)
-        self.assertEqual(kw["stderr"], subprocess.DEVNULL)
+        self.assertEqual(Path(kw["stderr"].name), self.adir / "tick.err")
         self.assertIs(kw["close_fds"], True)
         if sys.platform == "win32":
-            self.assertEqual(kw["creationflags"], 0x8 | 0x200 | 0x08000000)
+            self.assertEqual(kw["creationflags"], 0x8 | 0x200 | 0x08000000 | 0x01000000)
         else:
             self.assertIs(kw["start_new_session"], True)
         self.assertTrue(self.lock.exists())
@@ -122,6 +122,43 @@ class AnomalyTriggerTests(unittest.TestCase):
             result = self.heavy._anomaly_trigger(self.dir, {"exit": 0})
         self.assertIsNone(result)
         self.assertFalse(self.lock.exists())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows job objects")
+    def test_breakaway_refused_retries_without_it(self) -> None:
+        self.adir.mkdir(parents=True)
+        calls = []
+
+        def popen(argv, **kw):
+            calls.append(kw["creationflags"])
+            if kw["creationflags"] & 0x01000000:
+                raise PermissionError("job forbids breakaway")
+            return mock.Mock()
+
+        with mock.patch.object(self.heavy.subprocess, "Popen", side_effect=popen):
+            result = self.heavy._anomaly_trigger(self.dir, {"exit": 0})
+        self.assertIsNone(result)
+        self.assertEqual(calls, [0x8 | 0x200 | 0x08000000 | 0x01000000, 0x8 | 0x200 | 0x08000000])
+        self.assertTrue(self.lock.exists())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows job objects")
+    def test_both_spawns_refused_removes_lock_without_raising(self) -> None:
+        self.adir.mkdir(parents=True)
+        with mock.patch.object(self.heavy.subprocess, "Popen", side_effect=PermissionError("no")) as popen:
+            result = self.heavy._anomaly_trigger(self.dir, {"exit": 0})
+        self.assertIsNone(result)
+        self.assertEqual(popen.call_count, 2)
+        self.assertFalse(self.lock.exists())
+
+    def test_tick_err_is_appended_and_bounded(self) -> None:
+        self.adir.mkdir(parents=True)
+        err = self.adir / "tick.err"
+        err.write_bytes(b"x" * (64 * 1024 + 1))
+        self.trigger()
+        self.assertLessEqual(err.stat().st_size, 64 * 1024)
+        err.write_bytes(b"keep\n")
+        self.lock.unlink()
+        self.trigger()
+        self.assertEqual(err.read_bytes(), b"keep\n")
 
     def test_unexpected_error_in_stat_is_swallowed(self) -> None:
         with mock.patch.object(self.heavy.os, "stat", side_effect=RuntimeError("boom")), \
