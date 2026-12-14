@@ -110,23 +110,32 @@ mod tests {
             .unwrap();
     }
 
+    /// A connection just handed back reaches the idle count a moment later, so wait for the tick to
+    /// stop skipping before judging what it did.
+    async fn step_when_idle(lock: &MaintenanceLock, pool: &SqlitePool) -> VacuumStep {
+        for _ in 0..100 {
+            let step = incremental_vacuum_step_with(lock, pool, 10).await.unwrap();
+            if step != VacuumStep::Skipped {
+                return step;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        VacuumStep::Skipped
+    }
+
     #[tokio::test]
     async fn the_freelist_shrinks_by_the_slice_and_only_in_incremental_mode() {
         let db = TempDb::new().await;
         // Not switched yet: the tick leaves the file alone.
         let lock = MaintenanceLock::new();
         assert_eq!(
-            incremental_vacuum_step_with(&lock, &db.pool, 10)
-                .await
-                .unwrap(),
+            step_when_idle(&lock, &db.pool).await,
             VacuumStep::NotIncremental
         );
         with_freelist(&db).await;
         let before = freelist(&db.pool).await;
         assert!(before > 50, "setup left {before} free pages");
-        let step = incremental_vacuum_step_with(&lock, &db.pool, 10)
-            .await
-            .unwrap();
+        let step = step_when_idle(&lock, &db.pool).await;
         assert_eq!(step, VacuumStep::Freed(10));
         assert_eq!(freelist(&db.pool).await, before - 10);
         db.close().await;
