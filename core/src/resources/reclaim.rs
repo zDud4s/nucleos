@@ -153,17 +153,12 @@ async fn evaluate_site(
 ) -> sqlx::Result<Option<Pending>> {
     let owner_id = site.owner_id.clone().unwrap_or_default();
     let (raw, branch) = match site.owner_kind.as_str() {
-        "branch" => (
-            owners.for_leaf(&owner_id),
-            owners.get(&owner_id).cloned(),
-        ),
+        "branch" => (owners.for_leaf(&owner_id), owners.get(&owner_id).cloned()),
         kind => (owners::run_owner(pool, kind, &owner_id).await?, None),
     };
     let since = site.last_used_at.unwrap_or(site.created_at);
     let owner = owners::with_since(raw, since);
-    let bytes = site
-        .bytes_last
-        .map_or(0, |b| u64::try_from(b).unwrap_or(0));
+    let bytes = site.bytes_last.map_or(0, |b| u64::try_from(b).unwrap_or(0));
     let input = EvalInput {
         site: &site,
         owner,
@@ -502,9 +497,15 @@ mod tests {
         save_tree(&pool, "t1", home.path(), vec![live("a")]).await;
         let site = target_site(&pool, home.path(), "t1", "a").await;
 
-        let report = pass(&pool, &cfg(), data.path(), home.path(), secs(STAMP) + 90 * 24 * HOUR)
-            .await
-            .unwrap();
+        let report = pass(
+            &pool,
+            &cfg(),
+            data.path(),
+            home.path(),
+            secs(STAMP) + 90 * 24 * HOUR,
+        )
+        .await
+        .unwrap();
 
         assert!(report.deleted.is_empty());
         assert!(Path::new(&site.path).exists());

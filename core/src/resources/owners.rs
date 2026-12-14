@@ -286,9 +286,10 @@ mod tests {
             JOB_TERMINAL_STATE,
             vec![branch("a", "green", None), branch("b", "red", None)],
         );
-        tree.manifest
-            .extra
-            .insert("finish".to_owned(), json!({"status": "abandoned", "at": at}));
+        tree.manifest.extra.insert(
+            "finish".to_owned(),
+            json!({"status": "abandoned", "at": at}),
+        );
         store::save(&pool, &tree).await.unwrap();
 
         let owners = load_branch_owners(&pool, 0).await.unwrap();
