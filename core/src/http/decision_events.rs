@@ -183,11 +183,7 @@ mod tests {
         detector::run_once(pool).await.unwrap();
     }
 
-    async fn get_json(
-        state: &AppState,
-        uri: &str,
-        token: bool,
-    ) -> (StatusCode, serde_json::Value) {
+    async fn get_json(state: &AppState, uri: &str, token: bool) -> (StatusCode, serde_json::Value) {
         let mut req = Request::builder().uri(uri);
         if token {
             req = req.header("Authorization", "Bearer test-token");
