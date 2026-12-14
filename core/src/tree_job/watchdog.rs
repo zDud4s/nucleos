@@ -25,7 +25,7 @@ use crate::state::AppState;
 
 use super::decisions;
 use super::engine::branch_node_may_close;
-use super::ladder::{self, Kind, Spent, Step};
+use super::ladder::{self, AutonomyLimits, Kind, Spent, Step};
 use super::model::JOB_TERMINAL_STATE;
 use super::open::{latest_launch, relaunch_node, run_is_live};
 use super::relaunch::{BudgetGate, budget_gate, refusal_question};
@@ -256,7 +256,11 @@ pub(super) async fn record_failure(
     // A permanent spawn error (`os error 206`/`267`) repeats on every try: the branch parks on its
     // first occurrence. `failures` counts the first try, so retries so far are one fewer. A node
     // that cannot spawn has no agent to diagnose it: the diagnose rung is a park.
-    let step = ladder::next_step(
+    let limits = match store::load(pool, job_id).await {
+        Ok(Some(job)) => AutonomyLimits::load(&job.manifest.project_root),
+        _ => AutonomyLimits::default(),
+    };
+    let step = limits.next_step(
         Kind::WatchdogFailure,
         Spent {
             retries: failures - 1,
