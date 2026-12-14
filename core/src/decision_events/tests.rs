@@ -286,7 +286,11 @@ async fn prune_deletes_old_events_beyond_the_floor_but_not_a_lagging_cursor() {
     assert_eq!(store::prune(&pool, Utc::now()).await.unwrap(), 0);
     store::advance(&pool, "slow", first + 1).await.unwrap();
     assert_eq!(store::prune(&pool, Utc::now()).await.unwrap(), 1);
-    assert_eq!(all(&pool).await.len() as i64, store::KEEP_MIN);
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM decision_events")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, store::KEEP_MIN);
 }
 
 #[tokio::test]
