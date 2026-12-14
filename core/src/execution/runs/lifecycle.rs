@@ -1195,9 +1195,14 @@ mod transition_tests {
         let pool = crate::testdb::fresh_pool().await;
         let id = running_run(&pool).await;
 
-        let done = super::write_terminal_status(&pool, id, "awaiting_approval", "2026-01-01T00:00:01+00:00")
-            .await
-            .unwrap();
+        let done = super::write_terminal_status(
+            &pool,
+            id,
+            "awaiting_approval",
+            "2026-01-01T00:00:01+00:00",
+        )
+        .await
+        .unwrap();
 
         assert_eq!(done.rows_affected(), 1);
         let rows = crate::transition::list_since(&pool, 0, 10).await.unwrap();
@@ -1215,12 +1220,22 @@ mod transition_tests {
         super::write_terminal_status(&pool, id, "completed", "2026-01-01T00:00:01+00:00")
             .await
             .unwrap();
-        let late = super::write_terminal_status(&pool, id, "awaiting_approval", "2026-01-01T00:00:02+00:00")
-            .await
-            .unwrap();
+        let late = super::write_terminal_status(
+            &pool,
+            id,
+            "awaiting_approval",
+            "2026-01-01T00:00:02+00:00",
+        )
+        .await
+        .unwrap();
 
         assert_eq!(late.rows_affected(), 0);
-        assert!(crate::transition::list_since(&pool, 0, 10).await.unwrap().is_empty());
+        assert!(
+            crate::transition::list_since(&pool, 0, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 

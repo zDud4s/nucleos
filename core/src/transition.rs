@@ -77,9 +77,17 @@ mod tests {
         let a = record(&pool, "vcs_request", 7, None, "queued", "admit", None)
             .await
             .unwrap();
-        let b = record(&pool, "vcs_request", 7, Some("queued"), "running", "claim", Some(3))
-            .await
-            .unwrap();
+        let b = record(
+            &pool,
+            "vcs_request",
+            7,
+            Some("queued"),
+            "running",
+            "claim",
+            Some(3),
+        )
+        .await
+        .unwrap();
         assert!(b > a);
         let all = list_since(&pool, 0, 10).await.unwrap();
         assert_eq!(all.len(), 2);
@@ -97,9 +105,17 @@ mod tests {
     async fn a_rolled_back_transaction_leaves_no_row() {
         let pool = pool().await;
         let mut tx = pool.begin().await.unwrap();
-        record(&mut *tx, "run", 1, Some("running"), "awaiting_approval", "x", None)
-            .await
-            .unwrap();
+        record(
+            &mut *tx,
+            "run",
+            1,
+            Some("running"),
+            "awaiting_approval",
+            "x",
+            None,
+        )
+        .await
+        .unwrap();
         drop(tx);
         assert!(list_since(&pool, 0, 10).await.unwrap().is_empty());
     }

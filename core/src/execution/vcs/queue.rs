@@ -476,7 +476,13 @@ mod transition_tests {
         let rows = log(&pool).await;
         let shape: Vec<_> = rows
             .iter()
-            .map(|row| (row.from_state.as_deref(), row.to_state.as_str(), row.cause.as_str()))
+            .map(|row| {
+                (
+                    row.from_state.as_deref(),
+                    row.to_state.as_str(),
+                    row.cause.as_str(),
+                )
+            })
             .collect();
         assert_eq!(
             shape,
@@ -505,9 +511,15 @@ mod transition_tests {
     #[tokio::test]
     async fn the_owner_decisions_record_their_transition() {
         let pool = crate::testdb::fresh_pool().await;
-        let approved = submit(&pool, &repo(), &merge_op(), Origin::Human).await.unwrap();
-        let refused = submit(&pool, &repo(), &merge_op(), Origin::Human).await.unwrap();
-        let cancelled = submit(&pool, &repo(), &merge_op(), Origin::Human).await.unwrap();
+        let approved = submit(&pool, &repo(), &merge_op(), Origin::Human)
+            .await
+            .unwrap();
+        let refused = submit(&pool, &repo(), &merge_op(), Origin::Human)
+            .await
+            .unwrap();
+        let cancelled = submit(&pool, &repo(), &merge_op(), Origin::Human)
+            .await
+            .unwrap();
         set_status(&pool, approved, "awaiting_owner").await;
         set_status(&pool, refused, "awaiting_owner").await;
 
@@ -524,9 +536,24 @@ mod transition_tests {
         assert_eq!(
             later,
             vec![
-                (approved.to_string(), Some("awaiting_owner".into()), "queued".into(), "owner_approve".into()),
-                (refused.to_string(), Some("awaiting_owner".into()), "rejected".into(), "owner_refuse".into()),
-                (cancelled.to_string(), Some("queued".into()), "cancelled".into(), "owner_cancel".into()),
+                (
+                    approved.to_string(),
+                    Some("awaiting_owner".into()),
+                    "queued".into(),
+                    "owner_approve".into()
+                ),
+                (
+                    refused.to_string(),
+                    Some("awaiting_owner".into()),
+                    "rejected".into(),
+                    "owner_refuse".into()
+                ),
+                (
+                    cancelled.to_string(),
+                    Some("queued".into()),
+                    "cancelled".into(),
+                    "owner_cancel".into()
+                ),
             ]
         );
     }
@@ -534,20 +561,32 @@ mod transition_tests {
     #[tokio::test]
     async fn a_decision_that_matches_no_row_records_nothing() {
         let pool = crate::testdb::fresh_pool().await;
-        let id = submit(&pool, &repo(), &merge_op(), Origin::Human).await.unwrap();
-        assert!(approve_for_owner(&pool, id).await.is_err(), "it is not awaiting the owner");
+        let id = submit(&pool, &repo(), &merge_op(), Origin::Human)
+            .await
+            .unwrap();
+        assert!(
+            approve_for_owner(&pool, id).await.is_err(),
+            "it is not awaiting the owner"
+        );
         assert_eq!(log(&pool).await.len(), 1, "only the admit");
     }
 
     #[tokio::test]
     async fn release_awaiting_gate_records_each_released_request() {
         let pool = crate::testdb::fresh_pool().await;
-        let a = submit(&pool, &repo(), &merge_op(), Origin::Human).await.unwrap();
-        let b = submit(&pool, &repo(), &merge_op(), Origin::Human).await.unwrap();
+        let a = submit(&pool, &repo(), &merge_op(), Origin::Human)
+            .await
+            .unwrap();
+        let b = submit(&pool, &repo(), &merge_op(), Origin::Human)
+            .await
+            .unwrap();
         set_status(&pool, a, "awaiting_gate").await;
         set_status(&pool, b, "awaiting_gate").await;
 
-        assert_eq!(super::super::drain::release_awaiting_gate(&pool, "alpha").await, 2);
+        assert_eq!(
+            super::super::drain::release_awaiting_gate(&pool, "alpha").await,
+            2
+        );
 
         let released: Vec<_> = log(&pool)
             .await
@@ -555,20 +594,29 @@ mod transition_tests {
             .filter(|row| row.cause == "release_awaiting_gate")
             .collect();
         assert_eq!(released.len(), 2);
-        assert!(released.iter().all(|row| row.from_state.as_deref() == Some("awaiting_gate")
-            && row.to_state == "queued"));
+        assert!(
+            released
+                .iter()
+                .all(|row| row.from_state.as_deref() == Some("awaiting_gate")
+                    && row.to_state == "queued")
+        );
     }
 
     #[tokio::test]
     async fn requeue_after_moved_target_records_running_to_queued() {
         let pool = crate::testdb::fresh_pool().await;
-        let id = submit(&pool, &repo(), &merge_op(), Origin::Human).await.unwrap();
+        let id = submit(&pool, &repo(), &merge_op(), Origin::Human)
+            .await
+            .unwrap();
         claim_next(&pool, "alpha").await.unwrap().unwrap();
 
         let outcome = super::super::drain::requeue_after_moved_target(&pool, id)
             .await
             .unwrap();
-        assert!(matches!(outcome, super::super::drain::MovedTargetRetry::Requeued));
+        assert!(matches!(
+            outcome,
+            super::super::drain::MovedTargetRetry::Requeued
+        ));
 
         let last = log(&pool).await.pop().unwrap();
         assert_eq!(last.from_state.as_deref(), Some("running"));

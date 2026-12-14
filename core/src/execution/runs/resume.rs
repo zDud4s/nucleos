@@ -1254,7 +1254,9 @@ mod unspawned_resume_tests {
 
         let resume_id = approve_without_launching(&state, proposal_id).await;
 
-        let rows = crate::transition::list_since(&state.pool, 0, 50).await.unwrap();
+        let rows = crate::transition::list_since(&state.pool, 0, 50)
+            .await
+            .unwrap();
         let supersede = rows
             .iter()
             .find(|row| row.entity_kind == "run" && row.entity_id == original.to_string())
