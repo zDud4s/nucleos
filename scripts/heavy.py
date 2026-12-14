@@ -6161,6 +6161,7 @@ def _log_test_facts(row: dict, facts, interrupted: bool) -> None:
                        else _final_gate_tree())
         names = facts.flaky_names()
         if names and not interrupted:
+            row["tests_flaky_names"] = names[:8]  # the names the dev-anomalies detector counts
             shown = ", ".join(names[:8]) + (f" and {len(names) - 8} more" if len(names) > 8 else "")
             sys.stderr.write(
                 f"heavy: FLAKY: {len(names)} test(s) failed an attempt and passed on retry "
