@@ -8,7 +8,9 @@ use sqlx::SqlitePool;
 
 use super::model::{Criterion, CriterionStatus, Question, Spec, SpecKind, SpecStatus};
 use super::store::{self, StoreError};
-use super::verdict::{ReviewFacts, ReviewerRun, Verdict, VerifyState, done, weigh_doubts};
+use super::verdict::{
+    NotDoneReason, ReviewFacts, ReviewerRun, Verdict, VerifyState, done, weigh_doubts,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CriterionReview {
@@ -48,7 +50,7 @@ pub struct SpecLineage {
     pub lineage_roots: Vec<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditReport {
     pub reviewer_run_id: String,
     pub verify: VerifyState,
@@ -211,6 +213,22 @@ pub async fn audit_with_mode(
     }) {
         return Err(AuditError::StaleCriteria);
     }
+    // Verify first: it does not read the reviewer's findings, and a verify that measured nothing
+    // (`Unknown`) is not worth a reviewer run, which is the expensive part of the audit. The audit
+    // is then held, `last_audited_sha` stays as it was, and a later pass audits it once verify can
+    // measure.
+    let verify_state = verify.verify(&spec, &criteria).await;
+    if verify_state == VerifyState::Unknown {
+        let verdict = Verdict::Inconclusive(vec![NotDoneReason::VerifyNotGreen]);
+        let reason = format!("{verdict:?}");
+        store::set_status(pool, spec_id, SpecStatus::Audited, Some(&reason)).await?;
+        return Ok(AuditReport {
+            reviewer_run_id: String::new(),
+            verify: verify_state,
+            verdict,
+            status: SpecStatus::Audited,
+        });
+    }
     let answers = store::answered_audit_questions(pool, spec_id, DOUBT_QUESTION_PREFIX).await?;
     let answer = reviewer
         .review_with_answers(&spec, &criteria, &answers)
@@ -282,7 +300,6 @@ pub async fn audit_with_mode(
         store::settle_questions(pool, spec_id, DOUBT_QUESTION_PREFIX, &doubts).await?;
     }
     let reviewed = store::list_criteria(pool, spec_id).await?;
-    let verify_state = verify.verify(&spec, &reviewed).await;
     let existing_evidence = reviewed
         .iter()
         .filter_map(|criterion| criterion.evidence.as_deref())
@@ -299,18 +316,13 @@ pub async fn audit_with_mode(
         done(&spec, &reviewed, verify_state, &facts),
         mode.declared_implemented,
     );
-    // A verify that measured nothing (`Unknown`) is not the spec's doing: the verdict stays
-    // inconclusive but the spec is not handed to the owner, and the finish pass retries the audit.
-    let unmeasured =
-        verify_state == VerifyState::Unknown && matches!(verdict, Verdict::Inconclusive(_));
     let status = match verdict {
         Verdict::Done => SpecStatus::Done,
-        Verdict::Inconclusive(_) if unmeasured => SpecStatus::Audited,
         Verdict::Inconclusive(_) => SpecStatus::NeedsOwner,
         Verdict::NotDone(_) => SpecStatus::Audited,
     };
     // One open question while the audit is inconclusive, closed by the first audit that is not.
-    let inconclusive = (matches!(verdict, Verdict::Inconclusive(_)) && !unmeasured).then(|| {
+    let inconclusive = matches!(verdict, Verdict::Inconclusive(_)).then(|| {
         format!(
             "{INCONCLUSIVE_QUESTION_PREFIX}{} ({}). Every unsettled criterion is in doubt, none \
              is a clear miss, so another tree would not settle it. Is the spec done?",
@@ -325,15 +337,9 @@ pub async fn audit_with_mode(
     )
     .await?;
     let reason = (status != SpecStatus::Done).then(|| format!("{verdict:?}"));
-    if unmeasured {
-        // `last_audited_sha` stays as it was, so the next pass audits the spec again instead of
-        // taking it straight to a tree.
-        store::set_status(pool, spec_id, status, reason.as_deref()).await?;
-    } else {
-        store::set_audit_result(pool, spec_id, status, reason.as_deref(), &spec.content_sha)
-            .await
-            .map_err(stale_or_store)?;
-    }
+    store::set_audit_result(pool, spec_id, status, reason.as_deref(), &spec.content_sha)
+        .await
+        .map_err(stale_or_store)?;
     Ok(AuditReport {
         reviewer_run_id: answer.run.run_id,
         verify: verify_state,
@@ -698,7 +704,7 @@ mod tests {
 
     /// A verify that measured nothing is not an owner matter: the audit stays inconclusive, but the
     /// spec is not parked with the owner, no question is raised, and `last_audited_sha` is not set
-    /// so the next pass audits again.
+    /// so the next pass audits again. The reviewer is not run at all.
     #[tokio::test]
     async fn doubts_with_an_unmeasured_verify_do_not_go_to_the_owner() {
         let fx = Fixture::new(&["the widget renders"]).await;
@@ -718,6 +724,30 @@ mod tests {
         assert_eq!(spec.status, SpecStatus::Audited);
         assert_eq!(spec.last_audited_sha, None);
         assert_eq!(open_inconclusive_questions(&fx.questions().await), 0);
+        assert_eq!(reviewer.calls(), 0, "no reviewer run for an unmeasured verify");
+        assert_eq!(verify.calls(), 1);
+        assert!(report.reviewer_run_id.is_empty());
+    }
+
+    /// Once verify measures, the same spec gets its reviewer run and a real verdict.
+    #[tokio::test]
+    async fn an_audit_held_for_an_unmeasured_verify_runs_the_reviewer_once_verify_measures() {
+        let fx = Fixture::new(&["the widget renders"]).await;
+        let reviewer = FakeReviewer::answering("review-1", None, vec![met(1, GOOD)]);
+
+        fx.run_before_tree(&reviewer, &FakeVerify::new(VerifyState::Unknown))
+            .await
+            .unwrap();
+        assert_eq!(reviewer.calls(), 0);
+
+        let report = fx
+            .run_before_tree(&reviewer, &FakeVerify::new(VerifyState::Green))
+            .await
+            .unwrap();
+
+        assert_eq!(reviewer.calls(), 1);
+        assert_eq!(report.verdict, Verdict::Done);
+        assert_eq!(fx.spec().await.last_audited_sha.as_deref(), Some(SHA));
     }
 
     #[tokio::test]
@@ -731,7 +761,7 @@ mod tests {
                 review(2, CriterionStatus::Unmet, None),
             ],
         );
-        let verify = FakeVerify::new(VerifyState::Unknown);
+        let verify = FakeVerify::new(VerifyState::Red);
 
         let report = fx.run_before_tree(&reviewer, &verify).await.unwrap();
 
@@ -1012,7 +1042,8 @@ mod tests {
 
     #[tokio::test]
     async fn verify_red_keeps_spec_not_done() {
-        for state in [VerifyState::Red, VerifyState::Unknown] {
+        {
+            let state = VerifyState::Red;
             let fx = Fixture::new(&["the widget renders"]).await;
             let reviewer = FakeReviewer::answering("review-1", None, vec![met(1, GOOD)]);
             let verify = FakeVerify::new(state);
