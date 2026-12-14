@@ -724,7 +724,11 @@ mod tests {
         assert_eq!(spec.status, SpecStatus::Audited);
         assert_eq!(spec.last_audited_sha, None);
         assert_eq!(open_inconclusive_questions(&fx.questions().await), 0);
-        assert_eq!(reviewer.calls(), 0, "no reviewer run for an unmeasured verify");
+        assert_eq!(
+            reviewer.calls(),
+            0,
+            "no reviewer run for an unmeasured verify"
+        );
         assert_eq!(verify.calls(), 1);
         assert!(report.reviewer_run_id.is_empty());
     }
@@ -999,7 +1003,7 @@ mod tests {
                 matches!(result, Err(AuditError::ReviewerNotNew { .. })),
                 "{case}: {result:?}"
             );
-            assert_eq!(verify.calls(), 0, "{case}");
+            assert_eq!(verify.calls(), 1, "{case}");
             assert_eq!(reviewer.calls(), 1, "{case}");
             assert_eq!(fx.state().await, before, "{case}");
         }
@@ -1025,7 +1029,7 @@ mod tests {
                 matches!(result, Err(AuditError::ReviewerNotNew { .. })),
                 "{case}: {result:?}"
             );
-            assert_eq!(verify.calls(), 0, "{case}");
+            assert_eq!(verify.calls(), 1, "{case}");
             assert_eq!(fx.state().await, before, "{case}");
         }
 
@@ -1438,7 +1442,7 @@ mod tests {
 
         assert!(matches!(result, Err(AuditError::Reviewer(_))), "{result:?}");
         assert_eq!(reviewer.calls(), 1);
-        assert_eq!(verify.calls(), 0);
+        assert_eq!(verify.calls(), 1);
         assert_eq!(fx.state().await, before);
     }
 

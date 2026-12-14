@@ -102,7 +102,11 @@ mod tests {
         );
         assert_eq!(memo.recall("s-1", "content-1", "head-2"), None, "new head");
         assert_eq!(memo.recall("s-1", "content-2", "head-1"), None, "new spec");
-        assert_eq!(memo.recall("s-2", "content-1", "head-1"), None, "other spec");
+        assert_eq!(
+            memo.recall("s-2", "content-1", "head-1"),
+            None,
+            "other spec"
+        );
     }
 
     #[test]
