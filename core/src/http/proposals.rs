@@ -75,6 +75,81 @@ pub(super) struct WaitingCount {
     pub(super) merges: Option<usize>,
     pub(super) exclusions: Option<usize>,
     pub(super) git: Option<usize>,
+    /// The same waiting, by family, with nothing counted twice: what the live diagrams read.
+    pub(super) families: WaitingFamilies,
+    /// The sum of `families`; `null` when any family failed to read (a partial sum would lie).
+    pub(super) total: Option<usize>,
+}
+
+/// The five families of things waiting on a person, each counted once.
+///
+/// The legacy fields above overlap by design (`git` already holds the owner merges, a run paused
+/// for approval has its proposal), so a sum of them is not the number; this is.
+#[derive(Debug, Default, serde::Serialize)]
+pub(super) struct WaitingFamilies {
+    /// Chat tool calls a conversation is waiting to be allowed.
+    pub(super) asks: Option<usize>,
+    /// Pending proposals of every kind (approvals, team actions, recruitments).
+    pub(super) proposals: Option<usize>,
+    /// Runs parked in `awaiting_approval` with no pending proposal to stand for them.
+    pub(super) runs_awaiting_approval: Option<usize>,
+    /// Open tree decisions; a `land-owner-*` one counts only when no merge row stands for it.
+    pub(super) tree_decisions: Option<usize>,
+    /// Merges in `awaiting_owner`.
+    pub(super) vcs_owner_merges: Option<usize>,
+}
+
+/// Runs paused for approval whose pause no pending `action-approval` proposal accounts for.
+///
+/// The ones that have a proposal are already in the proposals family.
+async fn count_runs_awaiting_approval(pool: &sqlx::SqlitePool) -> sqlx::Result<usize> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM runs AS r WHERE r.status = 'awaiting_approval'
+            AND NOT EXISTS (SELECT 1 FROM proposals AS p
+                             WHERE p.run_id = r.id AND p.status = 'pending'
+                               AND p.kind = 'action-approval')",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(count as usize)
+}
+
+/// Merges waiting for the owner. Their `land-owner-*` decision is the same wait seen from the tree.
+async fn count_owner_merges(pool: &sqlx::SqlitePool) -> sqlx::Result<usize> {
+    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM vcs_requests WHERE {}",
+        crate::execution::vcs::OWNER_DECISION_SQL
+    )))
+    .fetch_one(pool)
+    .await?;
+    Ok(count as usize)
+}
+
+/// Open decisions of a tree, counting the `land-owner-*` ones only past the merges that already
+/// show them (a decision left open with no merge waiting is a stale wait, and stays visible).
+async fn count_tree_decisions(pool: &sqlx::SqlitePool) -> sqlx::Result<usize> {
+    let open = crate::tree_job::decisions::STATUS_OPEN;
+    let others: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM decisions WHERE status = ? AND id NOT LIKE 'land-owner-%'",
+    )
+    .bind(open)
+    .fetch_one(pool)
+    .await?;
+    let land: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM decisions WHERE status = ? AND id LIKE 'land-owner-%'",
+    )
+    .bind(open)
+    .fetch_one(pool)
+    .await?;
+    let merges = count_owner_merges(pool).await? as i64;
+    Ok((others + (land - merges).max(0)) as usize)
+}
+
+/// Every pending proposal, whatever its kind.
+async fn count_all_proposals(pool: &sqlx::SqlitePool) -> sqlx::Result<usize> {
+    Ok(crate::proposals::count_pending(pool).await?
+        + crate::proposals::count_pending_team_actions(pool).await?
+        + crate::proposals::count_pending_recruits(pool).await?)
 }
 
 /// The badge every page of the shell draws, as one read.
@@ -82,6 +157,29 @@ pub(super) struct WaitingCount {
 /// Only the number; the lists stay on the pages that draw them.
 pub(super) async fn get_waiting_count(State(state): State<AppState>) -> Json<WaitingCount> {
     let pool = &state.pool;
+    let (asks, proposals, runs_awaiting_approval, tree_decisions, vcs_owner_merges) = tokio::join!(
+        crate::hooks::count_pending_asks(pool),
+        count_all_proposals(pool),
+        count_runs_awaiting_approval(pool),
+        count_tree_decisions(pool),
+        count_owner_merges(pool),
+    );
+    let families = WaitingFamilies {
+        asks: asks.ok(),
+        proposals: proposals.ok(),
+        runs_awaiting_approval: runs_awaiting_approval.ok(),
+        tree_decisions: tree_decisions.ok(),
+        vcs_owner_merges: vcs_owner_merges.ok(),
+    };
+    let total = [
+        families.asks,
+        families.proposals,
+        families.runs_awaiting_approval,
+        families.tree_decisions,
+        families.vcs_owner_merges,
+    ]
+    .into_iter()
+    .sum::<Option<usize>>();
     // Counts, not lists: this is polled every few seconds by every page.
     let (wheel, approvals, team_actions, recruits, merges, exclusions, git) = tokio::join!(
         crate::browser::count_wheel_requests(pool),
@@ -101,6 +199,8 @@ pub(super) async fn get_waiting_count(State(state): State<AppState>) -> Json<Wai
         merges: merges.ok(),
         exclusions: exclusions.ok(),
         git: git.ok(),
+        families,
+        total,
     })
 }
 
