@@ -36,7 +36,7 @@ const NODE_PROMPT_HEADER: &str = HEADLESS_PREAMBLE;
 const DONE_RULES: &str = "Done = every deliverable of the goal is in your files and you re-read the diff against the goal. When node_close answers `recorded: true`, stop. Start your report Summary with `Decisions affecting siblings:` (or `Decisions affecting siblings: none`) within its first 500 characters.";
 
 /// What a leaf reads before adding a module, and what it does not need to read.
-const LEAF_READING_RULES: &str = "For a map of core/ read only core/MODULE_MAP_SUMMARY.md (when the repo has it). Grep core/MODULE_MAP.md only for a specific row you must find or add, and never read it whole (it is large). Never open core/AGENTS.md, .nucleos/workflow/workflow.md or dispatch.md.";
+const LEAF_READING_RULES: &str = "For a map of core/ read only core/MODULE_MAP_SUMMARY.md (when the repo has it). Grep core/MODULE_MAP.md only for a specific row you must find or add, and never read it whole (it is large). Never open core/AGENTS.md, .nucleos/workflow/workflow.md or dispatch.md. Never edit nucleos.tests.yaml: declare each new test group of your new files under `## Shared rows` in your handoff, one fenced yaml block per group exactly as it sits under `tests.groups` (the daemon adds it before the gate).";
 
 /// What an orchestrator, root included, reads.
 pub(super) const ORCHESTRATOR_READING_RULES: &str = "Before adding a module, Grep core/MODULE_MAP.md for the module or file you need and never read it whole (it is large); never open core/AGENTS.md. Of dispatch.md read only the \"One controller per node\" section; you do not need the rest of it.";
