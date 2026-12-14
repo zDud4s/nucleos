@@ -1087,6 +1087,16 @@ mod tests {
         );
     }
 
+    /// The work window only confines proposed slots; it never decides whether you are busy.
+    #[tokio::test]
+    async fn busy_ignores_the_work_window() {
+        let pool = test_pool().await;
+        // A Sunday at 22:00 Lisbon (21:00Z in August): outside 09:00-18:00 weekdays.
+        one_off(&pool, "2026-08-02T22:00:00", 60).await;
+
+        assert!(busy_at(&pool, utc("2026-08-02T21:30:00Z")).await);
+    }
+
     /// An unreadable database must not turn into silence.
     #[tokio::test]
     async fn an_unreadable_calendar_reports_free_so_the_notification_still_goes_out() {

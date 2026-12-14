@@ -51,7 +51,8 @@ Subtree verify: <!-- `nodes.subtree_verify` (true | false), as resolved for this
 
 ### leaf
 - Write only inside your Owned paths. A file outside them is reverted by the root and fails your node.
-- You open no child nodes.
+- You open no child nodes. If the work does not fit your budget, make the best leaf you can and close `handoff` listing the work left; you never split it.
+- Read neither `workflow.md` nor `dispatch.md`, and never `core/AGENTS.md`: for the module map read `core/MODULE_MAP_SUMMARY.md` (about 4 KB) and Grep `core/MODULE_MAP.md`, never read it whole.
 
 ### orchestrator
 - Edit no file: you have no Edit tool, and an orchestrator that changes code is refused.
