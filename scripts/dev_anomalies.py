@@ -37,7 +37,9 @@ MIN_DISPERSION_ABS = 5.0        # ... or 5 s
 DRIFT_MADS = 5.0
 DRIFT_RATIO = 1.5
 DRIFT_ABS = 30.0
+HOLD_MAX = 30                   # firing samples kept out of the baseline before they become normal
 STREAK = 3                      # consecutive runs of the series before a drift speaks
+P90_FACTOR = 1.5               # entry must also clear the series' own p90 (heavy-tailed workloads)
 DEAD_BAND = 0.15
 SILENCE_S = 24 * 3600
 ACK_S = 7 * 86400
@@ -83,6 +85,22 @@ def _tool_name(argv0: str) -> str:
     return base[:-4] if base.endswith(".exe") else base
 
 
+def _has_filter(rest: list[str], sub: str) -> bool:
+    """Whether the words after the subcommand carry a positional filter (a test or file name):
+    a bare word that is not the value of a flag, the `run` of `nextest run` / `vitest run`, or after `--` a
+    word that is not the value of a flag either."""
+    if sub not in rest:
+        return False
+    tail = rest[rest.index(sub) + 1:]
+    prev = ""
+    for w in tail:
+        if not w.startswith("-") and (not prev.startswith("-") or prev == "--"):
+            if not (w in ("run", "list") and not prev):
+                return True
+        prev = w
+    return False
+
+
 def series_key(row: dict) -> str | None:
     """`kind|tool sub|-p crates|full|work flags` from the normalised argv: no worktree path, no
     test-name filter (everything after `--` and every positional after the subcommand)."""
@@ -103,6 +121,10 @@ def series_key(row: dict) -> str | None:
     else:
         before = rest[:rest.index("--")] if "--" in rest else rest
         sub = next((w for w in before if not w.startswith("-")), "-")
+        # A test or file filter is not part of the key, but a filtered run and an unfiltered one
+        # are different populations (seconds against minutes): mark the presence of a filter.
+        if _has_filter(rest, sub):
+            flags.append("filtered")
         i = 0
         while i < len(before):
             w = before[i]
@@ -150,8 +172,11 @@ def mad(xs: list[float]) -> float:
 def thresholds(samples: list[float]) -> dict:
     med = median(samples)
     disp = max(mad(samples), MIN_DISPERSION_PCT * med, MIN_DISPERSION_ABS)
-    entry = max(med + DRIFT_MADS * disp, DRIFT_RATIO * med, med + DRIFT_ABS)
-    return {"median": med, "mad": mad(samples), "dispersion": disp, "entry": entry, "n": len(samples)}
+    xs = sorted(samples)
+    p90 = xs[min(len(xs) - 1, int(0.9 * len(xs)))] if xs else 0.0
+    entry = max(med + DRIFT_MADS * disp, DRIFT_RATIO * med, med + DRIFT_ABS, P90_FACTOR * p90)
+    return {"median": med, "mad": mad(samples), "dispersion": disp, "entry": entry, "n": len(samples),
+            "p90": p90}
 
 
 def judge(value, samples: list[float], firing_now: bool = False) -> tuple[Verdict, str, dict]:
@@ -242,6 +267,24 @@ def _fmt_rate(rate) -> str:
 
 # ----------------------------------------------------------------------------- detectors
 
+def _settle(sig: dict, entries: list, ts: float, value: float, verdict: Verdict) -> None:
+    """Feed one sample to its baseline. A sample that judged `Firing` is held out, so neither the
+    run-up to a streak nor a permanent regression (a firing streak) drags the baseline up and
+    makes itself the new normal after ~15 runs. When the signal goes `Quiet` the held samples
+    were an excursion that ended and join the baseline. The hold is capped at `HOLD_MAX`: past it
+    the held level is accepted as the new baseline."""
+    pend = sig.setdefault("pend", [])
+    if verdict is Verdict.Firing:
+        pend.append([ts, value])
+        if len(pend) <= HOLD_MAX:
+            return
+    for t, v in pend:
+        _push(entries, t, v)
+    pend.clear()
+    if verdict is not Verdict.Firing:
+        _push(entries, ts, value)
+
+
 def _drift(state, out, signal, label, metric, row, key, ts, entries):
     value = row.get(metric)
     samples = _baseline(entries, ts)
@@ -256,7 +299,7 @@ def _drift(state, out, signal, label, metric, row, key, ts, entries):
                           f"(x{value / max(th['median'], 1e-9):.1f}); sccache hit rate "
                           f"{_fmt_rate(_rate(row))}; first fired at src_state {str(first)[:10]}"))
     if isinstance(value, (int, float)):
-        _push(entries, ts, value)
+        _settle(sig, entries, ts, value, verdict)
 
 
 def _d2(state, out, row, key, ts, entries):
@@ -315,12 +358,20 @@ def _d4(state, out, row, key, ts):
         c = fl["colors"].setdefault(akey, {"red": 0.0, "green": 0.0})
         c["green" if code == 0 else "red"] = ts
         both = c["red"] >= cutoff and c["green"] >= cutoff and c["red"] > 0 and c["green"] > 0
-        if both:
-            _, speaks = _step(state, "flaky", f"argv:{akey}", Verdict.Firing,
-                              "same argv and src_state both red and green", ts, need=1)
-            if speaks:
-                out.append(_alert(ts, "flaky", f"argv:{akey}",
-                                  f"same command and source state gave both a red and a green ({key})"))
+        if both and not c.get("paired"):
+            # `src_state` is the commit, so a red then a green on one commit is the ordinary
+            # edit-and-retest loop of a RED/GREEN cycle: measured on the real log it gave 45
+            # alerts in 30 d, and still 7-10 when asking for 5-6 different commits in a week. The
+            # pair is kept as evidence (`report`, `explain`) but never speaks; the flaky-name rule,
+            # fed by the runner's own retries, is the signal that does.
+            c["paired"] = True
+            cmd = _argv_text(row.get("argv"))
+            pairs = [p for p in fl.setdefault("pairs", {}).get(cmd, []) if p[0] >= cutoff] + [[ts, str(src)]]
+            fl["pairs"][cmd] = pairs
+            n = len({p[1] for p in pairs})
+            _step(state, "flaky", f"argv:{cmd}", Verdict.Quiet,
+                  f"red then green on {n} commit(s) in 7 d (informational)", ts, need=1,
+                  info={"commits": n})
 
 
 def _d6(state, out, row, key, ts):
@@ -341,7 +392,8 @@ def _d5_collect(state, row, ts):
     hours = state["contention"]["hours"]
     h = str(int(ts // 3600))
     b = hours.setdefault(h, {"waits": [], "n75": 0})
-    wait = (row.get("wait_slot_s") or 0) + (row.get("wait_lock_s") or 0)
+    # `wait_token_s` is the whole token+slot queue wait; the lock wait is separate.
+    wait = (row.get("wait_token_s") or 0) + (row.get("wait_lock_s") or 0)
     b["waits"].append(round(float(wait), 2))
     if row.get("exit") == EXIT_QUEUE_TIMEOUT:
         b["n75"] += 1
@@ -370,7 +422,7 @@ def _d5_close(state, out, now, extras):
             dom = f"; dominant denial: {why.most_common(1)[0][0]}" if why else ""
             out.append(_alert(ts, "contention", "global",
                               f"p50 queue wait {p50:.0f}s (median {th.get('median', 0):.0f}s over the "
-                              f"previous 7 d), exit-75 rate {rate:.0%}{dom}"))
+                              f"previous 7 d), {b['n75']} of {len(b['waits'])} runs timed out in the queue (exit 75, {rate:.0%}){dom}"))
     con["judged"] = max(con["judged"], closed - 1)
     for h in [h for h in con["hours"] if int(h) < closed - 8 * 24]:
         del con["hours"][h]
@@ -391,11 +443,19 @@ def _process_row(state, out, row):
         return
     ser = state["series"].setdefault(key, {"cpu_s": [], "build_s": [], "test_s": [], "hit": [], "last": 0.0})
     ser["last"] = ts
-    metric = "cpu_s" if isinstance(row.get("cpu_s"), (int, float)) else "build_s"
-    if isinstance(row.get(metric), (int, float)):
-        _drift(state, out, "build_drift", "build", metric, row, key, ts, ser[metric])
-    if isinstance(row.get("test_s"), (int, float)):
-        _drift(state, out, "test_slow", "test", "test_s", row, key, ts, ser["test_s"])
+    # A script runner (the gate) is one long, mixed series: D7 covers the gate. The rest is split by
+    # whether the run compiled, since a compiling run and a no-op one are different populations.
+    if _tool_name(str(row.get("argv0") or (row.get("argv") or ["-"])[0])) not in _SHELLS:
+        dkey = key + ("|compiled" if row.get("compiled") else "|warm")
+        parts = state["series"].setdefault(dkey, {"cpu_s": [], "build_s": [], "test_s": [], "hit": [], "last": 0.0})
+        parts["last"] = ts
+        metric = "cpu_s" if isinstance(row.get("cpu_s"), (int, float)) else "build_s"
+        # D1 measures compilation: a run that compiled nothing has no build to drift (its cpu_s is
+        # the tests' time, which D3 judges).
+        if row.get("compiled") and isinstance(row.get(metric), (int, float)):
+            _drift(state, out, "build_drift", "build", metric, row, dkey, ts, parts[metric])
+        if isinstance(row.get("test_s"), (int, float)):
+            _drift(state, out, "test_slow", "test", "test_s", row, dkey, ts, parts["test_s"])
     _d2(state, out, row, key, ts, ser["hit"])
 
 
