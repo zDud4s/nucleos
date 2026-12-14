@@ -44,6 +44,26 @@ class MutexTest(unittest.TestCase):
         self.assertLess(time.time() - t0, 2)
         self.assertFalse((self.dir / ".mutex").exists())
 
+    def test_a_fresh_lock_dir_is_not_stale_and_owner_is_not_read(self):
+        # A dead owner would make an old dir stale; a fresh one is judged without opening it.
+        (self.dir / ".mutex").mkdir()
+        (self.dir / ".mutex" / "owner").write_text(json.dumps({"pid": 2 ** 22 + 1, "ctime": 1}))
+        m = heavy.Mutex(self.dir)
+        real_read = Path.read_text
+        reads = []
+
+        def spy(path, *a, **kw):
+            reads.append(path.name)
+            return real_read(path, *a, **kw)
+
+        with mock.patch.object(Path, "read_text", spy):
+            self.assertFalse(m._stale())
+        self.assertNotIn("owner", reads)
+        # Once older than the fresh window the same dir is judged by its owner again.
+        old = time.time() - heavy.MUTEX_FRESH_S - 5
+        os.utime(self.dir / ".mutex", (old, old))
+        self.assertTrue(m._stale())
+
     def test_one_it_holds_is_not_taken_from_itself(self):
         with heavy.Mutex(self.dir):
             with self.assertRaises(TimeoutError):
