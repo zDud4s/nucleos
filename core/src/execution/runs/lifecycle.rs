@@ -238,14 +238,31 @@ async fn write_terminal_status(
 ) -> sqlx::Result<sqlx::sqlite::SqliteQueryResult> {
     // One autocommit statement, and a compare-and-set: a busy attempt did not apply it, and a
     // repeat after a landed one would match no row, so retrying on a busy database is safe.
-    crate::storage::retry_write(|| {
-        sqlx::query(
+    crate::storage::retry_write(|| async move {
+        // A transaction, so the pause's transition row commits with the CAS or not at all.
+        let mut tx = pool.begin().await?;
+        let done = sqlx::query(
             "UPDATE runs SET status = ?, completed_at = ? WHERE id = ? AND status = 'running'",
         )
         .bind(status)
         .bind(now)
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
+        .await?;
+        if status == "awaiting_approval" && done.rows_affected() == 1 {
+            crate::transition::record(
+                &mut *tx,
+                "run",
+                id,
+                Some("running"),
+                "awaiting_approval",
+                "pending_approval",
+                Some(id),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(done)
     })
     .await
 }
@@ -1157,6 +1174,53 @@ mod busy_retry_tests {
         assert_eq!(status, "completed");
         impatient.close().await;
         db.close().await;
+    }
+}
+
+#[cfg(test)]
+mod transition_tests {
+    async fn running_run(pool: &sqlx::SqlitePool) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO runs (project_id, cwd, prompt, status, created_at)
+             VALUES ('proj', '/tmp', 'ask', 'running', '2026-01-01T00:00:00+00:00')
+             RETURNING id",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_pause_for_approval_records_running_to_awaiting_approval() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = running_run(&pool).await;
+
+        let done = super::write_terminal_status(&pool, id, "awaiting_approval", "2026-01-01T00:00:01+00:00")
+            .await
+            .unwrap();
+
+        assert_eq!(done.rows_affected(), 1);
+        let rows = crate::transition::list_since(&pool, 0, 10).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].entity_kind, "run");
+        assert_eq!(rows[0].entity_id, id.to_string());
+        assert_eq!(rows[0].from_state.as_deref(), Some("running"));
+        assert_eq!(rows[0].to_state, "awaiting_approval");
+    }
+
+    #[tokio::test]
+    async fn a_cas_that_matches_no_row_or_ends_the_run_otherwise_records_nothing() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = running_run(&pool).await;
+        super::write_terminal_status(&pool, id, "completed", "2026-01-01T00:00:01+00:00")
+            .await
+            .unwrap();
+        let late = super::write_terminal_status(&pool, id, "awaiting_approval", "2026-01-01T00:00:02+00:00")
+            .await
+            .unwrap();
+
+        assert_eq!(late.rows_affected(), 0);
+        assert!(crate::transition::list_since(&pool, 0, 10).await.unwrap().is_empty());
     }
 }
 
