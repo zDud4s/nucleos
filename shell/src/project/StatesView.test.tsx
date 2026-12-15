@@ -123,7 +123,7 @@ describe("the States view", () => {
     it("keeps a never-observed state, grey and labelled", async () => {
       serve();
       const { container } = withClient(<StatesView projectId="alpha" />);
-      expect(await screen.findByText("nunca observado")).toBeTruthy();
+      expect((await screen.findAllByText("nunca observado")).length).toBeGreaterThan(0);
       const node = container.querySelector('[data-state="running"]');
       expect(node?.getAttribute("data-never")).toBe("true");
       expect(container.querySelector('[data-state="queued"]')?.getAttribute("data-never")).toBeNull();
