@@ -186,7 +186,8 @@ impl HeavyCache {
 }
 
 async fn run_heavy_status() -> Result<Value, String> {
-    let script = crate::execution::capacity_auto::probe_script().ok_or_else(|| "scripts/heavy.py not found".to_string())?;
+    let script = crate::execution::capacity_auto::probe_script()
+        .ok_or_else(|| "scripts/heavy.py not found".to_string())?;
     let mut command = tokio::process::Command::new("python");
     command
         .arg(script)
