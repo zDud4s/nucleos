@@ -134,13 +134,9 @@ async fn a_feature_branch_with_no_ref_is_not_behind() {
     assert!(!super::catchup::behind_feature(&job, &branch).await);
 }
 
-/// A fix lands on the integration branch after the tree opened: the feature branch lacks it, and a
-/// leaf cannot merge it itself. The catch-up first merges the integration branch into the feature
-/// branch through the queue, then the feature branch into the leaf, and no fix is counted.
-#[tokio::test]
-async fn a_master_commit_made_after_the_tree_started_reaches_the_leaf_on_catch_up() {
-    const JOB: &str = "drv-catchup-base";
-    let fx = Fixture::new().await;
+/// Makes `master` the tree's integration branch and commits on it after the tree opened, leaving the
+/// main checkout on `feat/tree`.
+fn move_master(fx: &Fixture) {
     // The main checkout stands on `feat/tree`, which would read as the integration branch.
     let workflow = fx.repo.join(".nucleos/workflow");
     std::fs::create_dir_all(&workflow).unwrap();
@@ -162,6 +158,44 @@ async fn a_master_commit_made_after_the_tree_started_reaches_the_leaf_on_catch_u
         "master fix",
     );
     assert!(git_in(&fx.repo, &["checkout", "-q", "feat/tree"]));
+}
+
+/// A green branch needs nothing from the integration branch: it is submitted as it is, and reads as
+/// landed on the feature branch.
+#[tokio::test]
+async fn a_green_branch_is_merged_without_master_being_synced_in() {
+    const JOB: &str = "drv-green-no-sync";
+    let fx = Fixture::new().await;
+    move_master(&fx);
+    seed(&fx, JOB, code_branch("api", "green", Some(NODE))).await;
+    let gate = FakeGate::answering(vec![]);
+
+    fx.tick(JOB, &gate).await;
+    fx.drain().await;
+
+    assert_eq!(
+        fx.requests().await,
+        1,
+        "only the leaf's own merge is queued"
+    );
+    assert!(git_in(
+        &fx.repo,
+        &["merge-base", "--is-ancestor", "tree/api", "feat/tree"]
+    ));
+    assert!(!git_in(
+        &fx.repo,
+        &["merge-base", "--is-ancestor", "master", "feat/tree"]
+    ));
+}
+
+/// A fix lands on the integration branch after the tree opened: the feature branch lacks it, and a
+/// leaf cannot merge it itself. The catch-up first merges the integration branch into the feature
+/// branch through the queue, then the feature branch into the leaf, and no fix is counted.
+#[tokio::test]
+async fn a_master_commit_made_after_the_tree_started_reaches_the_leaf_on_catch_up() {
+    const JOB: &str = "drv-catchup-base";
+    let fx = Fixture::new().await;
+    move_master(&fx);
     seed(&fx, JOB, red_branch()).await;
     let gate = FakeGate::answering(vec![]);
 
