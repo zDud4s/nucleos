@@ -11,6 +11,8 @@
 //! The guard is owned (`'static`): take it BEFORE spawning the task and move it in, so an aborted
 //! task still releases it when its captured state drops (core/AGENTS.md, cancellation safety).
 
+pub mod vacuum;
+
 use crate::storage;
 use sqlx::SqlitePool;
 use std::sync::atomic::{AtomicBool, Ordering};

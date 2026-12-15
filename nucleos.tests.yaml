@@ -101,6 +101,7 @@ tests:
         # Writes .githooks/ (gitignored); the post-checkout hook it writes is run by the test.
         - scripts/install-hooks.sh
         - scripts/test-post-checkout.py
+        - scripts/test-commit-msg.py
         - scripts/test-reference-transaction.py
         - scripts/migrate-ai-layout.py
         - scripts/test-migrate-ai-layout.py
@@ -178,6 +179,7 @@ tests:
         - scripts/test-refresh-models.py
         - scripts/install-hooks.sh
         - scripts/test-post-checkout.py
+        - scripts/test-commit-msg.py
         - scripts/test-reference-transaction.py
         - scripts/migrate-ai-layout.py
         - scripts/test-migrate-ai-layout.py
@@ -224,6 +226,7 @@ tests:
         - scripts/heavy_cache_report.py
         - scripts/heavy_reuse_report.py
         - scripts/heavy_failfirst.py
+        - scripts/heavy_leaf.py
         - scripts/heavy_sccache_server.py
         - scripts/heavy_event.py
         # Its test, heavy_tests/test_heavy_watch.py, is picked up by the same unittest discovery.
@@ -236,6 +239,7 @@ tests:
         - scripts/heavy_dedup.py
         - scripts/tree_view.py
         - scripts/broker_view.py
+        - scripts/dev_anomalies.py
         - scripts/heavy_tests/
         # The gate script runs the broker's unittest line itself.
         - scripts/gates.sh
@@ -249,6 +253,7 @@ tests:
         - scripts/heavy_cache_report.py
         - scripts/heavy_reuse_report.py
         - scripts/heavy_failfirst.py
+        - scripts/heavy_leaf.py
         - scripts/heavy_sccache_server.py
         - scripts/heavy_event.py
         - scripts/heavy_watch.py
@@ -260,6 +265,7 @@ tests:
         - scripts/heavy_dedup.py
         - scripts/tree_view.py
         - scripts/broker_view.py
+        - scripts/dev_anomalies.py
         - scripts/heavy_tests/
         - scripts/gates.sh
       command: bash scripts/gates.sh broker

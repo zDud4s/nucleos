@@ -99,7 +99,7 @@ class WiringTests(unittest.TestCase):
 
     # ---- helpers -------------------------------------------------------------------
     def broker(self, tag: str, repo: Path, disk_busy: int = 10, **extra: str) -> subprocess.Popen:
-        env = {k: v for k, v in os.environ.items() if not k.startswith("NUCLEOS_HEAVY")}
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("NUCLEOS_HEAVY", "BASH_"))}
         env.update(
             NUCLEOS_HEAVY_LOCAL="1",
             NUCLEOS_HEAVY_DIR=str(self.state),

@@ -6,6 +6,16 @@
 //! `governance::budget::unmeasured_usd`: neither is restated here. Only the judge sum is local,
 //! because `judge_spend` has no per-tree scope. The token estimate for top-level sessions
 //! (`devtime_messages`) is not part of this figure.
+//!
+//! There is no maintained per-root counter: the plan of
+//! [`TREE_RUN_COSTS_BY_ROOT_SQL`] is index-backed. `work_nodes` is SEARCHed by `work_nodes_root`
+//! (`root_id=?`), `work_node_runs` by its node key and `runs` by its rowid primary key, with no
+//! SCAN of any of them (guarded by `tree_cost::tests::tree_run_costs_by_root_searches_work_nodes_by_root_index`
+//! and `plan_guard_tests::tree_run_costs_by_root_id_never_scans_the_big_tables`). The work is
+//! proportional to the runs of ONE tree (tens to a few hundred PK lookups, well under a few ms),
+//! not to the size of `runs`, so a counter would add a write-path consistency risk for no gain.
+//! `tree_journal` and `tree_overview` do not aggregate run cost themselves. A counter is worth
+//! adding only if a plan guard turns red or a single tree reaches many thousands of runs.
 
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
