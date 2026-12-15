@@ -21,6 +21,7 @@ vi.mock("../diagrams/journey/JourneyStrip", () => ({
     </>
   ),
 }));
+vi.mock("../diagrams/capacity/Capacity", () => ({ Capacity: () => <span>queues</span> }));
 
 afterEach(cleanup);
 
@@ -35,6 +36,11 @@ describe("Operation page", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "awaiting" }));
     expect(navigate).toHaveBeenLastCalledWith({ to: "/waiting" });
+  });
+
+  it("mounts the queues in the capacity slot", () => {
+    render(<Operation />);
+    expect(screen.getByRole("region", { name: "capacity" }).textContent).toBe("queues");
   });
 
   it("holds a capacity slot another view can fill", () => {

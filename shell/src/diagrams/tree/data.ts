@@ -1,4 +1,5 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef } from "react";
 import { apiFetch } from "../../data/client";
 import { POLL } from "../../data/poll";
 
@@ -8,6 +9,8 @@ export interface JobBranch {
   state: string;
   node_id?: string | null;
   parent?: string | null;
+  merge_request_id?: unknown;
+  conflict_request_id?: unknown;
   park?: {
     waits_for?: string | string[] | null;
     decision_id?: string | null;
@@ -37,7 +40,11 @@ export interface TreeJob {
   feature_branch: string | null;
   state: string;
   waiting_after: { tree?: string; reason?: string } | null;
-  manifest: { branches: Record<string, JobBranch>; landing?: string | null };
+  manifest: {
+    branches: Record<string, JobBranch>;
+    landing?: string | null;
+    final_fix?: { state?: string | null } | null;
+  };
   pending_starts: { name: string; since: string; reason: string }[];
   open_decisions: OpenDecision[];
   ladder?: Record<string, Ladder>;
@@ -57,9 +64,12 @@ export interface NodeTree {
   nodes: WorkNode[];
 }
 
+const jobKey = (treeId: string) => ["tree-diagram", "job", treeId] as const;
+const nodesKey = (rootId: string | null) => ["tree-diagram", "nodes", rootId] as const;
+
 export function useTreeJob(treeId: string) {
   return useQuery({
-    queryKey: ["tree-diagram", "job", treeId],
+    queryKey: jobKey(treeId),
     queryFn: () => apiFetch<TreeJob>(`/trees/${encodeURIComponent(treeId)}`),
     refetchInterval: POLL.trees,
     retry: false,
@@ -68,10 +78,30 @@ export function useTreeJob(treeId: string) {
 
 export function useNodeTree(rootId: string | null) {
   return useQuery({
-    queryKey: ["tree-diagram", "nodes", rootId],
+    queryKey: nodesKey(rootId),
     queryFn: () => apiFetch<NodeTree>(`/nodes/tree/${encodeURIComponent(rootId ?? "")}?view=brief`),
     refetchInterval: POLL.trees,
     enabled: rootId !== null,
     retry: false,
   });
+}
+
+/**
+ * Reads again as soon as the ops stream or the tree journal moves past a new seq. The queries'
+ * own interval stays as the fallback when there is no stream.
+ */
+export function useRefreshOnSeq(treeId: string, rootId: string | null, opsSeq: number, journalSeq: number) {
+  const client = useQueryClient();
+  const seen = useRef<string | null>(null);
+  useEffect(() => {
+    const mark = `${opsSeq}/${journalSeq}`;
+    const first = seen.current === null;
+    if (seen.current === mark) return;
+    seen.current = mark;
+    if (first) return;
+    void client.invalidateQueries({ queryKey: jobKey(treeId) }, { cancelRefetch: false });
+    if (rootId !== null) {
+      void client.invalidateQueries({ queryKey: nodesKey(rootId) }, { cancelRefetch: false });
+    }
+  }, [client, treeId, rootId, opsSeq, journalSeq]);
 }

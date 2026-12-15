@@ -27,6 +27,8 @@ export const BRANCH_HUE: Readonly<Record<string, StateKey>> = {
 
 const WORKING = new Set(["building", "gating", "reviewing", "fixing"]);
 const SETTLED = new Set(["merged", "done", "dropped"]);
+const FINAL_FIX = new Set(["requested", "running", "parked"]);
+const RESCUED = /after (\d+) automatic fixes and a rescue run/i;
 
 export type WaitReason = "decision" | "waits_for" | "after" | "pending start" | "merge queue" | "final verification";
 
@@ -73,11 +75,29 @@ function waitOf(job: TreeJob, branch: JobBranch, decision: OpenDecision | null):
   const pending = job.pending_starts.find((p) => p.name === branch.name);
   if (pending !== undefined) return ["pending start", pending.reason];
   if (branch.state === "queued" && job.waiting_after !== null) return ["after", job.waiting_after.tree ?? null];
-  if (branch.state === "green") return ["merge queue", null];
+  if (branch.state === "green" || (branch.merge_request_id && !SETTLED.has(branch.state))) {
+    return ["merge queue", null];
+  }
   return [null, null];
 }
 
-function branchNode(job: TreeJob, branch: JobBranch): Omit<TreeNodeModel, "key" | "nodeId" | "parentKey" | "label"> {
+/**
+ * The daemon's ladder when it sends one. Without it, the only count it states in words is the one
+ * in the question it parks on after the rescue run; nothing else is guessed.
+ */
+function ladderOf(job: TreeJob, branch: JobBranch, decision: OpenDecision | null): Ladder | null {
+  const sent = job.ladder?.[branch.name];
+  if (sent !== undefined) return sent;
+  const hit = RESCUED.exec(decision?.question ?? branch.park?.question ?? "");
+  return hit === null ? null : { fixes: Number(hit[1]), fix_cap: Number(hit[1]), rescued: true };
+}
+
+/** The merge link is blocked by a red branch or by an open conflict with its parent. */
+export function linkBlocked({ state, branch }: TreeNodeModel): boolean {
+  return state === "red" || Boolean(branch?.conflict_request_id && !SETTLED.has(branch.state));
+}
+
+function branchNode(job: TreeJob,branch: JobBranch): Omit<TreeNodeModel, "key" | "nodeId" | "parentKey" | "label"> {
   const decision = job.open_decisions.find((d) => d.branch === branch.name) ?? null;
   const [wait, waitDetail] = waitOf(job, branch, decision);
   return {
@@ -88,7 +108,7 @@ function branchNode(job: TreeJob, branch: JobBranch): Omit<TreeNodeModel, "key" 
     waitDetail,
     working: WORKING.has(branch.state),
     decision,
-    ladder: job.ladder?.[branch.name] ?? null,
+    ladder: ladderOf(job, branch, decision),
   };
 }
 
@@ -98,7 +118,9 @@ function rootNode(job: TreeJob): Omit<TreeNodeModel, "key" | "nodeId" | "parentK
   const decision = job.open_decisions.find((d) => !d.branch || job.manifest.branches[d.branch] === undefined) ?? null;
   const finished = job.state === "finished";
   const verifying =
-    !finished && branches.length > 0 && !job.manifest.landing && branches.every((b) => SETTLED.has(b.state));
+    !finished &&
+    (FINAL_FIX.has(job.manifest.final_fix?.state ?? "") ||
+      (branches.length > 0 && !job.manifest.landing && branches.every((b) => SETTLED.has(b.state))));
   const wait: WaitReason | null =
     decision !== null ? "decision" : job.waiting_after !== null ? "after" : verifying ? "final verification" : null;
   return {

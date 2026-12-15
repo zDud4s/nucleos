@@ -20,6 +20,9 @@ vi.mock("@xyflow/react", () => ({
   ),
 }));
 
+const navigate = vi.fn();
+vi.mock("@tanstack/react-router", () => ({ useRouter: () => ({ navigate }) }));
+
 afterEach(cleanup);
 
 const items = Array.from({ length: MAX_TOKENS + 2 }, (_, i) => ({ id: `r${i}`, kind: "run", state: "running", age_s: 60 }));
@@ -35,13 +38,24 @@ const noop = () => undefined;
 
 describe("JourneyStrip", () => {
   it("shows each stage's count, oldest age and tokens, folding the excess into +k", () => {
-    render(<JourneyStrip snapshot={snapshot} onOpenStage={noop} onOpenAwaiting={noop} />);
-    const work = screen.getByRole("button", { name: `work, ${items.length}` });
-    expect(work.title).toContain("oldest 1h");
+    const { container } = render(<JourneyStrip snapshot={snapshot} onOpenStage={noop} onOpenAwaiting={noop} />);
+    const work = container.querySelector('[data-stage="work"]')!;
+    expect(screen.getByRole("button", { name: `work, ${items.length}` }).title).toContain("oldest 1h");
     expect(work.querySelectorAll("[data-token]")).toHaveLength(MAX_TOKENS);
     expect(work.textContent).toContain("+2");
     expect(screen.getByRole("button", { name: "spec, never observed" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "merge, 1" }).textContent).toContain("decision");
+    expect(container.querySelector('[data-stage="merge"]')!.textContent).toContain("decision");
+  });
+
+  it("makes each token its own target: a waiting one opens the queue, another its stage", () => {
+    const onOpenStage = vi.fn();
+    const onOpenAwaiting = vi.fn();
+    render(<JourneyStrip snapshot={snapshot} onOpenStage={onOpenStage} onOpenAwaiting={onOpenAwaiting} />);
+    fireEvent.click(screen.getByRole("button", { name: "v1, decision" }));
+    expect(onOpenAwaiting).toHaveBeenCalledOnce();
+    expect(onOpenStage).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "r0" }));
+    expect(onOpenStage).toHaveBeenCalledWith(expect.objectContaining({ id: "work" }));
   });
 
   it("opens the stage's entity, and all that awaits the owner", () => {
@@ -52,6 +66,15 @@ describe("JourneyStrip", () => {
     expect(onOpenStage).toHaveBeenCalledWith(expect.objectContaining({ id: "merge", entity: "vcs_requests" }));
     fireEvent.click(screen.getByRole("button", { name: "awaiting you, 1" }));
     expect(onOpenAwaiting).toHaveBeenCalledOnce();
+  });
+
+  it("opens a run's own page from its token", () => {
+    const run: OpsSnapshot = { seq: 1, stages: [{ stage: "work", count: 1, items: [{ id: "42", kind: "run", state: "running" }] }] };
+    const onOpenStage = vi.fn();
+    render(<JourneyStrip snapshot={run} onOpenStage={onOpenStage} onOpenAwaiting={noop} />);
+    fireEvent.click(screen.getByRole("button", { name: "42" }));
+    expect(navigate).toHaveBeenCalledWith({ to: "/runs/$runId", params: { runId: "42" } });
+    expect(onOpenStage).not.toHaveBeenCalled();
   });
 
   it("moves a comet only for a real event, and none while paused", () => {

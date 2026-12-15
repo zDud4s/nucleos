@@ -216,6 +216,7 @@ async fn write_manifest(
     manifest: &str,
     updated_at: &str,
 ) -> Result<(), DecisionError> {
+    super::store::record_branches(conn, tree_id, manifest, "decision").await?;
     let updated = sqlx::query("UPDATE tree_jobs SET manifest = ?, updated_at = ? WHERE id = ?")
         .bind(manifest)
         .bind(updated_at)

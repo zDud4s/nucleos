@@ -88,6 +88,8 @@ export function causeWord(state: string, cause: string | null = null): Cause | n
 
 export interface Token {
   id: string;
+  /** The daemon's entity kind (`run`, `job`, `vcs`…): says which page a token opens. */
+  kind: string;
   label: string;
   state: StateKey;
   cause: Cause | null;
@@ -225,6 +227,7 @@ function toToken({ item, cause }: Held): Token {
   const state = waits ? "waiting" : stateKey(item.state);
   return {
     id: item.id,
+    kind: item.kind,
     label: item.label ?? item.id,
     state,
     cause: waits ? "decision" : causeWord(item.state, cause),

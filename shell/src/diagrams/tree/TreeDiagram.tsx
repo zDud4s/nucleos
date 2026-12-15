@@ -1,15 +1,15 @@
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { useProjectStates } from "../../data/project-states";
 import { composeCost, type TreeCost } from "../../data/trees";
-import { ErrorNote } from "../../ui";
+import { Button, ErrorNote } from "../../ui";
 import { CometLayer } from "../common/Comet";
-import { DvRoot } from "../common/Pause";
+import { DvRoot, usePause } from "../common/Pause";
 import { hueFor, octilinearPath, SELECTION_CYAN } from "../common/encoding";
 import { Glyph, LinkPath, OuterArc, Waves } from "../common/encoding.tsx";
 import type { OpsStore } from "../common/opsStore";
 import type { OpsTransition } from "../common/opsTypes";
-import { useNodeTree, useTreeJob } from "./data";
-import { branchMachine, buildTree, ladderLine, ladderTicks, layout, type TreeNodeModel } from "./model";
+import { useNodeTree, useRefreshOnSeq, useTreeJob } from "./data";
+import { branchMachine, buildTree, ladderLine, ladderTicks, layout, linkBlocked, type TreeNodeModel } from "./model";
 import { NodePanel } from "./NodePanel";
 
 const COL = 130;
@@ -89,6 +89,11 @@ function Node({
   );
 }
 
+function PauseToggle() {
+  const { paused, setPaused } = usePause();
+  return <Button onClick={() => setPaused(!paused)}>{paused ? "Resume motion" : "Pause motion"}</Button>;
+}
+
 /**
  * The living tree of one job: hierarchy left to right from the landing target, each node painted by
  * its branch. Comets fire only for real transition events of a drawn node.
@@ -98,17 +103,22 @@ export function TreeDiagram({
   cost,
   store,
   onViewDiff,
+  journalSeq = 0,
 }: {
   treeId: string;
   cost: TreeCost;
   /** The page's one live stream, shared by every tree on it. */
   store: OpsStore;
   onViewDiff: (branch: string) => void;
+  /** Highest `tree_journal` seq the page has read for this tree. */
+  journalSeq?: number;
 }) {
   const job = useTreeJob(treeId);
   const nodes = useNodeTree(job.data?.root_node_id ?? null);
   const states = useProjectStates(job.data?.project_id ?? null);
   const [selected, setSelected] = useState<string | null>(null);
+  const opsSeq = useSyncExternalStore(store.subscribe, () => store.getState().seq);
+  useRefreshOnSeq(treeId, job.data?.root_node_id ?? null, opsSeq, journalSeq);
 
   if (job.isError || nodes.isError) return <ErrorNote>The tree map could not be read.</ErrorNote>;
   if (!job.data?.manifest?.branches || !nodes.data?.nodes) return null;
@@ -140,12 +150,15 @@ export function TreeDiagram({
 
   return (
     <DvRoot className="flex flex-col gap-2">
+      <div className="flex justify-end">
+        <PauseToggle />
+      </div>
       <div className="overflow-x-auto">
         <svg width={width} height={height} role="group" aria-label="Tree map">
           {placed.map(({ node }) => {
             const ends = edge(node);
             return ends ? (
-              <LinkPath key={node.key} linkKey={node.key} {...ends} blocked={node.state === "red"} />
+              <LinkPath key={node.key} linkKey={node.key} {...ends} blocked={linkBlocked(node)} />
             ) : null;
           })}
           <g data-landing={held ? "held" : "master"}>
