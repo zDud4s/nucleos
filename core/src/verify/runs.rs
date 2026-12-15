@@ -202,9 +202,19 @@ pub async fn timed_gate(
         finished_at: &finished_at,
         output_tail: output_tail.as_deref(),
     };
-    if let Err(error) = record(pool, &row).await {
-        tracing::warn!(origin = ctx.origin, origin_id = ?ctx.origin_id, %error,
-            "could not record the gate in verify_runs; the verdict stands");
+    match record(pool, &row).await {
+        Ok(id) => {
+            // `tail` above keeps only the end; the names are read from the whole output, replacing
+            // the unnamed marker `record` stored for a red row.
+            if let GateOutcome::Failed { output, .. } = &outcome
+                && let Some(failures) = crate::verify::failures::extract(output)
+                && let Err(error) = set_failed_tests(pool, id, &failures).await
+            {
+                tracing::warn!(%error, id, "could not record the gate's failed test ids");
+            }
+        }
+        Err(error) => tracing::warn!(origin = ctx.origin, origin_id = ?ctx.origin_id, %error,
+            "could not record the gate in verify_runs; the verdict stands"),
     }
     outcome
 }
