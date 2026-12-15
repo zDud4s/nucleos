@@ -210,18 +210,22 @@ async fn finish_row(
     gate_status: Option<&str>,
     output: Option<&str>,
 ) {
-    let written = sqlx::query(
-        "UPDATE job_nodes SET status = ?, gate_status = ?, gate_output = ?
-         WHERE job_id = ? AND node_id = ? AND round = ? AND ordinal IS NULL
-           AND status IN ('pending','running')",
+    let written = super::recorded::record_on(
+        pool,
+        super::recorded::Watch::job_nodes(job.id),
+        "command_verdict",
+        sqlx::query(
+            "UPDATE job_nodes SET status = ?, gate_status = ?, gate_output = ?
+             WHERE job_id = ? AND node_id = ? AND round = ? AND ordinal IS NULL
+               AND status IN ('pending','running')",
+        )
+        .bind(status)
+        .bind(gate_status)
+        .bind(output.map(super::gate::gate_output_tail))
+        .bind(job.id)
+        .bind(&node.id)
+        .bind(instance.round),
     )
-    .bind(status)
-    .bind(gate_status)
-    .bind(output.map(super::gate::gate_output_tail))
-    .bind(job.id)
-    .bind(&node.id)
-    .bind(instance.round)
-    .execute(pool)
     .await;
     if let Err(error) = written {
         tracing::warn!(job_id = job.id, node = %node.id, %error, "could not record a command node's verdict");

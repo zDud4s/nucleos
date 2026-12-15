@@ -630,13 +630,17 @@ async fn finish_the_job(pool: &SqlitePool, job: &JobRow, outcome: Outcome, items
 
 /// Puts down a pending item whose dependency will not land.
 async fn orphan_item(pool: &SqlitePool, job: &JobRow, ordinal: usize) -> Pass {
-    let marked = sqlx::query(
-        "UPDATE job_nodes SET status = 'orphaned'
-         WHERE job_id = ? AND ordinal = ? AND status = 'pending'",
+    let marked = super::recorded::record_on(
+        pool,
+        super::recorded::Watch::job_nodes(job.id),
+        "dependency_will_not_land",
+        sqlx::query(
+            "UPDATE job_nodes SET status = 'orphaned'
+             WHERE job_id = ? AND ordinal = ? AND status = 'pending'",
+        )
+        .bind(job.id)
+        .bind(ordinal as i64),
     )
-    .bind(job.id)
-    .bind(ordinal as i64)
-    .execute(pool)
     .await;
     match marked {
         // The compare-and-swap matters for the same reason `spawn_node`'s does: two passes

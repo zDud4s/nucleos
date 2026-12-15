@@ -1094,6 +1094,8 @@ async fn daemon_main() -> std::process::ExitCode {
         tokio::spawn(execution::scheduler::run_scheduler(state.clone()));
     }
     background::spawn_conductor_liveness_loop(state.clone());
+    // The decision trigger: logs decision.created/answered (kick + periodic sweep + retention).
+    decision_events::detector::spawn(state.pool.clone());
     // Closes a tree node the moment its run ends; the sweep above stays as the backstop.
     tree_job::run_end::spawn_listener(state.clone());
     // Wakes the session that launched a tree when it lands, is held/abandoned or needs a decision.

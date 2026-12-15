@@ -25,6 +25,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "post_accept_proposals",
     },
     RouteEntry {
+        method: "GET",
+        path: "/decisions/events",
+        purpose: "Get events.",
+        body: Body::None,
+        handler: "get_events",
+    },
+    RouteEntry {
         method: "POST",
         path: "/decisions/triage/rules/run",
         purpose: "Post triage rules run.",

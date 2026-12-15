@@ -182,6 +182,17 @@ pub async fn approve_as(
                 .execute(&mut *tx)
                 .await
                 .map_err(|_| DecisionError::NotFound)?;
+                crate::transition::record(
+                    &mut *tx,
+                    "proposal",
+                    proposal_id,
+                    Some("pending"),
+                    "approved",
+                    "decided",
+                    None,
+                )
+                .await
+                .map_err(|_| DecisionError::NotFound)?;
                 sqlx::query(
                     "INSERT INTO proposal_events (proposal_id, from_status, to_status, note, at)
                      VALUES (?, 'pending', 'approved', ?, ?)",
@@ -303,6 +314,17 @@ pub async fn approve_as(
         .execute(&mut *tx)
         .await
         .map_err(|_| DecisionError::NotFound)?;
+    crate::transition::record(
+        &mut *tx,
+        "proposal",
+        proposal_id,
+        Some("pending"),
+        "approved",
+        "decided",
+        None,
+    )
+    .await
+    .map_err(|_| DecisionError::NotFound)?;
 
     sqlx::query(
         "INSERT INTO proposal_events (proposal_id, from_status, to_status, note, at)
@@ -362,6 +384,17 @@ pub async fn reject(pool: &SqlitePool, proposal_id: i64) -> Result<i64, Decision
         .execute(&mut *tx)
         .await
         .map_err(|_| DecisionError::NotFound)?;
+    crate::transition::record(
+        &mut *tx,
+        "proposal",
+        proposal_id,
+        Some("pending"),
+        "rejected",
+        "decided",
+        None,
+    )
+    .await
+    .map_err(|_| DecisionError::NotFound)?;
 
     sqlx::query(
         "INSERT INTO proposal_events (proposal_id, from_status, to_status, note, at)

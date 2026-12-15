@@ -14,9 +14,11 @@ pub enum Topic {
     Kill,
     Budget,
     Runs,
+    /// A row was appended to `state_transitions` (`transition::record`).
+    Transitions,
 }
 
-const TOPICS: usize = 5;
+const TOPICS: usize = 6;
 
 static SENDERS: LazyLock<[watch::Sender<u64>; TOPICS]> =
     LazyLock::new(|| std::array::from_fn(|_| watch::Sender::new(0)));

@@ -110,6 +110,7 @@ where
             .bind(id)
             .execute(&pool)
             .await;
+            crate::transition::run_ended(&pool, &failed, id, "failed").await;
             warn_on_terminal_write_err(&failed, id, "failed");
             super::lifecycle::release_claims_if_over(&pool, id).await;
         }
@@ -331,6 +332,7 @@ pub(super) fn spawn_run(
             .bind(id)
             .execute(&pool)
             .await;
+            crate::transition::run_ended(&pool, &failed, id, "failed").await;
             warn_on_terminal_write_err(&failed, id, "failed");
             if matches!(&failed, Ok(result) if result.rows_affected() == 1) {
                 let _ = crate::feed::append(
@@ -719,6 +721,7 @@ pub(super) fn spawn_run(
                     .bind(id)
                     .execute(&pool)
                     .await;
+                    crate::transition::run_ended(&pool, &completed, id, terminal_status).await;
                     warn_on_terminal_write_err(&completed, id, terminal_status);
                     if completed.is_ok() {
                         super::run_events::wake(id);
@@ -975,6 +978,7 @@ pub(super) fn spawn_run(
                     .bind(id)
                     .execute(&pool)
                     .await;
+                    crate::transition::run_ended(&pool, &failed, id, "failed").await;
                     warn_on_terminal_write_err(&failed, id, "failed");
                     // The CLI never ran on any attempt: infrastructure, not the model's work.
                     if matches!(&failed, Ok(result) if result.rows_affected() == 1)
@@ -1041,6 +1045,7 @@ pub(super) fn spawn_run(
                     .bind(id)
                     .execute(&pool)
                     .await;
+                    crate::transition::run_ended(&pool, &timed_out, id, "timed_out").await;
                     warn_on_terminal_write_err(&timed_out, id, "timed_out");
                     if matches!(&timed_out, Ok(result) if result.rows_affected() == 1) {
                         // A deadline is not a verdict on the work, so the router hears `error`
@@ -1146,6 +1151,7 @@ pub(in crate::execution::runs) async fn account_for_launch(
             .bind(id)
             .execute(pool)
             .await;
+            crate::transition::run_ended(pool, &failed, id, "failed").await;
             warn_on_terminal_write_err(&failed, id, "failed");
             if matches!(&failed, Ok(result) if result.rows_affected() == 1) {
                 let _ = crate::feed::append(
@@ -1203,6 +1209,7 @@ pub(super) async fn fail_provisioning(
         .execute(&state.pool)
     })
     .await;
+    crate::transition::run_ended(&state.pool, &failed, id, "failed").await;
     warn_on_terminal_write_err(&failed, id, "failed");
     let subject = crate::feed::run_subject(&state.pool, id).await;
     // Still locked after the retries: that is the database being busy, not the worktree being

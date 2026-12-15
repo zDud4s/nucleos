@@ -1,9 +1,11 @@
 //! Validation of what the extraction agent returns: `parse` turns the agent's raw output into
 //! an `Extraction` of the kind of spec, its criteria, its dependencies and its open questions.
+//! It also answers whether the spec a tree is building has stored criteria.
 
 use std::fmt;
 
 use serde_json::Value;
+use sqlx::SqlitePool;
 
 use crate::spec_backlog::dep_path;
 use crate::spec_backlog::model::{CriterionKind, CriterionStatus, NewCriterion, SpecKind};
@@ -166,6 +168,18 @@ pub fn parse(raw: &str, known_paths: &[String]) -> Result<Extraction, ParseError
         depends_on,
         questions,
     })
+}
+
+/// Whether the spec the tree `tree_id` builds has acceptance criteria. False for a tree no spec
+/// names.
+pub async fn tree_has_criteria(pool: &SqlitePool, tree_id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM specs s JOIN spec_criteria c ON c.spec_id = s.id \
+         WHERE s.tree_id = ?)",
+    )
+    .bind(tree_id)
+    .fetch_one(pool)
+    .await
 }
 
 #[cfg(test)]
