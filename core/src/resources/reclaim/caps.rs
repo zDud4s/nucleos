@@ -228,7 +228,9 @@ pub async fn enforce_caps(
                     continue;
                 }
                 let site = (*site).clone();
-                if let Some(pending) = super::evaluate_site(pool, &owners, site, now, dry_run).await? {
+                if let Some(pending) =
+                    super::evaluate_site(pool, &owners, site, now, dry_run).await?
+                {
                     due.push(pending);
                 }
             }
