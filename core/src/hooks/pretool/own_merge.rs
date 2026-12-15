@@ -19,6 +19,8 @@
 //!   shared branch.
 //!
 //! A merge into any other branch, a push, a deploy and a tag are not this and keep requiring approval.
+//! An allowed merge outside this grant that git's own hook would refuse is denied up front
+//! (`queued_git`).
 
 use std::path::Path;
 use std::time::Instant;
@@ -27,6 +29,23 @@ use sqlx::SqlitePool;
 
 use super::approved_ticket;
 use crate::task_claims::approved_merges;
+
+/// Whether the run is a node of a tree job. A lookup that fails is a no.
+pub(super) async fn is_tree_leaf(pool: &SqlitePool, run_id: i64) -> bool {
+    tree_job_of(pool, run_id).await.is_some()
+}
+
+async fn tree_job_of(pool: &SqlitePool, run_id: i64) -> Option<String> {
+    sqlx::query_scalar::<_, Option<String>>(
+        "SELECT tree_job_id FROM work_nodes WHERE run_id = ? LIMIT 1",
+    )
+    .bind(run_id.to_string())
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .flatten()
+}
 
 /// Whether the merge `source` -> `target`, run in `merge_root`, is a tree leaf's own sync.
 pub(super) async fn is_leaf_sync_merge(
@@ -50,13 +69,7 @@ pub(super) async fn is_leaf_sync_merge(
         _ => return false,
     }
 
-    let Ok(Some(Some(job_id))) = sqlx::query_scalar::<_, Option<String>>(
-        "SELECT tree_job_id FROM work_nodes WHERE run_id = ? LIMIT 1",
-    )
-    .bind(run_id.to_string())
-    .fetch_optional(pool)
-    .await
-    else {
+    let Some(job_id) = tree_job_of(pool, run_id).await else {
         return false;
     };
     let Ok(Some(job)) = crate::tree_job::store::load(pool, &job_id).await else {
