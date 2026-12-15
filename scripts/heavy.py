@@ -123,6 +123,10 @@ MUTEX_WAIT_CAP_X = 4.0
 # Measurement (2026-10-07, "broker mutex busy" fail-opens): an acquisition that waits or
 # holds longer than this, and every timeout, gets a row in `mutex.jsonl`.
 MUTEX_TRACE_S = 1.0
+# A lock dir younger than this is never reclaimable (the ownerless fallback needs > 5 s and a
+# live-owner check needs a dead owner), so _stale() answers without opening `owner`: on Windows
+# that open lacks FILE_SHARE_DELETE and stalls the holder's unlink (~1 s of retries) once per poll.
+MUTEX_FRESH_S = 1.0
 STILL_ACTIVE = 259
 DEFAULT_CAPACITY = 4
 # Predicted peak memory (p90 of the class, costs.json) from which a request weighs
@@ -137,6 +141,8 @@ EXIT_STALLED = 76
 EXIT_SPAWN_FAILED = 71  # sysexits EX_OSERR; core/src/verify/exec.rs reads it
 SPAWN_FAILED_MARKER = "heavy: spawn failed: "
 DEFAULT_STALL_S = 600.0
+# Seconds kept between heavy.py's own wait cap and the Bash tool's default timeout (see wait_max_s).
+BASH_MARGIN_S = 30.0
 # Per-kind cap: at most DEFAULT_CAP_MAX brokers whose --agent starts with DEFAULT_CAP_PREFIX in
 # flight at once (leaf self-checks), so one target slot stays free for the gate.
 DEFAULT_CAP_PREFIX = "leaf-"
@@ -343,9 +349,10 @@ class Mutex:
     for over 5 s; age alone never condemns a live owner), or when the owner is this very process and it does not hold it; a stale one is
     removed and the acquisition retried."""
 
-    def __init__(self, state_dir: Path, timeout: float = MUTEX_WAIT_S):
+    def __init__(self, state_dir: Path, timeout: float = MUTEX_WAIT_S, quiet: bool = False):
         self.path = Path(state_dir) / ".mutex"
         self.timeout = timeout
+        self.quiet = quiet  # a skippable caller: MutexBusy without a `timeout` trace row
         self.held = False
         try:
             self.site = sys._getframe(1).f_code.co_name
@@ -404,6 +411,9 @@ class Mutex:
             age = time.time() - self.path.stat().st_mtime
         except OSError:
             return False  # vanished meanwhile: the retry will take it
+        if age < MUTEX_FRESH_S:
+            # Not reading `owner` also defers the own-pid rule below by under MUTEX_FRESH_S.
+            return False
         try:
             owner = json.loads((self.path / "owner").read_text())
             if owner.get("pid") == os.getpid() and str(self.path) not in _MUTEX_HELD:
@@ -478,7 +488,8 @@ class Mutex:
                 attempts = self.n_exists + self.n_perm
                 if (now > deadline and attempts >= min_attempts) or now > hard_cap:
                     self.waited = now - t0
-                    self._trace_timeout()
+                    if not self.quiet:
+                        self._trace_timeout()
                     raise MutexBusy("broker mutex busy")
                 time.sleep(MUTEX_POLL_S)
         self.held = True
@@ -822,14 +833,23 @@ def capacity() -> int:
 
 
 def wait_max_s(opt, agent) -> float:
-    """--wait-max > NUCLEOS_HEAVY_WAIT_MAX > unbounded (inf). AGENT_WAIT_MAX_S and
-    CALLER_WAIT_MAX_S stay as constants for importers; they are no longer the default cap."""
+    """--wait-max > NUCLEOS_HEAVY_WAIT_MAX > the child run's Bash timeout minus BASH_MARGIN_S
+    (`BASH_DEFAULT_TIMEOUT_MS`, set by the daemon for its CLI children) > unbounded (inf).
+    The last bound keeps exit 75 ("busy, retry") ahead of the Bash tool killing the call, which
+    would leave the leaf no answer to record. AGENT_WAIT_MAX_S and CALLER_WAIT_MAX_S stay as
+    constants for importers; they are no longer the default cap."""
     for raw in (opt, os.environ.get("NUCLEOS_HEAVY_WAIT_MAX")):
         try:
             if raw not in (None, "") and float(raw) > 0:
                 return float(raw)
         except ValueError:
             pass
+    try:
+        bash_s = float(os.environ.get("BASH_DEFAULT_TIMEOUT_MS", "")) / 1000.0
+        if 0 < bash_s < float("inf"):
+            return max(BASH_MARGIN_S, bash_s - BASH_MARGIN_S)
+    except ValueError:
+        pass
     return float("inf")
 
 
@@ -981,16 +1001,85 @@ def _queue_order(items: list[tuple[Path, dict]], state: Path | None = None, aliv
             prio = max(0, prio - int(max(0, now - arrival) / 1e9 // step))
         return prio, arrival
 
-    # Round-robin across trees: inside one effective priority, an entry's rank is its position
-    # among its own tree's entries (by arrival), so trees alternate and none can monopolise.
+    # Oldest spec first: inside one effective priority, a waiter older than TREE_STARVE_S is served
+    # in arrival order (so a young tree is never starved); the rest go final gates (a request on a
+    # feature/spec branch, not `tree/<id>/<leaf>`) before leaf gates, then by the age of their tree
+    # (first time the broker saw it), then by arrival.
+    ages = _tree_ages(state, items)
+
+    def final(rec: dict) -> bool:
+        br = str(rec.get("branch") or "")
+        return bool(br) and not br.startswith("tree/")
+
+    def key(it: tuple[Path, dict]) -> tuple:
+        prio, arrival = keyed[id(it)]
+        if arrival > 0 and now - arrival > TREE_STARVE_S * 1e9:
+            return (prio, 0, 0, arrival, arrival)
+        age = ages.get(str(it[1].get("tree") or ""), arrival)
+        return (prio, 1, 0 if final(it[1]) else 1, age, arrival)
+
     keyed = {id(it): base(it) for it in items}
-    rank: dict[int, int] = {}
-    seen: dict[tuple, int] = {}
-    for it in sorted(items, key=lambda i: (keyed[id(i)], i[0].name)):
-        grp = (keyed[id(it)][0], _tree_key(it[1]))
-        rank[id(it)] = seen.get(grp, 0)
-        seen[grp] = rank[id(it)] + 1
-    return sorted(items, key=lambda it: (keyed[id(it)][0], rank[id(it)], keyed[id(it)][1]))
+    return sorted(items, key=lambda it: (key(it), it[0].name))
+
+
+TREE_STARVE_S = 1200.0  # a waiter this old is served in arrival order, whatever its tree or class
+TREE_SEEN_RETENTION_S = 7 * 86400.0  # a tree key unseen this long is forgotten
+
+
+def _tree_ages(state: Path | None, items: list[tuple[Path, dict]]) -> dict[str, int]:
+    """Tree id -> the epoch_ns the broker first saw it, persisted in `<state>/tree_seen.json`
+    (a tree not recorded yet is first seen at its earliest queued arrival). Best-effort writes:
+    a lost race only forgets a first-seen time, which the next call re-derives. Never raises."""
+    first: dict[str, int] = {}
+    for f, r in items:
+        t = str(r.get("tree") or "")
+        if t:
+            first[t] = min(first.get(t, 1 << 62), _epoch_ns(f) or time.time_ns())
+    if not first:
+        return {}
+    if state is None:
+        return first
+    path = state / "tree_seen.json"
+    try:
+        seen = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(seen, dict):
+            seen = {}
+    except (OSError, ValueError):
+        seen = {}
+    changed = False
+    for t, ns in first.items():
+        old = seen.get(t)
+        if not isinstance(old, int) or ns < old:
+            seen[t] = ns
+            changed = True
+    out = {t: int(seen[t]) for t in first}
+    if changed:
+        cut = time.time_ns() - int(TREE_SEEN_RETENTION_S * 1e9)
+        seen = {t: v for t, v in seen.items() if isinstance(v, int) and (v > cut or t in first)}
+        try:
+            tmp = path.with_name(f"tree_seen.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(seen), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+    return out
+
+
+def _git_branch(cwd: str) -> str:
+    """The checked-out branch of `cwd` ("" when detached, not a repo or git is slow)."""
+    try:
+        r = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=cwd, timeout=5,
+                           capture_output=True, text=True, check=False)
+        out = r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return "" if out == "HEAD" else out
+
+
+def _branch_tree_id(branch: str) -> str | None:
+    """`x` of a `tree/x/<leaf>` branch, else None."""
+    parts = branch.split("/")
+    return parts[1] if len(parts) >= 3 and parts[0] == "tree" and parts[1] else None
 
 
 def _tree_key(rec: dict) -> str | None:
@@ -3216,18 +3305,19 @@ def _watch_stall(proc, job, in_job: bool, stats: dict, limit: float, stop,
         return
 
 
-def _update_own_held(directory: Path, me_ctime, fields: dict) -> bool:
+def _update_own_held(directory: Path, me_ctime, fields: dict, wait: float = 1.0) -> bool:
     """Merge `fields` into this process's own `held/<pid>` record, atomically and under the Mutex
     (drop_token_weight rewrites the same file). Never creates a record: it needs the one this
     very process wrote (same pid and creation time). The replacement keeps the original's
     mtime/atime, because the settle window and status read the admission time from it. Never
-    raises; False when nothing was written."""
+    raises; False when nothing was written. `wait` 0 tries the Mutex once and skips quietly
+    (no timeout trace row) when it is busy."""
     # Its own tmp name (not drop_token_weight's `.held-<pid>.tmp`), and only a tmp this call
     # wrote is ever unlinked: a Mutex timeout must not delete the other writer's file.
     tmp = Path(directory) / f".held-{os.getpid()}.upd.tmp"
     created = False
     try:
-        with Mutex(directory, 1.0):
+        with Mutex(directory, wait, quiet=wait <= 0):
             path = Path(directory) / "held" / str(os.getpid())
             rec = json.loads(path.read_text(encoding="utf-8"))
             if rec.get("pid") != os.getpid() or rec.get("ctime") != me_ctime:
@@ -3524,7 +3614,8 @@ def _watch_held_peak(directory: Path, job, stop: threading.Event, extra: dict | 
             peak = hc.job_peak_mem_mb(job) if (hc is not None and job is not None) else None
             if peak is not None and peak != last:
                 fields["peak_mb_so_far"] = peak
-            if fields and _update_own_held(directory, me_ctime, fields):
+            # try-once: a busy Mutex skips this tick, `pending` stays and the next tick retries
+            if fields and _update_own_held(directory, me_ctime, fields, wait=0):
                 pending = {}
                 if "peak_mb_so_far" in fields:
                     last = fields["peak_mb_so_far"]
@@ -4912,6 +5003,84 @@ def _cost_mod():
         return None
 
 
+def _anomaly_trigger(directory: Path, row: dict) -> None:
+    """Spawn a detached `dev_anomalies.py tick` at most once per machine per ~15 minutes.
+    Hot path is one stat of anomalies/last_tick. The lock is never released here: the spawned
+    tick removes it as its last step (the trigger never waits), and tick itself refreshes
+    last_tick. A stale lock (>300 s) is replaced. Silent and never raises."""
+    lock = None
+    try:
+        if row.get("exit") == 75 or os.environ.get("NUCLEOS_DEV_ANOMALIES") == "0":
+            return
+        adir = directory / "anomalies"
+        try:
+            if time.time() - os.stat(str(adir / "last_tick")).st_mtime < 900:
+                return
+        except FileNotFoundError:
+            pass
+        adir.mkdir(parents=True, exist_ok=True)
+        lock = adir / "tick.lock"
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        fd = None
+        for attempt in range(2):
+            try:
+                fd = os.open(str(lock), flags)
+                break
+            except FileExistsError:
+                if attempt == 1:
+                    return
+                try:
+                    if time.time() - lock.stat().st_mtime <= 300:
+                        return
+                    lock.unlink()
+                except FileNotFoundError:
+                    pass
+        if fd is None:
+            return
+        os.close(fd)
+        errf = None
+        try:
+            errp = adir / "tick.err"
+            try:
+                if errp.stat().st_size > 64 * 1024:
+                    errp.unlink()
+            except FileNotFoundError:
+                pass
+            errf = open(str(errp), "ab")
+        except Exception:
+            errf = None
+        kw: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+                    "stderr": errf if errf is not None else subprocess.DEVNULL, "close_fds": True}
+        script = Path(__file__).resolve().parent / "dev_anomalies.py"
+        argv = [sys.executable, str(script), "tick"]
+        try:
+            if os.name == "nt":
+                # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW leave the parent's
+                # Job Object, so a kill-on-close job (daemon, tool shell) killed the tick when this
+                # broker exited. CREATE_BREAKAWAY_FROM_JOB leaves it; a job that forbids breakaway
+                # makes Popen raise, so retry once without it.
+                base = 0x8 | 0x200 | 0x08000000
+                try:
+                    subprocess.Popen(argv, creationflags=base | 0x01000000, **kw)
+                except Exception:
+                    subprocess.Popen(argv, creationflags=base, **kw)
+            else:
+                subprocess.Popen(argv, start_new_session=True, **kw)
+        except Exception:
+            try:
+                lock.unlink()
+            except Exception:
+                pass
+        finally:
+            if errf is not None:
+                try:
+                    errf.close()
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
 def append_log(row: dict, directory: Path) -> None:
     """Append one row in ONE write that lands whole: with several brokers finishing at once,
     buffered text-mode writes (split at the buffer size) interleaved their rows."""
@@ -5137,6 +5306,20 @@ def release_cap(directory: Path) -> None:
         pass
 
 
+def leaf_run(args: list[str]) -> int:
+    """`broker_run` behind the leaf limits (scripts/heavy_leaf.py). Fail-open."""
+    try:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import heavy_leaf  # type: ignore
+    except Exception:
+        return broker_run(args)
+    opts, argv = parse_args(args)
+    agent = opts["agent"] or os.environ.get("NUCLEOS_HEAVY_AGENT")
+    return heavy_leaf.gate(agent, argv, state_dir, lambda: broker_run(args))
+
+
 def broker_run(args: list[str], held: bool = False) -> int:
     """The per-kind cap around `_broker_run`: at most `cap_max()` brokers whose `--agent` starts
     with `cap_prefix()` are in flight at once, so one target slot stays free for the gate.
@@ -5341,10 +5524,11 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             cap = max(0.0, min(cap, deadline - time.time()))
         arrival = None
         _, ctime = proc_identity(os.getpid())
+        branch = _git_branch(os.getcwd())
         rec = {
             "pid": os.getpid(), "ctime": ctime, "weight": weight, "prio": prio,
-            "agent": agent, "worktree": os.getcwd(), "argv": argv,
-            "tree": os.environ.get("NUCLEOS_TREE_ID") or None,
+            "agent": agent, "worktree": os.getcwd(), "argv": argv, "branch": branch or None,
+            "tree": _branch_tree_id(branch) or os.environ.get("NUCLEOS_TREE_ID") or None,
         }
         # Claude Code exports its session id to every command it runs; heavy_watch turns it
         # into the session's title. Absent for a terminal, the daemon's own gates, CI.
@@ -5879,6 +6063,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         sys.stderr.write(f"heavy: could not record the fingerprint: {exc}\n")
     _tail_save(tail, directory, row)
     append_log(row, directory)
+    _anomaly_trigger(directory, row)
     if rec.get("dedup_key") and not (stalled or preempted or pressure):
         _dedup_publish(directory, rec, arrival_q, code)
     _release_all(directory, lock_hash, holding, lease)
@@ -6125,6 +6310,7 @@ def _log_test_facts(row: dict, facts, interrupted: bool) -> None:
                        else _final_gate_tree())
         names = facts.flaky_names()
         if names and not interrupted:
+            row["tests_flaky_names"] = names[:8]  # the names the dev-anomalies detector counts
             shown = ", ".join(names[:8]) + (f" and {len(names) - 8} more" if len(names) > 8 else "")
             sys.stderr.write(
                 f"heavy: FLAKY: {len(names)} test(s) failed an attempt and passed on retry "
@@ -6689,7 +6875,7 @@ def main(argv: list[str]) -> int:
                     release_session_slots(state_dir(), os.getpid())
                     maybe_sweep(state_dir())
         try:
-            return broker_run(argv)
+            return leaf_run(argv)
         finally:
             if os.environ.get("NUCLEOS_HEAVY") != "0":
                 maybe_sweep(state_dir())

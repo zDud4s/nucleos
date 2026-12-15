@@ -71,8 +71,9 @@ impl Loop {
         };
         format!(
             "You are going in circles: {what} `{}` ({} times) with nothing changed in between. \
-             Narrow the task to what you can finish with what you already have, or ask for what \
-             is missing with `contract_request`, instead of repeating the call.",
+             Narrow the task to what you can finish with what you already have, or close the node \
+             with Outcome `contract_request` naming what is missing, instead of repeating the \
+             call.",
             self.target, self.count
         )
     }

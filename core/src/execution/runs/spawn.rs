@@ -200,6 +200,13 @@ pub async fn watch_model_request(
     Some(request_tx)
 }
 
+/// PURE. A launch error no retry can cure: Windows os error 206 (command line or file name too
+/// long) and 267 (invalid directory name). Matched on the text, case-insensitively.
+pub(super) fn is_permanent_launch_error(e: &std::io::Error) -> bool {
+    let text = e.to_string().to_lowercase();
+    text.contains("os error 206") || text.contains("os error 267")
+}
+
 /// Whether a run can be a conflict resolution, decided from what the spawner already holds. A
 /// resolution is created never steerable (`NewRun::provisioned`) and its resume and handoff
 /// successors copy `steerable` from it, nothing ever sets it later, so a steerable run is never
@@ -713,6 +720,9 @@ pub(super) fn spawn_run(
                     .execute(&pool)
                     .await;
                     warn_on_terminal_write_err(&completed, id, terminal_status);
+                    if completed.is_ok() {
+                        super::run_events::wake(id);
+                    }
                     let terminal_write_won =
                         matches!(&completed, Ok(result) if result.rows_affected() == 1);
                     // The router hears how this run ended, under the same CAS as every other
@@ -934,8 +944,10 @@ pub(super) fn spawn_run(
                 }
                 Ok(Err(e)) => {
                     // A launch failure means the CLI never ran — no work happened — so retrying
-                    // cannot double-apply a mutation. A 206/267 would only fail again.
-                    let permanent = super::transient::is_permanent_launch_error(&e.to_string());
+                    // cannot double-apply a mutation. A permanent launch error (Windows
+                    // 206/267) cannot be cured by another try.
+                    let permanent = is_permanent_launch_error(&e)
+                        || super::transient::is_permanent_launch_error(&e.to_string());
                     if attempt < max_attempts && !permanent {
                         let _ = crate::feed::append(
                             &pool,
