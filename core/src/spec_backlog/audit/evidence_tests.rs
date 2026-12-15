@@ -351,3 +351,68 @@ async fn by_evidence_off_restores_the_dump_review() {
     let reason = spec.status_reason.as_deref().unwrap_or_default();
     assert!(!reason.starts_with("legacy review: "), "{reason:?}");
 }
+
+#[tokio::test]
+async fn a_citation_outside_the_worktree_counts_as_not_cited() {
+    let fx = Fixture::new(CriterionKind::Behavior, None).await;
+    let outside = fx
+        .worktree
+        .path()
+        .parent()
+        .unwrap()
+        .join(format!("evidence-outside-{}.rs", fx.id));
+    std::fs::write(&outside, LIB_RS).unwrap();
+    let name = outside.file_name().unwrap().to_string_lossy().into_owned();
+    let absolute = outside.to_string_lossy().replace('\\', "/");
+    for cited in [
+        format!("- 1 -> ../{name}:1\n"),
+        format!("- 1 -> {absolute}:1\n"),
+    ] {
+        let reviewer = reviewer(2, Some(&cited));
+
+        fx.run(&reviewer).await;
+
+        let criterion = fx.criterion().await;
+        assert_eq!(criterion.status, CriterionStatus::Unmet, "{cited}");
+        assert!(
+            criterion
+                .evidence
+                .as_deref()
+                .is_some_and(|evidence| evidence.starts_with(GAP_PREFIX)),
+            "{criterion:?}"
+        );
+        assert_eq!(reviewer.calls.load(Ordering::SeqCst), 0, "{cited}");
+    }
+    std::fs::remove_file(&outside).ok();
+}
+
+#[tokio::test]
+async fn the_evidence_reviewer_must_still_be_outside_the_lineage() {
+    let fx = Fixture::new(CriterionKind::Behavior, None).await;
+    let reviewer = reviewer(2, Some("- 1 -> src/lib.rs:1\n"));
+    let lineage = SpecLineage {
+        run_ids: vec!["rev-1".to_owned()],
+        lineage_roots: Vec::new(),
+    };
+    let mode = super::AuditMode {
+        raise_questions: true,
+        declared_implemented: false,
+    };
+
+    let result = audit_with_mode(
+        &fx.pool,
+        &fx.id,
+        fx.worktree.path(),
+        &lineage,
+        &reviewer,
+        &Green,
+        mode,
+    )
+    .await;
+
+    assert!(
+        matches!(result, Err(super::AuditError::ReviewerNotNew { .. })),
+        "{result:?}"
+    );
+    assert_eq!(fx.criterion().await.status, CriterionStatus::Open);
+}
