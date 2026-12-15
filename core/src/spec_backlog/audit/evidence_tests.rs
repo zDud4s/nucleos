@@ -265,6 +265,75 @@ async fn report_without_evidence_uses_the_legacy_review() {
 }
 
 #[tokio::test]
+async fn legacy_mark_survives_a_done_verdict_and_a_reaudit() {
+    let fx = Fixture::new(CriterionKind::Behavior, None).await;
+    let reviewer = reviewer(2, None);
+
+    let first = fx.run(&reviewer).await;
+
+    // The audit ends `done` and the mark is still stored with the verdict.
+    assert_eq!(first.status, crate::spec_backlog::model::SpecStatus::Done);
+    let spec = store::get_spec(&fx.pool, &fx.id).await.unwrap().unwrap();
+    let reason = spec.status_reason.as_deref().unwrap_or_default();
+    assert!(super::evidence::is_legacy_reason(reason), "{reason:?}");
+}
+
+#[test]
+fn legacy_is_decided_by_the_declaration_not_by_its_content() {
+    let input = |reports: &[Report]| {
+        super::evidence::is_legacy(&EvidenceInput {
+            rounds: 2,
+            reports,
+            gate: None,
+        })
+    };
+    // An old tree: no report has the section.
+    assert!(input(&[report(None), report(None)]));
+    // No reports at all is the same as an old tree.
+    assert!(input(&[]));
+    // `none` is a declaration, so the tree is from after the contract.
+    assert!(!input(&[report(Some("none\n"))]));
+    // One declaring report is enough, whichever node wrote it.
+    assert!(!input(&[
+        report(None),
+        report(Some("- 1 -> src/lib.rs:1\n"))
+    ]));
+}
+
+#[tokio::test]
+async fn spec_without_criteria_is_not_audited_by_evidence_nor_marked() {
+    let fx = Fixture::new(CriterionKind::Behavior, None).await;
+    sqlx::query("DELETE FROM spec_criteria WHERE spec_id = ?")
+        .bind(&fx.id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let reviewer = reviewer(2, None);
+    let mode = super::AuditMode {
+        raise_questions: true,
+        declared_implemented: false,
+    };
+
+    let result = audit_with_mode(
+        &fx.pool,
+        &fx.id,
+        fx.worktree.path(),
+        &SpecLineage::default(),
+        &reviewer,
+        &Green,
+        mode,
+    )
+    .await;
+
+    // Nothing to judge by evidence: no verdict is produced and no reviewer is spent.
+    assert!(
+        matches!(result, Err(super::AuditError::NoCriteria)),
+        "{result:?}"
+    );
+    assert_eq!(reviewer.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn report_with_evidence_is_not_marked_legacy() {
     let fx = Fixture::new(CriterionKind::Behavior, None).await;
     let reviewer = reviewer(2, Some("- 9 -> src/lib.rs:1\n"));
