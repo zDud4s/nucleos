@@ -336,8 +336,7 @@ fn insert(lines: &mut Vec<String>, group: &Group) -> Result<(), String> {
     };
     let mut at = None;
     let mut end = groups + 1;
-    for i in groups + 1..lines.len() {
-        let line = &lines[i];
+    for (i, line) in lines.iter().enumerate().skip(groups + 1) {
         if !significant(line) {
             continue;
         }
