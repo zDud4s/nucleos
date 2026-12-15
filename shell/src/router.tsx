@@ -186,15 +186,24 @@ const DETAIL_ROUTES: {
     path: "/projects/$projectId/$view",
     component: Workspace,
     /*
-      One optional number. Not validated into a range or checked against the daemon — a run id in a
+      An optional number. Not validated into a range or checked against the daemon — a run id in a
       URL is a claim, and the page answers a claim it cannot honour with a refusal rather than the
       router answering it with a dead end. Anything unparseable becomes `undefined`, which is the
       same as not asking.
+
+      `view` and `entity` are the Map mode's address of one state machine (the Operation page links
+      there); strings, kept only when present.
     */
     validateSearch: (search) => {
       const raw = search.run;
       const run = typeof raw === "number" ? raw : Number(raw);
-      return Number.isInteger(run) && run > 0 ? { run } : {};
+      const view = someText(search.view);
+      const entity = someText(search.entity);
+      return {
+        ...(Number.isInteger(run) && run > 0 ? { run } : {}),
+        ...(view === undefined ? {} : { view }),
+        ...(entity === undefined ? {} : { entity }),
+      };
     },
   },
   /**

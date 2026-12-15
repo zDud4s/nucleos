@@ -199,7 +199,7 @@ export function Workspace() {
     projectId?: string;
     view?: string;
   };
-  const search = useSearch({ strict: false }) as { run?: number };
+  const search = useSearch({ strict: false }) as { run?: number; view?: string; entity?: string };
   const navigate = useNavigate();
   const projectId = params.projectId ?? "";
   const mode = normaliseMode(params.view);
@@ -448,7 +448,9 @@ export function Workspace() {
             {mode === "state" ? (
               <ModeState projectId={projectId} answered={projects.data !== undefined} />
             ) : null}
-            {mode === "map" ? <ModeMap projectId={projectId} /> : null}
+            {mode === "map" ? (
+              <ModeMap projectId={projectId} initialView={search.view} entity={search.entity} />
+            ) : null}
             {mode === "code" ? (
               <ModeCode
                 projectId={projectId}
