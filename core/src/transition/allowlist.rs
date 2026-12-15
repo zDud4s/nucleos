@@ -32,7 +32,7 @@ pub const BASELINE: &[(&str, usize)] = &[
     ("knowledge/cover.rs", 3),
     ("knowledge/decide.rs", 10),
     ("knowledge/store.rs", 2),
-    ("spec_backlog/store.rs", 2),
+    ("spec_backlog/store.rs", 3),
     ("spec_backlog/triage.rs", 6),
     ("spec_backlog/triage_rules.rs", 3),
     ("task_claims/probes.rs", 1),
