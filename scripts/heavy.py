@@ -5038,20 +5038,45 @@ def _anomaly_trigger(directory: Path, row: dict) -> None:
         if fd is None:
             return
         os.close(fd)
-        kw: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
-                    "stderr": subprocess.DEVNULL, "close_fds": True}
-        if os.name == "nt":
-            kw["creationflags"] = 0x8 | 0x200 | 0x08000000
-        else:
-            kw["start_new_session"] = True
-        script = Path(__file__).resolve().parent / "dev_anomalies.py"
+        errf = None
         try:
-            subprocess.Popen([sys.executable, str(script), "tick"], **kw)
+            errp = adir / "tick.err"
+            try:
+                if errp.stat().st_size > 64 * 1024:
+                    errp.unlink()
+            except FileNotFoundError:
+                pass
+            errf = open(str(errp), "ab")
+        except Exception:
+            errf = None
+        kw: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+                    "stderr": errf if errf is not None else subprocess.DEVNULL, "close_fds": True}
+        script = Path(__file__).resolve().parent / "dev_anomalies.py"
+        argv = [sys.executable, str(script), "tick"]
+        try:
+            if os.name == "nt":
+                # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW leave the parent's
+                # Job Object, so a kill-on-close job (daemon, tool shell) killed the tick when this
+                # broker exited. CREATE_BREAKAWAY_FROM_JOB leaves it; a job that forbids breakaway
+                # makes Popen raise, so retry once without it.
+                base = 0x8 | 0x200 | 0x08000000
+                try:
+                    subprocess.Popen(argv, creationflags=base | 0x01000000, **kw)
+                except Exception:
+                    subprocess.Popen(argv, creationflags=base, **kw)
+            else:
+                subprocess.Popen(argv, start_new_session=True, **kw)
         except Exception:
             try:
                 lock.unlink()
             except Exception:
                 pass
+        finally:
+            if errf is not None:
+                try:
+                    errf.close()
+                except Exception:
+                    pass
     except Exception:
         pass
 

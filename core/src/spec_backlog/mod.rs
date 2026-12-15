@@ -2,6 +2,7 @@
 
 mod accept;
 pub mod audit;
+mod audit_memo;
 mod backoff;
 mod cancel;
 pub mod criteria;
