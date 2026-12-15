@@ -1,5 +1,5 @@
 /**
- * Prototype of the living waiting view (spec 2026-12-13 §2 D3): a detail panel, closed until asked
+ * Prototype of the living waiting view (diagramas-vivos spec §2 D3): a detail panel, closed until asked
  * for, so the Waiting page reads nothing extra. It draws what each answer does; answering stays in
  * the queues.
  */

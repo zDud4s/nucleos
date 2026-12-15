@@ -1,5 +1,5 @@
 /**
- * The blocking graph of what waits on the owner (spec 2026-12-13 §2 D3): pure data, no React.
+ * The blocking graph of what waits on the owner (diagramas-vivos spec §2 D3): pure data, no React.
  * Each waiting item is followed by what it blocks; more blocked things sort it higher.
  */
 
