@@ -17,6 +17,10 @@ use super::verdict::{Verdict, VerifyState};
 /// fails if the two differ: a replay would then ask each doubt a second time.
 const DOUBT_QUESTION_PREFIX: &str = "Owner decision needed for criterion: ";
 
+/// A copy of `audit/evidence.rs`'s `LEGACY_PREFIX`: the marker of an audit that fell back to the
+/// legacy review. The record does not hold it, so a replay reads it off the spec's own reason.
+const LEGACY_PREFIX: &str = "legacy review: ";
+
 /// What an audit judges. `branch_sha` is `None` when there is nothing to key on (no implementation
 /// to read, or git cannot say): the audit then always runs and records nothing.
 pub(super) struct AuditKey<'a> {
@@ -74,7 +78,14 @@ async fn replay(
             .collect();
         store::settle_questions(pool, &spec.id, DOUBT_QUESTION_PREFIX, &doubts).await?;
     }
-    let reason = (report.status != SpecStatus::Done).then(|| format!("{:?}", report.verdict));
+    // The audit being replayed left its reason on the spec; if that carried the legacy marker, keep it.
+    let legacy = store::get_spec(pool, &spec.id)
+        .await?
+        .and_then(|current| current.status_reason)
+        .is_some_and(|reason| reason.starts_with(LEGACY_PREFIX));
+    let marker = if legacy { LEGACY_PREFIX } else { "" };
+    let reason = (legacy || report.status != SpecStatus::Done)
+        .then(|| format!("{marker}{:?}", report.verdict));
     store::set_audit_result(
         pool,
         &spec.id,
