@@ -619,7 +619,7 @@ pub(super) fn spawn_judge(
 
         if approves {
             remember_verdict(&state, run_id, key);
-            answer_ask(&ask_id, true);
+            answer_ask_as(&ask_id, true, "judge");
         }
     });
 }

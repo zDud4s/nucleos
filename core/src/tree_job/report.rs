@@ -25,6 +25,24 @@ const HEADER_NAMES: [&str; 6] = [
     "Contract used",
 ];
 
+/// One `file:line[-line]` citation of an evidence line. Lines count from 1 and `end >= start`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceRange {
+    pub path: String,
+    pub start: u32,
+    pub end: u32,
+}
+
+/// Where the report says one acceptance criterion of its spec is proven.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CriterionEvidence {
+    /// The criterion's ordinal in the spec.
+    pub ordinal: i64,
+    pub ranges: Vec<EvidenceRange>,
+    pub tests: Vec<String>,
+    pub commit: Option<String>,
+}
+
 /// A filled node handoff. A field the report leaves out or fills with `none` is empty.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
@@ -40,6 +58,10 @@ pub struct Report {
     pub decisions: Vec<String>,
     pub files: Vec<String>,
     pub commands: Vec<String>,
+    /// The citations under `## Evidence`, one per line that reads as evidence.
+    pub evidence: Vec<CriterionEvidence>,
+    /// Whether the report has an `## Evidence` section at all; one that says `none` counts.
+    pub evidence_declared: bool,
     /// The paths a leaf asks the daemon to delete (it may not delete them itself).
     pub pending_deletions: Vec<String>,
     /// The new `tests.groups` groups a leaf asks the daemon to add to `nucleos.tests.yaml` (it may
@@ -114,6 +136,8 @@ pub fn parse_report(text: &str) -> Report {
         decisions: items(&body("decisions")),
         files: items(&body("files touched")),
         commands: items(&body("commands for the root")),
+        evidence: parse_evidence(&body("evidence")),
+        evidence_declared: sections.contains_key("evidence"),
         pending_deletions: items(&body("pending deletions")),
         shared_rows: fenced_blocks(&body("shared rows")),
         open_items: prose("open items / next step"),
@@ -155,6 +179,90 @@ fn parse_red_expected(text: &str) -> Vec<String> {
     names
 }
 
+/// The evidence lines of an `## Evidence` body; a line that is not `<ordinal> -> ...` is skipped.
+fn parse_evidence(body: &str) -> Vec<CriterionEvidence> {
+    body.lines().filter_map(parse_evidence_line).collect()
+}
+
+/// One line, like `- 3 -> src/x.rs:40-62, src/y.rs:7; test: x::tests::a; commit abc1234`.
+pub fn parse_evidence_line(line: &str) -> Option<CriterionEvidence> {
+    let (ordinal, rest) = strip_bullet(line.trim()).split_once("->")?;
+    let mut evidence = CriterionEvidence {
+        ordinal: ordinal.trim().parse().ok()?,
+        ranges: Vec::new(),
+        tests: Vec::new(),
+        commit: None,
+    };
+    for part in rest.split(';') {
+        let part = part.trim().trim_matches('`');
+        if let Some(names) = part
+            .strip_prefix("tests:")
+            .or_else(|| part.strip_prefix("test:"))
+        {
+            evidence.tests.extend(cited(names).map(str::to_owned));
+        } else if let Some(commit) = part
+            .strip_prefix("commit:")
+            .or_else(|| part.strip_prefix("commit "))
+        {
+            evidence.commit = cited(commit).next().map(str::to_owned);
+        } else {
+            evidence.ranges.extend(cited(part).filter_map(parse_range));
+        }
+    }
+    Some(evidence)
+}
+
+/// The entries of a comma-separated list, without backticks, blanks and `none`.
+fn cited(list: &str) -> impl Iterator<Item = &str> {
+    list.split(',')
+        .map(|entry| entry.trim_matches([' ', '\t', '`']))
+        .filter(|entry| !is_none(entry))
+}
+
+fn parse_range(text: &str) -> Option<EvidenceRange> {
+    let (path, lines) = text.rsplit_once(':')?;
+    let (start, end) = lines.split_once('-').unwrap_or((lines, lines));
+    let start: u32 = start.parse().ok()?;
+    let end: u32 = end.parse().ok()?;
+    (!path.is_empty() && start >= 1 && end >= start).then(|| EvidenceRange {
+        path: path.to_owned(),
+        start,
+        end,
+    })
+}
+
+fn render_evidence_line(evidence: &CriterionEvidence) -> String {
+    let ranges: Vec<String> = evidence
+        .ranges
+        .iter()
+        .map(|range| {
+            if range.start == range.end {
+                format!("{}:{}", range.path, range.start)
+            } else {
+                format!("{}:{}-{}", range.path, range.start, range.end)
+            }
+        })
+        .collect();
+    let mut line = format!("{} -> {}", evidence.ordinal, ranges.join(", "));
+    if !evidence.tests.is_empty() {
+        line.push_str(&format!("; test: {}", evidence.tests.join(", ")));
+    }
+    if let Some(commit) = &evidence.commit {
+        line.push_str(&format!("; commit {commit}"));
+    }
+    line
+}
+
+/// The `## Evidence` section with its trailing blank line, or nothing for a report without one: the
+/// presence of the section is part of what the report says.
+fn render_evidence(report: &Report) -> String {
+    if !report.evidence_declared && report.evidence.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<String> = report.evidence.iter().map(render_evidence_line).collect();
+    format!("## Evidence\n{}\n\n", bullets(&lines))
+}
+
 /// The daemon rewrites a handoff with [`render_handoff`], which drops a header line or a section it
 /// does not know; a declaration found only there is repeated under the decisions so it survives.
 fn keep_red_expected(report: &mut Report, text: &str) {
@@ -167,12 +275,18 @@ fn keep_red_expected(report: &mut Report, text: &str) {
     }
 }
 
+/// The problem text for a root leaf that closes `done` on a spec with criteria and no evidence.
+pub const EVIDENCE_REQUIRED: &str = "the spec has acceptance criteria: add an '## Evidence' section, one line per criterion (`<ordinal> -> <file:line[-line]>; test: <name>; commit <sha>`), or `none`";
+
 /// Every reason the report is not acceptable, worded for the agent that wrote it; empty means
 /// valid. `known_ids` is the contract's id set, or `None` to check only the shape of each id.
+/// `evidence_required` is true when the report is a root leaf's on a spec that has acceptance
+/// criteria, so a `done` without an `## Evidence` section (`none` counts as one) is a problem.
 pub fn report_problems(
     report: &Report,
     max_lines: usize,
     known_ids: Option<&HashSet<String>>,
+    evidence_required: bool,
 ) -> Vec<String> {
     let mut problems = Vec::new();
     let role = report.role.as_str();
@@ -241,6 +355,9 @@ pub fn report_problems(
             "Outcome {outcome} needs text under `## Blocked reason`"
         ));
     }
+    if evidence_required && outcome == "done" && !report.evidence_declared {
+        problems.push(EVIDENCE_REQUIRED.to_owned());
+    }
     if report.line_count > max_lines {
         problems.push(format!(
             "report has {} lines; the limit is {max_lines} (HTML comments not counted)",
@@ -262,7 +379,7 @@ pub fn render_handoff(report: &Report) -> String {
         "# Node Handoff\n\nNode ID: {}\nRoot ID: {}\nStatus: {}\nRole: {}\nOutcome: {}\n\
          Contract used: {}\n\n## Summary\n{}\n\n## What was done\n{}\n\n## Decisions\n{}\n\n\
          ## Files touched\n{}\n\n## Commands for the root\n{}\n\n\
-         ## Pending deletions\n{}\n\n\
+         {}## Pending deletions\n{}\n\n\
          ## Open items / next step\n{}\n\n## Contract request\n{}\n\n## Blocked reason\n{}\n\n\
          ## Shared rows\n{}\n",
         report.node_id,
@@ -276,6 +393,7 @@ pub fn render_handoff(report: &Report) -> String {
         bullets(&report.decisions),
         bullets(&report.files),
         bullets(&report.commands),
+        render_evidence(report),
         bullets(&report.pending_deletions),
         or_none(&report.open_items),
         or_none(&report.contract_request),
@@ -466,7 +584,7 @@ None.
     }
 
     fn problems(report: &Report) -> Vec<String> {
-        report_problems(report, MAX_LINES, None)
+        report_problems(report, MAX_LINES, None, false)
     }
 
     fn known(ids: &[&str]) -> HashSet<String> {
@@ -647,7 +765,7 @@ None.
         assert_eq!(problems(&report), Vec::<String>::new());
         let ids = known(&["A1", "E2", "B3"]);
         assert_eq!(
-            report_problems(&report, MAX_LINES, Some(&ids)),
+            report_problems(&report, MAX_LINES, Some(&ids), false),
             Vec::<String>::new()
         );
 
@@ -664,7 +782,7 @@ None.
         let report = parse_report(FILLED);
 
         // Only E2 and B3 are missing from the contract, one problem each.
-        let found = report_problems(&report, MAX_LINES, Some(&known(&["A1"])));
+        let found = report_problems(&report, MAX_LINES, Some(&known(&["A1"])), false);
         assert_eq!(
             found,
             vec![
@@ -679,8 +797,28 @@ None.
         assert!(problems(&malformed)[0].contains("a1"));
 
         // A malformed id is reported as malformed, not also as unknown.
-        let found = report_problems(&malformed, MAX_LINES, Some(&known(&["A1"])));
+        let found = report_problems(&malformed, MAX_LINES, Some(&known(&["A1"])), false);
         assert_eq!(found.len(), 1, "got {found:?}");
+    }
+
+    #[test]
+    fn report_problems_requires_evidence_on_a_spec_with_criteria() {
+        let missing = filled_with(|r| r.evidence_declared = false);
+        let flagged = report_problems(&missing, MAX_LINES, None, true);
+        assert_eq!(flagged, vec![EVIDENCE_REQUIRED.to_owned()]);
+        // `none` is a declared section.
+        let none = filled_with(|r| r.evidence_declared = true);
+        assert!(report_problems(&none, MAX_LINES, None, true).is_empty());
+        // A spec without criteria, or a caller that is not a root leaf, passes `false`.
+        assert!(report_problems(&missing, MAX_LINES, None, false).is_empty());
+        // Only `done` needs evidence.
+        let blocked = filled_with(|r| {
+            r.evidence_declared = false;
+            r.outcome = "blocked".into();
+            r.status = "blocked".into();
+            r.blocked_reason = "x".into();
+        });
+        assert!(report_problems(&blocked, MAX_LINES, None, true).is_empty());
     }
 
     #[test]
@@ -868,6 +1006,54 @@ none
             back.line_count = original.line_count;
             assert_eq!(back, original);
         }
+    }
+
+    #[test]
+    fn evidence_section_is_parsed() {
+        let text = format!(
+            "{FILLED}\n## Evidence\n\
+             - 3 -> core/src/x.rs:40-62; test: x::tests::rejects_empty; commit abc1234\n\
+             4 -> `core/src/y.rs:7`, core/src/z.rs:1-2; tests: y::tests::a, y::tests::b\n\
+             prose that cites nothing\n"
+        );
+        let range = |path: &str, start, end| EvidenceRange {
+            path: path.to_owned(),
+            start,
+            end,
+        };
+        let parsed = parse_report(&text);
+        assert!(parsed.evidence_declared);
+        assert_eq!(
+            parsed.evidence,
+            vec![
+                CriterionEvidence {
+                    ordinal: 3,
+                    ranges: vec![range("core/src/x.rs", 40, 62)],
+                    tests: vec!["x::tests::rejects_empty".to_owned()],
+                    commit: Some("abc1234".to_owned()),
+                },
+                CriterionEvidence {
+                    ordinal: 4,
+                    ranges: vec![range("core/src/y.rs", 7, 7), range("core/src/z.rs", 1, 2)],
+                    tests: vec!["y::tests::a".to_owned(), "y::tests::b".to_owned()],
+                    commit: None,
+                },
+            ]
+        );
+        assert_eq!(
+            parse_report(&render_handoff(&parsed)).evidence,
+            parsed.evidence
+        );
+
+        // `none` is an empty list in a section that is there, and stays there once rendered.
+        let none = parse_report("## Evidence\nnone\n");
+        assert!(none.evidence.is_empty() && none.evidence_declared);
+        assert!(parse_report(&render_handoff(&none)).evidence_declared);
+
+        // No section: an empty list, and the rendering does not invent one.
+        let absent = parse_report(FILLED);
+        assert!(absent.evidence.is_empty() && !absent.evidence_declared);
+        assert!(!render_handoff(&absent).contains("## Evidence"));
     }
 
     /// A leaf may not delete files, so it lists them; the daemon's rewrite of the handoff must keep

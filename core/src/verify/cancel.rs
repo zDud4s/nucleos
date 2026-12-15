@@ -10,6 +10,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::execution::job::recorded::{Watch, record_on};
+
 use axum::Json;
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -97,7 +99,7 @@ pub async fn cancel(executor: &Executor, id: i64) -> sqlx::Result<Outcome> {
         let writes = executor.writes();
         match status.as_str() {
             STATUS_QUEUED => {
-                let ended = sqlx::query(
+                let query = sqlx::query(
                     "UPDATE verify_runs SET status = ?, finished_at = ?, output_tail = ? \
                      WHERE id = ? AND status = ?",
                 )
@@ -105,10 +107,10 @@ pub async fn cancel(executor: &Executor, id: i64) -> sqlx::Result<Outcome> {
                 .bind(now.to_rfc3339())
                 .bind(NOTE_QUEUED)
                 .bind(id)
-                .bind(STATUS_QUEUED)
-                .execute(&writes)
-                .await?
-                .rows_affected();
+                .bind(STATUS_QUEUED);
+                let ended = record_on(&writes, Watch::verify_run(id), "cancelled", query)
+                    .await?
+                    .rows_affected();
                 if ended == 1 {
                     return Ok(Outcome::Queued);
                 }
@@ -123,7 +125,7 @@ pub async fn cancel(executor: &Executor, id: i64) -> sqlx::Result<Outcome> {
                             .num_milliseconds()
                             .max(0)
                     });
-                let ended = sqlx::query(
+                let query = sqlx::query(
                     "UPDATE verify_runs SET status = ?, finished_at = ?, duration_ms = ?, \
                      output_tail = ? WHERE id = ? AND status = ?",
                 )
@@ -132,10 +134,10 @@ pub async fn cancel(executor: &Executor, id: i64) -> sqlx::Result<Outcome> {
                 .bind(duration_ms)
                 .bind(if live { NOTE_LIVE } else { NOTE_GHOST })
                 .bind(id)
-                .bind(STATUS_RUNNING)
-                .execute(&writes)
-                .await?
-                .rows_affected();
+                .bind(STATUS_RUNNING);
+                let ended = record_on(&writes, Watch::verify_run(id), "cancelled", query)
+                    .await?
+                    .rows_affected();
                 if ended == 1 {
                     // The row is closed before the kill, so the unit's own `finish` (which only
                     // writes over a `running` row) cannot overwrite the note.

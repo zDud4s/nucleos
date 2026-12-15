@@ -1,133 +1,131 @@
-//! What the audit after a tree last judged, per spec, so the independent reviewer runs once per
-//! (spec content sha, branch HEAD sha) and not once per tree round.
-//!
-//! In memory only: the store has no column for a head sha, and a daemon restart costs one repeated
-//! audit, nothing else. Criteria, statuses and questions the first audit wrote stay in the store;
-//! this only lets the next call return the same report instead of running the reviewer again.
+//! An audit runs once per (spec content sha, branch sha): the store's audit record of that pair is
+//! returned as it stands, with no verify and no reviewer. A held audit (verify `Unknown`) is no
+//! verdict and is never recorded.
 
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::path::Path;
 
-use super::audit::AuditReport;
-use super::verdict::VerifyState;
+use sqlx::SqlitePool;
 
-#[derive(Debug)]
-struct Entry {
-    content_sha: String,
-    head: String,
-    report: AuditReport,
+use super::audit::{
+    self, AuditError, AuditMode, AuditReport, ReviewerRunner, SpecLineage, VerifyRunner,
+};
+use super::model::{CriterionStatus, Spec, SpecStatus};
+use super::store::{self, AuditRecord};
+use super::verdict::{Verdict, VerifyState};
+
+/// A copy of `audit.rs`'s private prefix of the same name. `same_spec_and_branch_sha_audits_once`
+/// fails if the two differ: a replay would then ask each doubt a second time.
+const DOUBT_QUESTION_PREFIX: &str = "Owner decision needed for criterion: ";
+
+/// A copy of `audit/evidence.rs`'s `LEGACY_PREFIX`: the marker of an audit that fell back to the
+/// legacy review. The record does not hold it, so a replay reads it off the spec's own reason.
+const LEGACY_PREFIX: &str = "legacy review: ";
+
+/// What an audit judges. `branch_sha` is `None` when there is nothing to key on (no implementation
+/// to read, or git cannot say): the audit then always runs and records nothing.
+pub(super) struct AuditKey<'a> {
+    pub(super) spec: &'a Spec,
+    pub(super) branch_sha: Option<&'a str>,
 }
 
-#[derive(Debug, Default)]
-pub(super) struct AuditMemo {
-    by_spec: HashMap<String, Entry>,
+/// `audit::audit_with_mode`, unless the store already holds the verdict for `key`.
+pub(super) async fn audit_once(
+    pool: &SqlitePool,
+    key: AuditKey<'_>,
+    worktree: &Path,
+    lineage: &SpecLineage,
+    reviewer: &dyn ReviewerRunner,
+    verify: &dyn VerifyRunner,
+    mode: AuditMode,
+) -> Result<AuditReport, AuditError> {
+    let spec = key.spec;
+    if let Some(branch_sha) = key.branch_sha
+        && let Some(report) =
+            store::load_audit_record(pool, &spec.id, &spec.content_sha, branch_sha)
+                .await?
+                .and_then(report_of)
+    {
+        tracing::info!(spec = %spec.id, %branch_sha, "the spec and its branch did not move since the last audit; not run again");
+        replay(pool, spec, &report, mode.raise_questions).await?;
+        return Ok(report);
+    }
+    let report =
+        audit::audit_with_mode(pool, &spec.id, worktree, lineage, reviewer, verify, mode).await?;
+    if let Some(branch_sha) = key.branch_sha
+        && let Some(record) = record_of(spec, branch_sha, &report)
+        && let Err(error) = store::save_audit_record(pool, &record).await
+    {
+        // The audit itself stands; losing the record only costs one repeated audit.
+        tracing::warn!(spec = %spec.id, %error, "the audit could not be recorded");
+    }
+    Ok(report)
 }
 
-impl AuditMemo {
-    /// The report of the last audit of `spec_id` if it judged this very spec content on this very
-    /// branch head.
-    pub(super) fn recall(
-        &self,
-        spec_id: &str,
-        content_sha: &str,
-        head: &str,
-    ) -> Option<AuditReport> {
-        self.by_spec
-            .get(spec_id)
-            .filter(|entry| entry.content_sha == content_sha && entry.head == head)
-            .map(|entry| entry.report.clone())
+/// Puts the spec back where the recorded audit left it, and after a tree asks the doubts that a
+/// before-tree audit did not raise.
+async fn replay(
+    pool: &SqlitePool,
+    spec: &Spec,
+    report: &AuditReport,
+    raise_questions: bool,
+) -> Result<(), AuditError> {
+    if raise_questions {
+        let doubts: Vec<String> = store::list_criteria(pool, &spec.id)
+            .await?
+            .iter()
+            .filter(|criterion| criterion.status == CriterionStatus::Doubt)
+            .map(|criterion| format!("{DOUBT_QUESTION_PREFIX}{}", criterion.text))
+            .collect();
+        store::settle_questions(pool, &spec.id, DOUBT_QUESTION_PREFIX, &doubts).await?;
     }
-
-    /// Keeps `report` for the next call with the same shas. A report whose verify measured nothing
-    /// is not kept: it is no verdict, and the audit has to run again once verify can measure.
-    pub(super) fn remember(
-        &mut self,
-        spec_id: &str,
-        content_sha: &str,
-        head: &str,
-        report: &AuditReport,
-    ) {
-        if report.verify == VerifyState::Unknown {
-            self.by_spec.remove(spec_id);
-            return;
-        }
-        self.by_spec.insert(
-            spec_id.to_owned(),
-            Entry {
-                content_sha: content_sha.to_owned(),
-                head: head.to_owned(),
-                report: report.clone(),
-            },
-        );
-    }
+    // The audit being replayed left its reason on the spec; if that carried the legacy marker, keep it.
+    let legacy = store::get_spec(pool, &spec.id)
+        .await?
+        .and_then(|current| current.status_reason)
+        .is_some_and(|reason| reason.starts_with(LEGACY_PREFIX));
+    let marker = if legacy { LEGACY_PREFIX } else { "" };
+    let reason = (legacy || report.status != SpecStatus::Done)
+        .then(|| format!("{marker}{:?}", report.verdict));
+    store::set_audit_result(
+        pool,
+        &spec.id,
+        report.status,
+        reason.as_deref(),
+        &spec.content_sha,
+    )
+    .await?;
+    Ok(())
 }
 
-static MEMO: LazyLock<Mutex<AuditMemo>> = LazyLock::new(Mutex::default);
-
-pub(super) fn recall(spec_id: &str, content_sha: &str, head: &str) -> Option<AuditReport> {
-    MEMO.lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .recall(spec_id, content_sha, head)
+/// The record of `report`, or `None` for a held audit, which measured nothing.
+fn record_of(spec: &Spec, branch_sha: &str, report: &AuditReport) -> Option<AuditRecord> {
+    let verify = match report.verify {
+        VerifyState::Green => "green",
+        VerifyState::Red => "red",
+        VerifyState::Unknown => return None,
+    };
+    Some(AuditRecord {
+        spec_id: spec.id.clone(),
+        content_sha: spec.content_sha.clone(),
+        branch_sha: branch_sha.to_owned(),
+        reviewer_run_id: report.reviewer_run_id.clone(),
+        verify: verify.to_owned(),
+        verdict: serde_json::to_string(&report.verdict).ok()?,
+        status: report.status.as_str().to_owned(),
+    })
 }
 
-pub(super) fn remember(spec_id: &str, content_sha: &str, head: &str, report: &AuditReport) {
-    MEMO.lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remember(spec_id, content_sha, head, report);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::spec_backlog::model::SpecStatus;
-    use crate::spec_backlog::verdict::{NotDoneReason, Verdict};
-
-    fn report(verify: VerifyState) -> AuditReport {
-        AuditReport {
-            reviewer_run_id: "review-1".to_owned(),
-            verify,
-            verdict: Verdict::NotDone(vec![NotDoneReason::VerifyNotGreen]),
-            status: SpecStatus::Audited,
-        }
-    }
-
-    #[test]
-    fn recalls_only_for_the_same_content_and_head() {
-        let mut memo = AuditMemo::default();
-        memo.remember("s-1", "content-1", "head-1", &report(VerifyState::Red));
-
-        assert_eq!(
-            memo.recall("s-1", "content-1", "head-1"),
-            Some(report(VerifyState::Red))
-        );
-        assert_eq!(memo.recall("s-1", "content-1", "head-2"), None, "new head");
-        assert_eq!(memo.recall("s-1", "content-2", "head-1"), None, "new spec");
-        assert_eq!(
-            memo.recall("s-2", "content-1", "head-1"),
-            None,
-            "other spec"
-        );
-    }
-
-    #[test]
-    fn a_new_audit_replaces_the_remembered_one() {
-        let mut memo = AuditMemo::default();
-        memo.remember("s-1", "content-1", "head-1", &report(VerifyState::Red));
-        memo.remember("s-1", "content-1", "head-2", &report(VerifyState::Green));
-
-        assert_eq!(memo.recall("s-1", "content-1", "head-1"), None);
-        assert_eq!(
-            memo.recall("s-1", "content-1", "head-2"),
-            Some(report(VerifyState::Green))
-        );
-    }
-
-    #[test]
-    fn a_report_that_measured_nothing_is_not_remembered() {
-        let mut memo = AuditMemo::default();
-        memo.remember("s-1", "content-1", "head-1", &report(VerifyState::Red));
-        memo.remember("s-1", "content-1", "head-1", &report(VerifyState::Unknown));
-
-        assert_eq!(memo.recall("s-1", "content-1", "head-1"), None);
-    }
+/// The report a record holds; one that cannot be read counts as no record.
+fn report_of(record: AuditRecord) -> Option<AuditReport> {
+    let verify = match record.verify.as_str() {
+        "green" => VerifyState::Green,
+        "red" => VerifyState::Red,
+        _ => return None,
+    };
+    Some(AuditReport {
+        reviewer_run_id: record.reviewer_run_id,
+        verify,
+        verdict: serde_json::from_str::<Verdict>(&record.verdict).ok()?,
+        status: SpecStatus::parse(&record.status)?,
+    })
 }

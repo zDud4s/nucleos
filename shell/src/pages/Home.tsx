@@ -131,7 +131,15 @@ export function Home() {
 
   return (
     <>
-      <PageHeader title="Home" headline={headline(roster, waiting, spend, health.data)} />
+      <PageHeader
+        title="Home"
+        headline={headline(roster, waiting, spend, health.data)}
+        actions={
+          <Link className="ap-link" to="/operation">
+            Operation
+          </Link>
+        }
+      />
       {oldestRead !== null && <StaleNote dataUpdatedAt={oldestRead} />}
       {failed.length > 0 && (
         <ErrorNote onRetry={retryAll}>
