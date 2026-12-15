@@ -5300,7 +5300,10 @@ mod tests {
         moves.sort();
         assert_eq!(
             moves,
-            ["running>gate_failed:unlinked_run", "running>pending:unlinked_run"]
+            [
+                "running>gate_failed:unlinked_run",
+                "running>pending:unlinked_run"
+            ]
         );
     }
 
