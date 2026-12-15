@@ -347,6 +347,8 @@ impl SpecPreparer for DaemonPreparer<'_> {
 struct EvidenceReviewer<'a> {
     inner: ReviewerKind<'a>,
     input: Option<(u32, &'a [crate::tree_job::report::Report])>,
+    /// The tree's final gate entry, for the deterministic test proof.
+    gate: Option<crate::tree_job::landing::FinalGate>,
 }
 
 /// The whole-checkout reviewer of the old path, or the cited-evidence one.
@@ -382,8 +384,11 @@ impl audit::ReviewerRunner for EvidenceReviewer<'_> {
     }
 
     fn evidence(&self) -> Option<audit::EvidenceInput<'_>> {
-        self.input
-            .map(|(rounds, reports)| audit::EvidenceInput { rounds, reports })
+        self.input.map(|(rounds, reports)| audit::EvidenceInput {
+            rounds,
+            reports,
+            gate: self.gate.as_ref(),
+        })
     }
 }
 
@@ -453,6 +458,14 @@ impl DaemonPreparer<'_> {
                 ReviewerKind::Plain(base)
             },
             input: by_evidence.then_some((settings.evidence_rounds, reports.as_slice())),
+            gate: match (by_evidence, spec.tree_id.as_deref()) {
+                (true, Some(tree_id)) => crate::tree_job::store::load(&self.state.pool, tree_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|job| crate::tree_job::landing::final_gate(&job.manifest)),
+                _ => None,
+            },
         };
         let verify = DaemonVerify {
             worktree: worktree.clone(),
