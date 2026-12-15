@@ -69,6 +69,75 @@ async fn own_checkout(target: &Path, session_cwd: &Path, deadline: Instant) -> b
     }
 }
 
+/// The prefix on a merge that says the session needs the base's code, so the sync is queued.
+const NEEDS_BASE: &str = "NUCLEOS_NEEDS_BASE=1";
+
+/// Whether [`NEEDS_BASE`] is written in front of the segment that gets queued: the first one in
+/// the line that the parsers recognise. The readers strip assignments, so it is read off the text
+/// before that segment, back to the previous shell operator.
+fn asks_for_base(command: &str) -> bool {
+    let queued = crate::execution::vcs::shell_segments(command)
+        .into_iter()
+        .find(|segment| {
+            crate::execution::vcs::directed_segments(segment)
+                .iter()
+                .any(|one| queue_op(&one.command, QUEUE_OP_PROBE_BRANCH).is_some())
+        });
+    let Some(segment) = queued else {
+        return false;
+    };
+    // `segment` is a slice of `command`, so its address says where it starts.
+    let start = (segment.as_ptr() as usize).wrapping_sub(command.as_ptr() as usize);
+    command
+        .get(..start)
+        .unwrap_or_default()
+        .rsplit(['\n', ';', '&', '|', '(', ')'])
+        .next()
+        .is_some_and(|own| own.split_whitespace().any(|word| word == NEEDS_BASE))
+}
+
+/// Why `op` is a sync nobody needs: the integration branch merged into a `fix/` or `spec/` branch
+/// it does not conflict with. Landing does a real merge, so such a branch need not contain its base.
+/// `None` queues the merge, and is also the answer to anything that cannot be found out.
+async fn needless_sync(
+    state: &AppState,
+    project_id: &str,
+    root: &Path,
+    op: &crate::execution::vcs::Op,
+    deadline: Instant,
+) -> Option<String> {
+    let crate::execution::vcs::Op::Merge { source, target } = op else {
+        return None;
+    };
+    let (source, target) = (source.as_str(), target.as_str());
+    if !(target.starts_with("fix/") || target.starts_with("spec/")) {
+        return None;
+    }
+    let base = crate::execution::land::integration_branch(&state.pool, project_id, root, deadline)
+        .await
+        .ok()?;
+    if base.as_str() != source {
+        return None;
+    }
+    // `merge-tree` writes no ref and no working file; exit 0 is the only proof of a clean merge.
+    let ours = format!("refs/heads/{target}");
+    let theirs = format!("refs/heads/{source}");
+    let args = ["merge-tree", "--write-tree", &ours, &theirs].map(std::ffi::OsStr::new);
+    let left = deadline.saturating_duration_since(Instant::now());
+    let probe = crate::execution::git_exec::run_git(root, &args, left)
+        .await
+        .ok()?;
+    probe.succeeded().then(|| {
+        format!(
+            "Nothing was queued: syncing `{source}` into `{target}` is unnecessary. The two merge \
+             cleanly and landing does a real merge, so the branch does not need to contain \
+             `{source}` to land. If this session really needs the base's code (for example a gate \
+             is red because of a fix that is only on `{source}`), re-run the command prefixed with \
+             `{NEEDS_BASE}`."
+        )
+    })
+}
+
 #[derive(Deserialize)]
 pub struct SessionGitPayload {
     pub tool_name: String,
@@ -316,6 +385,11 @@ pub(super) async fn session_git_decision_within(
             );
         }
     };
+    if !asks_for_base(command)
+        && let Some(reason) = needless_sync(state, &project_id, &root, &op, deadline).await
+    {
+        return Json(deny_with(&reason).into());
+    }
 
     match crate::execution::vcs::submit(
         &state.pool,
@@ -426,7 +500,9 @@ pub(super) fn session_git_reason_with(
             "the queue refused to start it: {why}. Nothing was changed. Retrying the same rebase \
              cannot succeed until that changes: by default the queue does not rewrite a branch a \
              worktree has checked out, and this command always names yours. Bring the base in with \
-             `git merge --no-ff <onto>` (queued, from the same worktree), ask for the rebase from \
+             `git merge --no-ff <onto>` (queued, from the same worktree; on a `fix/` or `spec/` \
+             branch prefix it with `{NEEDS_BASE}`, or a clean sync with the integration branch is \
+             refused as unnecessary), ask for the rebase from \
              a worktree that does not hold the branch, or have the owner grant \
              `rebase-own-worktree` in the project's git permissions."
         ),
