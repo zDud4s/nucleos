@@ -699,6 +699,17 @@ pub(super) async fn continue_paused_run(
         return Err(sqlx::Error::RowNotFound.into());
     }
     let resume_id = result.last_insert_rowid();
+    // The supersede is a run-to-run change, so its cause names the successor.
+    crate::transition::record(
+        &mut *tx,
+        "run",
+        original_run_id,
+        Some("awaiting_approval"),
+        "superseded",
+        &format!("supersede:run:{resume_id}"),
+        Some(original_run_id),
+    )
+    .await?;
     // An approval is only half-delivered until the launch below runs, and the launch is after the
     // commit. A decline is not marked: what it records is a refusal, not a grant to lose.
     if how == Continuation::Approve {
@@ -1231,6 +1242,28 @@ mod unspawned_resume_tests {
             .unwrap();
 
         assert_node_on(&state, original, &[original, resume_id]).await;
+    }
+
+    #[tokio::test]
+    async fn an_approval_records_the_run_to_run_supersede_with_the_successor_in_the_cause() {
+        let (state, _runner) =
+            test_state_with_runner(Some(Duration::from_secs(5)), Duration::from_secs(600)).await;
+        let (proposal_id, _branch, _container) =
+            seed_real_worktree_approval(&state, "cargo build").await;
+        let original = original_of(&state, proposal_id).await;
+
+        let resume_id = approve_without_launching(&state, proposal_id).await;
+
+        let rows = crate::transition::list_since(&state.pool, 0, 50)
+            .await
+            .unwrap();
+        let supersede = rows
+            .iter()
+            .find(|row| row.entity_kind == "run" && row.entity_id == original.to_string())
+            .expect("the supersede is on the log");
+        assert_eq!(supersede.from_state.as_deref(), Some("awaiting_approval"));
+        assert_eq!(supersede.to_state, "superseded");
+        assert_eq!(supersede.cause, format!("supersede:run:{resume_id}"));
     }
 
     #[tokio::test]
