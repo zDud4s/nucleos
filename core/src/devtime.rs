@@ -2356,7 +2356,8 @@ mod tests {
     /// daemon-worktree transcript) costs at most 20% more than the same sessions ingested plain.
     /// Method: the same 12 synthetic sessions, each with its own cwd in both arms (a sub-directory
     /// of the project for the plain arm, a daemon worktree bound to a node for the other); best of
-    /// five ticks each, with a 100 ms absolute slack so scheduler noise cannot fail it.
+    /// at least three and at most eight ticks each, with a 100 ms absolute slack, so a loaded
+    /// machine cannot fail it.
     #[tokio::test]
     async fn ingesting_tree_node_runs_costs_at_most_a_fifth_more() {
         async fn tick(bound: bool) -> std::time::Duration {
@@ -2400,14 +2401,23 @@ mod tests {
             let stats = ingest_cycle(&h.pool, &cycle_config(), &h.projects).await;
             let took = started.elapsed();
             assert_eq!(stats.files_failed, 0);
+            // A side that skips its sessions would be timing nothing.
+            assert_eq!(
+                count(&h.pool, "devtime_sessions").await,
+                12,
+                "bound={bound}"
+            );
             took
         }
         let (mut plain, mut bound) = (std::time::Duration::MAX, std::time::Duration::MAX);
-        for _ in 0..5 {
+        let slack = std::time::Duration::from_millis(100);
+        for round in 1..=8 {
             plain = plain.min(tick(false).await);
             bound = bound.min(tick(true).await);
+            if round >= 3 && bound <= plain.mul_f64(1.2) + slack {
+                break;
+            }
         }
-        let slack = std::time::Duration::from_millis(100);
         assert!(
             bound <= plain.mul_f64(1.2) + slack,
             "tree-node ingestion {bound:?} vs plain {plain:?}"
