@@ -176,9 +176,9 @@ Not justified: the test_slow alerts on the full nextest series (11 of 16) still 
 
 Thresholds: kept as they are (below ~1 alert/day on average; the spec'd engine parameters are unchanged).
 
-One real finding: several test_slow alerts compared against a median of 1 s for `warm:` series (x2620, x1740, x3134). The warm baseline includes runs that did no testing (cache hit / no-op), so any real test run looks like a huge regression. Fix (small, inside `dev_anomalies.py`): `_drift` treats a baseline whose median is below `DRIFT_MIN_MEDIAN_S` = 30 s as Undecidable (it does not fire and does not reset a streak; the sample still joins the baseline). It applies to build_drift and test_slow; the entry rule already needs median + 30 s, so a baseline under 30 s is where the ratio carries no meaning. Test: `test_test_slow_ignores_near_zero_baseline`. The post-fix replay was not re-run in this node (the hook refuses it); the expected effect is only fewer test_slow alerts (the 3 warm ones at least), so the total stays below the measured 24.
+One real finding: several test_slow alerts compared against a median of 1 s for `warm:` series (x2620, x1740, x3134). The warm baseline includes runs that did no testing (cache hit / no-op), so any real test run looks like a huge regression. Fix (small, inside `dev_anomalies.py`): the drift judge treats a baseline whose median is below 30 s as Undecidable (it does not fire and does not reset a streak; the sample still joins the baseline). It applies to build_drift and test_slow; the entry rule already needs median + 30 s, so a baseline under 30 s is where the ratio carries no meaning. A test in the anomaly detector's suite covers it. The post-fix replay was not re-run in this node (the hook refuses it); the expected effect is only fewer test_slow alerts (the 3 warm ones at least), so the total stays below the measured 24.
 
-Also checked: heavy.sccache_delta writes `sccache_hits`, `sccache_misses`, `sccache_noncacheable`; the build-drift and cold-cache signals read exactly `sccache_hits`/`sccache_misses`.
+Also checked: the field names the heavy runner writes for the sccache hit, miss and non-cacheable counts match the ones the build-drift and cold-cache signals read.
 
 ### Gate red share, failed nodes and free disk (slice 5)
 
