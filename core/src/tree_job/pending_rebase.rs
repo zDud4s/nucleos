@@ -440,7 +440,8 @@ mod tests {
     async fn a_start_re_pointed_to_null_is_admitted_by_the_next_sweep() {
         let (state, _repo) = tree(
             &[("api", "queued", None)],
-            &[("ui", "docs/**", Some("api"))],
+            // The sweep replays this record for real, so its path is one a docs branch may write.
+            &[("ui", "<state_dir>/notes/ui/**", Some("api"))],
         )
         .await;
 
@@ -462,7 +463,7 @@ mod tests {
         assert!(!job.manifest.extra.contains_key("pending_starts"));
         let ui = &job.manifest.branches["ui"];
         assert_eq!(ui.base, None);
-        assert!(ui.node_id.is_some(), "the start has its node");
+        assert!(ui.node_id.is_some(), "the start has its node: {ui:?}");
     }
 
     #[tokio::test]
