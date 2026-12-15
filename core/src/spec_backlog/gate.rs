@@ -169,10 +169,31 @@ pub(super) fn error_key(spec_id: &str) -> String {
 }
 
 /// Counts one failure that holds the spec for a later pass: an error while preparing or driving it,
-/// a refused launch, an audit that could not read the database. Counted like [`resume_failed`]; once
-/// the attempts are spent the spec goes to the owner with `reason` and this answers true.
+/// a refused launch. Counted like [`resume_failed`]; once the attempts are spent the spec goes to
+/// the owner with `reason` and this answers true.
 pub(super) async fn give_up(pool: &SqlitePool, spec_id: &str, reason: &str) -> bool {
-    if !resume_failed(pool, &error_key(spec_id)).await {
+    give_up_on(pool, &error_key(spec_id), spec_id, reason).await
+}
+
+/// The backoff key of the post-tree audits that could not read the database. Apart from
+/// [`error_key`] because a tree launch ends that streak ([`recovered`]), and a tree may be launched
+/// before each of these.
+pub(super) fn busy_audit_key(spec_id: &str) -> String {
+    format!("audit-busy:{spec_id}")
+}
+
+/// [`give_up`] for an audit that hit a busy database, on a streak only [`audited`] ends.
+pub(super) async fn give_up_busy_audit(pool: &SqlitePool, spec_id: &str, reason: &str) -> bool {
+    give_up_on(pool, &busy_audit_key(spec_id), spec_id, reason).await
+}
+
+/// Ends the streak [`give_up_busy_audit`] counts: an audit completed.
+pub(super) async fn audited(pool: &SqlitePool, spec_id: &str) {
+    resume_ok(pool, &busy_audit_key(spec_id)).await;
+}
+
+async fn give_up_on(pool: &SqlitePool, streak: &str, spec_id: &str, reason: &str) -> bool {
+    if !resume_failed(pool, streak).await {
         return false;
     }
     let reason = format!("still failing after {RESUME_ATTEMPTS} tries: {reason}");
