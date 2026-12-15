@@ -925,6 +925,16 @@ pub async fn flake_green(pool: &SqlitePool, project_id: &str, red_sha: &str) -> 
     if done.rows_affected() == 0 {
         return Ok(false);
     }
+    crate::transition::record(
+        &mut *tx,
+        "postgate",
+        project_id,
+        Some("flake_check"),
+        "green",
+        "flake",
+        None,
+    )
+    .await?;
     record_transition(
         &mut tx,
         project_id,
@@ -1104,15 +1114,15 @@ async fn report_inner(
     revert: bool,
 ) -> sqlx::Result<bool> {
     let mut tx = crate::storage::begin_write(pool).await?;
-    let earlier: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT culprit_sha FROM postgate_state \
+    let earlier: Option<(Option<String>, String)> = sqlx::query_as(
+        "SELECT culprit_sha, red_phase FROM postgate_state \
          WHERE project_id = ? AND red_phase IS NOT NULL AND red_sha = ?",
     )
     .bind(project_id)
     .bind(red_sha)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(earlier) = earlier else {
+    let Some((earlier, phase)) = earlier else {
         return Ok(false);
     };
     let none: &[String] = &[];
@@ -1146,6 +1156,19 @@ async fn report_inner(
         return Ok(false);
     }
     let repeats = culprit.is_some() && culprit == earlier.as_deref();
+    if repeats {
+        // Nothing is announced for a repeat, so this row is the only trace of the verdict.
+        crate::transition::record(
+            &mut *tx,
+            "postgate",
+            project_id,
+            Some(&phase),
+            "red",
+            "repeated_culprit",
+            None,
+        )
+        .await?;
+    }
     if revert
         && !repeats
         && let Some(culprit) = culprit
@@ -2329,6 +2352,39 @@ mod tests {
         assert!(flake_green(&pool, "p", "r1").await.unwrap());
         assert!(!flake_green(&pool, "p", "r1").await.unwrap());
         assert_eq!(transitions(&pool).await.len(), 2);
+        assert_eq!(state_moves(&pool).await, ["flake_check>green:flake"]);
+    }
+
+    async fn state_moves(pool: &SqlitePool) -> Vec<String> {
+        crate::transition::list_since(pool, 0, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.entity_kind == "postgate")
+            .map(|row| {
+                let from = row.from_state.unwrap_or_default();
+                format!("{from}>{}:{}", row.to_state, row.cause)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_repeated_culprit_leaves_a_transition_though_nothing_is_announced() {
+        let pool = crate::testdb::fresh_pool().await;
+        red_project(&pool, "g0", "r1").await;
+        sqlx::query("UPDATE postgate_state SET culprit_sha = 'c1' WHERE project_id = 'p'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let verdict = Verdict::Culprit {
+            sha: "c1".to_owned(),
+            also_suspect: Vec::new(),
+        };
+        assert!(report(&pool, "p", "r1", &verdict, "again").await.unwrap());
+        assert_eq!(
+            state_moves(&pool).await,
+            ["flake_check>red:repeated_culprit"]
+        );
     }
 
     /// Conservative: a cover is `→ green` only when there was a red.
