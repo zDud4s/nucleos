@@ -936,6 +936,7 @@ the contract, not a snapshot.
 | `resources/pool_config.rs` | The pool limits the daemon writes for `scripts/heavy.py` to enforce. |
 | `resources/prune.rs` | Prunes the contents of system sites: logs, backups, staged binaries and scratch. |
 | `resources/reclaim.rs` | The reclaim loop by retention; parent of `reclaim/`. |
+| `resources/reclaim/caps.rs` | The one cap table: `CapTable`, `cap_table`, `enforce_caps`, `CapAction`. |
 | `resources/reclaim/delete.rs` | Removes a reclaimed site from disk. |
 | `resources/reclaim/order.rs` | The order in which due sites are reclaimed. |
 | `resources/reclaim/rules.rs` | The safety checks a site must pass before it may be reclaimed. |
