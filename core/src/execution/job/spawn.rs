@@ -258,14 +258,18 @@ pub(super) async fn spawn_node(
     // nodes on one tree. The claim also clears the previous attempt's gate verdict, which belongs to the
     // attempt it measured.
     if let Some(ItemClaim { ordinal, held }) = item {
-        let claimed = sqlx::query(
-            "UPDATE job_nodes SET status = 'running', gate_status = NULL, run_id = NULL
-             WHERE job_id = ? AND ordinal = ? AND status = ?",
+        let claimed = super::recorded::record_on(
+            pool,
+            super::recorded::Watch::job_nodes(job.id),
+            "claimed",
+            sqlx::query(
+                "UPDATE job_nodes SET status = 'running', gate_status = NULL, run_id = NULL
+                 WHERE job_id = ? AND ordinal = ? AND status = ?",
+            )
+            .bind(job.id)
+            .bind(ordinal as i64)
+            .bind(held),
         )
-        .bind(job.id)
-        .bind(ordinal as i64)
-        .bind(held)
-        .execute(pool)
         .await;
         match claimed {
             Ok(result) if result.rows_affected() == 1 => {}
@@ -571,17 +575,21 @@ pub(super) async fn release_item(pool: &SqlitePool, job: &JobRow, item: Option<I
         return;
     };
     crate::storage::settle_write("job item release", job.id, || {
-        sqlx::query(
-            "UPDATE job_nodes
-         SET status = ?,
-             gate_status = CASE WHEN ? = 'gate_failed' THEN 'failed' ELSE gate_status END
-         WHERE job_id = ? AND ordinal = ? AND status = 'running'",
+        super::recorded::record_on(
+            pool,
+            super::recorded::Watch::job_nodes(job.id),
+            "released",
+            sqlx::query(
+                "UPDATE job_nodes
+                 SET status = ?,
+                     gate_status = CASE WHEN ? = 'gate_failed' THEN 'failed' ELSE gate_status END
+                 WHERE job_id = ? AND ordinal = ? AND status = 'running'",
+            )
+            .bind(held)
+            .bind(held)
+            .bind(job.id)
+            .bind(ordinal as i64),
         )
-        .bind(held)
-        .bind(held)
-        .bind(job.id)
-        .bind(ordinal as i64)
-        .execute(pool)
     })
     .await;
 }

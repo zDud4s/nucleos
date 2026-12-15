@@ -80,7 +80,7 @@
 1 core/src/execution/runs/resume/verify.rs
 1 core/src/execution/runs/run_stream.rs
 1 core/src/execution/vcs/drain.rs
-1 core/src/execution/vcs/queue.rs
+3 core/src/execution/vcs/queue.rs
 2 core/src/governance/autopilot.rs
 2 core/src/governance/exclusion.rs
 1 core/src/governance/shadow/rollup.rs

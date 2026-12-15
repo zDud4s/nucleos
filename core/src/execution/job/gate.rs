@@ -145,12 +145,16 @@ pub(super) async fn merge_item(state: &AppState, job: &JobRow, ordinal: usize) -
             // The branch already holds the merge, so a status the row never got is a job that
             // would carry on over a state the database does not have: stop, like the checks above.
             let marked = crate::storage::settle_write("job item (merging)", job.id, || {
-                sqlx::query(
-                    "UPDATE job_nodes SET status = 'merging' WHERE job_id = ? AND ordinal = ?",
+                super::recorded::record_on(
+                    pool,
+                    super::recorded::Watch::job_nodes(job.id),
+                    "merged",
+                    sqlx::query(
+                        "UPDATE job_nodes SET status = 'merging' WHERE job_id = ? AND ordinal = ?",
+                    )
+                    .bind(job.id)
+                    .bind(ordinal as i64),
                 )
-                .bind(job.id)
-                .bind(ordinal as i64)
-                .execute(pool)
             })
             .await;
             if !marked {
@@ -165,12 +169,16 @@ pub(super) async fn merge_item(state: &AppState, job: &JobRow, ordinal: usize) -
         }
         Ok(false) => {
             let marked = crate::storage::settle_write("job item (conflicted)", job.id, || {
-                sqlx::query(
-                    "UPDATE job_nodes SET status = 'conflicted' WHERE job_id = ? AND ordinal = ?",
+                super::recorded::record_on(
+                    pool,
+                    super::recorded::Watch::job_nodes(job.id),
+                    "merge_conflict",
+                    sqlx::query(
+                        "UPDATE job_nodes SET status = 'conflicted' WHERE job_id = ? AND ordinal = ?",
+                    )
+                    .bind(job.id)
+                    .bind(ordinal as i64),
                 )
-                .bind(job.id)
-                .bind(ordinal as i64)
-                .execute(pool)
             })
             .await;
             if !marked {
@@ -627,12 +635,15 @@ pub(super) async fn pass_ungated_with_checkpoint(
     if let Some(sha) = &checkpoint_sha
         && changed_nothing(pool, job, ordinal, sha).await
     {
-        let written =
+        let written = super::recorded::record_on(
+            pool,
+            super::recorded::Watch::job_nodes(job.id),
+            "changed_nothing",
             sqlx::query("UPDATE job_nodes SET status = 'failed' WHERE job_id = ? AND ordinal = ?")
                 .bind(job.id)
-                .bind(ordinal as i64)
-                .execute(pool)
-                .await;
+                .bind(ordinal as i64),
+        )
+        .await;
         if let Err(error) = written {
             tracing::warn!(job_id = job.id, ordinal, %error, "could not fail an item that changed nothing");
             return Pass::Stopped;
@@ -646,13 +657,17 @@ pub(super) async fn pass_ungated_with_checkpoint(
         say(pool, job, "job_item_failed", &summary).await;
         return Pass::Continued;
     }
-    let written = sqlx::query(
-        "UPDATE job_nodes SET status = 'passed', checkpoint_sha = ? WHERE job_id = ? AND ordinal = ?",
+    let written = super::recorded::record_on(
+        pool,
+        super::recorded::Watch::job_nodes(job.id),
+        "ungated",
+        sqlx::query(
+            "UPDATE job_nodes SET status = 'passed', checkpoint_sha = ? WHERE job_id = ? AND ordinal = ?",
+        )
+        .bind(checkpoint_sha)
+        .bind(job.id)
+        .bind(ordinal as i64),
     )
-    .bind(checkpoint_sha)
-    .bind(job.id)
-    .bind(ordinal as i64)
-    .execute(pool)
     .await;
     if let Err(error) = written {
         tracing::warn!(job_id = job.id, ordinal, %error, "could not record an ungated item");
@@ -708,13 +723,17 @@ pub(super) async fn pass_unmeasured_with_checkpoint(
             None
         }
     };
-    let written = sqlx::query(
-        "UPDATE job_nodes SET status = 'passed', checkpoint_sha = ? WHERE job_id = ? AND ordinal = ?",
+    let written = super::recorded::record_on(
+        pool,
+        super::recorded::Watch::job_nodes(job.id),
+        "unmeasured",
+        sqlx::query(
+            "UPDATE job_nodes SET status = 'passed', checkpoint_sha = ? WHERE job_id = ? AND ordinal = ?",
+        )
+        .bind(checkpoint_sha)
+        .bind(job.id)
+        .bind(ordinal as i64),
     )
-    .bind(checkpoint_sha)
-    .bind(job.id)
-    .bind(ordinal as i64)
-    .execute(pool)
     .await;
     if let Err(error) = written {
         tracing::warn!(job_id = job.id, ordinal, %error, "could not record an unmeasured last item");
@@ -834,17 +853,21 @@ pub(super) async fn record_gate(
             && !merged
             && item_state_from(item_status, attempts, retries) == ItemState::GateRetriable
         {
-            let written = sqlx::query(
-                "UPDATE job_nodes SET status = ?, gate_status = ?, gate_attempts = ?, gate_output = ?
-                 WHERE job_id = ? AND ordinal = ?",
+            let written = super::recorded::record_on(
+                pool,
+                super::recorded::Watch::job_nodes(job.id),
+                "gate_red_retry",
+                sqlx::query(
+                    "UPDATE job_nodes SET status = ?, gate_status = ?, gate_attempts = ?, gate_output = ?
+                     WHERE job_id = ? AND ordinal = ?",
+                )
+                .bind(item_status)
+                .bind(gate_status)
+                .bind(attempts)
+                .bind(red_output.as_deref())
+                .bind(job.id)
+                .bind(ordinal as i64),
             )
-            .bind(item_status)
-            .bind(gate_status)
-            .bind(attempts)
-            .bind(red_output.as_deref())
-            .bind(job.id)
-            .bind(ordinal as i64)
-            .execute(pool)
             .await;
             if let Err(error) = written {
                 tracing::warn!(job_id = job.id, ordinal, %error, "could not record a red gate that still has a retry");
@@ -871,18 +894,22 @@ pub(super) async fn record_gate(
     // `reverted` first as a durable mark, so a restart finishes the reset (`Next::SettleRevert`). `Errored`
     // is NOT reverted: a gate that would not run judged nothing, so its work may be good.
     if matches!(outcome, crate::gate::GateOutcome::Failed { .. }) {
-        let marked = sqlx::query(
-            "UPDATE job_nodes SET status = 'reverted', gate_status = ?,
-                 gate_attempts = COALESCE(?, gate_attempts + 1),
-                 gate_output = COALESCE(?, gate_output)
-             WHERE job_id = ? AND ordinal = ?",
+        let marked = super::recorded::record_on(
+            pool,
+            super::recorded::Watch::job_nodes(job.id),
+            "gate_red",
+            sqlx::query(
+                "UPDATE job_nodes SET status = 'reverted', gate_status = ?,
+                     gate_attempts = COALESCE(?, gate_attempts + 1),
+                     gate_output = COALESCE(?, gate_output)
+                 WHERE job_id = ? AND ordinal = ?",
+            )
+            .bind(gate_status)
+            .bind(red_count)
+            .bind(red_output.as_deref())
+            .bind(job.id)
+            .bind(ordinal as i64),
         )
-        .bind(gate_status)
-        .bind(red_count)
-        .bind(red_output.as_deref())
-        .bind(job.id)
-        .bind(ordinal as i64)
-        .execute(pool)
         .await;
         if let Err(error) = marked {
             // The item is still `implemented`/`merging`, so the next pass gates it again.
@@ -893,17 +920,21 @@ pub(super) async fn record_gate(
     }
 
     let written = async {
-        let mut tx = pool.begin().await?;
-        sqlx::query(
-            "UPDATE job_nodes SET status = ?, gate_status = ?, checkpoint_sha = ?
-             WHERE job_id = ? AND ordinal = ?",
+        let mut tx = crate::storage::begin_write(pool).await?;
+        super::recorded::record_query(
+            &mut tx,
+            &super::recorded::Watch::job_nodes(job.id),
+            "gate_verdict",
+            sqlx::query(
+                "UPDATE job_nodes SET status = ?, gate_status = ?, checkpoint_sha = ?
+                 WHERE job_id = ? AND ordinal = ?",
+            )
+            .bind(item_status)
+            .bind(gate_status)
+            .bind(checkpoint_sha.as_deref())
+            .bind(job.id)
+            .bind(ordinal as i64),
         )
-        .bind(item_status)
-        .bind(gate_status)
-        .bind(checkpoint_sha.as_deref())
-        .bind(job.id)
-        .bind(ordinal as i64)
-        .execute(&mut *tx)
         .await?;
         queue_the_verdict(&mut tx, job.id, ordinal as i64).await;
         tx.commit().await
@@ -968,14 +999,18 @@ pub(super) async fn settle_revert(
     match target {
         Ok(target) => {
             let written = async {
-                let mut tx = pool.begin().await?;
-                sqlx::query(
-                    "UPDATE job_nodes SET status = 'gate_failed'
-                     WHERE job_id = ? AND ordinal = ? AND status = 'reverted'",
+                let mut tx = crate::storage::begin_write(pool).await?;
+                super::recorded::record_query(
+                    &mut tx,
+                    &super::recorded::Watch::job_nodes(job.id),
+                    "reverted",
+                    sqlx::query(
+                        "UPDATE job_nodes SET status = 'gate_failed'
+                         WHERE job_id = ? AND ordinal = ? AND status = 'reverted'",
+                    )
+                    .bind(job.id)
+                    .bind(ordinal as i64),
                 )
-                .bind(job.id)
-                .bind(ordinal as i64)
-                .execute(&mut *tx)
                 .await?;
                 queue_the_verdict(&mut tx, job.id, ordinal as i64).await;
                 tx.commit().await
@@ -1024,14 +1059,18 @@ pub(super) async fn settle_revert(
         }
         Err(reason) => {
             let written = async {
-                let mut tx = pool.begin().await?;
-                sqlx::query(
-                    "UPDATE job_nodes SET status = 'revert_failed'
-                     WHERE job_id = ? AND ordinal = ? AND status = 'reverted'",
+                let mut tx = crate::storage::begin_write(pool).await?;
+                super::recorded::record_query(
+                    &mut tx,
+                    &super::recorded::Watch::job_nodes(job.id),
+                    "revert_failed",
+                    sqlx::query(
+                        "UPDATE job_nodes SET status = 'revert_failed'
+                         WHERE job_id = ? AND ordinal = ? AND status = 'reverted'",
+                    )
+                    .bind(job.id)
+                    .bind(ordinal as i64),
                 )
-                .bind(job.id)
-                .bind(ordinal as i64)
-                .execute(&mut *tx)
                 .await?;
                 // The item's own exhaustion verdict is queued with the status, as on the
                 // `gate_failed` path.

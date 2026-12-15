@@ -66,6 +66,7 @@ const Chats = lazyPage("/chats", () => import("./pages/Chats").then((m) => ({ de
 const Council = lazyPage("/council", () => import("./pages/Council").then((m) => ({ default: m.Council })));
 const Files = lazyPage("/files", () => import("./pages/Files").then((m) => ({ default: m.Files })));
 const Fleet = lazyPage("/fleet", () => import("./pages/Fleet").then((m) => ({ default: m.Fleet })));
+const Operation = lazyPage("/operation", () => import("./pages/Operation").then((m) => ({ default: m.Operation })));
 const System = lazyPage("/system", () => import("./pages/System").then((m) => ({ default: m.System })));
 const Teams = lazyPage("/teams", () => import("./pages/Teams").then((m) => ({ default: m.Teams })));
 
@@ -263,6 +264,8 @@ const DETAIL_ROUTES: {
   // Old bookmarks and feed rows still point at /browser; it now only forwards to the tab.
   { path: "/browser", component: BrowserRedirect },
   { path: "/system/$view", component: System, validateSearch: validateSystemSearch },
+  // The living picture of what is running now (diagramas-vivos D1 and D5).
+  { path: "/operation", component: Operation },
   // One Waiting queue in full (`$queue` is a `QUEUES` key); `/waiting` shows each queue capped.
   // The filters (tree/project, kind, age) and `?project=` live in the search.
   { path: "/waiting/$queue", component: WaitingQueue, validateSearch: validateWaitingQueueSearch },
