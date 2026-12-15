@@ -4554,6 +4554,7 @@ two
             text: "the widget renders".to_owned(),
             kind: CriterionKind::Behavior,
             verify_hint: None,
+            status: CriterionStatus::Open,
         };
         store::replace_criteria(&pool, &id, SHA, &[item])
             .await
