@@ -153,6 +153,38 @@ impl ExtractionRunner for RecordingExtractor<'_> {
 struct DaemonVerify {
     worktree: PathBuf,
     caller_id: i64,
+    /// What the audit's change list is taken against. The audit worktree is detached with no
+    /// recorded base, so without it the scope gate sees an empty diff and measures nothing.
+    diff_base: String,
+}
+
+/// The files `worktree`'s HEAD changed against `diff_base`; empty when git cannot say.
+async fn files_changed_since(worktree: &Path, diff_base: &str) -> Vec<String> {
+    let Ok(output) = crate::execution::worktree::git()
+        .arg("-C")
+        .arg(worktree)
+        .args([
+            "diff",
+            "--name-only",
+            "--no-renames",
+            diff_base,
+            "HEAD",
+            "--",
+        ])
+        .output()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 #[async_trait::async_trait]
@@ -164,14 +196,16 @@ impl VerifyRunner for DaemonVerify {
         let Some(executor) = crate::verify::installed() else {
             return VerifyState::Unknown;
         };
-        match crate::verify::gate_scope(
+        let files = files_changed_since(&self.worktree, &self.diff_base).await;
+        let (_, verdict) = crate::verify::gate_scope_with_files(
             &executor,
             crate::verify::Caller::Job(self.caller_id),
             &self.worktree,
             crate::state::DEFAULT_GATE_TIMEOUT,
+            &files,
         )
-        .await
-        {
+        .await;
+        match verdict {
             ScopeVerdict::Measured(GateOutcome::Passed) => VerifyState::Green,
             ScopeVerdict::Measured(GateOutcome::Failed { .. }) => VerifyState::Red,
             _ => VerifyState::Unknown,
@@ -470,6 +504,7 @@ impl DaemonPreparer<'_> {
         let verify = DaemonVerify {
             worktree: worktree.clone(),
             caller_id: crate::tree_job::landing::scope_caller_id(spec_id),
+            diff_base: checkout.diff_base.clone(),
         };
         let pool = &self.state.pool;
         let mode = audit::AuditMode {
@@ -1405,6 +1440,33 @@ mod tests {
         assert_eq!(
             changed_paths(&checkout).await,
             vec!["landed.txt".to_owned()]
+        );
+    }
+
+    /// The verify step measures what the landing brought, not the empty diff of a detached HEAD.
+    #[tokio::test]
+    async fn the_audit_verify_lists_the_files_the_landing_changed() {
+        let pool = crate::testdb::fresh_pool().await;
+        let spec = audit_spec(&pool, "verified").await;
+        let repo = AuditRepo::new();
+        let branch = derived_branch(&spec.path);
+        repo.git(&["checkout", "-q", "-b", &branch]);
+        repo.commit("verified.txt", "the spec's work\n");
+        repo.git(&["checkout", "-q", "master"]);
+        repo.git(&["merge", "-q", "--no-ff", "-m", "merge spec", &branch]);
+        let merge = repo.git(&["rev-parse", "HEAD"]);
+
+        let checkout =
+            audit_checkout(&repo.path, &spec, "master", Some(merge.as_str()), false).await;
+
+        assert_eq!(
+            files_changed_since(&checkout.path, &checkout.diff_base).await,
+            vec!["verified.txt".to_owned()]
+        );
+        assert!(
+            files_changed_since(&checkout.path, "no-such-rev")
+                .await
+                .is_empty()
         );
     }
 
