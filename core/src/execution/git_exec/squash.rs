@@ -116,7 +116,7 @@ pub(super) fn squash_applies(source: &str, target: &str) -> bool {
             .squash_checkpoints
 }
 
-fn is_leaf_branch(branch: &str) -> bool {
+pub(super) fn is_leaf_branch(branch: &str) -> bool {
     branch
         .strip_prefix(TREE_BRANCH_PREFIX)
         .is_some_and(|rest| matches!(rest.split_once('/'), Some((tree, leaf)) if !tree.is_empty() && !leaf.is_empty()))
@@ -313,9 +313,13 @@ mod tests {
             !subjects.iter().any(|s| s == "nucleos: autoformat"),
             "{subjects:?}"
         );
-        // The merge says what it merged, not the sha it merged.
-        let top = git_text(&repo, &["log", "-1", "--format=%s", &computed.new]);
-        assert_eq!(top, "merge tree/job/leaf into tree/feat");
+        // The target had not moved, so the squashed chain is fast-forwarded: no merge commit.
+        assert_eq!(
+            git_text(&repo, &["rev-list", "--merges", &range]),
+            "",
+            "a child merge onto an unmoved parent adds no merge commit"
+        );
+        assert_eq!(computed.new, squashed);
         // Same content as the unsquashed leaf, and the leaf branch (its rollback points) untouched.
         assert_eq!(
             git_text(&repo, &["rev-parse", &format!("{}^{{tree}}", computed.new)]),
@@ -338,6 +342,83 @@ mod tests {
             .expect("the plain merge");
         let range = format!("{}..{}", computed.old, computed.new);
         assert_eq!(subjects(&repo, &range).len(), 6);
+    }
+
+    /// `tree/feat` with one commit of its own on top of the fork, and a leaf with one real commit.
+    fn moved_parent() -> (tempfile::TempDir, PathBuf) {
+        let (container, repo) = testkit::init_contained_repo("ff-moved-");
+        commit(&repo, 0, "base", false);
+        git_text(&repo, &["branch", "tree/feat"]);
+        git_text(&repo, &["checkout", "-b", "tree/job/leaf"]);
+        commit(&repo, 1, "leaf work", false);
+        git_text(&repo, &["checkout", "tree/feat"]);
+        commit(&repo, 2, "parent moved", false);
+        git_text(&repo, &["checkout", "-"]);
+        (container, repo)
+    }
+
+    #[tokio::test]
+    async fn a_leaf_onto_an_unmoved_parent_fast_forwards_and_still_reads_as_landed() {
+        let (_container, repo) = leaf_with_checkpoints();
+        let _setting = setting(false);
+        let leaf = git_text(&repo, &["rev-parse", "tree/job/leaf"]);
+
+        let computed = compute_merge(&repo, "tree/job/leaf", "tree/feat", budget())
+            .await
+            .expect("the ff merge");
+
+        assert_eq!(computed.new, leaf, "the parent advanced to the leaf tip");
+        let range = format!("{}..{}", computed.old, computed.new);
+        assert_eq!(git_text(&repo, &["rev-list", "--merges", &range]), "");
+        // The landed detection every consumer uses: the leaf tip is an ancestor of the result.
+        assert!(
+            is_ancestor(&repo, "tree/job/leaf", &computed.new, budget())
+                .await
+                .expect("answerable")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_leaf_onto_a_moved_parent_keeps_the_no_ff_merge() {
+        let (_container, repo) = moved_parent();
+        let _setting = setting(false);
+
+        let computed = compute_merge(&repo, "tree/job/leaf", "tree/feat", budget())
+            .await
+            .expect("the merge");
+
+        let top = git_text(&repo, &["log", "-1", "--format=%s", &computed.new]);
+        assert_eq!(top, "merge tree/job/leaf into tree/feat");
+        assert_eq!(
+            git_text(&repo, &["rev-parse", &format!("{}^1", computed.new)]),
+            computed.old
+        );
+        assert!(
+            is_ancestor(&repo, "tree/job/leaf", &computed.new, budget())
+                .await
+                .expect("answerable")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_trunk_landing_keeps_its_merge_commit_even_when_it_could_fast_forward() {
+        let (_container, repo) = testkit::init_contained_repo("ff-trunk-");
+        commit(&repo, 0, "base", false);
+        git_text(&repo, &["branch", "-M", "master"]);
+        git_text(&repo, &["checkout", "-b", "tree/job/leaf"]);
+        commit(&repo, 1, "leaf work", false);
+        git_text(&repo, &["checkout", "master"]);
+        // A leaf into the trunk is not a child merge; a tree branch into the trunk neither.
+        assert!(!child_merge_applies("tree/job/leaf", "master"));
+        assert!(!child_merge_applies("tree/feat", "master"));
+        assert!(child_merge_applies("tree/ticket-1-1/leaf", "fix/ticket-1"));
+        assert!(!child_merge_applies("tree/job/leaf", "tree/job/other"));
+
+        let computed = compute_merge(&repo, "tree/job/leaf", "master", budget())
+            .await
+            .expect("the land");
+        let top = git_text(&repo, &["log", "-1", "--format=%s", &computed.new]);
+        assert_eq!(top, "merge tree/job/leaf into master");
     }
 
     #[tokio::test]
