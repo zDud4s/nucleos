@@ -321,12 +321,9 @@ pub async fn finish(
 /// An empty transcript reads as `None` rather than as `Some("")`, because to a client those mean
 /// "nothing yet" and "the seat answered with nothing", and only one of them is true here.
 pub(super) async fn transcript_of(pool: &sqlx::SqlitePool, run_id: i64) -> Option<String> {
-    sqlx::query_scalar::<_, Option<String>>("SELECT stdout FROM runs WHERE id = ?")
-        .bind(run_id)
-        .fetch_optional(pool)
+    crate::execution::runs::run_output::stdout(pool, run_id)
         .await
         .ok()
-        .flatten()
         .flatten()
         .filter(|text| !text.trim().is_empty())
 }

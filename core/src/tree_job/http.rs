@@ -773,7 +773,10 @@ async fn post_branch(
     }
     // A start still waiting holds its paths too. Not asked of a replay of an accepted one: two that
     // already overlap would block each other for ever.
-    if !queued && let Some(error) = super::slots::pending_overlap(&job.manifest, &name, &paths) {
+    if !queued
+        && let Some(error) =
+            super::slots::pending_overlap(&job.manifest, &name, &paths, base.as_deref())
+    {
         return Err(refuse(StatusCode::CONFLICT, error));
     }
 

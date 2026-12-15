@@ -299,6 +299,10 @@ pub async fn run_rollback_pass(
     let mut rolled = 0;
     for (action, rule_ids) in &cfg.actions.pairs {
         for rule_id in rule_ids {
+            // The context-fit pairs have no registry rule, no control group and no case precision.
+            if super::fit_report::is_fit_pair(action, rule_id) {
+                continue;
+            }
             let Some(state) = st::get_action_state(pool, action, rule_id).await? else {
                 continue;
             };

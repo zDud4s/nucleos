@@ -55,9 +55,11 @@ pub struct NoToolsRunRequest {
     pub tool_policy: ToolPolicy,
     pub steerable: bool,
     pub wait_for_final_text: bool,
+    /// Whether the machine briefing is added to the prompt.
+    pub briefing: bool,
 }
 
-/// What the real reviewer and extraction agent are started with.
+/// What the extraction agent and the triage are started with.
 pub fn no_tools_run_request(
     prompt: &str,
     project_id: Option<&str>,
@@ -70,6 +72,20 @@ pub fn no_tools_run_request(
         tool_policy: ToolPolicy::None,
         steerable: false,
         wait_for_final_text: true,
+        briefing: true,
+    }
+}
+
+/// What the independent spec reviewer is started with: the same no-tools run, without the machine
+/// briefing (it cannot act on it, and it is the biggest part of the prefix each run pays to cache).
+pub fn reviewer_run_request(
+    prompt: &str,
+    project_id: Option<&str>,
+    cwd: Option<&str>,
+) -> NoToolsRunRequest {
+    NoToolsRunRequest {
+        briefing: false,
+        ..no_tools_run_request(prompt, project_id, cwd)
     }
 }
 
@@ -83,6 +99,7 @@ pub(super) async fn run_no_tools(
         request.prompt,
         request.project_id,
         request.cwd,
+        request.briefing,
     )
     .await
     .map_err(|error| format!("could not start the run: {error:?}"))?;
@@ -91,19 +108,17 @@ pub(super) async fn run_no_tools(
     }
     let deadline = tokio::time::Instant::now() + RUN_CEILING;
     loop {
-        let row: Option<(String, Option<String>)> =
-            sqlx::query_as("SELECT status, stdout FROM runs WHERE id = ?")
-                .bind(id)
-                .fetch_optional(&state.pool)
-                .await
-                .map_err(|error| error.to_string())?;
-        if let Some((status, stdout)) = row
+        let row = crate::execution::runs::run_output::get_with_status(&state.pool, id)
+            .await
+            .map_err(|error| error.to_string())?;
+        if let Some((status, output)) = row
             && crate::execution::runs::TERMINAL_RUN_STATUSES.contains(&status.as_str())
         {
             if status != "completed" {
                 return Err(format!("run {id} ended {status}"));
             }
-            let text = stdout
+            let text = output
+                .stdout
                 .as_deref()
                 .and_then(crate::execution::runner::extract_reply)
                 .ok_or_else(|| format!("run {id} ended without a final text"))?;
@@ -235,6 +250,19 @@ async fn audit_checkout(
     }
 }
 
+/// The commit `worktree` is at, or `None` when git cannot say.
+async fn head_sha(worktree: &Path) -> Option<String> {
+    let output = crate::execution::worktree::git()
+        .arg("-C")
+        .arg(worktree)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .await
+        .ok()?;
+    let sha = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+    (output.status.success() && !sha.is_empty()).then_some(sha)
+}
+
 /// The spec's audit worktree, detached at `branch`: made on first use, moved there after.
 async fn detached_audit_worktree(
     project_root: &Path,
@@ -303,7 +331,7 @@ impl SpecPreparer for DaemonPreparer<'_> {
     }
 
     async fn audit(&self, spec_id: &str, lineage: &SpecLineage) -> Result<AuditReport, String> {
-        self.audit_with(spec_id, lineage, false).await
+        self.audit_with(spec_id, lineage, false, true).await
     }
 
     async fn audit_before_tree(
@@ -311,18 +339,21 @@ impl SpecPreparer for DaemonPreparer<'_> {
         spec_id: &str,
         lineage: &SpecLineage,
     ) -> Result<AuditReport, String> {
-        self.audit_with(spec_id, lineage, true).await
+        self.audit_with(spec_id, lineage, true, false).await
     }
 }
 
 impl DaemonPreparer<'_> {
     /// The audit both entry points share; `before_tree` raises no owner question and reads the
-    /// integration branch.
+    /// integration branch. After a tree, `use_memo` returns the previous report instead of running
+    /// the reviewer again when neither the spec nor the branch head moved since it
+    /// (`audit_memo`); an owner asking for an audit passes false and always gets a fresh one.
     async fn audit_with(
         &self,
         spec_id: &str,
         lineage: &SpecLineage,
         before_tree: bool,
+        use_memo: bool,
     ) -> Result<AuditReport, String> {
         let cwd = self.project_root.to_string_lossy().into_owned();
         let spec = store::get_spec(&self.state.pool, spec_id)
@@ -338,6 +369,20 @@ impl DaemonPreparer<'_> {
             before_tree,
         )
         .await;
+        // Keyed on the audited checkout's HEAD; the project root fallback says nothing about the
+        // branch, so it is never remembered.
+        let head = if before_tree || checkout.path == self.project_root {
+            None
+        } else {
+            head_sha(&checkout.path).await
+        };
+        if use_memo
+            && let Some(head) = &head
+            && let Some(report) = super::audit_memo::recall(spec_id, &spec.content_sha, head)
+        {
+            tracing::info!(spec = %spec_id, %head, "the spec and its branch did not move since the last audit; not run again");
+            return Ok(report);
+        }
         let worktree = checkout.path;
         let reviewer = NoToolsReviewer {
             state: self.state,
@@ -354,9 +399,14 @@ impl DaemonPreparer<'_> {
             raise_questions: !before_tree,
             declared_implemented: self.declares_implemented(&spec),
         };
-        audit::audit_with_mode(pool, spec_id, &worktree, lineage, &reviewer, &verify, mode)
-            .await
-            .map_err(|error| format!("{error:?}"))
+        let report =
+            audit::audit_with_mode(pool, spec_id, &worktree, lineage, &reviewer, &verify, mode)
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+        if let Some(head) = &head {
+            super::audit_memo::remember(spec_id, &spec.content_sha, head, &report);
+        }
+        Ok(report)
     }
 
     /// Whether the spec file's header says it is implemented; a file that cannot be found or read
@@ -633,8 +683,9 @@ pub async fn audit_one(state: &AppState, spec_id: &str) -> Result<AuditReport, S
     let lineage = super::finish::lineage_for(&state.pool, spec_id, &[])
         .await
         .map_err(|error| error.to_string())?;
+    // Asked for by hand: always a fresh audit, whatever the last one saw.
     daemon_preparer(state, &paths)
-        .audit(spec_id, &lineage)
+        .audit_with(spec_id, &lineage, false, false)
         .await
 }
 

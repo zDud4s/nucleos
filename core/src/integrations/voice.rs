@@ -1170,14 +1170,17 @@ async fn answer_so_far(state: &AppState, turn_id: i64) -> Option<(String, bool)>
         ));
     }
 
-    let row: Option<(String, Option<String>, Option<String>)> =
-        sqlx::query_as("SELECT status, stdout, answered_by FROM runs WHERE id = ?")
+    let (status, output) =
+        crate::execution::runs::run_output::get_with_status(&state.pool, turn_id)
+            .await
+            .ok()??;
+    let answered_by: Option<String> =
+        sqlx::query_scalar("SELECT answered_by FROM runs WHERE id = ?")
             .bind(turn_id)
             .fetch_optional(&state.pool)
             .await
-            .ok()?;
-    let (status, stdout, answered_by) = row?;
-    let stdout = stdout.unwrap_or_default();
+            .ok()??;
+    let stdout = output.stdout.unwrap_or_default();
     let text = if answered_by
         .as_deref()
         .is_some_and(crate::assistant_types::answered_by_a_local_agent_loop)

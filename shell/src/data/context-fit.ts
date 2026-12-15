@@ -41,12 +41,55 @@ export interface FitNode {
   computed_at: string;
 }
 
+/** Criteria 12 (initial context of the leaves) and 31 (autonomy) of the tree-autonomy spec, over the window. */
+export interface FitCriteria {
+  initial_context: { leaves: number; median: number | null };
+  autonomy: { terminated: number; without_intervention: number; rate: number | null };
+}
+
 export interface ContextFitReport {
   days: number;
   nodes: number;
   by_verdict: FitCounts;
   by_layer: FitLayerRow[];
   recent: FitNode[];
+  criteria?: FitCriteria;
+}
+
+/** What one tree's cards add up to: `GET /trees/{id}/context-fit`'s `aggregate`. */
+export interface FitAggregate {
+  tree_id: string;
+  nodes: number;
+  fit: number;
+  under: number;
+  over: number;
+  split: number;
+  fit_fraction: number;
+  under_fraction: number;
+  over_fraction: number;
+  split_fraction: number;
+  tokens: number;
+  tokens_per_node: number;
+  worst_node: { node_id: string; verdicts: FitVerdict[]; signals: string[] } | null;
+  initial_context: { leaves: number; median: number | null };
+  autonomy: { finished: boolean; without_intervention: boolean | null };
+}
+
+export interface TreeContextFit {
+  tree_id: string;
+  nodes: FitNode[];
+  aggregate: FitAggregate;
+}
+
+export function treeContextFitPath(treeId: string): string {
+  return `/trees/${encodeURIComponent(treeId)}/context-fit`;
+}
+
+export function useTreeContextFit(treeId: string) {
+  return useQuery({
+    queryKey: ["trees", treeId, "context-fit"] as const,
+    queryFn: () => apiFetch<TreeContextFit>(treeContextFitPath(treeId)),
+  });
 }
 
 export function contextFitPath(days: AnalyticsDays): string {

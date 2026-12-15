@@ -328,14 +328,33 @@ pub async fn file_state(pool: &SqlitePool, path: &str) -> sqlx::Result<Option<Fi
     .await
 }
 
-/// Opens the transaction one chunk's rows and its offset share. Dropping it uncommitted rolls all
-/// of it back.
+#[cfg(test)]
+tokio::task_local! {
+    /// A test's stand-in for the write queue, in force for the future it scopes.
+    pub(crate) static TEST_WRITER: SqlitePool;
+}
+
+/// The pool devtime's background writes go to: the write queue (`crate::write_pool`), or `pool`
+/// while none is installed. Reads stay on `pool`.
+///
+/// The queue holds one connection: whoever holds a connection or transaction from it passes that
+/// down, and never asks this pool for a second one.
+pub fn writer(pool: &SqlitePool) -> SqlitePool {
+    #[cfg(test)]
+    if let Ok(writer) = TEST_WRITER.try_with(Clone::clone) {
+        return writer;
+    }
+    crate::write_pool::for_writes(pool)
+}
+
+/// Opens, on the [`writer`], the transaction one chunk's rows and its offset share. Dropping it
+/// uncommitted rolls all of it back.
 ///
 /// IMMEDIATE: the write lock is taken up front, waited for under the pool's busy_timeout, instead
 /// of on the chunk's first write, where a deferred transaction that had read first could fail to
 /// upgrade from a read to the write lock in WAL mode.
 pub async fn begin_chunk(pool: &SqlitePool) -> sqlx::Result<Transaction<'_, Sqlite>> {
-    pool.begin_with("BEGIN IMMEDIATE").await
+    writer(pool).begin_with("BEGIN IMMEDIATE").await
 }
 
 pub async fn upsert_session(conn: &mut SqliteConnection, row: &SessionRow) -> sqlx::Result<()> {
@@ -401,7 +420,7 @@ pub async fn set_session_node(
         .bind(run_id)
         .bind(node_id)
         .bind(session_id)
-        .execute(pool)
+        .execute(&writer(pool))
         .await?;
     Ok(())
 }
@@ -870,7 +889,7 @@ pub async fn save_cwd_mapping(pool: &SqlitePool, row: &CwdMapping) -> sqlx::Resu
     .bind(&row.worktree)
     .bind(&row.kind)
     .bind(&row.resolved_at)
-    .execute(pool)
+    .execute(&writer(pool))
     .await?;
     Ok(())
 }
@@ -937,7 +956,7 @@ pub async fn replace_spans(
     session_id: &str,
     spans: &[SpanRow],
 ) -> sqlx::Result<()> {
-    let mut tx = pool.begin().await?;
+    let mut tx = writer(pool).begin().await?;
     sqlx::query("DELETE FROM devtime_spans WHERE session_id = ?")
         .bind(session_id)
         .execute(&mut *tx)
@@ -994,8 +1013,9 @@ pub async fn prune_sessions_before(pool: &SqlitePool, cutoff: &str) -> sqlx::Res
     .fetch_all(pool)
     .await?;
     let mut pruned = 0;
+    let writer = writer(pool);
     for session_id in &old {
-        let mut tx = pool.begin().await?;
+        let mut tx = writer.begin().await?;
         for sql in PER_SESSION {
             sqlx::query(sql).bind(session_id).execute(&mut *tx).await?;
         }
@@ -2182,6 +2202,30 @@ mod tests {
         assert_eq!(a2.refs_out, "[]");
         assert_eq!(a2.bg_status.as_deref(), Some("failed"));
         assert_eq!(a2.exit_code, Some(0));
+    }
+
+    #[tokio::test]
+    async fn cross_session_rows_read_walks_indexes_not_tables() {
+        let pool = test_pool().await;
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN SELECT a.session_id, a.started_at, a.ended_at, a.tool_name, \
+                    a.cmd_program, a.cmd_hash, a.outcome, a.error_class, a.reads \
+             FROM devtime_attempts a \
+             JOIN devtime_sessions s ON s.session_id = a.session_id \
+             WHERE s.project_id = ? AND a.lane = 'main' AND a.started_at >= ? \
+             ORDER BY a.session_id, a.started_at, a.attempt_id",
+        )
+        .bind("p1")
+        .bind("2026-10-01T00:00:00.000Z")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(
+            !plan
+                .iter()
+                .any(|step| step.3.trim() == "SCAN a" || step.3.trim() == "SCAN s"),
+            "{plan:?}"
+        );
     }
 
     #[tokio::test]

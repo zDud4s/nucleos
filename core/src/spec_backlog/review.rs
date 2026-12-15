@@ -9,7 +9,7 @@
 use std::path::Path;
 
 use super::audit::{self, CriterionReview, ReviewerAnswer, ReviewerRunner};
-use super::daemon::{no_tools_run_request, run_no_tools};
+use super::daemon::{reviewer_run_request, run_no_tools};
 use super::model::{Criterion, CriterionStatus, Question, Spec};
 use super::verdict::ReviewerRun;
 use crate::state::AppState;
@@ -297,7 +297,7 @@ impl ReviewerRunner for NoToolsReviewer<'_> {
     ) -> Result<ReviewerAnswer, String> {
         let material = gather_material(self.worktree, self.diff_base, criteria).await;
         let prompt = review_prompt(spec, criteria, &material, answers);
-        let request = no_tools_run_request(&prompt, spec.project_id.as_deref(), Some(self.cwd));
+        let request = reviewer_run_request(&prompt, spec.project_id.as_deref(), Some(self.cwd));
         let (run_id, text) = run_no_tools(self.state, request).await?;
         let reviews = parse_reviews(&text)?;
         let numeric: i64 = run_id.parse().map_err(|_| format!("bad run id {run_id}"))?;

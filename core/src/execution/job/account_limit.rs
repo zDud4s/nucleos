@@ -109,12 +109,15 @@ pub(super) async fn note_limit_of_run(
     run_id: i64,
     now: DateTime<Utc>,
 ) -> sqlx::Result<LimitOutcome> {
-    let row: Option<(Option<String>, Option<String>, Option<String>)> =
-        sqlx::query_as("SELECT runner, account_id, stdout FROM runs WHERE id = ?")
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT runner, account_id FROM runs WHERE id = ?")
             .bind(run_id)
             .fetch_optional(pool)
             .await?;
-    let Some((runner, Some(account), Some(stdout))) = row else {
+    let Some((runner, Some(account))) = row else {
+        return Ok(LimitOutcome::NotALimit);
+    };
+    let Some(stdout) = crate::execution::runs::run_output::stdout(pool, run_id).await? else {
         return Ok(LimitOutcome::NotALimit);
     };
     let engine = engine_or_active(runner);

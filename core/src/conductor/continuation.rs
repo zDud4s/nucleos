@@ -6,17 +6,16 @@ use sqlx::SqlitePool;
 
 use crate::conductor::depth::{self, AncestorView, ChildArgs, TreeLimits};
 use crate::conductor::unresolved;
+use crate::context_fit::learn::{self, Suggestion};
 use crate::state::AppState;
 use crate::tree_cost::budget::{self, Permit};
+use crate::tree_job::auto_default::Config;
 use crate::tree_job::close::tree_job_of;
 use crate::tree_job::model::JOB_TERMINAL_STATE;
 use crate::tree_job::node_run::NodeRunError;
 use crate::tree_job::open::{StoredLaunch, latest_launch};
 use crate::tree_job::store;
 use crate::work_nodes::{self, Node, NodeError, NodeLimits, OpenArgs, OpenLinks};
-
-/// How many continuations one chain may hold. The original node does not count.
-const MAX_CONTINUATIONS: usize = 3;
 
 /// The sentence that names the handoff file, in a goal and in a prompt.
 const HANDOFF_MARK: &str = "\n\nContinue from the handoff at ";
@@ -26,6 +25,8 @@ const HANDOFF_MARK: &str = "\n\nContinue from the handoff at ";
 pub struct Continuation {
     pub node_id: String,
     pub run_id: Option<i64>,
+    /// The live learned pointer changes this call applied when it opened the sibling.
+    pub pointer_suggestions: Vec<Suggestion>,
 }
 
 /// Refusals that are meaningful to callers of [`continue_node`].
@@ -90,11 +91,27 @@ pub(crate) async fn awaiting_continuation(pool: &SqlitePool) -> sqlx::Result<Vec
     .await
 }
 
-/// How many continuations stand behind `node_id`, counted no further than the cap.
-async fn continuations_behind(pool: &SqlitePool, node_id: &str) -> sqlx::Result<usize> {
+/// How many continuations one chain of `project_id` may hold (`autonomy.max_handoffs`, default 3).
+/// The original node does not count.
+async fn max_handoffs_for(pool: &SqlitePool, project_id: Option<&str>) -> usize {
+    let Some(project_id) = project_id else {
+        return Config::default().max_handoffs;
+    };
+    match crate::inspect::project_root(pool, project_id).await {
+        Ok(Some(root)) => Config::load(&root).max_handoffs,
+        Ok(None) => Config::default().max_handoffs,
+        Err(error) => {
+            tracing::warn!(project = project_id, %error, "could not read the project root");
+            Config::default().max_handoffs
+        }
+    }
+}
+
+/// How many continuations stand behind `node_id`, counted no further than `cap`.
+async fn continuations_behind(pool: &SqlitePool, node_id: &str, cap: usize) -> sqlx::Result<usize> {
     let mut count = 0;
     let mut current = node_id.to_owned();
-    while count < MAX_CONTINUATIONS {
+    while count < cap {
         let previous: Option<Option<String>> =
             sqlx::query_scalar("SELECT continues_node_id FROM work_nodes WHERE id = ?")
                 .bind(&current)
@@ -206,13 +223,14 @@ async fn check_guards(
     Ok(())
 }
 
-/// Opens the sibling, or finds the one a concurrent call opened first.
+/// Opens the sibling, or finds the one a concurrent call opened first. Answers its id and the
+/// learned pointer changes applied to it, none for a sibling somebody else opened.
 async fn open_sibling(
     pool: &SqlitePool,
     source: &Node,
     handoff: &str,
     tree_job: Option<&str>,
-) -> Result<String, ContinuationError> {
+) -> Result<(String, Vec<Suggestion>), ContinuationError> {
     let Some(parent_id) = source.parent_id.as_deref() else {
         return Err(ContinuationError::Refused(format!(
             "node {} has no parent to open a sibling under",
@@ -222,18 +240,16 @@ async fn open_sibling(
     let parent = work_nodes::get(pool, parent_id).await.map_err(node_error)?;
     let goal = with_handoff(&source.goal, handoff);
     check_guards(pool, source, &parent, &goal).await?;
-    // The sibling starts from what the source started from, plus the learned pointers when the pair
+    // The sibling starts from what the source started from, with the learned changes when the pair
     // is live; its scope (`owned_paths`) is the source's, unchanged.
-    let pointers =
-        crate::context_fit::learn::with_learned(pool, &source.owned_paths, source.pointers.clone())
-            .await;
+    let learned = learn::with_learned(pool, &source.owned_paths, source.pointers.clone()).await;
     let args = OpenArgs {
         parent_id: Some(parent.id.clone()),
         kind: source.kind.clone(),
         title: source.title.clone(),
         goal,
         owned_paths: source.owned_paths.clone(),
-        pointers,
+        pointers: learned.pointers,
         budget_tokens: source.budget_tokens,
         task_id: source.task_id.clone(),
         ..OpenArgs::default()
@@ -245,14 +261,16 @@ async fn open_sibling(
     };
     let limits = limits_for(pool, source.project_id.as_deref()).await;
     match work_nodes::open_linked(pool, source.project_id.as_deref(), &limits, &args, links).await {
-        Ok(opened) => Ok(opened.id),
+        Ok(opened) => Ok((opened.id, learned.suggestions)),
         // A concurrent winner refuses this open through whichever guard it trips first (overlap,
         // width) or through the unique index, so any refusal asks whether there is one.
         Err(error) => {
             let winner = existing_continuation(pool, &source.id)
                 .await
                 .map_err(db_error)?;
-            winner.map(|(id, _)| id).ok_or_else(|| node_error(error))
+            winner
+                .map(|(id, _)| (id, Vec::new()))
+                .ok_or_else(|| node_error(error))
         }
     }
 }
@@ -272,6 +290,19 @@ pub async fn continue_node(
     state: &AppState,
     node_id: &str,
 ) -> Result<Continuation, ContinuationError> {
+    let source = work_nodes::get(&state.pool, node_id)
+        .await
+        .map_err(node_error)?;
+    let cap = max_handoffs_for(&state.pool, source.project_id.as_deref()).await;
+    continue_node_capped(state, node_id, cap).await
+}
+
+/// [`continue_node`] with the chain cap given.
+async fn continue_node_capped(
+    state: &AppState,
+    node_id: &str,
+    cap: usize,
+) -> Result<Continuation, ContinuationError> {
     let pool = &state.pool;
     let source = work_nodes::get(pool, node_id).await.map_err(node_error)?;
     if source.status != "handoff" {
@@ -287,14 +318,15 @@ pub async fn continue_node(
         return Ok(Continuation {
             node_id: sibling.clone(),
             run_id: run_id.as_deref().and_then(|run_id| run_id.parse().ok()),
+            pointer_suggestions: Vec::new(),
         });
     }
 
     if existing.is_none()
-        && continuations_behind(pool, node_id)
+        && continuations_behind(pool, node_id, cap)
             .await
             .map_err(db_error)?
-            >= MAX_CONTINUATIONS
+            >= cap
     {
         return Err(ContinuationError::TooManyContinuations);
     }
@@ -314,20 +346,22 @@ pub async fn continue_node(
         None => None,
     };
 
-    let sibling = match existing {
-        Some((sibling, _)) => sibling,
+    let (sibling, pointer_suggestions) = match existing {
+        Some((sibling, _)) => (sibling, Vec::new()),
         None => open_sibling(pool, &source, handoff, tree_job.as_deref()).await?,
     };
     let Some(launch) = launch else {
         return Ok(Continuation {
             node_id: sibling,
             run_id: None,
+            pointer_suggestions,
         });
     };
     let run_id = launch_sibling(state, &sibling, node_id, handoff, launch).await?;
     Ok(Continuation {
         node_id: sibling,
         run_id,
+        pointer_suggestions,
     })
 }
 
@@ -341,11 +375,17 @@ async fn launch_sibling(
     launch: StoredLaunch,
 ) -> Result<Option<i64>, ContinuationError> {
     let key = format!("continue-{source_id}");
+    // The stored prompt lists the source's pointers; the sibling's own list replaces it.
+    let pointers = work_nodes::get(&state.pool, sibling)
+        .await
+        .map_err(node_error)?
+        .pointers;
+    let prompt = learn::with_pointer_list(&with_handoff(&launch.prompt, handoff), &pointers);
     let launched = store::launch_recovering(
         state,
         sibling,
         &key,
-        with_handoff(&launch.prompt, handoff),
+        prompt,
         launch.project_id,
         launch.cwd,
         &launch.mode,
@@ -579,6 +619,27 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn the_configured_cap_ends_the_chain() {
+        let state = state().await;
+        seed_node(&state, "root", None, "root", 0, "running", None, None).await;
+        seed_handoff(&state, "handoff-0", "root", "root").await;
+
+        assert_eq!(max_handoffs_for(&state.pool, None).await, 3);
+        let first = continue_node_capped(&state, "handoff-0", 1).await.unwrap();
+        hand_off(&state, &first.node_id, "handoff-1").await;
+
+        assert_eq!(
+            continue_node_capped(&state, &first.node_id, 1).await,
+            Err(ContinuationError::TooManyContinuations)
+        );
+        assert!(
+            continue_node_capped(&state, &first.node_id, 2)
+                .await
+                .is_ok()
+        );
+    }
+
     async fn hand_off(state: &AppState, id: &str, name: &str) {
         sqlx::query("UPDATE work_nodes SET status = 'handoff', handoff_path = ? WHERE id = ?")
             .bind(format!("C:/state/nodes/root/{name}.md"))
@@ -752,6 +813,50 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(lines, 1);
+    }
+
+    /// The sibling's agent has only its prompt, so the pointers stored on it have to be there, once,
+    /// in place of the list the source's prompt ended with.
+    #[tokio::test]
+    async fn the_continuation_prompt_lists_the_siblings_pointers() {
+        let (state, runner) = crate::execution::runs::testkit::test_state_with_runner(
+            Some(std::time::Duration::from_secs(5)),
+            std::time::Duration::from_secs(600),
+        )
+        .await;
+        runner.canned.lock().unwrap().as_mut().unwrap().session_id = None;
+        seed_job(&state).await;
+        seed_node(&state, "root", None, "root", 0, "running", None, None).await;
+        seed_tree_handoff(&state, "handoff").await;
+        sqlx::query("UPDATE work_nodes SET pointers = ? WHERE id = 'handoff'")
+            .bind(r#"["docs/a.md"]"#)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        save_launch(
+            &state.pool,
+            &StoredLaunch {
+                node_id: "handoff".to_owned(),
+                key: "key-1".to_owned(),
+                prompt: learn::with_pointer_list("do it", &["docs/a.md".to_owned()]),
+                project_id: None,
+                cwd: None,
+                mode: "shadow".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let continuation = continue_node(&state, "handoff").await.unwrap();
+
+        let prompt: String = sqlx::query_scalar("SELECT prompt FROM runs WHERE id = ?")
+            .bind(continuation.run_id.expect("the sibling was launched"))
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(prompt.matches("- docs/a.md").count(), 1, "{prompt}");
+        assert!(prompt.contains("## Pointers"), "{prompt}");
+        assert!(prompt.contains("handoff.md"), "{prompt}");
     }
 
     #[tokio::test]
