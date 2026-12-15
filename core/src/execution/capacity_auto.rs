@@ -426,7 +426,7 @@ fn epoch_now() -> f64 {
 
 /// `heavy.py` to probe with: `NUCLEOS_HEAVY_SCRIPT`, else `scripts/heavy.py` under the daemon's
 /// working directory. None: no probe, a stale snapshot stays stale and the numbers stay fixed.
-fn probe_script() -> Option<PathBuf> {
+pub fn probe_script() -> Option<PathBuf> {
     if let Some(script) = std::env::var_os("NUCLEOS_HEAVY_SCRIPT").filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(script));
     }

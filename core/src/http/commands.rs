@@ -122,11 +122,52 @@ pub(super) struct PostgateView {
     pub(super) culprit: Option<String>,
     pub(super) candidates: Vec<String>,
     pub(super) also_suspect: Vec<String>,
+    /// The state of the gate's machine this row is in, as the Master diagram lights it.
+    pub(super) state: &'static str,
+    /// Every bisection probe recorded, in the order it was recorded.
+    pub(super) probes: Vec<ProbeView>,
+    /// The bisection probe being measured right now.
+    pub(super) probe_sha: Option<String>,
+    /// The newest tip a daemon verification proved without a full gate.
+    pub(super) covered_sha: Option<String>,
+    /// `interval` or `busy` while a gate start is held, else `null`.
+    pub(super) held: Option<String>,
+    pub(super) last_attempted: Option<String>,
+    /// The red sha the owner was last told about.
+    pub(super) reported_sha: Option<String>,
+    /// A revert of the culprit was started.
+    pub(super) revert_requested: bool,
+    pub(super) revert_sha: Option<String>,
+    pub(super) fix_branch: Option<String>,
+}
+
+/// One bisection probe: the sha and `green`, `red` or `inconclusive`.
+#[derive(serde::Serialize)]
+pub(super) struct ProbeView {
+    pub(super) sha: String,
+    pub(super) verdict: &'static str,
 }
 
 impl From<crate::verify::postgate::State> for PostgateView {
     fn from(state: crate::verify::postgate::State) -> Self {
         PostgateView {
+            state: state.diagram_state().as_str(),
+            probes: state
+                .probes
+                .into_iter()
+                .map(|(sha, probe)| ProbeView {
+                    sha,
+                    verdict: crate::verify::postgate::probe_text(probe),
+                })
+                .collect(),
+            probe_sha: state.probe_sha,
+            covered_sha: state.covered_sha,
+            held: state.held_note,
+            last_attempted: state.last_attempted_sha,
+            reported_sha: state.reported_sha,
+            revert_requested: state.revert_merge_sha.is_some(),
+            revert_sha: state.revert_sha,
+            fix_branch: state.fix_branch,
             target: state.target,
             last_green: state.last_green_sha,
             running: state.running_sha,

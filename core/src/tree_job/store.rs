@@ -185,17 +185,20 @@ pub async fn update(pool: &SqlitePool, job: &TreeJob) -> Result<(), StoreError> 
     let manifest = serde_json::to_string(&job.manifest)?;
     // What the row held, to tell whether this write frees room. Unreadable: the sweep covers it.
     let before = load(pool, &job.id).await.ok().flatten();
+    let mut tx = crate::storage::begin_write(pool).await?;
+    record_branches(&mut tx, &job.id, &manifest, "tree_update").await?;
     let updated =
         sqlx::query("UPDATE tree_jobs SET state = ?, manifest = ?, updated_at = ? WHERE id = ?")
             .bind(&job.state)
             .bind(manifest)
             .bind(&job.updated_at)
             .bind(&job.id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
     if updated.rows_affected() == 0 {
         return Err(StoreError::NotFound(job.id.clone()));
     }
+    tx.commit().await?;
     JOB_CHANGED.notify_waiters();
     let finished = |state: &str| state == JOB_TERMINAL_STATE;
     if before.is_some_and(|before| {
@@ -204,6 +207,41 @@ pub async fn update(pool: &SqlitePool, job: &TreeJob) -> Result<(), StoreError> 
     }) {
         // A queued start can take the room at once instead of on the next periodic sweep.
         crate::conductor::sweep::wake();
+    }
+    Ok(())
+}
+
+/// One `state_transitions` row per branch whose state `after` changes. Call it before the write, on
+/// the same transaction. A stored manifest that is missing or unreadable records nothing.
+pub(super) async fn record_branches(
+    conn: &mut sqlx::SqliteConnection,
+    tree_id: &str,
+    after: &str,
+    cause: &str,
+) -> Result<(), StoreError> {
+    let stored: Option<String> = sqlx::query_scalar("SELECT manifest FROM tree_jobs WHERE id = ?")
+        .bind(tree_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some(before) = stored.and_then(|text| serde_json::from_str::<Manifest>(&text).ok()) else {
+        return Ok(());
+    };
+    let after: Manifest = serde_json::from_str(after)?;
+    for (name, branch) in &after.branches {
+        let from = before.branches.get(name).map(|old| old.state.as_str());
+        if from != Some(branch.state.as_str()) {
+            let id = format!("{tree_id}/{name}");
+            crate::transition::record(
+                &mut *conn,
+                "tree_branch",
+                id,
+                from,
+                &branch.state,
+                cause,
+                None,
+            )
+            .await?;
+        }
     }
     Ok(())
 }
@@ -691,6 +729,31 @@ mod tests {
         ] {
             assert!(!releases(before, after), "{before} {after}");
         }
+    }
+
+    #[tokio::test]
+    async fn update_records_each_branch_move_once() {
+        let pool = crate::testdb::fresh_pool().await;
+        let mut job = with_branch("queued");
+        save(&pool, &job).await.unwrap();
+        job.manifest.branches.get_mut("work").unwrap().state = "open".to_owned();
+        update(&pool, &job).await.unwrap();
+        update(&pool, &job).await.unwrap(); // nothing moved
+
+        let moves: Vec<_> = crate::transition::list_since(&pool, 0, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.entity_id, row.from_state, row.to_state))
+            .collect();
+        assert_eq!(
+            moves,
+            [(
+                "job-room/work".to_owned(),
+                Some("queued".to_owned()),
+                "open".to_owned()
+            )]
+        );
     }
 
     #[tokio::test]
