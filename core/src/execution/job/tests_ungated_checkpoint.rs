@@ -2,6 +2,7 @@
 //! own changes, and an item that changed nothing is not called `passed`.
 
 use super::tests::{seed_job, seed_worktree, test_pool, test_state};
+use super::tests_job_support::job_node_moves;
 use super::*;
 
 fn git(repo: &std::path::Path, args: &[&str]) -> String {
@@ -100,6 +101,13 @@ async fn a_red_last_item_reverts_only_its_own_work_after_ungated_items() {
     assert_eq!(record_gate(&state, &job, 3, red).await, Pass::Continued);
 
     assert_eq!(item_row(&pool, job_id, 3).await.0, "gate_failed");
+    // Three ungated passes, then the red item walks implemented > reverted > gate_failed.
+    let mut expected = vec!["implemented>passed:ungated"; 3];
+    expected.extend([
+        "implemented>reverted:gate_red",
+        "reverted>gate_failed:reverted",
+    ]);
+    assert_eq!(job_node_moves(&pool).await, expected);
     for ordinal in 0..3 {
         assert!(
             checkout.path().join(format!("item{ordinal}.txt")).exists(),
@@ -133,6 +141,10 @@ async fn an_ungated_code_item_that_changed_nothing_is_not_passed() {
     let (status, checkpoint) = item_row(&pool, job_id, 0).await;
     assert_eq!(status, "failed");
     assert_eq!(checkpoint, None, "nothing was committed for it");
+    assert_eq!(
+        job_node_moves(&pool).await,
+        ["implemented>failed:changed_nothing"]
+    );
     let said: Vec<String> =
         sqlx::query_scalar("SELECT summary FROM feed WHERE kind = 'job_item_failed'")
             .fetch_all(&pool)
@@ -155,4 +167,5 @@ async fn an_ungated_item_with_no_files_that_changed_nothing_still_passes() {
     assert_eq!(gate_item(&state, &job, 0, 2).await, Pass::Continued);
 
     assert_eq!(item_row(&pool, job_id, 0).await.0, "passed");
+    assert_eq!(job_node_moves(&pool).await, ["implemented>passed:ungated"]);
 }

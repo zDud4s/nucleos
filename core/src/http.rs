@@ -154,6 +154,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(fleet::routes())
         .merge(fs::routes())
         .merge(crate::fleet::route::routes())
+        .merge(crate::ops::routes())
         .merge(git_ops::routes())
         .merge(hooks::routes())
         .merge(judging::routes())
@@ -163,7 +164,6 @@ pub fn build_router(state: AppState) -> Router {
         .merge(map_flows::routes())
         .merge(map_states::routes())
         .merge(nodes::routes())
-        .merge(crate::ops::routes())
         .merge(tasks::routes())
         .merge(crate::task_claims::approve_merges_route::routes())
         .merge(projects::routes())
@@ -4215,6 +4215,114 @@ mod tests {
             .unwrap();
         let parsed = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
         (status, parsed)
+    }
+
+    async fn read_transitions(state: &AppState, path: &str) -> (StatusCode, serde_json::Value) {
+        let response = build_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/projects/{path}"))
+                    .header("Authorization", "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, parsed)
+    }
+
+    async fn seed_transition(state: &AppState, project: &str, at: &str, sha: Option<&str>) {
+        sqlx::query(
+            "INSERT INTO postgate_transitions (project_id, at, to_state, sha) \
+             VALUES (?, ?, 'green', ?)",
+        )
+        .bind(project)
+        .bind(at)
+        .bind(sha)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgate_transitions_come_newest_first_with_every_field_and_only_this_project() {
+        let state = test_state().await;
+        let _alpha = project_with_rules(&state, "alpha", "").await;
+        let _beta = project_with_rules(&state, "beta", "").await;
+
+        let (status, body) = read_transitions(&state, "alpha/postgate/transitions").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({ "transitions": [] }));
+
+        sqlx::query(
+            "INSERT INTO postgate_transitions \
+                 (project_id, at, to_state, sha, red_groups, reason, reverted) \
+             VALUES ('alpha', '2026-01-02T00:00:00+00:00', 'red', 'r1', '[\"core\",\"shell\"]', \
+                     'gate', 0), \
+                    ('alpha', '2026-01-03T00:00:00+00:00', 'green', 'g1', '[]', 'flake', 1)",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        // Written last but oldest, with no sha and no reason.
+        seed_transition(&state, "alpha", "2026-01-01T00:00:00+00:00", None).await;
+        seed_transition(&state, "beta", "2026-01-04T00:00:00+00:00", Some("other")).await;
+
+        let (status, body) = read_transitions(&state, "alpha/postgate/transitions").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            serde_json::json!({ "transitions": [
+                { "at": "2026-01-03T00:00:00+00:00", "to_state": "green", "sha": "g1",
+                  "red_groups": [], "reason": "flake", "reverted": true },
+                { "at": "2026-01-02T00:00:00+00:00", "to_state": "red", "sha": "r1",
+                  "red_groups": ["core", "shell"], "reason": "gate", "reverted": false },
+                { "at": "2026-01-01T00:00:00+00:00", "to_state": "green", "sha": null,
+                  "red_groups": [], "reason": null, "reverted": false },
+            ] })
+        );
+    }
+
+    #[tokio::test]
+    async fn postgate_transitions_limit_is_applied_and_bounded() {
+        let state = test_state().await;
+        let _alpha = project_with_rules(&state, "alpha", "").await;
+        // One instant for all, so the newest is the last written.
+        for n in 0..101 {
+            let sha = format!("s{n}");
+            seed_transition(&state, "alpha", "2026-01-01T00:00:00+00:00", Some(&sha)).await;
+        }
+
+        for (query, expected) in [("", 100), ("?limit=2", 2), ("?limit=500", 101)] {
+            let path = format!("alpha/postgate/transitions{query}");
+            let (status, body) = read_transitions(&state, &path).await;
+            assert_eq!(status, StatusCode::OK, "{query}");
+            let rows = body["transitions"].as_array().unwrap();
+            assert_eq!(rows.len(), expected, "{query}");
+            assert_eq!(rows[0]["sha"], "s100", "{query}");
+            assert_eq!(rows[1]["sha"], "s99", "{query}");
+        }
+        for query in ["?limit=0", "?limit=501", "?limit=-1", "?limit=many"] {
+            let path = format!("alpha/postgate/transitions{query}");
+            let (status, _) = read_transitions(&state, &path).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn postgate_transitions_of_an_unknown_project_are_404() {
+        let state = test_state().await;
+        // History outlives a removed project; the roster still decides.
+        seed_transition(&state, "gone", "2026-01-01T00:00:00+00:00", None).await;
+
+        let (status, body) = read_transitions(&state, "gone/postgate/transitions").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["refusal"], "no_such_project");
     }
 
     /// A rule the tick cannot parse is skipped with only a debug log; this endpoint makes that visible.
