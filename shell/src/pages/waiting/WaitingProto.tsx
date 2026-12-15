@@ -71,7 +71,7 @@ function Outcome({ name, tip, after, onward }: { name: "approve" | "continue" | 
           {onward ? (
             <>
               <circle cx={FROM.x} cy={FROM.y} r={7} fill={hueFor(name === "approve" ? "cancelled" : "waiting")} />
-              <LinkPath from={{ x: FROM.x + 7, y: FROM.y }} to={{ x: TO.x - 7, y: TO.y }} future />
+              <LinkPath from={{ x: FROM.x + 7, y: FROM.y }} to={{ x: TO.x - 7, y: TO.y }} linkKey={name} future />
               <circle cx={TO.x} cy={TO.y} r={7} fill="none" stroke={hueFor("running")} strokeWidth={1.5} strokeDasharray={FUTURE_DASH} />
             </>
           ) : (
