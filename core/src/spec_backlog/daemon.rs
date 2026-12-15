@@ -331,7 +331,7 @@ impl SpecPreparer for DaemonPreparer<'_> {
     }
 
     async fn audit(&self, spec_id: &str, lineage: &SpecLineage) -> Result<AuditReport, String> {
-        self.audit_with(spec_id, lineage, false, true).await
+        self.audit_with(spec_id, lineage, false).await
     }
 
     async fn audit_before_tree(
@@ -339,21 +339,18 @@ impl SpecPreparer for DaemonPreparer<'_> {
         spec_id: &str,
         lineage: &SpecLineage,
     ) -> Result<AuditReport, String> {
-        self.audit_with(spec_id, lineage, true, false).await
+        self.audit_with(spec_id, lineage, true).await
     }
 }
 
 impl DaemonPreparer<'_> {
-    /// The audit both entry points share; `before_tree` raises no owner question and reads the
-    /// integration branch. After a tree, `use_memo` returns the previous report instead of running
-    /// the reviewer again when neither the spec nor the branch head moved since it
-    /// (`audit_memo`); an owner asking for an audit passes false and always gets a fresh one.
+    /// The audit every entry point shares; `before_tree` raises no owner question and reads the
+    /// integration branch. It runs once per (spec content, branch head): see `audit_memo`.
     async fn audit_with(
         &self,
         spec_id: &str,
         lineage: &SpecLineage,
         before_tree: bool,
-        use_memo: bool,
     ) -> Result<AuditReport, String> {
         let cwd = self.project_root.to_string_lossy().into_owned();
         let spec = store::get_spec(&self.state.pool, spec_id)
@@ -369,20 +366,16 @@ impl DaemonPreparer<'_> {
             before_tree,
         )
         .await;
-        // Keyed on the audited checkout's HEAD; the project root fallback says nothing about the
-        // branch, so it is never remembered.
-        let head = if before_tree || checkout.path == self.project_root {
-            None
-        } else {
+        // Keyed on the audited checkout's HEAD. The project root fallback says nothing about the
+        // branch, and before a first tree there is no implementation: neither is keyed.
+        let implemented = !before_tree
+            || spec.tree_id.is_some()
+            || branch_exists(&self.project_root, &derived_branch(&spec.path)).await;
+        let head = if implemented && checkout.path != self.project_root {
             head_sha(&checkout.path).await
+        } else {
+            None
         };
-        if use_memo
-            && let Some(head) = &head
-            && let Some(report) = super::audit_memo::recall(spec_id, &spec.content_sha, head)
-        {
-            tracing::info!(spec = %spec_id, %head, "the spec and its branch did not move since the last audit; not run again");
-            return Ok(report);
-        }
         let worktree = checkout.path;
         let reviewer = NoToolsReviewer {
             state: self.state,
@@ -399,14 +392,13 @@ impl DaemonPreparer<'_> {
             raise_questions: !before_tree,
             declared_implemented: self.declares_implemented(&spec),
         };
-        let report =
-            audit::audit_with_mode(pool, spec_id, &worktree, lineage, &reviewer, &verify, mode)
-                .await
-                .map_err(|error| format!("{error:?}"))?;
-        if let Some(head) = &head {
-            super::audit_memo::remember(spec_id, &spec.content_sha, head, &report);
-        }
-        Ok(report)
+        let key = super::audit_memo::AuditKey {
+            spec: &spec,
+            branch_sha: head.as_deref(),
+        };
+        super::audit_memo::audit_once(pool, key, &worktree, lineage, &reviewer, &verify, mode)
+            .await
+            .map_err(|error| format!("{error:?}"))
     }
 
     /// Whether the spec file's header says it is implemented; a file that cannot be found or read
@@ -683,9 +675,8 @@ pub async fn audit_one(state: &AppState, spec_id: &str) -> Result<AuditReport, S
     let lineage = super::finish::lineage_for(&state.pool, spec_id, &[])
         .await
         .map_err(|error| error.to_string())?;
-    // Asked for by hand: always a fresh audit, whatever the last one saw.
     daemon_preparer(state, &paths)
-        .audit_with(spec_id, &lineage, false, false)
+        .audit_with(spec_id, &lineage, false)
         .await
 }
 
