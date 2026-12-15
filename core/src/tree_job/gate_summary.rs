@@ -126,16 +126,22 @@ pub(super) async fn reason_suffix(pool: &SqlitePool, node_id: &str) -> String {
 /// The `stderr` of the node's current run when that run failed with no output at all, which is how a
 /// launch the router plumbing refuses ends (`runs::spawn`): the reason a pin could not be honoured.
 async fn unstarted_run_reason(pool: &SqlitePool, node_id: &str) -> Option<String> {
-    let stderr: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT stderr FROM runs
+    let run_id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM runs
          WHERE id = (SELECT CAST(run_id AS INTEGER) FROM work_nodes WHERE id = ?)
-           AND status = 'failed' AND COALESCE(stdout, '') = ''",
+           AND status = 'failed'",
     )
     .bind(node_id)
     .fetch_optional(pool)
     .await
     .ok()?;
-    let stderr = stderr.flatten()?;
+    let output = crate::execution::runs::run_output::get(pool, run_id?)
+        .await
+        .ok()??;
+    if !output.stdout.as_deref().unwrap_or("").is_empty() {
+        return None;
+    }
+    let stderr = output.stderr?;
     let stderr = stderr.trim();
     if stderr.is_empty() {
         return None;

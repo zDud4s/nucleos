@@ -484,7 +484,10 @@ pub struct RunStatusResponse {
     pub gate_exit_code: Option<i32>,
     pub gate_output: Option<String>,
     pub exit_code: Option<i32>,
+    // Not selected by `get_run`: filled from the run-output reader after the fetch.
+    #[sqlx(default)]
     pub stdout: Option<String>,
+    #[sqlx(default)]
     pub stderr: Option<String>,
     pub session_id: Option<String>,
     pub cost_usd: Option<f64>,
@@ -906,7 +909,7 @@ pub async fn get_run(
         // the two inputs `with_prompt_budget` needs to derive the pair of estimates this response
         // does answer.
         "SELECT id, project_id, status, mode, gate_status, gate_exit_code, gate_output, exit_code,
-                stdout, stderr, session_id, cost_usd, input_tokens, output_tokens, cache_read_tokens,
+                session_id, cost_usd, input_tokens, output_tokens, cache_read_tokens,
                 num_turns, context_fill, initial_context, tools_given, steerable, successor_run_id, chat_id, cache_creation_tokens,
                 authored_prompt_chars, model, effort, runner, route_mode, route_decision_id,
                 advised_runner, advised_model, advised_effort, route_failed, account_id
@@ -917,6 +920,12 @@ pub async fn get_run(
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .ok_or(StatusCode::NOT_FOUND)?;
+    let output = super::run_output::get(&state.pool, id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .unwrap_or_default();
+    run.stdout = output.stdout;
+    run.stderr = output.stderr;
 
     let (lineage, truncated) = super::lineage::load(&state.pool, id)
         .await
@@ -1041,5 +1050,53 @@ mod account_search_tests {
         let folded = search(&pool, &filter(true)).await.unwrap();
         let folded_turn = folded.iter().find(|row| row.id == turn).expect("folded");
         assert_eq!(folded_turn.turns, Some(1));
+    }
+}
+
+/// The page-of-ids step of `search` must read an index, never scan the table.
+#[cfg(test)]
+mod search_plan_tests {
+    use super::*;
+
+    fn filter(project_id: Option<&str>, status: Option<&str>) -> SearchFilter {
+        SearchFilter {
+            project_id: project_id.map(str::to_owned),
+            status: status.map(str::to_owned),
+            mode: None,
+            q: None,
+            since: None,
+            until: None,
+            limit: 50,
+            live: false,
+            chat_id: None,
+            group_by_chat: false,
+            hide_chat_turns: false,
+            before: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_id_page_of_a_search_never_scans_runs() {
+        let pool = crate::testdb::fresh_pool().await;
+        for filter in [
+            filter(None, None),
+            filter(Some("p1"), None),
+            filter(Some("p1"), Some("completed")),
+        ] {
+            let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "EXPLAIN QUERY PLAN SELECT id FROM runs WHERE 1 = 1",
+            );
+            push_search_filters(&mut query, &filter);
+            push_before_cursor(&mut query, filter.before, " AND ");
+            query
+                .push(" ORDER BY created_at DESC, id DESC LIMIT ")
+                .push_bind(filter.limit);
+            let plan: Vec<(i64, i64, i64, String)> =
+                query.build_query_as().fetch_all(&pool).await.unwrap();
+            assert!(
+                !plan.iter().any(|step| step.3.trim() == "SCAN runs"),
+                "{filter:?}: {plan:?}"
+            );
+        }
     }
 }

@@ -152,11 +152,7 @@ pub(super) async fn reconcile_nodes_at(
                 }
             }
             let stdout: Option<String> =
-                sqlx::query_scalar::<_, Option<String>>("SELECT stdout FROM runs WHERE id = ?")
-                    .bind(run_id)
-                    .fetch_optional(pool)
-                    .await?
-                    .flatten();
+                crate::execution::runs::run_output::stdout(pool, run_id).await?;
             if stdout
                 .as_deref()
                 .is_some_and(crate::execution::runner::failed_on_a_transient_api_error)

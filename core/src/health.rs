@@ -89,6 +89,10 @@ pub struct SubsystemReadout {
 pub struct HealthReadout {
     pub status: HealthState,
     pub subsystems: Vec<SubsystemReadout>,
+    /// The database's load counters (lock holds, acquire waits, lock failures per call site, the
+    /// daily size sample): `storage::load::snapshot_json`. Absent on the aggregate-timeout answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_load: Option<serde_json::Value>,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -186,6 +190,7 @@ impl HealthReadout {
                 "aggregate",
                 FailureCategory::Timeout,
             )],
+            storage_load: None,
         }
     }
 }
@@ -346,6 +351,7 @@ async fn collect_readout(state: AppState) -> HealthReadout {
     HealthReadout {
         status: aggregate_state(&subsystems),
         subsystems,
+        storage_load: Some(crate::storage::load::snapshot_json()),
     }
 }
 
@@ -1350,6 +1356,7 @@ mod tests {
                 "cli_binary",
                 FailureCategory::Missing,
             )],
+            storage_load: None,
         }
     }
 
@@ -1574,6 +1581,7 @@ url: http://127.0.0.1:{port}
         let readout = HealthReadout {
             status: aggregate_state(&subsystems),
             subsystems,
+            storage_load: None,
         };
         assert_eq!(readout.status, HealthState::Ok);
         assert!(!readout.is_breach());

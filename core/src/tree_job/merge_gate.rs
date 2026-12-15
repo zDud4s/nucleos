@@ -1,10 +1,13 @@
 //! What the driver does just before a green branch is submitted to the merge queue.
 //!
-//! 1. **Refresh.** The branch's worktree is still there while its node is alive, so the target's
-//!    current tip is merged into the leaf branch first. A conflict is then handed back to the same
-//!    node as a resolve-conflict run (`merge_recovery::resolve_in_tree`) with the conflicting files,
-//!    instead of surfacing after the node closed and waiting for the conflict resolver. When the node
-//!    cannot be started again, the branch is submitted anyway.
+//! 1. **Refresh, only on a conflict.** A branch that is merely behind its target is submitted as it
+//!    is: the queue does a real merge and does not need the source to contain the target, so a sync
+//!    here would only add a commit. When merging would conflict (`git merge-tree`), the target is
+//!    merged into the leaf while its worktree is still there, and the conflict is handed back to the
+//!    same node as a resolve-conflict run (`merge_recovery::resolve_in_tree`) with the conflicting
+//!    files, instead of surfacing after the node closed and waiting for the conflict resolver. When
+//!    the node cannot be started again, the branch is submitted anyway. A gate that went red on a
+//!    stale base is `driver::catchup`'s.
 //! 2. **Hold.** The same source/target pair that failed again and again in the queue is not submitted
 //!    again at once: each consecutive failure doubles the wait, and past the cap the owner is asked
 //!    once.
@@ -95,7 +98,9 @@ async fn history(
 pub(super) enum Refresh {
     /// The target's tip is already in the branch.
     UpToDate,
-    /// The target was merged into the branch.
+    /// The branch is behind but merges cleanly: nothing was done, the queue's merge is enough.
+    NotNeeded,
+    /// The probe reported trouble but the merge itself went through.
     Merged,
     /// The merge conflicted in these files and was aborted, leaving the worktree as it was.
     Conflict(Vec<String>),
@@ -104,7 +109,8 @@ pub(super) enum Refresh {
     Skipped(String),
 }
 
-/// Merges `target`'s tip into `source` inside `worktree`, which must have `source` checked out.
+/// Merges `target`'s tip into `source` inside `worktree`, which must have `source` checked out, but
+/// only when the two would conflict.
 pub(super) async fn refresh_leaf(worktree: &str, source: &str, target: &str) -> Refresh {
     let head = match git(worktree, &["rev-parse", "--abbrev-ref", "HEAD"]).await {
         Ok(head) => head,
@@ -122,6 +128,17 @@ pub(super) async fn refresh_leaf(worktree: &str, source: &str, target: &str) -> 
     .is_ok()
     {
         return Refresh::UpToDate;
+    }
+    // Exit 0 = a clean merge. Any other end falls through to the real merge below, which tells a
+    // conflict from a git that could not run the probe.
+    if git(
+        worktree,
+        &["merge-tree", "--write-tree", "HEAD", &target_ref],
+    )
+    .await
+    .is_ok()
+    {
+        return Refresh::NotNeeded;
     }
     match git(worktree, &["status", "--porcelain"]).await {
         Ok(status) if status.is_empty() => {}
@@ -233,7 +250,7 @@ pub(super) async fn before_submit(
         return Ok(Gate::Go);
     }
     match refresh_leaf(&worktree, &source, &target).await {
-        Refresh::UpToDate | Refresh::Merged => Ok(Gate::Go),
+        Refresh::UpToDate | Refresh::NotNeeded | Refresh::Merged => Ok(Gate::Go),
         Refresh::Skipped(why) => {
             tracing::info!(job = %job.id, branch = name, %why, "leaf refresh skipped");
             Ok(Gate::Go)
@@ -362,7 +379,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_leaf_behind_its_parent_gets_the_parent_merged_in() {
+    async fn a_leaf_behind_its_parent_that_merges_cleanly_is_not_synced() {
         let dir = repo();
         write_commit(dir.path(), "leaf.txt", "x\n", "leaf work");
         run(dir.path(), &["checkout", "feature"]);
@@ -370,8 +387,28 @@ mod tests {
         run(dir.path(), &["checkout", "leaf"]);
 
         let root = dir.path().to_str().expect("utf8");
-        assert_eq!(refresh_leaf(root, "leaf", "feature").await, Refresh::Merged);
-        assert!(dir.path().join("other.txt").exists());
+        let before = git(root, &["rev-parse", "HEAD"]).await.expect("head");
+        assert_eq!(
+            refresh_leaf(root, "leaf", "feature").await,
+            Refresh::NotNeeded
+        );
+        assert_eq!(git(root, &["rev-parse", "HEAD"]).await, Ok(before));
+        assert!(!dir.path().join("other.txt").exists());
+
+        // The queue's merge of the unsynced leaf still reads as landed.
+        run(dir.path(), &["checkout", "feature"]);
+        run(dir.path(), &["merge", "--no-ff", "--no-edit", "leaf"]);
+        run(
+            dir.path(),
+            &["merge-base", "--is-ancestor", "leaf", "feature"],
+        );
+    }
+
+    #[tokio::test]
+    async fn a_leaf_holding_its_parents_tip_is_up_to_date() {
+        let dir = repo();
+        write_commit(dir.path(), "leaf.txt", "x\n", "leaf work");
+        let root = dir.path().to_str().expect("utf8");
         assert_eq!(
             refresh_leaf(root, "leaf", "feature").await,
             Refresh::UpToDate

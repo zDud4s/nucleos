@@ -43,7 +43,12 @@ async fn get_tree_context_fit(
     let nodes = crate::context_fit::store::tree_rows(&state.pool, &id)
         .await
         .map_err(storage)?;
-    Ok(Json(json!({ "tree_id": id, "nodes": nodes })))
+    let aggregate = crate::context_fit::aggregate::tree_aggregate(&state.pool, &id)
+        .await
+        .map_err(storage)?;
+    Ok(Json(
+        json!({ "tree_id": id, "nodes": nodes, "aggregate": aggregate }),
+    ))
 }
 
 async fn get_analytics_context_fit(
@@ -163,7 +168,39 @@ mod tests {
         let (status, body) = get_at(&app, "/trees/nobody/context-fit").await;
 
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, json!({"tree_id": "nobody", "nodes": []}));
+        assert_eq!(body["tree_id"], "nobody");
+        assert_eq!(body["nodes"], json!([]));
+        assert_eq!(body["aggregate"]["nodes"], 0);
+        assert_eq!(body["aggregate"]["fit_fraction"], 0.0);
+    }
+
+    #[tokio::test]
+    async fn a_tree_also_answers_its_aggregate() {
+        let (app, pool) = app_and_pool().await;
+        card(&pool, "n1", "t1", "core", r#"["under"]"#).await;
+        card(&pool, "n2", "t1", "core", "[]").await;
+
+        let (status, body) = get_at(&app, "/trees/t1/context-fit").await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let aggregate = &body["aggregate"];
+        assert_eq!(aggregate["tree_id"], "t1");
+        assert_eq!(aggregate["nodes"], 2);
+        assert_eq!(aggregate["under"], 1);
+        assert_eq!(aggregate["fit"], 1);
+        assert_eq!(aggregate["tokens"], 20);
+        assert_eq!(aggregate["worst_node"]["node_id"], "n1");
+    }
+
+    #[tokio::test]
+    async fn analytics_carries_the_two_tree_autonomy_criteria() {
+        let (app, _pool) = app_and_pool().await;
+
+        let (status, body) = get_at(&app, "/analytics/context-fit").await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["criteria"]["initial_context"].is_object(), "{body}");
+        assert!(body["criteria"]["autonomy"].is_object(), "{body}");
     }
 
     #[tokio::test]

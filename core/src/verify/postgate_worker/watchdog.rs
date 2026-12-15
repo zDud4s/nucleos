@@ -56,6 +56,9 @@ pub struct Watch {
     told: HashSet<String>,
     next_id: u64,
     cap_hits: Vec<String>,
+    /// Projects whose current gate ran under a machine that was not idle (the hold gave up at its
+    /// cap) or overran the cap: a red from it proves nothing about the commit.
+    tainted: HashSet<String>,
 }
 
 impl Watch {
@@ -101,7 +104,18 @@ impl Watch {
         }
         self.touch(project, "idle", false, now);
         self.cap_hits.push(project.to_owned());
+        self.tainted.insert(project.to_owned());
         true
+    }
+
+    /// Whether the gate of `project` ran after the hold gave up or past the watchdog cap.
+    pub fn is_tainted(&self, project: &str) -> bool {
+        self.tainted.contains(project)
+    }
+
+    /// Forgets the taint of `project`: its gate settled (green) or its red was reported.
+    pub fn clear_taint(&mut self, project: &str) {
+        self.tainted.remove(project);
     }
 
     /// The owner notices due for `obs`, each at most once per incident.
@@ -125,6 +139,7 @@ impl Watch {
             && Duration::from_secs(age) >= cap
             && self.told.insert(format!("run:{p}:{sha}"))
         {
+            self.tainted.insert(p.to_owned());
             out.push(format!(
                 "The post-merge gate of {p} on {} has not finished after {} min (cap {} min).",
                 &sha[..sha.len().min(10)],
@@ -170,6 +185,22 @@ fn watch() -> std::sync::MutexGuard<'static, Watch> {
 /// [`Watch::hold_exceeded`] on the process-wide clocks, for `batch_hold`.
 pub fn idle_hold_exceeded(project: &str, blocked: bool) -> bool {
     watch().hold_exceeded(project, blocked, hold_cap(), Instant::now())
+}
+
+/// Whether the gate of `project` is tainted (see [`Watch::is_tainted`]).
+pub fn gate_tainted(project: &str) -> bool {
+    watch().is_tainted(project)
+}
+
+/// Clears the taint of `project` on the process-wide clocks.
+pub fn clear_gate_taint(project: &str) {
+    watch().clear_taint(project);
+}
+
+/// Test seam: marks the gate of `project` as tainted.
+#[cfg(test)]
+pub(super) fn taint_gate(project: &str) {
+    watch().tainted.insert(project.to_owned());
 }
 
 /// Test seam: makes the idle episode of `project` as old as `age`.
@@ -277,6 +308,36 @@ mod tests {
 
     fn at(base: Instant, mins: u64) -> Instant {
         base + Duration::from_secs(mins * 60)
+    }
+
+    #[test]
+    fn a_gate_started_at_the_hold_cap_or_overrunning_the_cap_taints_the_project() {
+        let mut w = Watch::default();
+        let t0 = Instant::now();
+        assert!(!w.hold_exceeded("p", true, CAP, t0));
+        assert!(!w.is_tainted("p"));
+        assert!(w.hold_exceeded("p", true, CAP, at(t0, 30)));
+        assert!(w.is_tainted("p"));
+        assert!(!w.is_tainted("other"));
+        w.clear_taint("p");
+        assert!(!w.is_tainted("p"));
+
+        let obs = Observed {
+            project_id: "q".to_owned(),
+            held: false,
+            running_sha: Some("abcdef0123456789".to_owned()),
+            running_age_secs: Some(CAP.as_secs() - 1),
+            red_since_sha: None,
+            handling: false,
+        };
+        assert!(w.observe(&obs, CAP, t0).is_empty());
+        assert!(!w.is_tainted("q"));
+        let late = Observed {
+            running_age_secs: Some(CAP.as_secs()),
+            ..obs
+        };
+        assert_eq!(w.observe(&late, CAP, at(t0, 31)).len(), 1);
+        assert!(w.is_tainted("q"));
     }
 
     #[test]

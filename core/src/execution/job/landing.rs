@@ -271,18 +271,16 @@ async fn land_node(
     }
 
     #[allow(clippy::type_complexity)]
-    let (stdout, runner, model, effort, decision): (
+    let (runner, model, effort, decision): (
         Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
-        Option<String>,
-    ) = sqlx::query_as(
-        "SELECT stdout, runner, model, effort, route_decision_id FROM runs WHERE id = ?",
-    )
-    .bind(run_id)
-    .fetch_one(pool)
-    .await?;
+    ) = sqlx::query_as("SELECT runner, model, effort, route_decision_id FROM runs WHERE id = ?")
+        .bind(run_id)
+        .fetch_one(pool)
+        .await?;
+    let stdout = crate::execution::runs::run_output::stdout(pool, run_id).await?;
 
     let Ok(Some(worktree)) = job_worktree(pool, job.id).await else {
         return Ok(());

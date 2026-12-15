@@ -322,12 +322,14 @@ pub(super) async fn create_run_with(
 /// mode would otherwise grant, and never steerable. A new function beside `create_run_inner` rather
 /// than a parameter on it: every existing caller goes on getting the policy its mode implies. The
 /// policy lands in `tool_policy`, which `spawn_run` turns into the CLI's own deny list, and a
-/// handoff successor inherits it.
+/// handoff successor inherits it. `briefing` says whether the machine briefing is added to the
+/// prompt; the independent spec reviewer runs without it.
 pub async fn create_no_tools_run(
     state: &AppState,
     prompt: String,
     project_id: Option<String>,
     cwd: Option<String>,
+    briefing: bool,
 ) -> Result<i64, CreateRunError> {
     create_run_with_policy(
         state,
@@ -346,7 +348,7 @@ pub async fn create_no_tools_run(
             tree_leaf: false,
             launch: None,
             phase: None,
-            briefing: true,
+            briefing,
             builtin_tools: Vec::new(),
         },
         Some(crate::execution::runner::ToolPolicy::None),
