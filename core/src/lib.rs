@@ -88,6 +88,7 @@ pub mod node_scope;
 pub use nucleos_base::notes;
 pub use nucleos_base::notify_policy;
 pub mod onboarding;
+pub mod ops;
 pub mod owner_notes;
 pub mod ownership;
 pub mod phase_prompt;

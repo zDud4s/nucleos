@@ -152,6 +152,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(fleet::routes())
         .merge(fs::routes())
         .merge(crate::fleet::route::routes())
+        .merge(crate::ops::routes())
         .merge(git_ops::routes())
         .merge(hooks::routes())
         .merge(judging::routes())
