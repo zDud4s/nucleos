@@ -167,14 +167,15 @@ async fn entity(
     .bind(since)
     .fetch_all(pool)
     .await?;
-    let instances: Vec<(String, String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT t.entity_id, t.to_state, t.at, t.cause FROM state_transitions t
+    let instances: Vec<(String, String, String, String)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT t.entity_id, t.to_state, t.at, t.cause FROM state_transitions t
           WHERE t.entity_kind = ? AND {LATEST} ORDER BY t.seq DESC LIMIT ?"
-    )))
-    .bind(&kind)
-    .bind(MAX_INSTANCES)
-    .fetch_all(pool)
-    .await?;
+        )))
+        .bind(&kind)
+        .bind(MAX_INSTANCES)
+        .fetch_all(pool)
+        .await?;
     Ok(Entity {
         kind,
         tables,
