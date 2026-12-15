@@ -472,7 +472,7 @@ async fn post_tree(
 }
 
 /// `GET /trees/{id}`: the job with its manifest, each parked branch's question (`park.question`,
-/// and `park.last_run` after repeated ends) and the tree's `open_decisions`.
+/// and `park.last_run` after repeated ends), the tree's `open_decisions` and the fix `ladder`.
 async fn get_tree(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -488,6 +488,9 @@ async fn get_tree(
     let nodes = crate::tree_job::nesting::describe_nodes(&state.pool, &job.manifest)
         .await
         .map_err(|error| refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let ladder = super::ladder_view::ladder_view(&state.pool, &job.manifest)
+        .await
+        .map_err(|error| refuse(StatusCode::INTERNAL_SERVER_ERROR, error))?;
     let start_refusals = job
         .manifest
         .extra
@@ -521,6 +524,7 @@ async fn get_tree(
         "start_refusals": start_refusals,
         "pending_starts": crate::tree_job::start_log::pending_starts_view(&job.manifest),
         "open_decisions": open_decisions,
+        "ladder": ladder,
     })))
 }
 
