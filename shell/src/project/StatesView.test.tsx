@@ -83,6 +83,67 @@ describe("the States view", () => {
     expect(screen.getByRole("region", { name: "vcs_requests.status" })).toBeTruthy();
   });
 
+  describe("live layer", () => {
+    const LIVE = {
+      hours: 24,
+      seq: 9,
+      entities: [
+        {
+          kind: "vcs_request",
+          tables: ["vcs_requests"],
+          observed: ["queued"],
+          counts: [{ state: "queued", count: 3 }],
+          edges: [{ from: "queued", to: "running", count: 7 }],
+          instances: [{ id: "10", state: "queued", age_s: 7200, cause: "admit" }],
+        },
+      ],
+    };
+    const STEPS = [
+      { seq: 1, at: "2026-12-15T10:00:00+00:00", from: null, to: "queued", cause: "admit", run_id: null },
+    ];
+
+    function serve() {
+      daemon.apiFetch.mockImplementation((path: string) => {
+        if (path.includes("/map/states/live")) return Promise.resolve(LIVE);
+        if (path.includes("/map/states/path")) return Promise.resolve(STEPS);
+        return Promise.resolve(ANSWER);
+      });
+    }
+
+    it("shows the count in the state and thickens the edge by recent transitions", async () => {
+      serve();
+      const { container } = withClient(<StatesView projectId="alpha" />);
+      expect(await screen.findByText("queued · 3")).toBeTruthy();
+      const edge = container.querySelector('[data-edge="queued->running"]');
+      expect(edge?.getAttribute("data-weight")).toBe("7");
+      const line = edge?.querySelector("line");
+      expect(Number(line?.getAttribute("stroke-width"))).toBeGreaterThan(1);
+    });
+
+    it("keeps a never-observed state, grey and labelled", async () => {
+      serve();
+      const { container } = withClient(<StatesView projectId="alpha" />);
+      expect((await screen.findAllByText("nunca observado")).length).toBeGreaterThan(0);
+      const node = container.querySelector('[data-state="running"]');
+      expect(node?.getAttribute("data-never")).toBe("true");
+      expect(container.querySelector('[data-state="queued"]')?.getAttribute("data-never")).toBeNull();
+    });
+
+    it("lists each instance with its age and cause, and draws the path of the clicked one", async () => {
+      serve();
+      const { container } = withClient(<StatesView projectId="alpha" />);
+      const button = await screen.findByRole("button", { name: "vcs_request 10" });
+      expect(screen.getByText(/queued · 2 h · admit/)).toBeTruthy();
+      fireEvent.click(button);
+      expect(await screen.findByRole("list", { name: "Path of 10" })).toBeTruthy();
+      expect(daemon.apiFetch).toHaveBeenCalledWith(
+        "/projects/alpha/map/states/path?kind=vcs_request&id=10",
+      );
+      const rect = container.querySelector('[data-state="queued"] rect');
+      expect(rect?.getAttribute("stroke")).toBe("#4fd1e0");
+    });
+  });
+
   it("opens from the map's States door even while the map is unanswered", async () => {
     daemon.apiFetch.mockImplementation((path: string) => {
       if (path === "/projects/alpha/map/states") return Promise.resolve(ANSWER);

@@ -26,6 +26,24 @@ pub(super) async fn freeze(pool: &sqlx::SqlitePool, job_id: i64, graph: &Effecti
         .expect("freeze the graph");
 }
 
+/// Every recorded job_node move as `from>to:cause`, oldest first.
+pub(super) async fn job_node_moves(pool: &sqlx::SqlitePool) -> Vec<String> {
+    crate::transition::list_since(pool, 0, 1000)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.entity_kind == "job_node")
+        .map(|t| {
+            format!(
+                "{}>{}:{}",
+                t.from_state.as_deref().unwrap_or("-"),
+                t.to_state,
+                t.cause
+            )
+        })
+        .collect()
+}
+
 pub(super) async fn feed_kinds(pool: &sqlx::SqlitePool) -> Vec<String> {
     sqlx::query_scalar("SELECT kind FROM feed ORDER BY id")
         .fetch_all(pool)
