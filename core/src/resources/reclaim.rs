@@ -346,6 +346,12 @@ mod tests {
             .timestamp()
     }
 
+    /// A stamp from the real clock, for tests that need the rules to run: the fixture files carry
+    /// real write times, so a `now` behind them holds the site as `too_young`.
+    fn stamp_now() -> String {
+        chrono::Utc::now().to_rfc3339()
+    }
+
     fn cfg() -> ResourceConfig {
         let mut cfg = ResourceConfig::defaults();
         cfg.reclaim_min_age = Duration::ZERO;
@@ -434,16 +440,16 @@ mod tests {
         let pool = crate::testdb::fresh_pool().await;
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        let merged_at = "2026-12-01T12:00:00+00:00";
+        let merged_at = stamp_now();
         save_tree(
             &pool,
             "t1",
             home.path(),
-            vec![ended("a", "merged", "merged_at", merged_at)],
+            vec![ended("a", "merged", "merged_at", &merged_at)],
         )
         .await;
         let site = target_site(&pool, home.path(), "t1", "a").await;
-        let now = secs(merged_at) + HOUR + 1;
+        let now = secs(&merged_at) + HOUR + 1;
 
         let report = pass(&pool, &cfg(), data.path(), home.path(), now)
             .await
@@ -550,20 +556,20 @@ mod tests {
         let pool = crate::testdb::fresh_pool().await;
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        let dropped_at = "2026-12-01T12:00:00+00:00";
+        let dropped_at = stamp_now();
         // The project root is a plain directory, so git cannot prove the branch is integrated.
         save_tree(
             &pool,
             "t1",
             home.path(),
-            vec![ended("a", "dropped", "dropped_at", dropped_at)],
+            vec![ended("a", "dropped", "dropped_at", &dropped_at)],
         )
         .await;
         let worktree = open::worktree_path(home.path(), "t1", "a");
         fs::create_dir_all(&worktree).unwrap();
         fs::write(worktree.join("work.rs"), b"unsaved").unwrap();
         let site = register(&pool, SiteKind::WorktreeBranch, &worktree, "t1", "a").await;
-        let now = secs(dropped_at) + 48 * HOUR;
+        let now = secs(&dropped_at) + 48 * HOUR;
 
         let report = pass(&pool, &cfg(), data.path(), home.path(), now)
             .await
@@ -573,7 +579,15 @@ mod tests {
         assert!(worktree.join("work.rs").exists());
         assert_eq!(report.skipped.len(), 1);
         let row = ledger::get(&pool, site.id).await.unwrap().unwrap();
-        assert!(row.held_reason.is_some());
+        // Held by the git rules, not by an earlier check such as `too_young`.
+        assert!(
+            matches!(
+                row.held_reason.as_deref(),
+                Some("status_unreadable" | "dirty" | "held_unmerged")
+            ),
+            "{:?}",
+            row.held_reason
+        );
         assert_eq!(actions(&pool).await.len(), 1);
 
         // The same hold on the next pass is not logged again.

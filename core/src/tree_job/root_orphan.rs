@@ -85,11 +85,10 @@ async fn finished_and_clean(
 }
 
 /// Removes the worktrees under `<project>/.claude/worktrees` that a tree is finished with: the
-/// branch is `merged` (or the tree is `finished`, which also takes its root worktree), git says
-/// (a `dropped` branch counts after 24 h), git says
-/// the branch is contained in the feature branch or the project's HEAD, nothing but daemon files
-/// has changed in it, and it is at least `min_age` old. A worktree of a branch that is still
-/// moving (`open`, `building`, ...), a dirty one, an unmerged one and one with unreadable state
+/// branch is `merged`, or `dropped` at least 24 h ago (or the tree is `finished`, which also takes
+/// its root worktree), git says the branch is contained in the feature branch or the project's
+/// HEAD, nothing but daemon files has changed in it, and it is at least `min_age` old. A worktree
+/// of a branch that is still moving (`open`, `building`, ...), a dirty one, an unmerged one and one with unreadable state
 /// all stay. Returns how many were removed. Fail open: every doubt leaves the directory, and a
 /// failure is logged and goes on to the next.
 ///
