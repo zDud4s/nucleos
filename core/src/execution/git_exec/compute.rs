@@ -206,21 +206,44 @@ pub(super) const NEUTRAL_MERGE_CONFIG: [&str; 10] = [
 
 /// The `git merge` words of the queue: neutral config first, then the `--no-ff` merge.
 pub(super) fn merge_args(source: &str, target: &str, merge_ref: &str) -> Vec<String> {
+    merge_args_with(source, target, merge_ref, false)
+}
+
+/// `merge_args`, or with `fast_forward` the `--ff-only` form (no message: no commit is made).
+pub(super) fn merge_args_with(
+    source: &str,
+    target: &str,
+    merge_ref: &str,
+    fast_forward: bool,
+) -> Vec<String> {
     let mut words: Vec<String> = NEUTRAL_MERGE_CONFIG
         .iter()
         .map(|w| (*w).to_owned())
         .collect();
-    words.extend(
-        [
-            "merge",
-            "--no-ff",
-            "-m",
-            &format!("merge {source} into {target}"),
-            merge_ref,
-        ]
-        .map(str::to_owned),
-    );
+    if fast_forward {
+        words.extend(["merge", "--ff-only", merge_ref].map(str::to_owned));
+    } else {
+        words.extend(
+            [
+                "merge",
+                "--no-ff",
+                "-m",
+                &format!("merge {source} into {target}"),
+                merge_ref,
+            ]
+            .map(str::to_owned),
+        );
+    }
     words
+}
+
+/// Whether this merge brings a child into its parent, where a fast-forward may replace the merge
+/// commit: a tree leaf (`tree/<tree>/<leaf>`, a ticket leaf included) into a non-leaf branch that
+/// is not the trunk. The final land into `master`/`main` always keeps its `--no-ff` commit.
+pub(super) fn child_merge_applies(source: &str, target: &str) -> bool {
+    super::squash::is_leaf_branch(source)
+        && !super::squash::is_leaf_branch(target)
+        && !matches!(target, "master" | "main")
 }
 
 /// `compute_merge` of `merge_ref` (a branch or a sha) under the name `source`, which is the one the
@@ -247,7 +270,18 @@ pub async fn compute_merge_of(
 
     let old = revision(&integration, "HEAD", deadline).await?;
 
-    let merge_words = merge_args(source, target, merge_ref);
+    // The parent tip (HEAD, detached on `target`) being an ancestor of the child means a merge
+    // commit would add nothing: advance with `--ff-only`. Anything else, or a check that cannot be
+    // answered, keeps the `--no-ff` merge.
+    let fast_forward = child_merge_applies(source, target)
+        && git(
+            &integration,
+            &["merge-base", "--is-ancestor", "HEAD", merge_ref],
+            deadline,
+        )
+        .await
+        .is_ok_and(|checked| checked.succeeded());
+    let merge_words = merge_args_with(source, target, merge_ref, fast_forward);
     let merge_words: Vec<&str> = merge_words.iter().map(String::as_str).collect();
     let merge = git(&integration, &merge_words, deadline).await?;
     if !merge.succeeded() {
