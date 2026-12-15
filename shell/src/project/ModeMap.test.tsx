@@ -358,4 +358,24 @@ describe("the sequence door", () => {
     fireEvent.click(await screen.findByRole("button", { name: /^Sequence/ }));
     expect(await screen.findByRole("region", { name: "Flow land" })).toBeTruthy();
   });
+
+  it("opens a link on the States tab with that entity's machine first", async () => {
+    const machine = (table: string) => ({ table, column: "status", states: ["queued"], transitions: [] });
+    daemon.apiFetch.mockImplementation(async (path: string) => {
+      if (path.endsWith("/map/states")) {
+        return { root: "C:/repo", files_read: 2, machines: [machine("proposals"), machine("runs")] };
+      }
+      if (path.endsWith("/map")) return dayOne();
+      return [];
+    });
+    render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <ModeMap projectId="alpha" initialView="states" entity="runs" />
+      </QueryClientProvider>,
+    );
+
+    await screen.findByRole("region", { name: "runs.status" });
+    const titles = screen.getAllByRole("heading", { name: /\.status$/ }).map((h) => h.textContent);
+    expect(titles).toEqual(["runs.status", "proposals.status"]);
+  });
 });
