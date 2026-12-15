@@ -226,7 +226,10 @@ pub async fn audit_with_mode(
 }
 
 /// `audit_with_mode`, judging by the evidence the tree's reports cite when `input` is given and
-/// they declare any (`evidence.rs`); without either, the whole checkout goes to the reviewer.
+/// they declare any (`evidence.rs`); without either, the whole checkout goes to the reviewer and
+/// the verdict is marked `legacy review: `. A spec without criteria is the one legacy case that
+/// is not audited at all (`NoCriteria`, no verdict to mark); its tree's report is never refused
+/// for a missing `## Evidence` section, since that is only demanded when the tree has criteria.
 #[allow(clippy::too_many_arguments)]
 async fn audit_core(
     pool: &SqlitePool,
