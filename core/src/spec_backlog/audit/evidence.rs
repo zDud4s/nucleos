@@ -182,6 +182,14 @@ pub(super) async fn decide(
                 .iter()
                 .find(|review| review.ordinal == criterion.ordinal);
             let (status, evidence) = judge(worktree, review);
+            if status == CriterionStatus::Unmet && input.rounds > 0 {
+                // A refutation by the reviewer goes back to the tree like the gate's, and spends a round.
+                let cited = evidence.as_deref().unwrap_or("no citation");
+                let marker = format!("{REFUTED_PREFIX}the reviewer refuted it ({cited})");
+                decisions
+                    .push(failing(pool, &spec.id, criterion.ordinal, marker, input.rounds).await?);
+                continue;
+            }
             decisions.push(decision(
                 criterion.ordinal,
                 status,
