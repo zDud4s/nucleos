@@ -26,6 +26,8 @@ struct Reviewer {
     reports: Vec<Report>,
     /// `audit.by_evidence: false`: the runner offers no evidence input.
     off: bool,
+    /// What the reviewer answers for every criterion.
+    answer: CriterionStatus,
 }
 
 #[async_trait::async_trait]
@@ -41,7 +43,7 @@ impl ReviewerRunner for Reviewer {
                 .iter()
                 .map(|criterion| CriterionReview {
                     ordinal: criterion.ordinal,
-                    status: CriterionStatus::Met,
+                    status: self.answer,
                     evidence: Some("src/lib.rs:1".to_owned()),
                 })
                 .collect(),
@@ -86,6 +88,7 @@ fn reviewer(rounds: u32, evidence: Option<&str>) -> Reviewer {
         rounds,
         reports: vec![report(evidence)],
         off: false,
+        answer: CriterionStatus::Met,
     }
 }
 
@@ -283,6 +286,39 @@ async fn zero_rounds_keeps_the_old_doubt_path() {
     assert!(!fx.questions().await.is_empty());
     let rounds = store::evidence_rounds(&fx.pool, &fx.id, 1).await.unwrap();
     assert_eq!(rounds, 0);
+}
+
+#[tokio::test]
+async fn reviewer_refutation_goes_back_to_the_tree_then_to_the_owner() {
+    let fx = Fixture::new(CriterionKind::Behavior, None).await;
+    let mut reviewer = reviewer(1, Some("- 1 -> src/lib.rs:1\n"));
+    reviewer.answer = CriterionStatus::Unmet;
+
+    fx.run(&reviewer).await;
+
+    let criterion = fx.criterion().await;
+    assert_eq!(criterion.status, CriterionStatus::Unmet);
+    assert!(
+        criterion
+            .evidence
+            .as_deref()
+            .is_some_and(|evidence| evidence.starts_with(super::evidence::REFUTED_PREFIX)),
+        "{criterion:?}"
+    );
+    assert!(fx.questions().await.is_empty());
+    assert_eq!(
+        store::evidence_rounds(&fx.pool, &fx.id, 1).await.unwrap(),
+        1
+    );
+
+    // The one round is spent: the same refutation is now the owner's.
+    let again = fx.run(&reviewer).await;
+    assert_eq!(
+        fx.criterion().await.status,
+        CriterionStatus::Doubt,
+        "{again:?}"
+    );
+    assert!(!fx.questions().await.is_empty());
 }
 
 #[tokio::test]
