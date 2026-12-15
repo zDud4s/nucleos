@@ -443,8 +443,11 @@ impl DaemonPreparer<'_> {
             .iter()
             .flat_map(|report| report.evidence.iter().cloned())
             .collect();
+        // Reports that cite no evidence (an old tree) get the legacy whole-checkout review: the
+        // cited reviewer would be shown nothing.
+        let cites = reports.iter().any(|report| report.evidence_declared);
         let reviewer = EvidenceReviewer {
-            inner: if by_evidence {
+            inner: if by_evidence && cites {
                 ReviewerKind::Cited(base.citing(&citations))
             } else {
                 ReviewerKind::Plain(base)
