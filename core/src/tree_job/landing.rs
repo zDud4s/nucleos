@@ -263,6 +263,9 @@ fn gate_refusal(branch: &Branch) -> Result<(), LandingError> {
     )))
 }
 
+/// The tree's final gate entry and the tests it kept, for the audit's deterministic test proof.
+pub use super::gate_summary::{FinalGate, final_gate};
+
 /// Records a gate verdict on the branch: `Passed` moves it to `green`, `Failed` to `red`, and
 /// anything undecided leaves the state and says why. A repeated verdict is legal and still
 /// appends its entry. `merged` is never reached from here.
