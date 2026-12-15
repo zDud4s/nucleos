@@ -62,7 +62,12 @@ pub(super) struct Decided {
     pub reviewer_run_id: String,
 }
 
-fn decision(ordinal: i64, status: CriterionStatus, evidence: Option<String>, run: &str) -> Decision {
+fn decision(
+    ordinal: i64,
+    status: CriterionStatus,
+    evidence: Option<String>,
+    run: &str,
+) -> Decision {
     Decision {
         ordinal,
         status,
@@ -146,9 +151,8 @@ pub(super) async fn decide(
             }
             Some(TestProof::Refuted { reason }) => {
                 let marker = format!("{REFUTED_PREFIX}{reason}");
-                decisions.push(
-                    failing(pool, &spec.id, criterion.ordinal, marker, input.rounds).await?,
-                );
+                decisions
+                    .push(failing(pool, &spec.id, criterion.ordinal, marker, input.rounds).await?);
             }
             _ => remaining.push(criterion.clone()),
         }
@@ -160,8 +164,7 @@ pub(super) async fn decide(
     for criterion in remaining {
         if uncited.contains(&criterion.ordinal) {
             let marker = format!("{GAP_PREFIX}no evidence cited for this criterion");
-            decisions
-                .push(failing(pool, &spec.id, criterion.ordinal, marker, input.rounds).await?);
+            decisions.push(failing(pool, &spec.id, criterion.ordinal, marker, input.rounds).await?);
         } else {
             reviewable.push(criterion);
         }

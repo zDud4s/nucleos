@@ -447,9 +447,7 @@ fn judge(worktree: &Path, review: Option<&CriterionReview>) -> (CriterionStatus,
         {
             (CriterionStatus::Doubt, review.evidence.as_deref())
         }
-        Some(review)
-            if review.status == CriterionStatus::Met && review.evidence.is_some() =>
-        {
+        Some(review) if review.status == CriterionStatus::Met && review.evidence.is_some() => {
             (CriterionStatus::Met, review.evidence.as_deref())
         }
         Some(review) if review.status == CriterionStatus::Unmet => {
