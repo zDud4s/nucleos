@@ -2400,6 +2400,12 @@ mod tests {
             let stats = ingest_cycle(&h.pool, &cycle_config(), &h.projects).await;
             let took = started.elapsed();
             assert_eq!(stats.files_failed, 0);
+            // A side that skips its sessions would be timing nothing.
+            assert_eq!(
+                count(&h.pool, "devtime_sessions").await,
+                12,
+                "bound={bound}"
+            );
             took
         }
         let (mut plain, mut bound) = (std::time::Duration::MAX, std::time::Duration::MAX);
