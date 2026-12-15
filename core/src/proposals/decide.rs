@@ -1233,6 +1233,50 @@ mod tests {
         );
     }
 
+    async fn a_proposed_block(pool: &sqlx::SqlitePool) -> i64 {
+        crate::proposals::create_calendar_event(
+            pool,
+            7,
+            "review the contract",
+            "2026-10-20T10:00:00",
+            45,
+            "Europe/Lisbon",
+            "time set aside",
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn decide_approve_calendar_event_inserts_the_event_as_a_proposal() {
+        let state = test_state().await;
+        let id = a_proposed_block(&state.pool).await;
+
+        let answer = approve(&state, id, ApproveInput::default()).await.unwrap();
+
+        let (event_id, source, source_ref): (i64, String, Option<i64>) =
+            sqlx::query_as("SELECT id, source, source_ref FROM calendar_events")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(answer, json!({ "event_id": event_id }));
+        assert_eq!((source.as_str(), source_ref), ("proposal", Some(id)));
+    }
+
+    #[tokio::test]
+    async fn decide_reject_calendar_event_leaves_no_trace_in_the_calendar() {
+        let state = test_state().await;
+        let id = a_proposed_block(&state.pool).await;
+
+        reject(&state, id).await.unwrap();
+
+        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM calendar_events")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(events, 0);
+    }
+
     #[tokio::test]
     async fn decide_reject_action_approval_unknown_is_not_found() {
         let state = test_state().await;
