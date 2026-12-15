@@ -5296,6 +5296,12 @@ mod tests {
             item_statuses(&pool, job_id).await,
             vec!["pending", "gate_failed"]
         );
+        let mut moves = super::tests_job_support::job_node_moves(&pool).await;
+        moves.sort();
+        assert_eq!(
+            moves,
+            ["running>gate_failed:unlinked_run", "running>pending:unlinked_run"]
+        );
     }
 
     /// The handoff window. A node's body writes `completed` BEFORE it inserts its context-handoff
@@ -5339,6 +5345,10 @@ mod tests {
         task.abort();
         reconcile_nodes(&state, &job).await.unwrap();
         assert_eq!(item_statuses(&pool, job_id).await, vec!["implemented"]);
+        assert_eq!(
+            super::tests_job_support::job_node_moves(&pool).await,
+            ["running>implemented:run_ended"]
+        );
     }
 
     /// A cancel landing between a pass's read and its write must not be overwritten by that write.
