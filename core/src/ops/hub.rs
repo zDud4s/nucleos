@@ -3,8 +3,8 @@
 //! `Topic::Transitions`. A reader whose channel filled gets a fresh snapshot, so nothing is lost.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use nucleos_base::wake::{self, Topic};
@@ -74,7 +74,8 @@ impl OpsHub {
         let head: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM state_transitions")
             .fetch_one(&self.pool)
             .await?;
-        let replay = since.filter(|&since| (0..=head).contains(&since) && head - since <= REPLAY_MAX);
+        let replay =
+            since.filter(|&since| (0..=head).contains(&since) && head - since <= REPLAY_MAX);
         let (first, after) = match replay {
             Some(since) => {
                 let rows = transition::list_since(&self.pool, since, REPLAY_MAX).await?;

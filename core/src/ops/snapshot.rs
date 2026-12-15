@@ -190,7 +190,10 @@ async fn merge_queue(conn: &mut SqliteConnection) -> sqlx::Result<Vec<Item>> {
     )
     .fetch_all(conn)
     .await?;
-    Ok(rows.into_iter().map(|row| item("vcs_request", row)).collect())
+    Ok(rows
+        .into_iter()
+        .map(|row| item("vcs_request", row))
+        .collect())
 }
 
 /// One item per project at most: a red outranks a running gate, which outranks a held one.

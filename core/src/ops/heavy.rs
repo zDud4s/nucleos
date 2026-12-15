@@ -40,11 +40,14 @@ fn script() -> Option<std::path::PathBuf> {
     if let Some(script) = std::env::var_os("NUCLEOS_HEAVY_SCRIPT").filter(|s| !s.is_empty()) {
         return Some(script.into());
     }
-    let script = std::env::current_dir().ok()?.join("scripts").join("heavy.py");
+    let script = std::env::current_dir()
+        .ok()?
+        .join("scripts")
+        .join("heavy.py");
     script.is_file().then_some(script)
 }
 
-pub async fn status()-> Result<Value, String> {
+pub async fn status() -> Result<Value, String> {
     let script = script().ok_or_else(|| "heavy.py not found".to_owned())?;
     let mut command = tokio::process::Command::new("python");
     #[cfg(windows)]

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Extension, Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -63,11 +63,7 @@ async fn get_live(
 
 /// Writes the subscription's lines, and a heartbeat after `idle` without one, until the reader
 /// goes away.
-async fn pump(
-    mut subscription: Subscription,
-    mut writer: impl AsyncWrite + Unpin,
-    idle: Duration,
-) {
+async fn pump(mut subscription: Subscription, mut writer: impl AsyncWrite + Unpin, idle: Duration) {
     loop {
         let line = tokio::select! {
             line = subscription.next() => match line {
