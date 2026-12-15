@@ -343,6 +343,50 @@ impl SpecPreparer for DaemonPreparer<'_> {
     }
 }
 
+/// The cited-evidence reviewer that also hands the audit the tree's reports and round limit.
+struct EvidenceReviewer<'a> {
+    inner: ReviewerKind<'a>,
+    input: Option<(u32, &'a [crate::tree_job::report::Report])>,
+}
+
+/// The whole-checkout reviewer of the old path, or the cited-evidence one.
+enum ReviewerKind<'a> {
+    Plain(NoToolsReviewer<'a>),
+    Cited(super::review::CitedReviewer<'a>),
+}
+
+#[async_trait::async_trait]
+impl audit::ReviewerRunner for EvidenceReviewer<'_> {
+    async fn review(
+        &self,
+        spec: &Spec,
+        criteria: &[Criterion],
+    ) -> Result<audit::ReviewerAnswer, String> {
+        self.review_with_answers(spec, criteria, &[]).await
+    }
+
+    async fn review_with_answers(
+        &self,
+        spec: &Spec,
+        criteria: &[Criterion],
+        answers: &[super::model::Question],
+    ) -> Result<audit::ReviewerAnswer, String> {
+        match &self.inner {
+            ReviewerKind::Plain(reviewer) => {
+                audit::ReviewerRunner::review_with_answers(reviewer, spec, criteria, answers).await
+            }
+            ReviewerKind::Cited(reviewer) => {
+                audit::ReviewerRunner::review_with_answers(reviewer, spec, criteria, answers).await
+            }
+        }
+    }
+
+    fn evidence(&self) -> Option<audit::EvidenceInput<'_>> {
+        self.input
+            .map(|(rounds, reports)| audit::EvidenceInput { rounds, reports })
+    }
+}
+
 impl DaemonPreparer<'_> {
     /// The audit every entry point shares; `before_tree` raises no owner question and reads the
     /// integration branch. It runs once per (spec content, branch head): see `audit_memo`.
@@ -377,11 +421,35 @@ impl DaemonPreparer<'_> {
             None
         };
         let worktree = checkout.path;
-        let reviewer = NoToolsReviewer {
+        let base = NoToolsReviewer {
             state: self.state,
             cwd: &cwd,
             worktree: &worktree,
             diff_base: &checkout.diff_base,
+        };
+        let settings = spec
+            .project_id
+            .as_deref()
+            .and_then(|project| crate::config::audit_settings(project).ok())
+            .unwrap_or_default();
+        // Before a tree exists there is no evidence to judge by: the old path stays.
+        let by_evidence = settings.by_evidence && !before_tree;
+        let reports = if by_evidence {
+            audit::tree_reports(&self.state.pool, &spec).await
+        } else {
+            Vec::new()
+        };
+        let citations: Vec<_> = reports
+            .iter()
+            .flat_map(|report| report.evidence.iter().cloned())
+            .collect();
+        let reviewer = EvidenceReviewer {
+            inner: if by_evidence {
+                ReviewerKind::Cited(base.citing(&citations))
+            } else {
+                ReviewerKind::Plain(base)
+            },
+            input: by_evidence.then_some((settings.evidence_rounds, reports.as_slice())),
         };
         let verify = DaemonVerify {
             worktree: worktree.clone(),
