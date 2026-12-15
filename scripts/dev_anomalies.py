@@ -11,6 +11,12 @@ Boundaries (fixed by the spec):
     for `tick`, `evaluate` swallows per-row failures into `state["errors"]`).
   * Nothing here is wired into any Claude/daemon hook.
 
+Window detectors (spec D7-D9) run once per evaluation, after the rows: D7 `branch_red_rate` (red
+share of off-master gate runs, week against the week before, via tree_autonomy_rate.gate_review),
+D8 `tree_health` (failed share of closed tree nodes, plus leaf exit-75 share), D9 `disk` (free
+space of the dev home volume). They read compact records kept in `state["win"]` and the `extras`
+readings (`tree_nodes`, `disk`) that `tick`/`replay` gather without ever raising.
+
 `evaluate` is pure (state in, state out, no clock but the row timestamps and the `now` argument).
 Everything that touches the disk lives below the "state" banner.
 """
@@ -20,12 +26,16 @@ import argparse
 import copy
 import json
 import os
+import shutil
+import sqlite3
 import sys
 import time
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 # ----------------------------------------------------------------------------- thresholds
 
@@ -37,11 +47,29 @@ MIN_DISPERSION_ABS = 5.0        # ... or 5 s
 DRIFT_MADS = 5.0
 DRIFT_RATIO = 1.5
 DRIFT_ABS = 30.0
+HOLD_MAX = 30                   # firing samples kept out of the baseline before they become normal
 STREAK = 3                      # consecutive runs of the series before a drift speaks
+P90_FACTOR = 1.5               # entry must also clear the series' own p90 (heavy-tailed workloads)
 DEAD_BAND = 0.15
 SILENCE_S = 24 * 3600
 ACK_S = 7 * 86400
 WEEK_S = 7 * 86400
+WIN_KEEP_S = 14 * 86400         # compact run records kept for the window detectors
+
+D7_MIN_GATES = 5
+D7_RISE_ABS = 0.15
+D7_RISE_RATIO = 1.5
+D7_FLOOR = 0.30
+D8_MIN_CLOSED = 10
+D8_RISE_ABS = 0.10
+D8_RISE_RATIO = 1.5
+D8_LEAF_MIN_RUNS = 10
+D8_LEAF_75_SHARE = 0.10
+GIB = 1024 ** 3
+D9_MIN_FREE = 30 * GIB
+D9_MAX_LOSS = 10 * GIB
+D9_WINDOW_S = 24 * 3600
+EPS = 1e-9
 
 HIT_COLD = 0.50                 # D2: hit rate below this ...
 HIT_WARM = 0.85                 # ... in a series whose baseline is above this
@@ -83,6 +111,22 @@ def _tool_name(argv0: str) -> str:
     return base[:-4] if base.endswith(".exe") else base
 
 
+def _has_filter(rest: list[str], sub: str) -> bool:
+    """Whether the words after the subcommand carry a positional filter (a test or file name):
+    a bare word that is not the value of a flag, the `run` of `nextest run` / `vitest run`, or after `--` a
+    word that is not the value of a flag either."""
+    if sub not in rest:
+        return False
+    tail = rest[rest.index(sub) + 1:]
+    prev = ""
+    for w in tail:
+        if not w.startswith("-") and (not prev.startswith("-") or prev == "--"):
+            if not (w in ("run", "list") and not prev):
+                return True
+        prev = w
+    return False
+
+
 def series_key(row: dict) -> str | None:
     """`kind|tool sub|-p crates|full|work flags` from the normalised argv: no worktree path, no
     test-name filter (everything after `--` and every positional after the subcommand)."""
@@ -103,6 +147,10 @@ def series_key(row: dict) -> str | None:
     else:
         before = rest[:rest.index("--")] if "--" in rest else rest
         sub = next((w for w in before if not w.startswith("-")), "-")
+        # A test or file filter is not part of the key, but a filtered run and an unfiltered one
+        # are different populations (seconds against minutes): mark the presence of a filter.
+        if _has_filter(rest, sub):
+            flags.append("filtered")
         i = 0
         while i < len(before):
             w = before[i]
@@ -150,8 +198,11 @@ def mad(xs: list[float]) -> float:
 def thresholds(samples: list[float]) -> dict:
     med = median(samples)
     disp = max(mad(samples), MIN_DISPERSION_PCT * med, MIN_DISPERSION_ABS)
-    entry = max(med + DRIFT_MADS * disp, DRIFT_RATIO * med, med + DRIFT_ABS)
-    return {"median": med, "mad": mad(samples), "dispersion": disp, "entry": entry, "n": len(samples)}
+    xs = sorted(samples)
+    p90 = xs[min(len(xs) - 1, int(0.9 * len(xs)))] if xs else 0.0
+    entry = max(med + DRIFT_MADS * disp, DRIFT_RATIO * med, med + DRIFT_ABS, P90_FACTOR * p90)
+    return {"median": med, "mad": mad(samples), "dispersion": disp, "entry": entry, "n": len(samples),
+            "p90": p90}
 
 
 def judge(value, samples: list[float], firing_now: bool = False) -> tuple[Verdict, str, dict]:
@@ -186,7 +237,8 @@ def _push(entries: list, ts: float, value: float) -> None:
 def new_state() -> dict:
     return {"v": 1, "cursor": 0, "series": {}, "signals": {}, "acks": {},
             "flaky": {"names": {}, "colors": {}}, "stalls": {},
-            "contention": {"hours": {}, "judged": 0}, "errors": 0}
+            "contention": {"hours": {}, "judged": 0}, "errors": 0,
+            "win": [], "disk_samples": []}
 
 
 def _sig(state: dict, signal: str, series: str) -> dict:
@@ -242,6 +294,24 @@ def _fmt_rate(rate) -> str:
 
 # ----------------------------------------------------------------------------- detectors
 
+def _settle(sig: dict, entries: list, ts: float, value: float, verdict: Verdict) -> None:
+    """Feed one sample to its baseline. A sample that judged `Firing` is held out, so neither the
+    run-up to a streak nor a permanent regression (a firing streak) drags the baseline up and
+    makes itself the new normal after ~15 runs. When the signal goes `Quiet` the held samples
+    were an excursion that ended and join the baseline. The hold is capped at `HOLD_MAX`: past it
+    the held level is accepted as the new baseline."""
+    pend = sig.setdefault("pend", [])
+    if verdict is Verdict.Firing:
+        pend.append([ts, value])
+        if len(pend) <= HOLD_MAX:
+            return
+    for t, v in pend:
+        _push(entries, t, v)
+    pend.clear()
+    if verdict is not Verdict.Firing:
+        _push(entries, ts, value)
+
+
 def _drift(state, out, signal, label, metric, row, key, ts, entries):
     value = row.get(metric)
     samples = _baseline(entries, ts)
@@ -256,7 +326,7 @@ def _drift(state, out, signal, label, metric, row, key, ts, entries):
                           f"(x{value / max(th['median'], 1e-9):.1f}); sccache hit rate "
                           f"{_fmt_rate(_rate(row))}; first fired at src_state {str(first)[:10]}"))
     if isinstance(value, (int, float)):
-        _push(entries, ts, value)
+        _settle(sig, entries, ts, value, verdict)
 
 
 def _d2(state, out, row, key, ts, entries):
@@ -315,12 +385,20 @@ def _d4(state, out, row, key, ts):
         c = fl["colors"].setdefault(akey, {"red": 0.0, "green": 0.0})
         c["green" if code == 0 else "red"] = ts
         both = c["red"] >= cutoff and c["green"] >= cutoff and c["red"] > 0 and c["green"] > 0
-        if both:
-            _, speaks = _step(state, "flaky", f"argv:{akey}", Verdict.Firing,
-                              "same argv and src_state both red and green", ts, need=1)
-            if speaks:
-                out.append(_alert(ts, "flaky", f"argv:{akey}",
-                                  f"same command and source state gave both a red and a green ({key})"))
+        if both and not c.get("paired"):
+            # `src_state` is the commit, so a red then a green on one commit is the ordinary
+            # edit-and-retest loop of a RED/GREEN cycle: measured on the real log it gave 45
+            # alerts in 30 d, and still 7-10 when asking for 5-6 different commits in a week. The
+            # pair is kept as evidence (`report`, `explain`) but never speaks; the flaky-name rule,
+            # fed by the runner's own retries, is the signal that does.
+            c["paired"] = True
+            cmd = _argv_text(row.get("argv"))
+            pairs = [p for p in fl.setdefault("pairs", {}).get(cmd, []) if p[0] >= cutoff] + [[ts, str(src)]]
+            fl["pairs"][cmd] = pairs
+            n = len({p[1] for p in pairs})
+            _step(state, "flaky", f"argv:{cmd}", Verdict.Quiet,
+                  f"red then green on {n} commit(s) in 7 d (informational)", ts, need=1,
+                  info={"commits": n})
 
 
 def _d6(state, out, row, key, ts):
@@ -341,7 +419,8 @@ def _d5_collect(state, row, ts):
     hours = state["contention"]["hours"]
     h = str(int(ts // 3600))
     b = hours.setdefault(h, {"waits": [], "n75": 0})
-    wait = (row.get("wait_slot_s") or 0) + (row.get("wait_lock_s") or 0)
+    # `wait_token_s` is the whole token+slot queue wait; the lock wait is separate.
+    wait = (row.get("wait_token_s") or 0) + (row.get("wait_lock_s") or 0)
     b["waits"].append(round(float(wait), 2))
     if row.get("exit") == EXIT_QUEUE_TIMEOUT:
         b["n75"] += 1
@@ -370,16 +449,113 @@ def _d5_close(state, out, now, extras):
             dom = f"; dominant denial: {why.most_common(1)[0][0]}" if why else ""
             out.append(_alert(ts, "contention", "global",
                               f"p50 queue wait {p50:.0f}s (median {th.get('median', 0):.0f}s over the "
-                              f"previous 7 d), exit-75 rate {rate:.0%}{dom}"))
+                              f"previous 7 d), {b['n75']} of {len(b['waits'])} runs timed out in the queue (exit 75, {rate:.0%}){dom}"))
     con["judged"] = max(con["judged"], closed - 1)
     for h in [h for h in con["hours"] if int(h) < closed - 8 * 24]:
         del con["hours"][h]
+
+
+def _is_gate_argv(argv) -> bool:
+    return isinstance(argv, list) and any(str(a).replace("\\", "/").endswith("gates.sh") for a in argv)
+
+
+def _off_master(worktree) -> bool:
+    w = str(worktree or "").replace("\\", "/").lower()
+    return "/.claude/worktrees/" in w or "/.nucleos-trees/" in w
+
+
+def _win_record(row: dict, ts: float) -> dict:
+    return {"ts": ts, "exit": row.get("exit"), "worktree": row.get("worktree"),
+            "agent": row.get("agent"), "gate": _is_gate_argv(row.get("argv")),
+            "offmaster": _off_master(row.get("worktree"))}
+
+
+def _d7(state, out, now):
+    """Red share of off-master gate runs: the last 7 d against the 7 d before."""
+    import tree_autonomy_rate as tar
+    recs = [{"ts": datetime.fromtimestamp(w["ts"], timezone.utc).isoformat(), "argv": ["gates.sh"],
+             "exit": w.get("exit")} for w in state["win"] if w.get("gate") and w.get("offmaster")]
+    until = datetime.fromtimestamp(now, timezone.utc)
+    res = tar.gate_review(recs, until - timedelta(days=7), until)
+    cur, prev = res["current"], res["previous"]
+    if cur["gates"] < D7_MIN_GATES or prev["gates"] < D7_MIN_GATES:
+        verdict = Verdict.Undecidable
+        reason = f"gates: {cur['gates']} now, {prev['gates']} before (< {D7_MIN_GATES} each)"
+        rc = rp = None
+    else:
+        rc, rp = cur["red_rate"], prev["red_rate"]
+        fire = rc - rp >= D7_RISE_ABS - EPS and rc >= D7_RISE_RATIO * rp - EPS and rc >= D7_FLOOR - EPS
+        verdict = Verdict.Firing if fire else Verdict.Quiet
+        reason = f"red share {rc:.0%} vs {rp:.0%} before"
+    _, speaks = _step(state, "branch_red_rate", "gates", verdict, reason, now, need=1,
+                      info={"current": cur, "previous": prev})
+    if speaks:
+        out.append(_alert(now, "branch_red_rate", "gates",
+                          f"off-master gate red share {rc:.0%} ({cur['gates']} gates, 7 d) vs {rp:.0%} "
+                          f"({prev['gates']} gates) the week before"))
+
+
+def _d8(state, out, now, extras):
+    tn = (extras or {}).get("tree_nodes")
+    msgs: list[str] = []
+    verdict, reason = Verdict.Quiet, "tree nodes healthy"
+    info: dict = {}
+    if not isinstance(tn, dict):
+        verdict, reason = Verdict.Undecidable, "db unavailable"
+    else:
+        cur, prev = tn.get("cur") or {}, tn.get("prev") or {}
+        cc, pc = cur.get("closed", 0), prev.get("closed", 0)
+        if cc < D8_MIN_CLOSED or pc < D8_MIN_CLOSED:
+            verdict = Verdict.Undecidable
+            reason = f"closed nodes: {cc} now, {pc} before (< {D8_MIN_CLOSED} each)"
+        else:
+            sc, sp = cur.get("failed", 0) / cc, prev.get("failed", 0) / pc
+            info = {"failed_share": sc, "prev_failed_share": sp}
+            reason = f"failed share {sc:.0%} vs {sp:.0%} before"
+            if sc - sp >= D8_RISE_ABS - EPS and sc >= D8_RISE_RATIO * sp - EPS:
+                verdict = Verdict.Firing
+                msgs.append(f"failed share of closed tree nodes {sc:.0%} ({cur.get('failed', 0)} of {cc}, 7 d) "
+                            f"vs {sp:.0%} ({prev.get('failed', 0)} of {pc}) the week before")
+    leaves = [w for w in state["win"] if str(w.get("agent") or "").startswith("leaf-")
+              and w["ts"] >= now - WEEK_S]
+    n75 = sum(1 for w in leaves if w.get("exit") == EXIT_QUEUE_TIMEOUT)
+    if len(leaves) >= D8_LEAF_MIN_RUNS and n75 / len(leaves) > D8_LEAF_75_SHARE:
+        verdict = Verdict.Firing
+        reason = f"leaf exit-75 share {n75}/{len(leaves)}"
+        info["leaf_exit75"] = {"runs": len(leaves), "n75": n75}
+        msgs.append(f"{n75} of {len(leaves)} leaf runs in 7 d timed out in the queue (exit 75, "
+                    f"{n75 / len(leaves):.0%}): leaves are probably running without the self-check")
+    _, speaks = _step(state, "tree_health", "nodes", verdict, reason, now, need=1, info=info or None)
+    if speaks:
+        out.append(_alert(now, "tree_health", "nodes", "; ".join(msgs)))
+
+
+def _d9(state, out, now, extras):
+    disk = (extras or {}).get("disk")
+    free = disk.get("free") if isinstance(disk, dict) else None
+    if not isinstance(free, (int, float)):
+        _step(state, "disk", "volume", Verdict.Undecidable, "no disk reading", now, need=1)
+        return
+    samples = [s for s in state["disk_samples"] if s[0] >= now - D9_WINDOW_S]
+    loss = (samples[0][1] - free) if samples else 0
+    state["disk_samples"] = samples + [[now, free]]
+    why = []
+    if free < D9_MIN_FREE:
+        why.append(f"{free / GIB:.1f} GiB free (< {D9_MIN_FREE // GIB} GiB)")
+    if loss > D9_MAX_LOSS:
+        why.append(f"lost {loss / GIB:.1f} GiB in 24 h (> {D9_MAX_LOSS // GIB} GiB)")
+    verdict = Verdict.Firing if why else Verdict.Quiet
+    _, speaks = _step(state, "disk", "volume", verdict, "; ".join(why) or f"{free / GIB:.1f} GiB free",
+                      now, need=1, info={"free": free, "loss_24h": loss})
+    if speaks:
+        out.append(_alert(now, "disk", "volume", "dev disk: " + "; ".join(why)))
 
 
 def _process_row(state, out, row):
     ts = parse_ts(row.get("ts"))
     if ts is None:
         return
+    state["win"].append(_win_record(row, ts))
     key = series_key(row)
     if key is None:
         return
@@ -391,11 +567,19 @@ def _process_row(state, out, row):
         return
     ser = state["series"].setdefault(key, {"cpu_s": [], "build_s": [], "test_s": [], "hit": [], "last": 0.0})
     ser["last"] = ts
-    metric = "cpu_s" if isinstance(row.get("cpu_s"), (int, float)) else "build_s"
-    if isinstance(row.get(metric), (int, float)):
-        _drift(state, out, "build_drift", "build", metric, row, key, ts, ser[metric])
-    if isinstance(row.get("test_s"), (int, float)):
-        _drift(state, out, "test_slow", "test", "test_s", row, key, ts, ser["test_s"])
+    # A script runner (the gate) is one long, mixed series: D7 covers the gate. The rest is split by
+    # whether the run compiled, since a compiling run and a no-op one are different populations.
+    if _tool_name(str(row.get("argv0") or (row.get("argv") or ["-"])[0])) not in _SHELLS:
+        dkey = key + ("|compiled" if row.get("compiled") else "|warm")
+        parts = state["series"].setdefault(dkey, {"cpu_s": [], "build_s": [], "test_s": [], "hit": [], "last": 0.0})
+        parts["last"] = ts
+        metric = "cpu_s" if isinstance(row.get("cpu_s"), (int, float)) else "build_s"
+        # D1 measures compilation: a run that compiled nothing has no build to drift (its cpu_s is
+        # the tests' time, which D3 judges).
+        if row.get("compiled") and isinstance(row.get(metric), (int, float)):
+            _drift(state, out, "build_drift", "build", metric, row, dkey, ts, parts[metric])
+        if isinstance(row.get("test_s"), (int, float)):
+            _drift(state, out, "test_slow", "test", "test_s", row, dkey, ts, parts["test_s"])
     _d2(state, out, row, key, ts, ser["hit"])
 
 
@@ -414,11 +598,19 @@ def evaluate(rows: list[dict], state: dict | None, now: float | None = None,
                 _process_row(st, out, row)
         except Exception:
             st["errors"] = st.get("errors", 0) + 1
+    now_t = time.time() if now is None else now
     try:
-        _d5_close(st, out, time.time() if now is None else now, extras)
+        _d5_close(st, out, now_t, extras)
     except Exception:
         st["errors"] = st.get("errors", 0) + 1
-    cutoff = (time.time() if now is None else now) - BASELINE_MAX_AGE_S
+    st["win"] = [w for w in st["win"] if w.get("ts", 0) >= now_t - WIN_KEEP_S]
+    for det in (lambda: _d7(st, out, now_t), lambda: _d8(st, out, now_t, extras),
+                lambda: _d9(st, out, now_t, extras)):
+        try:
+            det()
+        except Exception:
+            st["errors"] = st.get("errors", 0) + 1
+    cutoff = now_t - BASELINE_MAX_AGE_S
     for k in [k for k, s in st["series"].items() if s.get("last", 0) < cutoff]:
         del st["series"][k]
     return st, [a for a in out if a["ts"] >= emit_after]
@@ -503,6 +695,78 @@ def _denial_reasons(base: Path, since: float) -> Counter:
     return c
 
 
+def dev_home() -> Path:
+    override = os.environ.get("NUCLEOS_DEV_HOME")
+    if override:
+        return Path(override)
+    return Path("C:\\nucleos-dev") if os.name == "nt" else Path.home() / ".nucleos-dev"
+
+
+def read_disk(path: Path | None = None) -> dict | None:
+    """Free bytes of the volume holding `path` (default: the dev home); None on any failure."""
+    try:
+        p = Path(path) if path is not None else dev_home()
+        if not p.exists():
+            return None
+        return {"free": shutil.disk_usage(p).free}
+    except Exception:
+        return None
+
+
+def _parse_closed(text) -> float | None:
+    if not isinstance(text, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
+
+
+def read_tree_nodes(db_path, now: float) -> dict | None:
+    """Closed / failed work_nodes in the last 7 d (`cur`) and the 7 d before (`prev`). Read-only,
+    short busy timeout; None when the db is missing, locked or not the expected schema."""
+    conn = None
+    try:
+        if not os.path.isfile(db_path):
+            return None
+        conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
+        rows = conn.execute("SELECT status, closed_at FROM work_nodes WHERE closed_at IS NOT NULL").fetchall()
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
+    out = {"cur": {"closed": 0, "failed": 0}, "prev": {"closed": 0, "failed": 0}}
+    for status, closed_at in rows:
+        t = _parse_closed(closed_at)
+        if t is None or t > now or t < now - 2 * WEEK_S:
+            continue
+        w = out["cur"] if t >= now - WEEK_S else out["prev"]
+        w["closed"] += 1
+        if status == "failed":
+            w["failed"] += 1
+    return out
+
+
+def _default_db() -> str:
+    return os.environ.get("NUCLEOS_DB") or os.path.join(
+        os.environ.get("LOCALAPPDATA", ""), "nucleos", "NucleOS", "data", "nucleos.db")
+
+
+def _window_extras(now: float) -> dict:
+    extras: dict = {}
+    try:
+        extras["tree_nodes"] = read_tree_nodes(_default_db(), now)
+    except Exception:
+        extras["tree_nodes"] = None
+    try:
+        extras["disk"] = read_disk()
+    except Exception:
+        extras["disk"] = None
+    return extras
+
+
 def tick(base: Path | None = None, now: float | None = None) -> list[dict]:
     """One incremental evaluation. Never raises."""
     base = base or heavy_dir()
@@ -513,7 +777,7 @@ def tick(base: Path | None = None, now: float | None = None) -> list[dict]:
         rows, cursor = read_new_rows(base / "log.jsonl", state["cursor"])
         if state["cursor"] == 0:  # first tick: only the baseline window matters
             rows = [r for r in rows if (parse_ts(r.get("ts")) or 0) >= now - BASELINE_MAX_AGE_S]
-        extras = {"denial_reasons": _denial_reasons(base, now - 3600)}
+        extras = {"denial_reasons": _denial_reasons(base, now - 3600), **_window_extras(now)}
         new, alerts = evaluate(rows, state, now, emit_after=now - 86400, extras=extras)
         new["cursor"] = cursor
         save_state(adir, new)
@@ -531,6 +795,10 @@ def tick(base: Path | None = None, now: float | None = None) -> list[dict]:
             write_atomic(adir / "last_tick", str(now))
         except Exception:
             pass
+        try:
+            (adir / "tick.lock").unlink()
+        except Exception:
+            pass
 
 
 def replay(base: Path | None, since_s: float, now: float | None = None) -> list[dict]:
@@ -540,7 +808,7 @@ def replay(base: Path | None, since_s: float, now: float | None = None) -> list[
     now = time.time() if now is None else now
     rows, _ = read_new_rows(base / "log.jsonl", 0)
     rows = [r for r in rows if (parse_ts(r.get("ts")) or 0) >= now - since_s - BASELINE_MAX_AGE_S]
-    _, alerts = evaluate(rows, None, now, emit_after=now - since_s)
+    _, alerts = evaluate(rows, None, now, emit_after=now - since_s, extras=_window_extras(now))
     return alerts
 
 

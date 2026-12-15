@@ -5003,6 +5003,84 @@ def _cost_mod():
         return None
 
 
+def _anomaly_trigger(directory: Path, row: dict) -> None:
+    """Spawn a detached `dev_anomalies.py tick` at most once per machine per ~15 minutes.
+    Hot path is one stat of anomalies/last_tick. The lock is never released here: the spawned
+    tick removes it as its last step (the trigger never waits), and tick itself refreshes
+    last_tick. A stale lock (>300 s) is replaced. Silent and never raises."""
+    lock = None
+    try:
+        if row.get("exit") == 75 or os.environ.get("NUCLEOS_DEV_ANOMALIES") == "0":
+            return
+        adir = directory / "anomalies"
+        try:
+            if time.time() - os.stat(str(adir / "last_tick")).st_mtime < 900:
+                return
+        except FileNotFoundError:
+            pass
+        adir.mkdir(parents=True, exist_ok=True)
+        lock = adir / "tick.lock"
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        fd = None
+        for attempt in range(2):
+            try:
+                fd = os.open(str(lock), flags)
+                break
+            except FileExistsError:
+                if attempt == 1:
+                    return
+                try:
+                    if time.time() - lock.stat().st_mtime <= 300:
+                        return
+                    lock.unlink()
+                except FileNotFoundError:
+                    pass
+        if fd is None:
+            return
+        os.close(fd)
+        errf = None
+        try:
+            errp = adir / "tick.err"
+            try:
+                if errp.stat().st_size > 64 * 1024:
+                    errp.unlink()
+            except FileNotFoundError:
+                pass
+            errf = open(str(errp), "ab")
+        except Exception:
+            errf = None
+        kw: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+                    "stderr": errf if errf is not None else subprocess.DEVNULL, "close_fds": True}
+        script = Path(__file__).resolve().parent / "dev_anomalies.py"
+        argv = [sys.executable, str(script), "tick"]
+        try:
+            if os.name == "nt":
+                # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW leave the parent's
+                # Job Object, so a kill-on-close job (daemon, tool shell) killed the tick when this
+                # broker exited. CREATE_BREAKAWAY_FROM_JOB leaves it; a job that forbids breakaway
+                # makes Popen raise, so retry once without it.
+                base = 0x8 | 0x200 | 0x08000000
+                try:
+                    subprocess.Popen(argv, creationflags=base | 0x01000000, **kw)
+                except Exception:
+                    subprocess.Popen(argv, creationflags=base, **kw)
+            else:
+                subprocess.Popen(argv, start_new_session=True, **kw)
+        except Exception:
+            try:
+                lock.unlink()
+            except Exception:
+                pass
+        finally:
+            if errf is not None:
+                try:
+                    errf.close()
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
 def append_log(row: dict, directory: Path) -> None:
     """Append one row in ONE write that lands whole: with several brokers finishing at once,
     buffered text-mode writes (split at the buffer size) interleaved their rows."""
@@ -5985,6 +6063,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         sys.stderr.write(f"heavy: could not record the fingerprint: {exc}\n")
     _tail_save(tail, directory, row)
     append_log(row, directory)
+    _anomaly_trigger(directory, row)
     if rec.get("dedup_key") and not (stalled or preempted or pressure):
         _dedup_publish(directory, rec, arrival_q, code)
     _release_all(directory, lock_hash, holding, lease)
