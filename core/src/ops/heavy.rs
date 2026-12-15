@@ -24,10 +24,10 @@ impl HeavyCache {
         probe: impl FnOnce() -> F,
     ) -> Result<Value, String> {
         let mut last = self.last.lock().await;
-        if let Some((at, answer)) = last.as_ref() {
-            if at.elapsed() < TTL {
-                return answer.clone();
-            }
+        if let Some((at, answer)) = last.as_ref()
+            && at.elapsed() < TTL
+        {
+            return answer.clone();
         }
         let answer = probe().await;
         *last = Some((Instant::now(), answer.clone()));

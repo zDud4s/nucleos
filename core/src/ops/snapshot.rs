@@ -235,7 +235,8 @@ async fn claims(
     request: &mut Vec<Item>,
     incident: &mut Vec<Item>,
 ) -> sqlx::Result<()> {
-    let rows: Vec<(String, String, String, Option<String>, Option<i64>)> = sqlx::query_as(
+    type ClaimRow = (String, String, String, Option<String>, Option<i64>);
+    let rows: Vec<ClaimRow> = sqlx::query_as(
         "SELECT kind, CAST(id AS TEXT),
                 CASE status WHEN 'open' THEN 'queued' WHEN 'claimed' THEN 'active' ELSE status END,
                 title,

@@ -164,10 +164,10 @@ impl OpsHub {
     fn unsubscribe(&self, id: u64) {
         let mut state = self.state();
         state.clients.retain(|client| client.id != id);
-        if state.clients.is_empty() {
-            if let Some(task) = state.task.take() {
-                task.abort();
-            }
+        if state.clients.is_empty()
+            && let Some(task) = state.task.take()
+        {
+            task.abort();
         }
     }
 
