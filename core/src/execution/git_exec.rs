@@ -21,6 +21,7 @@ mod discard;
 mod executor;
 #[cfg(any(test, feature = "testkit"))]
 mod fixture;
+mod landed;
 mod map_claims;
 mod marker_scan;
 mod ops;
@@ -38,6 +39,7 @@ pub use self::changed::*;
 use self::clean_move::*;
 pub use self::compute::*;
 pub use self::executor::*;
+pub use self::landed::*;
 use self::map_claims::*;
 use self::marker_scan::*;
 use self::ops::*;
