@@ -114,6 +114,30 @@ def render(result, list_trees):
     return "\n".join(lines)
 
 
+def render_markdown(result):
+    """Block for spec section 10 (criterion 11). No target: the numbers only."""
+    lines = [
+        f"- **Critério 11, medição ({result['window_start'][:10]} a {result['window_end'][:10]}, fim exclusivo):** "
+        f"{result['nodes']} nós em {result['trees']} árvores; sem meta fixa (a meta decide-se com estes dados).",
+        "",
+        "  | veredicto | nós | fração |",
+        "  |---|---|---|",
+    ]
+    for v, d in result["verdicts"].items():
+        frac = "n/a" if d["fraction"] is None else f"{d['fraction']:.1%}"
+        lines.append(f"  | {v} | {d['nodes']} | {frac} |")
+    lines += ["", "  Um nó com dois veredictos conta nos dois; sem veredicto conta como `fit`."]
+    if result["evidence"]:
+        lines += ["", "  | sinal | veredicto | fichas | limiar | valor min/mediana/máx |", "  |---|---|---|---|---|---|"]
+        for sig, d in result["evidence"].items():
+            lines.append(
+                f"  | {sig} | {d['verdict']} | {d['cards']} | {d['threshold']} | "
+                f"{d['value_min']}/{d['value_median']}/{d['value_max']} |"
+            )
+    lines += ["", f"  rules_version (fichas por versão): {result['rules_versions'] or 'nenhuma'}."]
+    return "\n".join(lines)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--db", default=DEFAULT_DB)
@@ -121,6 +145,7 @@ def main(argv=None):
     ap.add_argument("--days", type=int, default=DEFAULT_DAYS)
     ap.add_argument("--list-trees", action="store_true")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--markdown", action="store_true", help="block ready to paste into the spec (criterion 11)")
     args = ap.parse_args(argv)
     if not os.path.exists(args.db):
         print(f"database not found: {args.db}", file=sys.stderr)
@@ -134,7 +159,10 @@ def main(argv=None):
         return 2
     if not args.list_trees:
         result = {k: v for k, v in result.items() if k != "tree_ids"} | {"tree_ids": []}
-    print(json.dumps(result, indent=2) if args.json else render(result, args.list_trees))
+    if args.markdown:
+        print(render_markdown(result))
+    else:
+        print(json.dumps(result, indent=2) if args.json else render(result, args.list_trees))
     return 0
 
 
