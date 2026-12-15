@@ -26,10 +26,23 @@ use crate::execution::git_exec::GitExecutor;
 use crate::execution::git_exec::tests::sha_of;
 use crate::execution::vcs::drain_once;
 
-/// Whether a recorded merge sha landed `tip`: the second parent of a `--no-ff` merge commit, or the
-/// sha itself when the parent was fast-forwarded onto the child (the tip may itself be a merge).
+/// Whether a recorded merge sha landed `tip`: the second parent of a `--no-ff` merge commit, the
+/// sha itself when the parent was fast-forwarded onto the child (the tip may itself be a merge), or
+/// the `Landed-Tip` trailer of a squashed landing.
 fn landed_tip(repo: &Path, sha: &str, tip: &str) -> bool {
+    let trailer = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "log",
+            "-1",
+            "--format=%(trailers:key=Landed-Tip,valueonly)",
+            sha,
+        ])
+        .output()
+        .expect("git should start");
     sha == tip
+        || String::from_utf8_lossy(&trailer.stdout).trim() == tip
         || (git_in(
             repo,
             &["rev-parse", "--verify", "--quiet", &format!("{sha}^2")],
