@@ -47,6 +47,7 @@ pub mod heartbeat;
 pub mod http;
 pub mod journal_facts;
 mod ladder;
+mod ladder_view;
 mod land_conflict;
 mod land_owner;
 mod land_resolver;
