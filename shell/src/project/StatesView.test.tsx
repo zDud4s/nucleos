@@ -76,6 +76,13 @@ describe("the States view", () => {
     expect(await screen.findByText(/No state machines/)).toBeTruthy();
   });
 
+  it("says an entity has no state machine and still draws the others", async () => {
+    daemon.apiFetch.mockResolvedValue(ANSWER);
+    withClient(<StatesView projectId="alpha" entity="task_claims" />);
+    expect(await screen.findByText("No state machine for task_claims")).toBeTruthy();
+    expect(screen.getByRole("region", { name: "vcs_requests.status" })).toBeTruthy();
+  });
+
   it("opens from the map's States door even while the map is unanswered", async () => {
     daemon.apiFetch.mockImplementation((path: string) => {
       if (path === "/projects/alpha/map/states") return Promise.resolve(ANSWER);

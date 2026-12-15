@@ -1,5 +1,5 @@
 // §spec mapa-do-projeto
-import { useId, useMemo, useState, type CSSProperties } from "react";
+import { useEffect, useId, useMemo, useState, type CSSProperties } from "react";
 import { useProjectMap, useProjectSpecs, type ProjectMap } from "../data/project-map";
 import { useMapFlows } from "../data/map-flows";
 import { drawableLinks } from "../canvas/map-graphs";
@@ -55,6 +55,10 @@ import "./mode-map.css";
 
 export interface ModeMapProps {
   projectId: string;
+  /** `?view=` from a link: the tab to open on. Anything that is not a tab is ignored. */
+  initialView?: string;
+  /** `?entity=` from a link: whose state machine the States tab puts first. */
+  entity?: string;
 }
 
 /** The tabs of the map, in the order they read: the drawing, then the decision layer, then the rest. */
@@ -85,7 +89,11 @@ const VIEW_LABEL: Record<MapView, string> = {
   classes: "Classes",
 };
 
-export function ModeMap({ projectId }: ModeMapProps) {
+function linkedView(name: string | undefined): MapView {
+  return VIEWS.find((view) => view === name) ?? "architecture";
+}
+
+export function ModeMap({ projectId, initialView, entity }: ModeMapProps) {
   const map = useProjectMap(projectId);
   /*
     Read here for the number on one tab, and by `ExtractSpec` for the picker behind it. Two
@@ -94,7 +102,11 @@ export function ModeMap({ projectId }: ModeMapProps) {
   */
   const specs = useProjectSpecs(projectId);
   const flows = useMapFlows(projectId);
-  const [view, setView] = useState<MapView>("architecture");
+  const [view, setView] = useState<MapView>(() => linkedView(initialView));
+  // A second link followed while the map is already open moves the tab too.
+  useEffect(() => {
+    if (initialView !== undefined) setView(linkedView(initialView));
+  }, [initialView, entity]);
   const readAgain = () => void map.refetch();
   const atlas = useMemo(
     () =>
@@ -153,7 +165,7 @@ export function ModeMap({ projectId }: ModeMapProps) {
           <DecisionsWaiting projectId={projectId} />
         </div>
       ) : view === "states" ? (
-        <StatesView projectId={projectId} />
+        <StatesView projectId={projectId} entity={entity} />
       ) : view === "classes" ? (
         <ClassesView projectId={projectId} modules={(map.data?.modules ?? []).map((m) => m.path)} />
       ) : map.isError && map.data === undefined ? (
