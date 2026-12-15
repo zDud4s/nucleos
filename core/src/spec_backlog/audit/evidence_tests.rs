@@ -249,6 +249,21 @@ async fn report_without_evidence_uses_the_legacy_review() {
     assert_eq!(reviewer.calls.load(Ordering::SeqCst), 1);
     assert_eq!(criterion.status, CriterionStatus::Met);
     assert_eq!(criterion.reviewer_run_id.as_deref(), Some("rev-1"));
+    let spec = store::get_spec(&fx.pool, &fx.id).await.unwrap().unwrap();
+    let reason = spec.status_reason.as_deref().unwrap_or_default();
+    assert!(reason.starts_with("legacy review: "), "{reason:?}");
+}
+
+#[tokio::test]
+async fn report_with_evidence_is_not_marked_legacy() {
+    let fx = Fixture::new(CriterionKind::Behavior, None).await;
+    let reviewer = reviewer(2, Some("- 9 -> src/lib.rs:1\n"));
+
+    fx.run(&reviewer).await;
+
+    let spec = store::get_spec(&fx.pool, &fx.id).await.unwrap().unwrap();
+    let reason = spec.status_reason.as_deref().unwrap_or_default();
+    assert!(!reason.starts_with("legacy review: "), "{reason:?}");
 }
 
 #[tokio::test]
