@@ -10,12 +10,14 @@
 //! Windows and would empty the main checkout's `node_modules`.
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use sqlx::SqlitePool;
 
 use super::model::{JOB_TERMINAL_STATE, Manifest};
 use super::open::{self, WORKTREES_DIR};
 use super::root::ROOT_BRANCH;
+use crate::execution::git_exec::{OPERATION_TIMEOUT, is_landed};
 
 /// Most worktrees one sweep removes: a backlog of leaks drains over a few passes instead of
 /// holding the GC task for one long one.
@@ -59,10 +61,8 @@ async fn finished_and_clean(
     }
     let reference = format!("refs/heads/{git_branch}");
     for target in [format!("refs/heads/{feature}"), "HEAD".to_owned()] {
-        if open::git(root, &["merge-base", "--is-ancestor", &reference, &target])
-            .await
-            .is_ok()
-        {
+        let deadline = Instant::now() + OPERATION_TIMEOUT;
+        if is_landed(Path::new(root), &reference, &target, deadline).await == Ok(true) {
             return true;
         }
     }

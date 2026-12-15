@@ -2,8 +2,8 @@
 //! repeating outside the fix's diff is not fixed again.
 //!
 //! A branch can gate red on a failure a sibling already fixed on the feature branch. So `red()`
-//! first asks whether the feature branch's head is an ancestor of the branch's; if not, the feature
-//! branch is merged into the branch through the VCS queue, no fix is counted, and the branch is
+//! first asks whether the branch already took the feature branch's head (by ancestry or by a
+//! squash landing); if not, the feature branch is merged into the branch through the VCS queue, no fix is counted, and the branch is
 //! re-gated. A conflicting catch-up goes to `merge_recovery::resolve_in_tree`.
 //!
 //! The feature branch itself goes stale while the tree runs: a fix landed on the integration branch
@@ -22,7 +22,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::{Park, git, persist};
-use crate::execution::git_exec::{OPERATION_TIMEOUT, is_ancestor};
+use crate::execution::git_exec::{OPERATION_TIMEOUT, is_landed};
 use crate::execution::vcs::{self, Op, Origin};
 use crate::state::AppState;
 use crate::tree_job::engine::apply_transition;
@@ -67,8 +67,8 @@ pub(super) async fn behind_feature(job: &TreeJob, branch: &Branch) -> bool {
     if feature.is_empty() {
         return false;
     }
-    // `is_ancestor` reads exit 128 (no such ref) as "not an ancestor": a feature branch with no
-    // ref must be answered "not behind" here, or a merge from a nonexistent source is queued.
+    // A missing ref must be answered "not behind" here, or a merge from a nonexistent source is
+    // queued.
     let feature_ref = git_ref(feature);
     let verify = ["rev-parse", "--verify", "--quiet", feature_ref.as_str()];
     if git(&job.manifest.project_root, &verify).await.is_err() {
@@ -77,7 +77,7 @@ pub(super) async fn behind_feature(job: &TreeJob, branch: &Branch) -> bool {
     let root = Path::new(&job.manifest.project_root);
     let deadline = std::time::Instant::now() + OPERATION_TIMEOUT;
     matches!(
-        is_ancestor(root, &git_ref(feature), &git_ref(git_branch), deadline).await,
+        is_landed(root, &git_ref(feature), &git_ref(git_branch), deadline).await,
         Ok(false)
     )
 }
@@ -107,7 +107,7 @@ async fn base_ahead_of_feature(job: &TreeJob) -> Option<String> {
         }
     }
     let deadline = std::time::Instant::now() + OPERATION_TIMEOUT;
-    match is_ancestor(
+    match is_landed(
         Path::new(root),
         &git_ref(&base),
         &git_ref(feature),

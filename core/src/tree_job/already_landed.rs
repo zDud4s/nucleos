@@ -11,14 +11,15 @@ use super::driver::git;
 use super::landing::{check_may_land, finish_landed};
 use super::retry::{LAND_ATTEMPTS_KEY, LAND_GONE_FREE_KEY};
 use super::store::TreeJob;
-use crate::execution::git_exec::OPERATION_TIMEOUT;
+use crate::execution::git_exec::{OPERATION_TIMEOUT, is_landed};
 use crate::state::AppState;
 
 /// Finishes `job` as landed when it is an integration tree whose branches are all settled with at
-/// least one merged (`check_may_land`) and whose feature branch is already an ancestor of the
-/// integration branch. The tip of the integration branch is recorded as `land_sha`, the landing
-/// attempts are dropped and the `Estado:` files are written. `Ok(false)` when the tree is left as it
-/// was: work not on the integration branch yet, or git cannot tell.
+/// least one merged (`check_may_land`) and whose feature branch already landed on the
+/// integration branch (a squash landing naming it, or its tip an ancestor). The tip of the
+/// integration branch is recorded as `land_sha`, the landing attempts are dropped and the
+/// `Estado:` files are written. `Ok(false)` when the tree is left as it was: work not on the
+/// integration branch yet, or git cannot tell.
 pub(super) async fn finish_if_already_landed(
     state: &AppState,
     job: &mut TreeJob,
@@ -45,10 +46,9 @@ pub(super) async fn finish_if_already_landed(
     };
     let target = target.as_str().to_owned();
     let feature = job.manifest.feature_branch.clone();
+    let deadline = Instant::now() + OPERATION_TIMEOUT;
     if feature == target
-        || git(&root, &["merge-base", "--is-ancestor", &feature, &target])
-            .await
-            .is_err()
+        || is_landed(Path::new(&root), &feature, &target, deadline).await != Ok(true)
     {
         return Ok(false);
     }
