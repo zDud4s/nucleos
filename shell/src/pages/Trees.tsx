@@ -10,6 +10,7 @@ import {
   type Tree,
   type TreeBranch,
 } from "../data/trees";
+import { TreeDiagram } from "../diagrams/tree/TreeDiagram";
 import { Button, Disclosure, ErrorNote, Modal, PageHeader, QueryState, Tip } from "../ui";
 import { Diff } from "../ui/Diff";
 
@@ -58,6 +59,7 @@ export function Trees() {
 
 function TreeCard({ tree, onViewDiff }: { tree: Tree; onViewDiff: (branch: string) => void }) {
   const answer = useAnswerOwnerDecision();
+  const [diagram, setDiagram] = useState(false);
   const waiting = tree.waiting;
   const files = waiting === null ? null : fenceParkFiles(waiting.why);
   const diffBranch = waiting?.branch ?? null;
@@ -108,6 +110,11 @@ function TreeCard({ tree, onViewDiff }: { tree: Tree; onViewDiff: (branch: strin
           </div>
         </section>
       )}
+
+      {/* Mounted only while open: a closed diagram reads nothing and opens no stream. */}
+      <Disclosure label="Diagram" open={diagram} onOpenChange={setDiagram}>
+        {diagram ? <TreeDiagram tree={tree} /> : null}
+      </Disclosure>
 
       <ul className="flex flex-col gap-3">
         {tree.branches.map((branch) => (
