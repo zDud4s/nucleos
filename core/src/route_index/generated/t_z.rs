@@ -586,6 +586,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "GET",
+        path: "/waiting/blocking",
+        purpose: "Get waiting blocking.",
+        body: Body::None,
+        handler: "get_waiting_blocking",
+    },
+    RouteEntry {
+        method: "GET",
         path: "/waiting/count",
         purpose: "The sidebar's \"waiting on you\" number, read in one request instead of seven.",
         body: Body::None,

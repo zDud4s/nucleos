@@ -82,7 +82,12 @@ pub(super) struct Pending {
 #[derive(Debug)]
 enum Op {
     Insert(Ask),
-    Answer { id: String, allow: bool },
+    Answer {
+        id: String,
+        allow: bool,
+        /// The machine that answered, or `None` for a person.
+        by: Option<&'static str>,
+    },
     Expire(Vec<String>),
 }
 
@@ -103,12 +108,14 @@ async fn apply(pool: &sqlx::SqlitePool, op: &Op) -> sqlx::Result<()> {
             .execute(pool)
             .await?;
         }
-        Op::Answer { id, allow } => {
+        Op::Answer { id, allow, by } => {
             sqlx::query(
-                "UPDATE chat_asks SET status = 'answered', allowed = ?, resolved_at = ?
+                "UPDATE chat_asks SET status = 'answered', allowed = ?, answered_by = ?,
+                        resolved_at = ?
                   WHERE id = ? AND status = 'pending'",
             )
             .bind(*allow)
+            .bind(*by)
             .bind(&now)
             .bind(id)
             .execute(pool)
@@ -408,6 +415,16 @@ pub(super) fn open_calls(chat_id: &str) -> Vec<(String, i64, String, AskedCall)>
 /// Answers one question. `false` when there was nothing to answer, which is a race a person loses
 /// harmlessly: the turn moved on, or somebody answered a moment sooner.
 pub fn answer_ask(id: &str, allow: bool) -> bool {
+    answer_from(id, allow, None)
+}
+
+/// `answer_ask` for an answer no person gave: `by` names the machine (`judge`, `selector`), and the
+/// row keeps it so the waiting listing can say who answered.
+pub fn answer_ask_as(id: &str, allow: bool, by: &'static str) -> bool {
+    answer_from(id, allow, Some(by))
+}
+
+fn answer_from(id: &str, allow: bool, by: Option<&'static str>) -> bool {
     let answer = {
         let mut asks = ASKS.lock().unwrap();
         forget_ghosts(&mut asks);
@@ -418,6 +435,7 @@ pub fn answer_ask(id: &str, allow: bool) -> bool {
             record(Op::Answer {
                 id: id.to_owned(),
                 allow,
+                by,
             });
             return true;
         }
@@ -428,6 +446,7 @@ pub fn answer_ask(id: &str, allow: bool) -> bool {
             record(Op::Answer {
                 id: id.to_owned(),
                 allow,
+                by,
             });
             answer.send(allow).is_ok()
         }
@@ -521,6 +540,7 @@ mod persistence_tests {
             &Op::Answer {
                 id: id.clone(),
                 allow: true,
+                by: Some("judge"),
             },
         )
         .await
@@ -529,6 +549,13 @@ mod persistence_tests {
             status_of(&pool, &id).await,
             ("answered".to_owned(), Some(true))
         );
+        let by: Option<String> =
+            sqlx::query_scalar("SELECT answered_by FROM chat_asks WHERE id = ?")
+                .bind(&id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(by.as_deref(), Some("judge"), "the machine that answered");
         assert_eq!(count_pending_asks(&pool).await.unwrap(), 0);
         assert_eq!(reload_pending_asks(&pool).await.unwrap(), 0);
     }
@@ -548,6 +575,7 @@ mod persistence_tests {
             &Op::Answer {
                 id: id.clone(),
                 allow: true,
+                by: None,
             },
         )
         .await
