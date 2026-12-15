@@ -70,7 +70,7 @@ pub(super) fn is_exec_refusal(error: &str) -> bool {
 
 /// Rescues spent by the node since the owner's last answer, not counting the one under `key`
 /// (a replay of the same rescue is not a prior one).
-async fn spent(pool: &SqlitePool, node_id: &str, key: &str) -> Result<i64, String> {
+pub(super) async fn spent(pool: &SqlitePool, node_id: &str, key: &str) -> Result<i64, String> {
     let since = super::decisions::last_owner_answer_seq(pool, node_id).await?;
     sqlx::query_scalar(
         "SELECT COUNT(*) FROM tree_launches \
