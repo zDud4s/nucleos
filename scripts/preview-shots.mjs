@@ -517,6 +517,7 @@ const SHOTS_TO_TAKE = [
   ["38d-feed-light", { path: "/feed", theme: "light" }],
   ["38e-waiting", { path: "/waiting" }],
   ["38f-waiting-light", { path: "/waiting", theme: "light" }],
+  ["38g-waiting-review", { path: "/waiting", press: "Review all", viewport: { width: 1440, height: 900 } }],
   /* The two other ways into a project: the switcher at the top of the rail, open,
      and the rail's own project rows, which the route opens inside a workspace. */
   ["37a-switcher-open", { path: "/fleet", press: "NucleOS" }],
