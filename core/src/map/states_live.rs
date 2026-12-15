@@ -239,8 +239,12 @@ mod tests {
     #[tokio::test]
     async fn counts_follow_each_instances_latest_state() {
         let pool = pool().await;
-        record(&pool, "run", 1, None, "running", "start", None).await.unwrap();
-        record(&pool, "run", 2, None, "running", "start", None).await.unwrap();
+        record(&pool, "run", 1, None, "running", "start", None)
+            .await
+            .unwrap();
+        record(&pool, "run", 2, None, "running", "start", None)
+            .await
+            .unwrap();
         record(&pool, "run", 1, Some("running"), "completed", "done", None)
             .await
             .unwrap();
@@ -254,7 +258,10 @@ mod tests {
         };
         assert_eq!((count("running"), count("completed")), (1, 1));
         let two = run.instances.iter().find(|i| i.id == "2").unwrap();
-        assert_eq!((two.state.as_str(), two.cause.as_str()), ("running", "start"));
+        assert_eq!(
+            (two.state.as_str(), two.cause.as_str()),
+            ("running", "start")
+        );
         assert!(two.age_s.is_some());
         assert_eq!(live.seq, 3);
     }
@@ -269,9 +276,17 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        record(&pool, "vcs_request", 10, Some("queued"), "running", "claim", None)
-            .await
-            .unwrap();
+        record(
+            &pool,
+            "vcs_request",
+            10,
+            Some("queued"),
+            "running",
+            "claim",
+            None,
+        )
+        .await
+        .unwrap();
         record(&pool, "vcs_request", 10, None, "queued", "admit", None)
             .await
             .unwrap();
@@ -290,7 +305,9 @@ mod tests {
     #[tokio::test]
     async fn an_unrecorded_entity_is_still_answered_with_nothing_observed() {
         let pool = pool().await;
-        record(&pool, "run", 1, None, "running", "start", None).await.unwrap();
+        record(&pool, "run", 1, None, "running", "start", None)
+            .await
+            .unwrap();
         let live = collect(&pool, 24).await.unwrap();
         let claim = of(&live, "task_claim");
         assert!(claim.observed.is_empty() && claim.counts.is_empty());
@@ -301,7 +318,9 @@ mod tests {
     #[tokio::test]
     async fn a_kind_the_table_does_not_list_is_still_shown() {
         let pool = pool().await;
-        record(&pool, "mystery", 1, None, "x", "c", None).await.unwrap();
+        record(&pool, "mystery", 1, None, "x", "c", None)
+            .await
+            .unwrap();
         let live = collect(&pool, 24).await.unwrap();
         assert!(of(&live, "mystery").tables.is_empty());
     }
@@ -309,9 +328,17 @@ mod tests {
     #[tokio::test]
     async fn observed_includes_states_only_seen_as_a_source() {
         let pool = pool().await;
-        record(&pool, "run", 1, Some("awaiting_approval"), "running", "resume", None)
-            .await
-            .unwrap();
+        record(
+            &pool,
+            "run",
+            1,
+            Some("awaiting_approval"),
+            "running",
+            "resume",
+            None,
+        )
+        .await
+        .unwrap();
         let live = collect(&pool, 24).await.unwrap();
         assert_eq!(of(&live, "run").observed, ["awaiting_approval", "running"]);
     }
@@ -319,13 +346,28 @@ mod tests {
     #[tokio::test]
     async fn the_path_is_one_instances_steps_oldest_first() {
         let pool = pool().await;
-        record(&pool, "run", 1, None, "running", "start", None).await.unwrap();
-        record(&pool, "run", 2, None, "running", "start", None).await.unwrap();
-        record(&pool, "run", 1, Some("running"), "completed", "done", Some(1))
+        record(&pool, "run", 1, None, "running", "start", None)
             .await
             .unwrap();
+        record(&pool, "run", 2, None, "running", "start", None)
+            .await
+            .unwrap();
+        record(
+            &pool,
+            "run",
+            1,
+            Some("running"),
+            "completed",
+            "done",
+            Some(1),
+        )
+        .await
+        .unwrap();
         let steps = path(&pool, "run", "1").await.unwrap();
-        let moves: Vec<_> = steps.iter().map(|s| (s.from.as_deref(), s.to.as_str())).collect();
+        let moves: Vec<_> = steps
+            .iter()
+            .map(|s| (s.from.as_deref(), s.to.as_str()))
+            .collect();
         assert_eq!(moves, [(None, "running"), (Some("running"), "completed")]);
         assert_eq!(steps[1].cause, "done");
         assert_eq!(steps[1].run_id, Some(1));
