@@ -185,6 +185,33 @@ pub(super) async fn give_up(pool: &SqlitePool, spec_id: &str, reason: &str) -> b
     }
 }
 
+/// The backoff key of the post-tree audits that could not measure verify. Apart from [`error_key`]
+/// because a tree launch ends that streak ([`recovered`]), and each hold launches another tree.
+pub(super) fn unmeasured_key(spec_id: &str) -> String {
+    format!("audit-unmeasured:{spec_id}")
+}
+
+/// Counts one post-tree audit that could not measure; once [`RESUME_ATTEMPTS`] trees ended that way
+/// the spec goes to the owner and this answers true.
+pub(super) async fn give_up_unmeasured(pool: &SqlitePool, spec_id: &str) -> bool {
+    if !resume_failed(pool, &unmeasured_key(spec_id)).await {
+        return false;
+    }
+    let reason = format!("audit could not measure verify after {RESUME_ATTEMPTS} trees");
+    match store::set_status(pool, spec_id, SpecStatus::NeedsOwner, Some(&reason)).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, %spec_id, "could not hand an unmeasurable spec to the owner");
+            false
+        }
+    }
+}
+
+/// Ends the streak [`give_up_unmeasured`] counts: an audit recorded a verdict.
+pub(super) async fn measured(pool: &SqlitePool, spec_id: &str) {
+    resume_ok(pool, &unmeasured_key(spec_id)).await;
+}
+
 /// Ends the streak [`give_up`] counts.
 pub(super) async fn recovered(pool: &SqlitePool, spec_id: &str) {
     resume_ok(pool, &error_key(spec_id)).await;
