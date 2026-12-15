@@ -1290,6 +1290,157 @@ mod tests {
         assert_eq!(slot, local("2026-08-04T09:00:00"));
     }
 
+    #[test]
+    fn the_default_work_window_is_nine_to_eighteen_on_weekdays() {
+        let hours = WorkingHours::default();
+        assert_eq!(hours.start, NaiveTime::from_hms_opt(9, 0, 0).unwrap());
+        assert_eq!(hours.end, NaiveTime::from_hms_opt(18, 0, 0).unwrap());
+        assert_eq!(
+            hours.weekdays,
+            vec![
+                Weekday::Mon,
+                Weekday::Tue,
+                Weekday::Wed,
+                Weekday::Thu,
+                Weekday::Fri
+            ]
+        );
+    }
+
+    /// Both edges of the window are usable: a slot may start at the opening instant and may end
+    /// exactly at the closing one.
+    #[tokio::test]
+    async fn a_slot_may_start_at_opening_and_end_exactly_at_closing() {
+        let pool = test_pool().await;
+        let runtime = CalendarRuntime {
+            default_tz: LISBON,
+            working_hours: WorkingHours::default(),
+            propose_for_actions: false,
+        };
+
+        // 08:50 local (07:50Z): the first aligned quarter is 09:00, the opening instant.
+        let opening = next_free_slot(&pool, &runtime, 60, utc("2026-08-03T07:50:00Z"))
+            .await
+            .expect("the read to succeed");
+        assert_eq!(opening, Some(local("2026-08-03T09:00:00")));
+
+        // 16:50 local: a 60-minute slot at 17:00 ends exactly at 18:00 and is allowed.
+        let closing = next_free_slot(&pool, &runtime, 60, utc("2026-08-03T15:50:00Z"))
+            .await
+            .expect("the read to succeed");
+        assert_eq!(closing, Some(local("2026-08-03T17:00:00")));
+    }
+
+    /// A slot must not overlap a booked event, but may end where one starts or begin where one
+    /// ends (half-open).
+    #[tokio::test]
+    async fn a_slot_may_begin_exactly_where_an_event_ends() {
+        let pool = test_pool().await;
+        let runtime = CalendarRuntime {
+            default_tz: LISBON,
+            working_hours: WorkingHours::default(),
+            propose_for_actions: false,
+        };
+        one_off(&pool, "2026-08-03T10:00:00", 60).await;
+
+        // 08:50 local: 09:00-10:00 ends exactly where the event starts.
+        let before = next_free_slot(&pool, &runtime, 60, utc("2026-08-03T07:50:00Z"))
+            .await
+            .expect("the read to succeed");
+        assert_eq!(before, Some(local("2026-08-03T09:00:00")));
+
+        // 09:50 local: 10:00 is taken, and the next slot begins exactly where the event ends.
+        let after = next_free_slot(&pool, &runtime, 60, utc("2026-08-03T08:50:00Z"))
+            .await
+            .expect("the read to succeed");
+        assert_eq!(after, Some(local("2026-08-03T11:00:00")));
+    }
+
+    /// Migration 0046: columns, UNIQUE (event_id, occurrence_local) and ON DELETE CASCADE.
+    #[tokio::test]
+    async fn the_schema_enforces_unique_exceptions_and_cascades_on_delete() {
+        let pool = test_pool().await;
+
+        for (table, columns) in [
+            (
+                "calendar_events",
+                vec![
+                    "id",
+                    "starts_at_local",
+                    "tz",
+                    "duration_minutes",
+                    "title",
+                    "source",
+                    "source_ref",
+                    "freq",
+                    "interval_n",
+                    "byday",
+                    "until_local",
+                    "count_n",
+                    "created_at",
+                ],
+            ),
+            (
+                "calendar_exceptions",
+                vec![
+                    "id",
+                    "event_id",
+                    "occurrence_local",
+                    "kind",
+                    "moved_to_local",
+                    "moved_duration_minutes",
+                ],
+            ),
+            (
+                "pending_notifications",
+                vec!["id", "kind", "summary", "queued_at", "delivered_at"],
+            ),
+        ] {
+            let mut found: Vec<String> =
+                sqlx::query_scalar("SELECT name FROM pragma_table_info(?)")
+                    .bind(table)
+                    .fetch_all(&pool)
+                    .await
+                    .expect("table info");
+            found.sort();
+            let mut expected: Vec<String> = columns.iter().map(|c| c.to_string()).collect();
+            expected.sort();
+            assert_eq!(found, expected, "columns of {table}");
+        }
+
+        let id = one_off(&pool, "2026-08-03T09:00:00", 30).await;
+        let insert = |occurrence: &'static str| {
+            sqlx::query(
+                "INSERT INTO calendar_exceptions (event_id, occurrence_local, kind)
+                 VALUES (?, ?, 'cancelled')",
+            )
+            .bind(id)
+            .bind(occurrence)
+            .execute(&pool)
+        };
+        insert("2026-08-03T09:00:00")
+            .await
+            .expect("first exception");
+        assert!(
+            insert("2026-08-03T09:00:00").await.is_err(),
+            "the same occurrence of the same event cannot have two exceptions"
+        );
+        insert("2026-08-10T09:00:00")
+            .await
+            .expect("another occurrence is fine");
+
+        sqlx::query("DELETE FROM calendar_events WHERE id = ?")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("delete");
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM calendar_exceptions")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+        assert_eq!(left, 0, "deleting the event removes its exceptions");
+    }
+
     #[tokio::test]
     async fn an_event_created_from_a_proposal_says_so() {
         let pool = test_pool().await;
