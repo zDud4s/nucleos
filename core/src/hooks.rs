@@ -8445,17 +8445,89 @@ mod tests {
         }
     }
 
-    /// An allowed merge the grant does not cover keeps its `allow` and queues nothing.
+    /// Puts `other/work` beside the leaf's branch in the shape asked for, and installs a
+    /// pre-merge-commit that reads like the queue guard (the probe only looks for its name).
+    fn foreign_branch(repo: &std::path::Path, shape: &str) {
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(repo)
+                    .args(args)
+                    .status()
+                    .expect("git should start")
+                    .success()
+            );
+        };
+        let commit = |file: &str, text: &str| {
+            std::fs::write(repo.join(file), text).unwrap();
+            git(&["add", file]);
+            git(&["commit", "-m", text]);
+        };
+        git(&["checkout", "-b", "other/work"]);
+        commit("theirs.txt", "theirs");
+        git(&["checkout", "tree/job/leaf"]);
+        match shape {
+            "clean" => commit("ours.txt", "ours"),
+            "conflict" => commit("theirs.txt", "ours"),
+            _ => {}
+        }
+        git(&["config", "core.hooksPath", ".git/hooks"]);
+        std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+        std::fs::write(
+            repo.join(".git/hooks/pre-merge-commit"),
+            "#!/bin/sh\n# queue_guard\n",
+        )
+        .unwrap();
+    }
+
+    /// A merge the grant does not cover, and that git would commit by itself, is refused before it
+    /// runs: git's hook would refuse it and suggest the same command again.
+    #[tokio::test]
+    async fn an_allowed_merge_outside_the_leaf_sync_grant_that_git_would_refuse_is_denied() {
+        for (prefix, shape, command) in [
+            ("leaf-foreign-clean", "clean", "git merge other/work"),
+            (
+                "leaf-foreign-no-ff",
+                "ahead",
+                "git merge --no-ff other/work",
+            ),
+        ] {
+            let state = test_state().await;
+            let (repo, run_id) = tree_leaf_on(&state, prefix, "tree/job/leaf").await;
+            foreign_branch(repo.path(), shape);
+            let app = test_router(state.clone());
+
+            let decision = run_git_decision(&app, run_id, command).await;
+
+            assert_eq!(decision.decision, "deny", "{}", decision.reason);
+            assert!(
+                decision.reason.contains("integration branch"),
+                "{}",
+                decision.reason
+            );
+            assert!(queued_run_rows(&state).await.is_empty());
+        }
+    }
+
+    /// The merges git's hook never sees keep their `allow`: a fast-forward creates no commit, and a
+    /// conflicting one is finished with `git commit`.
     #[tokio::test]
     async fn an_allowed_merge_outside_the_leaf_sync_grant_stays_allowed() {
-        let state = test_state().await;
-        let (_repo, run_id) = tree_leaf_on(&state, "leaf-plain-foreign", "tree/job/leaf").await;
-        let app = test_router(state.clone());
+        for (prefix, shape) in [
+            ("leaf-foreign-ff", "ahead"),
+            ("leaf-foreign-conflict", "conflict"),
+        ] {
+            let state = test_state().await;
+            let (repo, run_id) = tree_leaf_on(&state, prefix, "tree/job/leaf").await;
+            foreign_branch(repo.path(), shape);
+            let app = test_router(state.clone());
 
-        let decision = run_git_decision(&app, run_id, "git merge other/work").await;
+            let decision = run_git_decision(&app, run_id, "git merge other/work").await;
 
-        assert_eq!(decision.decision, "allow", "{}", decision.reason);
-        assert!(queued_run_rows(&state).await.is_empty());
+            assert_eq!(decision.decision, "allow", "{}", decision.reason);
+            assert!(queued_run_rows(&state).await.is_empty());
+        }
     }
 
     /// The grant is narrow: any other source, a merge INTO the integration branch, and a push are
