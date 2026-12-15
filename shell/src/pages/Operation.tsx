@@ -2,6 +2,7 @@
 import { useNavigate } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { useProjects } from "../data/system";
+import { Capacity } from "../diagrams/capacity/Capacity";
 import { useOpsLive, useOpsSnapshot } from "../diagrams/common/useOps";
 import { JourneyStrip } from "../diagrams/journey/JourneyStrip";
 import type { StageDef } from "../diagrams/journey/model";
@@ -48,7 +49,9 @@ export function Operation() {
         onOpenStage={openStage}
         onOpenAwaiting={() => void navigate({ to: "/waiting" })}
       />
-      <CapacitySlot />
+      <CapacitySlot>
+        <Capacity snapshot={snapshot} recent={live.recent} store={live.store} />
+      </CapacitySlot>
     </>
   );
 }
