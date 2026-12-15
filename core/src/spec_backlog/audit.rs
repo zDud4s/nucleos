@@ -358,7 +358,8 @@ async fn audit_core(
         tracing::info!(spec = %spec_id, "evidence audit fell back to the legacy review");
     }
     let marker = if legacy { evidence::LEGACY_PREFIX } else { "" };
-    let reason = (status != SpecStatus::Done).then(|| format!("{marker}{verdict:?}"));
+    // A legacy audit is marked even when it ends `done`, so the owner sees it was not by evidence.
+    let reason = (legacy || status != SpecStatus::Done).then(|| format!("{marker}{verdict:?}"));
     store::set_audit_result(pool, spec_id, status, reason.as_deref(), &spec.content_sha)
         .await
         .map_err(stale_or_store)?;
