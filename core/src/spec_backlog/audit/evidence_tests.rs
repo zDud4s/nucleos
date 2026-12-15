@@ -1,0 +1,265 @@
+//! The evidence audit: what the gate proves, what goes back to the tree and what reaches the owner.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use sqlx::SqlitePool;
+
+use super::evidence::{EvidenceInput, GAP_PREFIX, goal_lines};
+use super::{
+    AuditReport, CriterionReview, ReviewerAnswer, ReviewerRunner, SpecLineage, VerifyRunner,
+    audit_with_mode,
+};
+use crate::spec_backlog::model::{
+    Criterion, CriterionKind, CriterionStatus, NewCriterion, Question, Spec,
+};
+use crate::spec_backlog::store;
+use crate::spec_backlog::verdict::{ReviewerRun, VerifyState};
+use crate::tree_job::report::{Report, parse_report};
+
+const SPEC_PATH: &str = "<state_dir>/specs/2026-01-01-alpha.md";
+const SHA: &str = "sha-1";
+const LIB_RS: &str = "pub fn first() {}\n\n#[test]\nfn some_test() {}\n";
+
+struct Reviewer {
+    calls: AtomicUsize,
+    rounds: u32,
+    reports: Vec<Report>,
+}
+
+#[async_trait::async_trait]
+impl ReviewerRunner for Reviewer {
+    async fn review(&self, _spec: &Spec, criteria: &[Criterion]) -> Result<ReviewerAnswer, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(ReviewerAnswer {
+            run: ReviewerRun {
+                run_id: "rev-1".to_owned(),
+                lineage_root_id: None,
+            },
+            reviews: criteria
+                .iter()
+                .map(|criterion| CriterionReview {
+                    ordinal: criterion.ordinal,
+                    status: CriterionStatus::Met,
+                    evidence: Some("src/lib.rs:1".to_owned()),
+                })
+                .collect(),
+        })
+    }
+
+    fn evidence(&self) -> Option<EvidenceInput<'_>> {
+        Some(EvidenceInput {
+            rounds: self.rounds,
+            reports: &self.reports,
+        })
+    }
+}
+
+struct Green;
+
+#[async_trait::async_trait]
+impl VerifyRunner for Green {
+    async fn verify(&self, _spec: &Spec, _criteria: &[Criterion]) -> VerifyState {
+        VerifyState::Green
+    }
+}
+
+fn report(evidence: Option<&str>) -> Report {
+    let mut text = String::from(
+        "# Node Handoff\n\nNode ID: n\nRoot ID: r\nStatus: done\nRole: leaf\nOutcome: done\n\n\
+         ## Summary\nx\n",
+    );
+    if let Some(lines) = evidence {
+        text.push_str("\n## Evidence\n");
+        text.push_str(lines);
+    }
+    parse_report(&text)
+}
+
+fn reviewer(rounds: u32, evidence: Option<&str>) -> Reviewer {
+    Reviewer {
+        calls: AtomicUsize::new(0),
+        rounds,
+        reports: vec![report(evidence)],
+    }
+}
+
+struct Fixture {
+    pool: SqlitePool,
+    worktree: tempfile::TempDir,
+    id: String,
+}
+
+impl Fixture {
+    async fn new(kind: CriterionKind, verify_hint: Option<&str>) -> Self {
+        let pool = crate::testdb::fresh_pool().await;
+        let spec = store::upsert_by_path(&pool, None, SPEC_PATH, "Title", SHA)
+            .await
+            .unwrap();
+        let item = NewCriterion {
+            text: "the widget renders".to_owned(),
+            kind,
+            verify_hint: verify_hint.map(str::to_owned),
+            status: CriterionStatus::Open,
+        };
+        store::replace_criteria(&pool, &spec.id, SHA, &[item])
+            .await
+            .unwrap();
+        sqlx::query("UPDATE specs SET kind = 'spec', status = 'extracted' WHERE id = ?")
+            .bind(&spec.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(worktree.path().join("src")).unwrap();
+        std::fs::write(worktree.path().join("src/lib.rs"), LIB_RS).unwrap();
+        Self {
+            pool,
+            worktree,
+            id: spec.id,
+        }
+    }
+
+    async fn run(&self, reviewer: &Reviewer) -> AuditReport {
+        let mode = super::AuditMode {
+            raise_questions: true,
+            declared_implemented: false,
+        };
+        audit_with_mode(
+            &self.pool,
+            &self.id,
+            self.worktree.path(),
+            &SpecLineage::default(),
+            reviewer,
+            &Green,
+            mode,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn criterion(&self) -> Criterion {
+        store::list_criteria(&self.pool, &self.id)
+            .await
+            .unwrap()
+            .remove(0)
+    }
+
+    async fn questions(&self) -> Vec<Question> {
+        store::list_questions(&self.pool, &self.id).await.unwrap()
+    }
+}
+
+fn test_criterion() -> (CriterionKind, Option<&'static str>) {
+    (CriterionKind::Test, Some("cargo test some_test"))
+}
+
+#[tokio::test]
+async fn named_test_criterion_is_proved_without_the_reviewer() {
+    let (kind, hint) = test_criterion();
+    let fx = Fixture::new(kind, hint).await;
+    let reviewer = reviewer(2, Some("- 1 -> src/lib.rs:1; test: some_test\n"));
+
+    fx.run(&reviewer).await;
+
+    let criterion = fx.criterion().await;
+    assert_eq!(criterion.status, CriterionStatus::Met);
+    assert_eq!(criterion.reviewer_run_id.as_deref(), Some("gate"));
+    assert!(
+        criterion
+            .evidence
+            .as_deref()
+            .is_some_and(|evidence| evidence.starts_with("src/lib.rs:")),
+        "{criterion:?}"
+    );
+    assert_eq!(reviewer.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn missing_evidence_goes_back_to_the_tree() {
+    let fx = Fixture::new(CriterionKind::Behavior, None).await;
+    let reviewer = reviewer(2, Some("- 9 -> src/lib.rs:1\n"));
+
+    fx.run(&reviewer).await;
+
+    let criterion = fx.criterion().await;
+    assert_eq!(criterion.status, CriterionStatus::Unmet);
+    assert!(
+        criterion
+            .evidence
+            .as_deref()
+            .is_some_and(|evidence| evidence.starts_with(GAP_PREFIX)),
+        "{criterion:?}"
+    );
+    assert!(fx.questions().await.is_empty());
+    let rounds = store::evidence_rounds(&fx.pool, &fx.id, 1).await.unwrap();
+    assert_eq!(rounds, 1);
+    assert_eq!(reviewer.calls.load(Ordering::SeqCst), 0);
+    let lines = goal_lines(&[criterion]);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("falta evidência para o critério 1")),
+        "{lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn exhausted_rounds_reach_the_owner() {
+    let fx = Fixture::new(CriterionKind::Behavior, None).await;
+    store::increment_evidence_rounds(&fx.pool, &fx.id, 1)
+        .await
+        .unwrap();
+    let reviewer = reviewer(1, Some("- 9 -> src/lib.rs:1\n"));
+
+    fx.run(&reviewer).await;
+
+    assert_eq!(fx.criterion().await.status, CriterionStatus::Doubt);
+    assert!(!fx.questions().await.is_empty());
+}
+
+#[tokio::test]
+async fn cited_evidence_must_exist_in_the_worktree() {
+    for cited in ["- 1 -> src/missing.rs:1\n", "- 1 -> src/lib.rs:999\n"] {
+        let fx = Fixture::new(CriterionKind::Behavior, None).await;
+        let reviewer = reviewer(2, Some(cited));
+
+        fx.run(&reviewer).await;
+
+        let criterion = fx.criterion().await;
+        assert_eq!(criterion.status, CriterionStatus::Unmet, "{cited}");
+        assert!(
+            criterion
+                .evidence
+                .as_deref()
+                .is_some_and(|evidence| evidence.starts_with(GAP_PREFIX)),
+            "{criterion:?}"
+        );
+        assert_eq!(reviewer.calls.load(Ordering::SeqCst), 0, "{cited}");
+    }
+}
+
+#[tokio::test]
+async fn report_without_evidence_uses_the_legacy_review() {
+    let fx = Fixture::new(CriterionKind::Behavior, None).await;
+    let reviewer = reviewer(2, None);
+
+    fx.run(&reviewer).await;
+
+    let criterion = fx.criterion().await;
+    assert_eq!(reviewer.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(criterion.status, CriterionStatus::Met);
+    assert_eq!(criterion.reviewer_run_id.as_deref(), Some("rev-1"));
+}
+
+#[tokio::test]
+async fn zero_rounds_keeps_the_old_doubt_path() {
+    let fx = Fixture::new(CriterionKind::Behavior, None).await;
+    let reviewer = reviewer(0, Some("- 9 -> src/lib.rs:1\n"));
+
+    fx.run(&reviewer).await;
+
+    assert_eq!(fx.criterion().await.status, CriterionStatus::Doubt);
+    assert!(!fx.questions().await.is_empty());
+    let rounds = store::evidence_rounds(&fx.pool, &fx.id, 1).await.unwrap();
+    assert_eq!(rounds, 0);
+}

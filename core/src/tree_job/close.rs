@@ -16,6 +16,7 @@ use super::model::JOB_TERMINAL_STATE;
 use super::node_run::{self, NodeRunError};
 use super::report::{Report, parse_findings, parse_report, render_handoff, report_problems};
 use super::store::{self, StoreError};
+use crate::spec_backlog::criteria::tree_has_criteria;
 use crate::work_nodes::{self, CloseArgs, Node, NodeError, NodeLimits, OwnerFields};
 
 /// The longest report the daemon accepts, in non-blank lines: the default of `tree_state.py`.
@@ -105,6 +106,13 @@ pub async fn tree_job_of(pool: &SqlitePool, node_id: &str) -> Result<Option<Stri
             .fetch_optional(pool)
             .await?;
     Ok(row.and_then(|(job_id,)| job_id))
+}
+
+async fn has_children(pool: &SqlitePool, node_id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM work_nodes WHERE parent_id = ?)")
+        .bind(node_id)
+        .fetch_one(pool)
+        .await
 }
 
 /// The ids a contract defines, as `contract_ids` in `tree_state.py`: a heading (`#` to `######`)
@@ -239,6 +247,20 @@ pub async fn close_node(
         && let Err(reason) = may_close(text)
     {
         problems.push(reason);
+    }
+    // A root with no node under it did the work itself, so nothing else says where the spec's
+    // criteria are proven.
+    if job.root_node_id == node.id
+        && parsed.outcome == "done"
+        && !parsed.evidence_declared
+        && !has_children(pool, node_id).await?
+        && tree_has_criteria(pool, &job_id).await?
+    {
+        problems.push(
+            "the spec has acceptance criteria: add an '## Evidence' section, one line per \
+             criterion (`<ordinal> -> <file:line[-line]>; test: <name>; commit <sha>`), or `none`"
+                .to_owned(),
+        );
     }
     if !problems.is_empty() {
         return Err(CloseError::Invalid(problems));
@@ -719,6 +741,91 @@ mod tests {
             CloseError::Node(NodeError::Conflict(message)) => message,
             other => panic!("expected Node(Conflict), got {other:?}"),
         }
+    }
+
+    // --- A root leaf cites where its spec's criteria are proven --------------------------------
+
+    /// A spec the job's tree builds, with one criterion or none.
+    async fn seed_spec(pool: &SqlitePool, with_criterion: bool) {
+        sqlx::query(
+            "INSERT INTO specs (id, path, content_sha, kind, status, tree_id, created_at, \
+             updated_at) VALUES ('spec-1', 'specs/a.md', 'sha', 'feature', 'building', ?, ?, ?)",
+        )
+        .bind(JOB)
+        .bind(STAMP)
+        .bind(STAMP)
+        .execute(pool)
+        .await
+        .unwrap();
+        if with_criterion {
+            sqlx::query(
+                "INSERT INTO spec_criteria (spec_id, ordinal, text, spec_sha) \
+                 VALUES ('spec-1', 1, 'It works', 'sha')",
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    /// A job whose root has no node under it, so the root is the leaf that did the work. It has a
+    /// run, under which the report of the unfinished job's root is recorded.
+    async fn root_leaf(with_criterion: bool) -> Fixture {
+        let fx = Fixture::new(None).await;
+        sqlx::query("DELETE FROM work_nodes WHERE id = ?")
+            .bind(&fx.leaf.id)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        set_run(&fx.pool, &fx.root.id, "run-root").await;
+        seed_spec(&fx.pool, with_criterion).await;
+        fx
+    }
+
+    #[tokio::test]
+    async fn a_root_leaf_done_without_evidence_on_a_spec_with_criteria_is_refused() {
+        let fx = root_leaf(true).await;
+
+        let problems = invalid(fx.send(&fx.root, &done_report(&fx.root), None).await);
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("## Evidence"), "{problems:?}");
+        fx.assert_untouched(&fx.root).await;
+    }
+
+    #[tokio::test]
+    async fn an_evidence_section_even_none_satisfies_the_root_leaf() {
+        for evidence in ["1 -> core/src/x.rs:4-9; test: x::tests::a", "none"] {
+            let fx = root_leaf(true).await;
+            let report = format!("{}\n## Evidence\n{evidence}\n", done_report(&fx.root));
+
+            let returned = fx.send(&fx.root, &report, None).await.unwrap();
+
+            fx.assert_recorded(&fx.root, &returned, &report, "run-root", "done")
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_spec_without_criteria_asks_no_evidence() {
+        let fx = root_leaf(false).await;
+        let report = done_report(&fx.root);
+
+        let returned = fx.send(&fx.root, &report, None).await.unwrap();
+
+        fx.assert_recorded(&fx.root, &returned, &report, "run-root", "done")
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_leaf_under_the_root_asks_no_evidence() {
+        let fx = Fixture::new(None).await;
+        seed_spec(&fx.pool, true).await;
+        let report = done_report(&fx.leaf);
+
+        let returned = fx.send(&fx.leaf, &report, None).await.unwrap();
+
+        fx.assert_closed(&fx.leaf, &returned, &report).await;
     }
 
     // --- R12: a reviewer's findings are recorded as data --------------------------------------
