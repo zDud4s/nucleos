@@ -24,6 +24,8 @@ pub mod fleet;
 pub mod hooks;
 // Shadows the library's `map`, which holds only `intent`; `map.rs` re-exports that one.
 pub mod map;
+// The operations view's read API (`/ops/*`); `http.rs` merges `ops::routes()` into `protected`.
+pub mod ops;
 pub mod presets;
 pub mod price_refresh;
 // `relay` moved up from `nucleos-core` on 2026-10-29: only `assistant` and the daemon read it.

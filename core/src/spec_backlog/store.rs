@@ -1274,6 +1274,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn each_spec_status_writer_records_its_own_cause() {
+        let pool = crate::testdb::fresh_pool().await;
+        let spec = seed(&pool, None, PATH).await;
+        set_extraction_result(&pool, &spec.id, SpecKind::Note, SpecStatus::Extracted, None)
+            .await
+            .unwrap();
+        set_audit_result(&pool, &spec.id, SpecStatus::NeedsOwner, None, "sha-1")
+            .await
+            .unwrap();
+        set_status(&pool, &spec.id, SpecStatus::Queued, None)
+            .await
+            .unwrap();
+
+        let moves: Vec<String> = crate::transition::list_since(&pool, 0, 20)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.entity_kind == "spec")
+            .map(|row| {
+                let from = row.from_state.unwrap_or_default();
+                format!("{from}>{}:{}", row.to_state, row.cause)
+            })
+            .collect();
+        assert_eq!(
+            moves,
+            [
+                "discovered>extracted:extracted",
+                "extracted>needs_owner:audited",
+                "needs_owner>queued:set_status"
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn upsert_by_path_keeps_id() {
         for project in PROJECTS {
             let pool = crate::testdb::fresh_pool().await;
