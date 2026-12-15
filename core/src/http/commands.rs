@@ -1,4 +1,4 @@
-//! A project's commands, rules and limits (`/projects/{id}/commands*`, `/rules`, `/shell-rules`, `/wip-limit`).
+//! A project's commands, rules and limits (`/projects/{id}/commands*`, `/rules`, `/shell-rules`, `/wip-limit`), and its post-merge colour history (`/postgate/transitions`).
 
 use super::*;
 
@@ -6,6 +6,11 @@ pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/projects/{id}/rules", get(get_project_rules))
         .route("/projects/{id}/wip-limit", post(post_project_wip_limit))
+        // The owner's: in no table in `auth.rs`, like `/rules`.
+        .route(
+            "/projects/{id}/postgate/transitions",
+            get(get_project_postgate_transitions),
+        )
         .route(
             "/projects/{id}/commands",
             get(get_project_commands).post(post_project_command),
@@ -407,6 +412,34 @@ pub(super) async fn get_project_rules(
         open_shadow_decisions: items.shadow_decisions,
         queue_full: crate::wip::queue_full(open_review_items, wip_limit),
     }))
+}
+
+const TRANSITIONS_DEFAULT_LIMIT: i64 = 100;
+const TRANSITIONS_MAX_LIMIT: i64 = 500;
+
+#[derive(Deserialize)]
+pub(super) struct TransitionsQuery {
+    pub(super) limit: Option<i64>,
+}
+
+/// The project's post-merge colour changes, newest first.
+pub(super) async fn get_project_postgate_transitions(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<TransitionsQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let limit = query.limit.unwrap_or(TRANSITIONS_DEFAULT_LIMIT);
+    if !(1..=TRANSITIONS_MAX_LIMIT).contains(&limit) {
+        return Err(refusal(StatusCode::BAD_REQUEST, "limit_out_of_range"));
+    }
+    project_is_on_the_roster(&state, &id).await?;
+    let transitions = crate::verify::postgate::history(&state.pool, &id, limit)
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, project_id = %id, "reading the post-merge history failed");
+            refusal(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+        })?;
+    Ok(Json(serde_json::json!({ "transitions": transitions })))
 }
 
 #[derive(Deserialize)]
