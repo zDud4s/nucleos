@@ -519,6 +519,8 @@ const REMOTE_ADMIN_SEGMENTS: &[&str] = &[
     "knowledge",
     "loadout",
     "notifications",
+    // The live operations view across every project; in no scoped table.
+    "ops",
     "owner-notes",
     "pii",
     "quota",
