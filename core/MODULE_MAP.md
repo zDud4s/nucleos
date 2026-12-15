@@ -1037,6 +1037,7 @@ the contract, not a snapshot.
 | `spec_backlog/http.rs` | HTTP routes for the spec backlog. |
 | `spec_backlog/mod.rs` | Spec backlog (migration 0264): a registry of spec files, their criteria, dependencies and owner questions. Module root; declares the submodules. |
 | `spec_backlog/model.rs` | The spec backlog's closed vocabularies, the stable spec id and the registry's row types. |
+| `spec_backlog/open_tree.rs` | `adopt`: one open tree per spec. Before `finish` launches a tree, an unfinished tree job on the spec's feature branch is recorded as the spec's tree and waited on instead. |
 | `spec_backlog/orphan_decision.rs` | The triage rule `orphan_decision`: closes an open tree `d-*` decision no branch is parked on any more (branch dropped, merged or parked on another decision, or the tree finished/abandoned); any doubt leaves it open. Run by `triage_rules::run_rules`. |
 | `spec_backlog/prompts.rs` | The extraction prompts: how a large spec is cut into sections and what the agent is told to return. |
 | `spec_backlog/rekey.rs` | Temporary `.ai/specs` compatibility: moves a legacy spec row, its children and claims to the `<state_dir>` id, and records an incident instead of merging. |

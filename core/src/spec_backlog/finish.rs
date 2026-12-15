@@ -619,7 +619,7 @@ async fn drive_spec(
     // One driver per spec, from the launch decision to the closing audit; the row is read again
     // under it, as another pass may have moved the spec since this one planned it.
     let (_drive, waited_for_it) = gate::drive_lock(pool, &spec.id).await;
-    let Some(spec) = store::get_spec(pool, &spec.id).await? else {
+    let Some(mut spec) = store::get_spec(pool, &spec.id).await? else {
         return Ok(SpecRun::elsewhere(false));
     };
     if spec.status == SpecStatus::Done {
@@ -641,6 +641,9 @@ async fn drive_spec(
     for round in 1..=config.max_rounds {
         // The id recorded before a launch that was never accepted: it is launched as it is.
         let mut relaunch: Option<String> = None;
+        // An unfinished tree on the spec's branch is waited on, never doubled.
+        let open = super::open_tree::adopt(pool, &mut spec, &branch, &config.project_root).await?;
+        adopted = open.or(adopted);
         let waited = if let Some(tree_id) = adopted.take() {
             // A tree the spec already has: never a replacement beside it, even if it is gone.
             use super::stuck_audit::{Reaudit, reaudit_if_stuck};
