@@ -4552,6 +4552,38 @@ two
     }
 
     #[tokio::test]
+    async fn the_next_tree_goal_carries_the_evidence_gaps() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = add_spec(&pool, "alpha", SpecStatus::Extracted).await;
+        let item = NewCriterion {
+            text: "the widget renders".to_owned(),
+            kind: CriterionKind::Behavior,
+            verify_hint: None,
+            status: CriterionStatus::Open,
+        };
+        store::replace_criteria(&pool, &id, SHA, &[item])
+            .await
+            .unwrap();
+        store::set_criterion_review(
+            &pool,
+            &id,
+            1,
+            CriterionStatus::Unmet,
+            Some("evidence-gap: no evidence cited for this criterion"),
+            "audit",
+        )
+        .await
+        .unwrap();
+        let spec = store::get_spec(&pool, &id).await.unwrap().unwrap();
+
+        let goal = goal_for(&pool, &spec, 2, None).await.unwrap();
+
+        assert!(goal.contains("falta evidência para o critério 1"), "{goal}");
+        // A correction for the tree, not a question for the owner.
+        assert!(store::list_questions(&pool, &id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn same_spec_and_branch_sha_audits_once() {
         use crate::spec_backlog::audit::{AuditError, AuditMode};
         use crate::spec_backlog::audit_memo::{AuditKey, audit_once};
