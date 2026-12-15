@@ -16,6 +16,7 @@ use super::{
     ClaimOutcome, Closer, Holder, HolderKind, NewTask, SESSION_LEASE_SECONDS, Status, TaskKey,
     TaskKind, TaskRow,
 };
+use crate::execution::job::recorded::{Watch, record_query};
 use crate::execution::wave::stamp;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
@@ -659,22 +660,26 @@ async fn take(
     now: DateTime<Utc>,
     similar: Vec<TaskRow>,
 ) -> sqlx::Result<ClaimOutcome> {
-    let moved = sqlx::query(
-        "UPDATE task_claims
-         SET status = 'claimed', holder_kind = ?, holder_id = ?, holder_worktree = ?, lease_until = ?, claimed_at = ?,
-             offered_to = NULL, offered_at = NULL, parked_at = NULL
-         WHERE id = ? AND status = ? AND holder_kind IS ? AND holder_id IS ?",
+    let moved = record_query(
+        &mut *conn,
+        &Watch::task_claim(row.id),
+        "claimed",
+        sqlx::query(
+            "UPDATE task_claims
+             SET status = 'claimed', holder_kind = ?, holder_id = ?, holder_worktree = ?, lease_until = ?,
+                 claimed_at = ?, offered_to = NULL, offered_at = NULL, parked_at = NULL
+             WHERE id = ? AND status = ? AND holder_kind IS ? AND holder_id IS ?",
+        )
+        .bind(holder.kind.as_str())
+        .bind(&holder.id)
+        .bind(&holder.worktree)
+        .bind(lease_for(holder, now))
+        .bind(stamp(now))
+        .bind(row.id)
+        .bind(row.status.as_str())
+        .bind(row.holder_kind.map(HolderKind::as_str))
+        .bind(row.holder_id.as_deref()),
     )
-    .bind(holder.kind.as_str())
-    .bind(&holder.id)
-    .bind(&holder.worktree)
-    .bind(lease_for(holder, now))
-    .bind(stamp(now))
-    .bind(row.id)
-    .bind(row.status.as_str())
-    .bind(row.holder_kind.map(HolderKind::as_str))
-    .bind(row.holder_id.as_deref())
-    .execute(&mut *conn)
     .await?;
     if moved.rows_affected() == 0 {
         // Somebody else changed the row between the read and the write. Inside BEGIN IMMEDIATE this
@@ -777,19 +782,23 @@ pub async fn create_or_adopt_open(
             let guard = encode_list(&union(&row.guard_paths, &new.guard_paths));
             let hint = encode_list(&union(&row.hint_paths, &new.hint_paths));
             if row.status == Status::Probing {
-                sqlx::query(
-                    "UPDATE task_claims
-                     SET status = 'open', holder_kind = NULL, holder_id = NULL, holder_worktree = NULL,
-                         lease_until = NULL, kind = ?, title = ?, detail = ?, guard_paths = ?, hint_paths = ?
-                     WHERE id = ? AND status = 'probing'",
+                record_query(
+                    &mut tx,
+                    &Watch::task_claim(row.id),
+                    "adopted_probe",
+                    sqlx::query(
+                        "UPDATE task_claims
+                         SET status = 'open', holder_kind = NULL, holder_id = NULL, holder_worktree = NULL,
+                             lease_until = NULL, kind = ?, title = ?, detail = ?, guard_paths = ?, hint_paths = ?
+                         WHERE id = ? AND status = 'probing'",
+                    )
+                    .bind(new.kind.as_str())
+                    .bind(&new.title)
+                    .bind(detail)
+                    .bind(guard)
+                    .bind(hint)
+                    .bind(row.id),
                 )
-                .bind(new.kind.as_str())
-                .bind(&new.title)
-                .bind(detail)
-                .bind(guard)
-                .bind(hint)
-                .bind(row.id)
-                .execute(&mut *tx)
                 .await?;
                 record_event_on(
                     &mut tx,
@@ -873,13 +882,17 @@ async fn reopen(
     note: &str,
     now: DateTime<Utc>,
 ) -> sqlx::Result<()> {
-    sqlx::query(
-        "UPDATE task_claims
-         SET status = 'open', holder_kind = NULL, holder_id = NULL, holder_worktree = NULL, lease_until = NULL
-         WHERE id = ? AND status = 'claimed'",
+    record_query(
+        &mut *conn,
+        &Watch::task_claim(row.id),
+        event,
+        sqlx::query(
+            "UPDATE task_claims
+             SET status = 'open', holder_kind = NULL, holder_id = NULL, holder_worktree = NULL, lease_until = NULL
+             WHERE id = ? AND status = 'claimed'",
+        )
+        .bind(row.id),
     )
-    .bind(row.id)
-    .execute(&mut *conn)
     .await?;
     record_event_on(conn, row.id, event, row.holder().as_ref(), note, now).await
 }
@@ -961,17 +974,21 @@ pub(super) async fn close_in_tx(
         Closer::Green { sha } => Some(sha.as_str()),
         _ => None,
     };
-    sqlx::query(
-        "UPDATE task_claims
-         SET status = 'done', lease_until = NULL, probe_lease_until = NULL, closed_at = ?, close_note = ?,
-             checked_sha = COALESCE(?, checked_sha)
-         WHERE id = ? AND status IN ('open', 'claimed')",
+    record_query(
+        &mut *conn,
+        &Watch::task_claim(task_id),
+        "done",
+        sqlx::query(
+            "UPDATE task_claims
+             SET status = 'done', lease_until = NULL, probe_lease_until = NULL, closed_at = ?, close_note = ?,
+                 checked_sha = COALESCE(?, checked_sha)
+             WHERE id = ? AND status IN ('open', 'claimed')",
+        )
+        .bind(stamp(now))
+        .bind(&event_note)
+        .bind(closing_sha)
+        .bind(task_id),
     )
-    .bind(stamp(now))
-    .bind(&event_note)
-    .bind(closing_sha)
-    .bind(task_id)
-    .execute(&mut *conn)
     .await?;
     record_event_on(conn, task_id, "done", previous.as_ref(), &event_note, now).await?;
     Ok(true)
@@ -1933,6 +1950,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn each_claim_state_change_leaves_one_transition_and_a_renewal_none() {
+        let pool = test_pool().await;
+        for at in [t0(), t0() + secs(600)] {
+            claim(&pool, "p", task("master-red"), &session("s1"), at)
+                .await
+                .unwrap();
+        }
+        let id: i64 = sqlx::query_scalar("SELECT id FROM task_claims")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(release(&pool, id, &session("s1"), "", t0()).await.unwrap());
+        let moves: Vec<(Option<String>, String, String)> =
+            crate::transition::list_since(&pool, 0, 20)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|moved| moved.entity_kind == "task_claim")
+                .map(|moved| (moved.from_state, moved.to_state, moved.cause))
+                .collect();
+        assert_eq!(
+            moves.last(),
+            Some(&(Some("claimed".into()), "open".into(), "released".into()))
+        );
+        assert!(
+            moves
+                .iter()
+                .all(|(from, to, _)| from.as_deref() != Some(to))
+        );
     }
 
     #[tokio::test]

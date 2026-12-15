@@ -14,6 +14,7 @@ import { TriagePanel } from "./TriagePanel";
 import { ClassesView } from "./ClassesView";
 import { SequenceView } from "./SequenceView";
 import { StatesView } from "./StatesView";
+import { MasterDiagram } from "../diagrams/master/MasterDiagram";
 import { Button, ErrorNote, Skeleton, StaleNote, StatCard, Tip, relativeText } from "../ui";
 import { DAEMON_NAME } from "../copy";
 // The shared frame first, so this tab's own sheet always lands after it in the cascade.
@@ -165,7 +166,13 @@ export function ModeMap({ projectId, initialView, entity }: ModeMapProps) {
           <DecisionsWaiting projectId={projectId} />
         </div>
       ) : view === "states" ? (
-        <StatesView projectId={projectId} entity={entity} />
+        // The post-merge gate first ("is master OK" is the state question with a deadline), unless
+        // a link asked for one entity's machine.
+        <div className="ws-map-stack">
+          {entity === undefined ? <MasterDiagram projectId={projectId} /> : null}
+          <StatesView projectId={projectId} entity={entity} />
+          {entity === undefined ? null : <MasterDiagram projectId={projectId} />}
+        </div>
       ) : view === "classes" ? (
         <ClassesView projectId={projectId} modules={(map.data?.modules ?? []).map((m) => m.path)} />
       ) : map.isError && map.data === undefined ? (

@@ -1,0 +1,68 @@
+/*
+ * The only three movements of the living diagrams (spec §0.1): a comet on a link, a working arc,
+ * waves for the owner. Nothing else in diagrams/ may animate; prohibitions.test.ts enforces it.
+ * A global pause (`data-paused="true"` on .dv-root) freezes all three.
+ */
+
+@keyframes dv-comet {
+  from {
+    offset-distance: 0%;
+    opacity: 1;
+  }
+  to {
+    offset-distance: 100%;
+    opacity: 1;
+  }
+}
+
+@keyframes dv-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes dv-wave {
+  from {
+    transform: scale(1);
+    opacity: 0.7;
+  }
+  to {
+    transform: scale(1.6);
+    opacity: 0;
+  }
+}
+
+.dv-comet {
+  offset-rotate: 0deg;
+  animation: dv-comet 1.2s ease-in-out 1 both;
+}
+
+.dv-working-segment {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: dv-spin 1.4s linear infinite;
+}
+
+.dv-wave {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: dv-wave 1.8s ease-out infinite;
+}
+
+.dv-wave:nth-of-type(2) {
+  animation-delay: 0.6s;
+}
+
+.dv-root[data-paused="true"] .dv-comet,
+.dv-root[data-paused="true"] .dv-working-segment,
+.dv-root[data-paused="true"] .dv-wave {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dv-comet,
+  .dv-working-segment,
+  .dv-wave {
+    animation: none;
+  }
+}

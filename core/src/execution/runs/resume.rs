@@ -638,6 +638,17 @@ pub(super) async fn continue_paused_run(
             "the paused run is no longer awaiting approval",
         ));
     }
+    // Recorded here and its cause completed once the successor has an id, both inside `tx`.
+    let superseded_seq = crate::transition::record(
+        &mut *tx,
+        "run",
+        original_run_id,
+        Some("awaiting_approval"),
+        "superseded",
+        "supersede",
+        Some(original_run_id),
+    )
+    .await?;
     // Admitted inside this transaction, and that is the whole reason `submit_on` exists.
     let queued_request_id = match &queueable {
         Some((repo, op)) => Some(
@@ -699,6 +710,8 @@ pub(super) async fn continue_paused_run(
         return Err(sqlx::Error::RowNotFound.into());
     }
     let resume_id = result.last_insert_rowid();
+    // The supersede is a run-to-run change, so its cause names the successor.
+    crate::transition::name_successor(&mut *tx, superseded_seq, resume_id).await?;
     // An approval is only half-delivered until the launch below runs, and the launch is after the
     // commit. A decline is not marked: what it records is a refusal, not a grant to lose.
     if how == Continuation::Approve {
@@ -804,6 +817,16 @@ pub(super) async fn continue_paused_run(
         // the grant all disappear with it, so a lost race leaves nothing half-applied.
         return Err(ResumeError::ProposalNotPending);
     }
+    crate::transition::record(
+        &mut *tx,
+        "proposal",
+        proposal_id,
+        Some("pending"),
+        decided,
+        "decided",
+        Some(resume_id),
+    )
+    .await?;
     let note = match (how, queued_request_id, &queueable) {
         (Continuation::Decline, _, _) => {
             format!("declined the action only; the run continues as run {resume_id}")
@@ -1031,6 +1054,16 @@ async fn return_unspawned_resume(
             );
             return Ok(false);
         }
+        crate::transition::record(
+            &mut *tx,
+            "vcs_request",
+            request_id,
+            Some("queued"),
+            "cancelled",
+            "resume_never_started",
+            Some(resume_id),
+        )
+        .await?;
     }
     let ended = sqlx::query(
         "UPDATE runs SET status = 'interrupted', completed_at = ?, stderr = ?,
@@ -1046,8 +1079,18 @@ async fn return_unspawned_resume(
     if ended.rows_affected() != 1 {
         return Ok(false);
     }
+    crate::transition::record(
+        &mut *tx,
+        "run",
+        resume_id,
+        Some("running"),
+        "interrupted",
+        "resume_never_started",
+        Some(resume_id),
+    )
+    .await?;
     // `completed_at` keeps the pause time, as the supersede kept it.
-    sqlx::query(
+    let restored = sqlx::query(
         "UPDATE runs SET status = 'awaiting_approval', successor_run_id = NULL,
                 successor_reason = NULL
          WHERE id = ? AND status = 'superseded' AND successor_run_id = ?",
@@ -1056,6 +1099,18 @@ async fn return_unspawned_resume(
     .bind(resume_id)
     .execute(&mut *tx)
     .await?;
+    if restored.rows_affected() == 1 {
+        crate::transition::record(
+            &mut *tx,
+            "run",
+            original,
+            Some("superseded"),
+            "awaiting_approval",
+            "resume_never_started",
+            Some(original),
+        )
+        .await?;
+    }
     // The hand-overs back, in `continue_paused_run`'s order and with its filters: the tree and the
     // slot (a no-op for a job's), the job node, the tree node, and a conflict resolution.
     sqlx::query("UPDATE worktrees SET owner_id = ? WHERE owner_kind = 'run' AND owner_id = ?")
@@ -1092,6 +1147,16 @@ async fn return_unspawned_resume(
     if reopened.rows_affected() != 1 {
         return Ok(false);
     }
+    crate::transition::record(
+        &mut *tx,
+        "proposal",
+        proposal_id,
+        Some("approved"),
+        "pending",
+        "launch_refused",
+        Some(original),
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO proposal_events (proposal_id, from_status, to_status, note, at)
          VALUES (?, 'approved', 'pending', ?, ?)",
@@ -1231,6 +1296,28 @@ mod unspawned_resume_tests {
             .unwrap();
 
         assert_node_on(&state, original, &[original, resume_id]).await;
+    }
+
+    #[tokio::test]
+    async fn an_approval_records_the_run_to_run_supersede_with_the_successor_in_the_cause() {
+        let (state, _runner) =
+            test_state_with_runner(Some(Duration::from_secs(5)), Duration::from_secs(600)).await;
+        let (proposal_id, _branch, _container) =
+            seed_real_worktree_approval(&state, "cargo build").await;
+        let original = original_of(&state, proposal_id).await;
+
+        let resume_id = approve_without_launching(&state, proposal_id).await;
+
+        let rows = crate::transition::list_since(&state.pool, 0, 50)
+            .await
+            .unwrap();
+        let supersede = rows
+            .iter()
+            .find(|row| row.entity_kind == "run" && row.entity_id == original.to_string())
+            .expect("the supersede is on the log");
+        assert_eq!(supersede.from_state.as_deref(), Some("awaiting_approval"));
+        assert_eq!(supersede.to_state, "superseded");
+        assert_eq!(supersede.cause, format!("supersede:run:{resume_id}"));
     }
 
     #[tokio::test]

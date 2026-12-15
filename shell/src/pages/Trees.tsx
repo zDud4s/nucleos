@@ -1,5 +1,8 @@
 import { useState } from "react";
 import { BriefingPanel } from "../app/BriefingPanel";
+import type { OpsStore } from "../diagrams/common/opsStore";
+import { useOpsLive } from "../diagrams/common/useOps";
+import { TreeDiagram } from "../diagrams/tree/TreeDiagram";
 import { fenceParkFiles, useAnswerOwnerDecision } from "../data/owner-decisions";
 import {
   composeCost,
@@ -10,7 +13,7 @@ import {
   type Tree,
   type TreeBranch,
 } from "../data/trees";
-import { Button, Disclosure, ErrorNote, Modal, PageHeader, QueryState, Tip } from "../ui";
+import { Button,Disclosure, ErrorNote, Modal, PageHeader, QueryState, Tip } from "../ui";
 import { Diff } from "../ui/Diff";
 
 /** The page's one sentence: how many trees are waiting on the owner. */
@@ -22,6 +25,7 @@ function headlineFor(trees: Tree[] | undefined): string | undefined {
 
 export function Trees() {
   const trees = useTrees();
+  const { store } = useOpsLive();
   const [briefing, setBriefing] = useState(false);
   const [diff, setDiff] = useState<{ treeId: string; branch: string } | null>(null);
 
@@ -43,6 +47,7 @@ export function Trees() {
               <li key={tree.id} data-testid={`tree-${tree.id}`}>
                 <TreeCard
                   tree={tree}
+                  store={store}
                   onViewDiff={(branch) => setDiff({ treeId: tree.id, branch })}
                 />
               </li>
@@ -56,8 +61,17 @@ export function Trees() {
   );
 }
 
-function TreeCard({ tree, onViewDiff }: { tree: Tree; onViewDiff: (branch: string) => void }) {
+function TreeCard({
+  tree,
+  store,
+  onViewDiff,
+}: {
+  tree: Tree;
+  store: OpsStore;
+  onViewDiff: (branch: string) => void;
+}) {
   const answer = useAnswerOwnerDecision();
+  const [diagram, setDiagram] = useState(false);
   const waiting = tree.waiting;
   const files = waiting === null ? null : fenceParkFiles(waiting.why);
   const diffBranch = waiting?.branch ?? null;
@@ -108,6 +122,19 @@ function TreeCard({ tree, onViewDiff }: { tree: Tree; onViewDiff: (branch: strin
           </div>
         </section>
       )}
+
+      {/* Mounted only while open: a closed diagram reads nothing. */}
+      <Disclosure label="Diagram" open={diagram} onOpenChange={setDiagram}>
+        {diagram ? (
+          <TreeDiagram
+            treeId={tree.id}
+            cost={tree.cost}
+            store={store}
+            onViewDiff={onViewDiff}
+            journalSeq={Math.max(0, ...tree.branches.flatMap((branch) => branch.journal.map((entry) => entry.seq)))}
+          />
+        ) : null}
+      </Disclosure>
 
       <ul className="flex flex-col gap-3">
         {tree.branches.map((branch) => (
