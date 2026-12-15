@@ -83,18 +83,21 @@ pub(super) async fn requeue_after_moved_target(
     pool: &sqlx::SqlitePool,
     id: i64,
 ) -> sqlx::Result<MovedTargetRetry> {
-    let attempts: Option<i64> = sqlx::query_scalar(
+    let mut tx = crate::storage::begin_write(pool).await?;
+    let attempts: Option<(i64, Option<i64>)> = sqlx::query_as(
         "UPDATE vcs_requests SET attempts = attempts + 1 WHERE id = ? AND status = 'running' \
-         RETURNING attempts",
+         RETURNING attempts, run_id",
     )
     .bind(id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
-    let Some(attempts) = attempts else {
+    let Some((attempts, run_id)) = attempts else {
         return Ok(MovedTargetRetry::RowGone);
     };
 
     if attempts >= MOVED_TARGET_RETRY_CEILING {
+        // The counted attempt stays recorded; the caller's `finish` writes the transition.
+        tx.commit().await?;
         return Ok(MovedTargetRetry::CeilingReached(Outcome::Failed {
             reason: format!(
                 "the target moved while this merge was being computed, {attempts} times in a \
@@ -110,11 +113,23 @@ pub(super) async fn requeue_after_moved_target(
         "UPDATE vcs_requests SET status = 'queued', started_at = NULL WHERE id = ? AND status = 'running'",
     )
     .bind(id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     if requeued.rows_affected() != 1 {
+        tx.commit().await?;
         return Ok(MovedTargetRetry::RowGone);
     }
+    crate::transition::record(
+        &mut *tx,
+        queue::VCS_REQUEST,
+        id,
+        Some("running"),
+        "queued",
+        "requeue_after_moved_target",
+        run_id,
+    )
+    .await?;
+    tx.commit().await?;
     wake_worker();
     Ok(MovedTargetRetry::Requeued)
 }
@@ -489,19 +504,38 @@ pub(super) fn wake_worker() {
 /// Every parked push is released, not only the one for this sha: a still-pending tip simply parks
 /// again. Best-effort, logged and not propagated; `sweep_awaiting_gate` finds a row this missed.
 pub async fn release_awaiting_gate(pool: &sqlx::SqlitePool, project_id: &str) -> u64 {
-    let released = sqlx::query(
-        "UPDATE vcs_requests SET status = 'queued', failure_reason = NULL, started_at = NULL
-          WHERE project_id = ? AND status = 'awaiting_gate'",
-    )
-    .bind(project_id)
-    .execute(pool)
+    let released = async {
+        let mut tx = crate::storage::begin_write(pool).await?;
+        let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
+            "UPDATE vcs_requests SET status = 'queued', failure_reason = NULL, started_at = NULL
+              WHERE project_id = ? AND status = 'awaiting_gate'
+              RETURNING id, run_id",
+        )
+        .bind(project_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (id, run_id) in &rows {
+            crate::transition::record(
+                &mut *tx,
+                queue::VCS_REQUEST,
+                id,
+                Some("awaiting_gate"),
+                "queued",
+                "release_awaiting_gate",
+                *run_id,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok::<u64, sqlx::Error>(rows.len() as u64)
+    }
     .await;
     match released {
-        Ok(done) => {
-            if done.rows_affected() > 0 {
+        Ok(count) => {
+            if count > 0 {
                 wake_worker();
             }
-            done.rows_affected()
+            count
         }
         Err(error) => {
             tracing::warn!(project_id, %error, "could not release the pushes waiting for the post-land gate");

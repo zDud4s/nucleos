@@ -6,6 +6,7 @@ import { registerPrefetcher } from "../lib/prefetch";
 import { PageHeader, Tip, usePaletteGroup } from "../ui";
 import { CompactSection, useWaitingQueues } from "./waiting/compact";
 import type { QueueText } from "./waiting/shared";
+import { WaitingProto } from "./waiting/WaitingProto";
 import "./waiting.css";
 
 // Hovering the rail link warms the shared count the page's headline starts from. The
@@ -81,6 +82,8 @@ export function Waiting() {
           Only {project}. <Link to="/waiting">Show everything</Link>
         </p>
       ) : null}
+
+      <WaitingProto project={project} />
 
       <div className="waiting-compact-grid">
         {filled.map((entry) => (
