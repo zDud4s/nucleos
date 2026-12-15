@@ -24,6 +24,8 @@ struct Reviewer {
     calls: AtomicUsize,
     rounds: u32,
     reports: Vec<Report>,
+    /// `audit.by_evidence: false`: the runner offers no evidence input.
+    off: bool,
 }
 
 #[async_trait::async_trait]
@@ -47,6 +49,9 @@ impl ReviewerRunner for Reviewer {
     }
 
     fn evidence(&self) -> Option<EvidenceInput<'_>> {
+        if self.off {
+            return None;
+        }
         Some(EvidenceInput {
             rounds: self.rounds,
             reports: &self.reports,
@@ -80,6 +85,7 @@ fn reviewer(rounds: u32, evidence: Option<&str>) -> Reviewer {
         calls: AtomicUsize::new(0),
         rounds,
         reports: vec![report(evidence)],
+        off: false,
     }
 }
 
@@ -277,4 +283,34 @@ async fn zero_rounds_keeps_the_old_doubt_path() {
     assert!(!fx.questions().await.is_empty());
     let rounds = store::evidence_rounds(&fx.pool, &fx.id, 1).await.unwrap();
     assert_eq!(rounds, 0);
+}
+
+#[tokio::test]
+async fn decision_criterion_goes_straight_to_the_owner() {
+    let fx = Fixture::new(CriterionKind::Decision, None).await;
+    let reviewer = reviewer(2, Some("- 1 -> src/lib.rs:1\n"));
+
+    fx.run(&reviewer).await;
+
+    assert_eq!(fx.criterion().await.status, CriterionStatus::Doubt);
+    assert!(!fx.questions().await.is_empty());
+    assert_eq!(reviewer.calls.load(Ordering::SeqCst), 0);
+    let rounds = store::evidence_rounds(&fx.pool, &fx.id, 1).await.unwrap();
+    assert_eq!(rounds, 0);
+}
+
+#[tokio::test]
+async fn by_evidence_off_restores_the_dump_review() {
+    let fx = Fixture::new(CriterionKind::Behavior, None).await;
+    let mut reviewer = reviewer(2, None);
+    reviewer.off = true;
+
+    fx.run(&reviewer).await;
+
+    // The old path asks the reviewer about every criterion, cited or not, and does not mark it.
+    assert_eq!(reviewer.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fx.criterion().await.status, CriterionStatus::Met);
+    let spec = store::get_spec(&fx.pool, &fx.id).await.unwrap().unwrap();
+    let reason = spec.status_reason.as_deref().unwrap_or_default();
+    assert!(!reason.starts_with("legacy review: "), "{reason:?}");
 }
