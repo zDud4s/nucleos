@@ -199,23 +199,32 @@ pub fn leaf_self_check_scripts_intact(cwd: &Path, command: &str) -> bool {
     // The list grows while it is walked, so an imported module's own imports are compared too.
     let mut next = 0;
     while let Some(name) = names.get(next) {
-        let (Ok(a), Ok(b)) = (
-            std::fs::read(main_scripts.join(name)),
-            std::fs::read(tree_scripts.join(name)),
-        ) else {
-            return false;
+        let Ok(b) = std::fs::read(tree_scripts.join(name)) else {
+            return untrusted(name);
         };
-        if a != b && !inherited_from_trunk(tree, Path::new(&main), name, &b, deadline) {
-            return false;
+        let same = std::fs::read(main_scripts.join(name)).is_ok_and(|a| a == b);
+        if !same && !inherited_from_trunk(tree, Path::new(&main), name, &b, deadline) {
+            return untrusted(name);
         }
         for import in heavy_imports(&String::from_utf8_lossy(&b)) {
-            if !names.contains(&import) {
-                names.push(import);
+            let Some(files) = imported_files(&tree_scripts, &import) else {
+                return untrusted(&import.module);
+            };
+            for file in files {
+                if !names.contains(&file) {
+                    names.push(file);
+                }
             }
         }
         next += 1;
     }
     true
+}
+
+/// Says which script failed the comparison, so a refused self-check can be explained.
+fn untrusted(name: &str) -> bool {
+    tracing::info!(script = name, "leaf self-check: script not trusted");
+    false
 }
 
 /// Whether the tree's copy of `scripts/<name>` (`tree_bytes`) is the one it inherited from the
@@ -318,29 +327,70 @@ fn run_until(mut command: std::process::Command, deadline: Instant) -> Option<Ve
     status.success().then_some(bytes)
 }
 
-/// PURE: the files of the `heavy_*` modules a Python source imports, wherever the statement sits
-/// (the broker imports them inside functions).
-fn heavy_imports(source: &str) -> Vec<String> {
-    let module = |text: &str| {
-        let name: String = text
-            .trim_start()
+/// One import of a `heavy_*` module or package, with the names that may be submodules of it.
+struct HeavyImport {
+    module: String,
+    names: Vec<String>,
+}
+
+/// PURE: the `heavy_*` imports of a Python source, wherever the statement sits (the broker imports
+/// them inside functions).
+fn heavy_imports(source: &str) -> Vec<HeavyImport> {
+    let dotted = |text: &str| -> String {
+        text.trim_start()
             .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        name.starts_with("heavy_").then(|| format!("{name}.py"))
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+            .collect()
     };
-    let mut files = Vec::new();
+    // `a.b` is submodule `b` of `a`; without a dot, `listed` are the candidates.
+    let import = |path: String, listed: &str| {
+        let (module, names) = match path.split_once('.') {
+            Some((head, sub)) => (head.to_owned(), vec![sub.replace('.', "/")]),
+            None => {
+                let list = listed.trim_start().trim_start_matches('(');
+                let names = list.split(',').map(dotted).filter(|n| !n.is_empty());
+                (path, names.collect())
+            }
+        };
+        module
+            .starts_with("heavy_")
+            .then_some(HeavyImport { module, names })
+    };
+    let mut imports = Vec::new();
     for line in source.lines() {
         let code = line.split('#').next().unwrap_or("");
         for statement in code.split([';', ':']).map(str::trim) {
             if let Some(rest) = statement.strip_prefix("from ") {
-                files.extend(module(rest));
+                let (path, listed) = rest.split_once(" import ").unwrap_or((rest, ""));
+                imports.extend(import(dotted(path), listed));
             } else if let Some(rest) = statement.strip_prefix("import ") {
-                files.extend(rest.split(',').filter_map(module));
+                imports.extend(rest.split(',').filter_map(|item| import(dotted(item), "")));
             }
         }
     }
-    files
+    imports
+}
+
+/// The files under `scripts` that the import runs: the module or the package `__init__`, and each
+/// name that is a submodule of it. A directory without an `__init__` (`heavy_tests`) is a namespace
+/// package, resolved by its submodules alone. All of them are returned when several exist, so a file
+/// added to shadow another is compared too. `None` when the import resolves to nothing.
+fn imported_files(scripts: &Path, import: &HeavyImport) -> Option<Vec<String>> {
+    let held = |base: &str| -> Vec<String> {
+        [format!("{base}.py"), format!("{base}/__init__.py")]
+            .into_iter()
+            .filter(|file| scripts.join(file).is_file())
+            .collect()
+    };
+    let mut files = held(&import.module);
+    let is_module = !files.is_empty();
+    let mut all_submodules = !import.names.is_empty();
+    for name in &import.names {
+        let found = held(&format!("{}/{name}", import.module));
+        all_submodules &= !found.is_empty();
+        files.extend(found);
+    }
+    (is_module || all_submodules).then_some(files)
 }
 
 #[cfg(test)]
