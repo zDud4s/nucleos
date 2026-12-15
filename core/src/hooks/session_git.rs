@@ -56,7 +56,7 @@ pub(super) fn queue_op(segment: &str, branch: &str) -> Option<crate::execution::
 /// Whether `target` (the checkout a command names) is the checkout the session itself stands in.
 /// Fails closed: a session cwd that is not a working tree, or a path that cannot be compared,
 /// is not "own".
-async fn own_checkout(target: &Path, session_cwd: &Path, deadline: Instant) -> bool {
+pub(super) async fn own_checkout(target: &Path, session_cwd: &Path, deadline: Instant) -> bool {
     let Ok(own) = crate::execution::git_exec::toplevel(session_cwd, deadline).await else {
         return false;
     };

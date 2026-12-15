@@ -4,6 +4,8 @@
 //! One admission for both verdicts that reach it. A call the classifier parks comes here for any
 //! queueable operation. A call it allows comes here for a merge only: git's own pre-merge-commit
 //! hook refuses that merge in the shell, so an `allow` would leave the run with nothing queued.
+//! A tree leaf's allowed merge that no queue takes is refused here instead, before git's hook can
+//! refuse it under a message that suggests the same command again.
 
 use std::path::Path;
 
@@ -166,6 +168,29 @@ async fn admission(
         _ => false,
     };
     if declaration.is_none() && !leaf_sync {
+        // A merge that would park keeps its own verdict; only an allowed one would reach git.
+        if queueable == Queueable::MergeOnly
+            && let crate::execution::vcs::Op::Merge { source, .. } = &op
+            && !command.contains(DIRECT_GIT)
+            && own_merge::is_tree_leaf(&state.pool, run_id).await
+            && own_checkout(&root, Path::new(run_cwd), deadline).await
+            && queue_guard_installed(&root, deadline).await
+            && commits_by_itself(
+                &root,
+                source.as_str(),
+                segment
+                    .command
+                    .split_whitespace()
+                    .any(|word| word == "--no-ff"),
+                deadline,
+            )
+            .await
+        {
+            return Some(Admission::Refuse(Decision {
+                decision: "deny".to_owned(),
+                reason: unmergeable_refusal(source.as_str(), segments.len() > 1),
+            }));
+        }
         return None;
     }
     // The declaration is a grant. One that does not cover this requester is not a refusal: it
@@ -220,4 +245,72 @@ async fn admission(
         why,
         rest,
     })
+}
+
+/// The variable that makes git's queue guard stand aside, so a command carrying it is not refused.
+const DIRECT_GIT: &str = "NUCLEOS_ALLOW_DIRECT_GIT=";
+
+/// Whether the checkout at `root` has the pre-merge-commit hook that refuses a hand merge.
+async fn queue_guard_installed(root: &Path, deadline: std::time::Instant) -> bool {
+    let args = ["rev-parse", "--git-path", "hooks/pre-merge-commit"].map(std::ffi::OsStr::new);
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    let Ok(found) = crate::execution::git_exec::run_git(root, &args, left).await else {
+        return false;
+    };
+    found.succeeded()
+        && tokio::fs::read_to_string(root.join(found.stdout.trim()))
+            .await
+            .is_ok_and(|hook| hook.contains("queue_guard"))
+}
+
+/// Whether `git merge source` in `root` would create a merge commit by itself, which is what runs
+/// pre-merge-commit. A conflict, a fast-forward without `--no-ff`, a source already merged and a
+/// probe that fails are all `false`. `--squash` and `--no-commit` never reach here: no queue
+/// parser reads them.
+async fn commits_by_itself(
+    root: &Path,
+    source: &str,
+    no_ff: bool,
+    deadline: std::time::Instant,
+) -> bool {
+    // Exit 1 is "not an ancestor"; anything else but 0 is a probe that could not tell.
+    let merged = ["merge-base", "--is-ancestor", source, "HEAD"];
+    if exit_of(root, &merged, deadline).await != Some(1) {
+        return false;
+    }
+    let behind = ["merge-base", "--is-ancestor", "HEAD", source];
+    // `merge-tree` writes no ref and no working file; exit 0 is the only proof of a clean merge.
+    let clean = ["merge-tree", "--write-tree", "HEAD", source];
+    match exit_of(root, &behind, deadline).await {
+        Some(0) => no_ff,
+        Some(1) => exit_of(root, &clean, deadline).await == Some(0),
+        _ => false,
+    }
+}
+
+/// The exit code of a git probe, `None` when it did not run to one inside the deadline.
+async fn exit_of(root: &Path, args: &[&str], deadline: std::time::Instant) -> Option<i32> {
+    let args: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsStr::new).collect();
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    crate::execution::git_exec::run_git(root, &args, left)
+        .await
+        .ok()?
+        .exit_code
+}
+
+/// What a tree leaf reads in place of git's refusal.
+fn unmergeable_refusal(source: &str, chained: bool) -> String {
+    let rest = if chained {
+        " Nothing else on that command line ran either."
+    } else {
+        ""
+    };
+    format!(
+        "git's pre-merge-commit hook refuses this merge in a tree run, so it was not started. A \
+         tree leaf may merge only the project's integration branch, its tree's feature branch, or \
+         a sibling branch the owner approved on a ticket, each into its own worktree branch. \
+         Merging `{source}` here is outside that, so do not try it again in any spelling. If your \
+         work needs that branch, it has to start from it (`base` when the node is opened): report \
+         that to your parent, or with task_report.{rest}"
+    )
 }

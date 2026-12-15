@@ -504,6 +504,21 @@ mod tests {
     }
 
     #[test]
+    fn run_output_dir_is_registered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("run-output").join("run-1");
+        let log = Log::open(&dir, 1024);
+        assert!(log.failed.is_none());
+        assert!(dir.is_dir());
+        let queued: Vec<_> = crate::resources::sites::drain_pending()
+            .into_iter()
+            .filter(|spec| spec.path == dir)
+            .collect();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].kind, SiteKind::RunOutput);
+    }
+
+    #[test]
     fn stdin_mode_exits_with_the_sentinel_code_and_logs_everything() {
         let dir = tempfile::tempdir().unwrap();
         let log_dir = dir.path().join("logs");
