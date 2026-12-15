@@ -32,6 +32,11 @@ pub const REFUTED_PREFIX: &str = "refuted: ";
 /// Starts the stored reason of an audit that fell back to the dump review.
 pub(super) const LEGACY_PREFIX: &str = "legacy review: ";
 
+/// Whether a stored audit reason (`specs.status_reason`) marks a verdict from the dump review.
+pub fn is_legacy_reason(reason: &str) -> bool {
+    reason.starts_with(LEGACY_PREFIX)
+}
+
 /// What the evidence audit knows besides the spec.
 #[derive(Debug, Clone, Copy)]
 pub struct EvidenceInput<'a> {
