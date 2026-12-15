@@ -1038,8 +1038,8 @@ if [ "$target" = hooks ] || [ "$target" = all ]; then
       echo "node missing — skipping site: spec refs (the shell group runs it)" >&2
     fi
     run "repo: begin guard" . "$py" scripts/test_begin_invariants.py
-    run "db: measure" . "$py" scripts/tests/test_db_measure.py
     run "repo: db health" . "$py" -m unittest discover -s scripts/db_health_tests -p 'test_*.py'
+    run "db: measure" . "$py" scripts/tests/test_db_measure.py
     # The scripts of the bundled `nucleos-dev` workflow, which the daemon packages and every
     # project's controller runs from its library copy. Their tests used to run only from the
     # gitignored `.ai/` catalog, which a fresh clone does not have.
@@ -1126,7 +1126,9 @@ if [ "$target" = broker ]; then
     failures="$failures  broker: python not installed"$'\n'
   else
     # NUCLEOS_HEAVY_LOCAL: the code under test is this checkout's broker, not master's staged one.
-    NUCLEOS_HEAVY_LOCAL=1 run "broker: tests" . "$py" -m unittest discover -s scripts/heavy_tests -p 'test_*.py'
+    # NUCLEOS_DEV_ANOMALIES=0: unittest does not load conftest.py, and a detached anomaly tick
+    # spawned by a test's broker run writes into (and holds files open in) that test's temp dir.
+    NUCLEOS_HEAVY_LOCAL=1 NUCLEOS_DEV_ANOMALIES=0 run "broker: tests" . "$py" -m unittest discover -s scripts/heavy_tests -p 'test_*.py'
   fi
 fi
 

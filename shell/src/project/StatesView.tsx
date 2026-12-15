@@ -17,7 +17,7 @@ const GAP_X = 70;
 const GAP_Y = 22;
 const PAD = 16;
 
-export function StatesView({ projectId }: { projectId: string }) {
+export function StatesView({ projectId, entity }: { projectId: string; entity?: string }) {
   const states = useProjectStates(projectId);
   const [failed, setFailed] = useState(false);
 
@@ -46,6 +46,10 @@ export function StatesView({ projectId }: { projectId: string }) {
     );
   }
 
+  // A linked entity's machines lead; the rest keep their order.
+  const linked = machines.filter((machine) => machine.table === entity);
+  const ordered = [...linked, ...machines.filter((machine) => machine.table !== entity)];
+
   const open = (path: string, line: number) => {
     setFailed(false);
     openInVscode(absolutePath(root, path) ?? path, line).catch(() => setFailed(true));
@@ -63,7 +67,10 @@ export function StatesView({ projectId }: { projectId: string }) {
           )}
         </ErrorNote>
       ) : null}
-      {machines.map((machine) => (
+      {entity !== undefined && linked.length === 0 ? (
+        <p className="ws-map-quiet">No state machine for {entity}</p>
+      ) : null}
+      {ordered.map((machine) => (
         <Machine
           key={`${machine.table}.${machine.column}`}
           machine={machine}

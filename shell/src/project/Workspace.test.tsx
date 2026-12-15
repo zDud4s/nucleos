@@ -463,6 +463,24 @@ describe("the project workspace", () => {
     expect(screen.getByText("+2 older, not measured")).toBeTruthy();
   });
 
+  it("carries view and entity from the route to the map's States tab", async () => {
+    const state = reviewState();
+    const answer = daemonFetch(state);
+    const machine = (table: string) => ({ table, column: "status", states: ["queued"], transitions: [] });
+    daemon.apiFetch.mockImplementation(async (path: string, init?: RequestInit) =>
+      path.endsWith("/map/states")
+        ? { root: "C:/repo", files_read: 2, machines: [machine("proposals"), machine("runs")] }
+        : answer(path, init),
+    );
+    daemon.apiText.mockImplementation(daemonText(state));
+    daemon.probeHealth.mockResolvedValue(true);
+    await renderApp({ initialPath: "/projects/nucleos/map?view=states&entity=runs" });
+
+    await screen.findByRole("region", { name: "runs.status" });
+    const titles = screen.getAllByRole("heading", { name: /\.status$/ }).map((h) => h.textContent);
+    expect(titles).toEqual(["runs.status", "proposals.status"]);
+  });
+
   it("takes the run to review from the route, so a slot can link straight to it", async () => {
     const state = reviewState();
     daemon.apiFetch.mockImplementation(daemonFetch(state));
