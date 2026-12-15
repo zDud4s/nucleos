@@ -4512,4 +4512,117 @@ two
         assert!(material.files[1].text.len() <= REVIEW_FILE_CAP);
         assert!(material.cut);
     }
+
+    struct CountingReviewer(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl crate::spec_backlog::audit::ReviewerRunner for CountingReviewer {
+        async fn review(
+            &self,
+            _spec: &Spec,
+            _criteria: &[Criterion],
+        ) -> Result<crate::spec_backlog::audit::ReviewerAnswer, String> {
+            let call = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(crate::spec_backlog::audit::ReviewerAnswer {
+                run: crate::spec_backlog::verdict::ReviewerRun {
+                    run_id: format!("review-{call}"),
+                    lineage_root_id: None,
+                },
+                reviews: Vec::new(),
+            })
+        }
+    }
+
+    struct CountingVerify(Mutex<VerifyState>, AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl crate::spec_backlog::audit::VerifyRunner for CountingVerify {
+        async fn verify(&self, _spec: &Spec, _criteria: &[Criterion]) -> VerifyState {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            *self.0.lock().unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn same_spec_and_branch_sha_audits_once() {
+        use crate::spec_backlog::audit::{AuditError, AuditMode};
+        use crate::spec_backlog::audit_memo::{AuditKey, audit_once};
+
+        let pool = crate::testdb::fresh_pool().await;
+        let id = add_spec(&pool, "alpha", SpecStatus::Extracted).await;
+        let item = NewCriterion {
+            text: "the widget renders".to_owned(),
+            kind: CriterionKind::Behavior,
+            verify_hint: None,
+        };
+        store::replace_criteria(&pool, &id, SHA, &[item])
+            .await
+            .unwrap();
+        let spec = store::get_spec(&pool, &id).await.unwrap().unwrap();
+        let reviewer = CountingReviewer(AtomicUsize::new(0));
+        let verify = CountingVerify(Mutex::new(VerifyState::Unknown), AtomicUsize::new(0));
+        let lineage = SpecLineage::default();
+        let worktree = tempfile::tempdir().unwrap();
+        let run = async |branch_sha: Option<&str>| -> Result<AuditReport, AuditError> {
+            let key = AuditKey {
+                spec: &spec,
+                branch_sha,
+            };
+            let mode = AuditMode {
+                raise_questions: true,
+                declared_implemented: false,
+            };
+            audit_once(
+                &pool,
+                key,
+                worktree.path(),
+                &lineage,
+                &reviewer,
+                &verify,
+                mode,
+            )
+            .await
+        };
+        let calls = || {
+            (
+                reviewer.0.load(Ordering::SeqCst),
+                verify.1.load(Ordering::SeqCst),
+            )
+        };
+        let asked = async || -> Vec<(String, String)> {
+            store::list_questions(&pool, &id)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|q| (q.question, q.status))
+                .collect()
+        };
+
+        // A held audit is not a verdict: the same pair is audited again.
+        run(Some("head-1")).await.unwrap();
+        *verify.0.lock().unwrap() = VerifyState::Red;
+        let first = run(Some("head-1")).await.unwrap();
+        assert_eq!(calls(), (1, 2));
+
+        // The same pair returns the same report, asks nothing new, and the spec goes back where
+        // that audit left it.
+        let questions = asked().await;
+        assert!(!questions.is_empty());
+        store::set_status(&pool, &id, SpecStatus::InProgress, None)
+            .await
+            .unwrap();
+        let again = run(Some("head-1")).await.unwrap();
+        assert_eq!(again, first);
+        assert_eq!(calls(), (1, 2), "no verify and no reviewer");
+        assert_eq!(asked().await, questions);
+        let stored = store::get_spec(&pool, &id).await.unwrap().unwrap();
+        assert_eq!(stored.status, first.status);
+
+        // A moved branch is another pair, and with no branch sha there is no pair at all.
+        run(Some("head-2")).await.unwrap();
+        assert_eq!(calls(), (2, 3));
+        run(None).await.unwrap();
+        run(None).await.unwrap();
+        assert_eq!(calls(), (4, 5));
+    }
 }
