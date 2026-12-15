@@ -63,6 +63,20 @@ describe("journey model", () => {
     expect(view(arrived, "spec")).toMatchObject({ observed: true, count: 1 });
   });
 
+  it("does not cross-link the same id of different kinds", () => {
+    const snap: OpsSnapshot = {
+      seq: 1,
+      stages: [
+        { stage: "runs", count: 1, items: [{ id: "5", kind: "run", state: "running", age_s: 1 }] },
+        { stage: "vcs_requests", count: 1, items: [{ id: "5", kind: "vcs_request", state: "queued", age_s: 1 }] },
+      ],
+    };
+    const journey = buildJourney(snap, [row({ id: "5", entity_kind: "vcs_request", from: "merge", to: "master" })]);
+    expect(view(journey, "work").tokens.map((t) => t.kind)).toEqual(["run"]);
+    expect(view(journey, "merge").count).toBe(0);
+    expect(view(journey, "master").tokens.map((t) => t.kind)).toEqual(["vcs_request"]);
+  });
+
   it("reads states by whole words", () => {
     expect(stateKey("covered")).toBe("neutral");
     expect(stateKey("master_red")).toBe("red");
