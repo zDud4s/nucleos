@@ -261,7 +261,7 @@ async fn report_without_evidence_uses_the_legacy_review() {
     assert_eq!(criterion.reviewer_run_id.as_deref(), Some("rev-1"));
     let spec = store::get_spec(&fx.pool, &fx.id).await.unwrap().unwrap();
     let reason = spec.status_reason.as_deref().unwrap_or_default();
-    assert!(reason.starts_with("legacy review: "), "{reason:?}");
+    assert!(super::evidence::is_legacy_reason(reason), "{reason:?}");
 }
 
 #[tokio::test]
@@ -273,7 +273,7 @@ async fn report_with_evidence_is_not_marked_legacy() {
 
     let spec = store::get_spec(&fx.pool, &fx.id).await.unwrap().unwrap();
     let reason = spec.status_reason.as_deref().unwrap_or_default();
-    assert!(!reason.starts_with("legacy review: "), "{reason:?}");
+    assert!(!super::evidence::is_legacy_reason(reason), "{reason:?}");
 }
 
 #[tokio::test]
@@ -349,7 +349,7 @@ async fn by_evidence_off_restores_the_dump_review() {
     assert_eq!(fx.criterion().await.status, CriterionStatus::Met);
     let spec = store::get_spec(&fx.pool, &fx.id).await.unwrap().unwrap();
     let reason = spec.status_reason.as_deref().unwrap_or_default();
-    assert!(!reason.starts_with("legacy review: "), "{reason:?}");
+    assert!(!super::evidence::is_legacy_reason(reason), "{reason:?}");
 }
 
 #[tokio::test]
