@@ -396,6 +396,20 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "get_project_map_states",
     },
     RouteEntry {
+        method: "GET",
+        path: "/projects/{id}/map/states/live",
+        purpose: "Get states live.",
+        body: Body::None,
+        handler: "get_states_live",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/projects/{id}/map/states/path",
+        purpose: "Get states path.",
+        body: Body::None,
+        handler: "get_states_path",
+    },
+    RouteEntry {
         method: "POST",
         path: "/projects/{id}/map/triage",
         purpose: "In no table in `auth.rs`: it spends a model per decision.",
