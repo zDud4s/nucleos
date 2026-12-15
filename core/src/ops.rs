@@ -90,7 +90,7 @@ struct Ops {
     heavy: HeavyCache,
 }
 
-pub(super) fn routes() -> Router<AppState> {
+pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/ops/live", get(get_live))
         .route("/ops/snapshot", get(get_snapshot))
