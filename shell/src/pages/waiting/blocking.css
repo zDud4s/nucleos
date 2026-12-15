@@ -1,0 +1,85 @@
+/* The blocking graph panel. Motion comes only from diagrams/common (the waves). */
+
+.blocking {
+  margin-bottom: var(--space-4);
+}
+
+.blocking-toggle {
+  min-height: var(--hit-min);
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text);
+  font-size: var(--text-sm);
+}
+
+.blocking-panel {
+  display: grid;
+  gap: var(--space-3);
+  margin-top: var(--space-2);
+  color: var(--text);
+}
+
+.blocking-scroll {
+  overflow-x: auto;
+}
+
+.blocking-node {
+  width: 168px;
+  text-align: center;
+}
+
+.blocking-dot {
+  display: block;
+  width: 168px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+}
+
+button.blocking-dot {
+  cursor: pointer;
+}
+
+.blocking-label,
+.blocking-who {
+  display: block;
+  overflow: hidden;
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.blocking-note,
+.blocking-who {
+  color: var(--text-muted);
+}
+
+.blocking-note {
+  font-size: var(--text-sm);
+}
+
+.blocking-outcomes,
+.blocking-machine {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.blocking-outcome {
+  display: grid;
+  grid-template-columns: 10rem auto 1fr;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.blocking-machine li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 24rem) auto;
+  align-items: center;
+  gap: var(--space-2);
+}

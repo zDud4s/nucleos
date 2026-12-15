@@ -1,6 +1,20 @@
 import { DAEMON_NAME } from "../copy";
 import { useId, useState } from "react";
-import { useProjectStates, type StateMachine } from "../data/project-states";
+import {
+  ANY_STATE,
+  COMPUTED_STATE,
+  useProjectStates,
+  type StateMachine,
+} from "../data/project-states";
+import { LINK_NEUTRAL, SELECTION_CYAN } from "../diagrams/common/encoding";
+import {
+  edgeWidth,
+  entityForTable,
+  formatAge,
+  useInstancePath,
+  useStatesLive,
+  type LiveEntity,
+} from "../diagrams/states/useStatesLive";
 import { absolutePath } from "../data/project-code";
 import { editorRemoteNote, openInVscode } from "../lib/vscode";
 import { layoutMachine, type MachineLayout } from "./states-model";
@@ -17,9 +31,12 @@ const GAP_X = 70;
 const GAP_Y = 22;
 const PAD = 16;
 
-export function StatesView({ projectId }: { projectId: string }) {
+export function StatesView({ projectId, entity }: { projectId: string; entity?: string }) {
   const states = useProjectStates(projectId);
+  const live = useStatesLive(projectId);
   const [failed, setFailed] = useState(false);
+  const [selected, setSelected] = useState<{ kind: string; id: string } | null>(null);
+  const path = useInstancePath(projectId, selected?.kind ?? null, selected?.id ?? null);
 
   if (states.isError && states.data === undefined) {
     return (
@@ -46,6 +63,10 @@ export function StatesView({ projectId }: { projectId: string }) {
     );
   }
 
+  // A linked entity's machines lead; the rest keep their order.
+  const linked = machines.filter((machine) => machine.table === entity);
+  const ordered = [...linked, ...machines.filter((machine) => machine.table !== entity)];
+
   const open = (path: string, line: number) => {
     setFailed(false);
     openInVscode(absolutePath(root, path) ?? path, line).catch(() => setFailed(true));
@@ -63,26 +84,93 @@ export function StatesView({ projectId }: { projectId: string }) {
           )}
         </ErrorNote>
       ) : null}
-      {machines.map((machine) => (
+      {entity !== undefined && linked.length === 0 ? (
+        <p className="ws-map-quiet">No state machine for {entity}</p>
+      ) : null}
+      {ordered.map((machine) => (
         <Machine
           key={`${machine.table}.${machine.column}`}
           machine={machine}
           onOpen={open}
+          entity={entityForTable(live.data, machine.table)}
+          selected={selected}
+          onSelect={(kind, id) =>
+            setSelected((now) => (now?.kind === kind && now.id === id ? null : { kind, id }))
+          }
+          steps={Array.isArray(path.data) ? path.data : []}
         />
       ))}
     </div>
   );
 }
 
+interface Overlay {
+  /** Count of instances now in each state; `undefined` when the log names no entity here. */
+  counts: Map<string, number> | undefined;
+  /** States of the machine the log has never shown. */
+  never: Set<string>;
+  /** Transitions of the window per edge key. */
+  weights: Map<string, number>;
+  /** Edge keys and states of the selected instance's path. */
+  pathEdges: Set<string>;
+  pathStates: Set<string>;
+}
+
+function overlayOf(
+  machine: StateMachine,
+  entity: LiveEntity | undefined,
+  selected: { kind: string; id: string } | null,
+  steps: { from: string | null; to: string }[],
+): Overlay {
+  const mine = entity !== undefined && selected?.kind === entity.kind;
+  const pathEdges = new Set<string>();
+  const pathStates = new Set<string>();
+  if (mine) {
+    for (const step of steps) {
+      pathStates.add(step.to);
+      if (step.from !== null) {
+        pathStates.add(step.from);
+        pathEdges.add(`${step.from}->${step.to}`);
+      }
+    }
+  }
+  if (entity === undefined) {
+    return { counts: undefined, never: new Set(), weights: new Map(), pathEdges, pathStates };
+  }
+  const observed = new Set(entity.observed);
+  return {
+    counts: new Map(entity.counts.map((c) => [c.state, c.count])),
+    never: new Set(
+      machine.states.filter((s) => s !== ANY_STATE && s !== COMPUTED_STATE && !observed.has(s)),
+    ),
+    weights: new Map(entity.edges.map((e) => [`${e.from}->${e.to}`, e.count])),
+    pathEdges,
+    pathStates,
+  };
+}
+
 function Machine({
   machine,
   onOpen,
+  entity,
+  selected,
+  onSelect,
+  steps,
 }: {
   machine: StateMachine;
   onOpen: (path: string, line: number) => void;
+  entity: LiveEntity | undefined;
+  selected: { kind: string; id: string } | null;
+  onSelect: (kind: string, id: string) => void;
+  steps: { from: string | null; to: string; cause: string; at: string }[];
 }) {
   const title = `${machine.table}.${machine.column}`;
   const layout = layoutMachine(machine);
+  const overlay = overlayOf(machine, entity, selected, steps);
+  const chosen =
+    entity !== undefined && selected?.kind === entity.kind
+      ? entity.instances.find((i) => i.id === selected.id)
+      : undefined;
   return (
     <section aria-label={title} className="ui-panel">
       <div className="ui-panel-head">
@@ -93,8 +181,38 @@ function Machine({
       </div>
       <div className="ui-panel-body">
       <div className="ws-map-ground">
-        <Graph title={title} layout={layout} />
+        <Graph title={title} layout={layout} overlay={overlay} />
       </div>
+      {entity !== undefined && entity.instances.length > 0 ? (
+        <ul className="ws-list" aria-label={`Instances of ${entity.kind}`}>
+          {entity.instances.map((i) => (
+            <li key={i.id} className="ws-li">
+              <Button
+                variant="link"
+                aria-pressed={selected?.kind === entity.kind && selected.id === i.id}
+                title={`${i.cause} · ${formatAge(i.age_s)} in ${i.state}`}
+                onClick={() => onSelect(entity.kind, i.id)}
+              >
+                {`${entity.kind} ${i.id}`}
+              </Button>
+              <span className="ws-li-name">
+                {i.state} · {formatAge(i.age_s)} · {i.cause}
+              </span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {chosen !== undefined && steps.length > 0 ? (
+        <ol className="ws-list" aria-label={`Path of ${chosen.id}`}>
+          {steps.map((s) => (
+            <li key={`${s.at}:${s.to}`} className="ws-li">
+              <span className="ws-li-name">
+                {s.from ?? "∅"} → {s.to} · {s.cause}
+              </span>
+            </li>
+          ))}
+        </ol>
+      ) : null}
       <ul className="ws-list">
         {machine.transitions.map((t, index) => (
           <li key={`${t.path}:${t.line}:${index}`} className="ws-li">
@@ -112,7 +230,15 @@ function Machine({
   );
 }
 
-function Graph({ title, layout }: { title: string; layout: MachineLayout }) {
+function Graph({
+  title,
+  layout,
+  overlay,
+}: {
+  title: string;
+  layout: MachineLayout;
+  overlay: Overlay;
+}) {
   const marker = `arrow-${useId().replace(/[^a-zA-Z0-9]/g, "")}`;
   const centre = new Map(
     layout.nodes.map((n) => [
@@ -154,15 +280,22 @@ function Graph({ title, layout }: { title: string; layout: MachineLayout }) {
         if (a === undefined || b === undefined) return null;
         const label = edge.functions.join(", ");
         const key = `${edge.from}->${edge.to}`;
+        const weight = overlay.weights.get(key) ?? 0;
+        const onPath = overlay.pathEdges.has(key);
+        const stroke = onPath ? SELECTION_CYAN : "var(--text-muted)";
+        const strokeWidth = onPath ? Math.max(edgeWidth(weight), 2) : edgeWidth(weight);
+        const hint = `${weight} in the last 24 h`;
         if (edge.from === edge.to) {
           const top = a.y - NODE_H / 2;
           const [l, r] = [a.x - 12, a.x + 12];
           return (
-            <g key={key}>
+            <g key={key} data-edge={key} data-weight={weight}>
+              <title>{hint}</title>
               <path
                 d={`M ${l} ${top} C ${l} ${top - 22}, ${r} ${top - 22}, ${r} ${top}`}
                 fill="none"
-                stroke="var(--text-muted)"
+                stroke={stroke}
+                strokeWidth={strokeWidth}
                 markerEnd={`url(#${marker})`}
               />
               <text x={a.x} y={top - 14} textAnchor="middle" fontSize="10" fill="var(--text-muted)">
@@ -183,13 +316,15 @@ function Graph({ title, layout }: { title: string; layout: MachineLayout }) {
         const x2 = b.x - dx * reach;
         const y2 = b.y - dy * reach;
         return (
-          <g key={key}>
+          <g key={key} data-edge={key} data-weight={weight}>
+            <title>{hint}</title>
             <line
               x1={x1}
               y1={y1}
               x2={x2}
               y2={y2}
-              stroke="var(--text-muted)"
+              stroke={stroke}
+              strokeWidth={strokeWidth}
               markerEnd={`url(#${marker})`}
             />
             <text
@@ -207,26 +342,36 @@ function Graph({ title, layout }: { title: string; layout: MachineLayout }) {
       {layout.nodes.map((n) => {
         const c = centre.get(n.id);
         if (c === undefined) return null;
+        const never = overlay.never.has(n.id);
+        const count = overlay.counts?.get(n.id);
+        const onPath = overlay.pathStates.has(n.id);
         return (
-          <g key={n.id}>
+          <g key={n.id} data-state={n.id} data-never={never ? "true" : undefined}>
+            {never ? <title>nunca observado</title> : null}
             <rect
               x={c.x - NODE_W / 2}
               y={c.y - NODE_H / 2}
               width={NODE_W}
               height={NODE_H}
-              rx={8}
+              rx={never ? 3 : 8}
               fill="none"
-              stroke="var(--text-muted)"
+              stroke={onPath ? SELECTION_CYAN : never ? LINK_NEUTRAL : "var(--text-muted)"}
+              strokeWidth={onPath ? 2 : 1}
             />
             <text
               x={c.x}
-              y={c.y + 4}
+              y={c.y + (never ? 0 : 4)}
               textAnchor="middle"
               fontSize="12"
-              fill="var(--text)"
+              fill={never ? LINK_NEUTRAL : "var(--text)"}
             >
-              {n.label}
+              {count === undefined || never ? n.label : `${n.label} · ${count}`}
             </text>
+            {never ? (
+              <text x={c.x} y={c.y + 11} textAnchor="middle" fontSize="9" fill={LINK_NEUTRAL}>
+                nunca observado
+              </text>
+            ) : null}
           </g>
         );
       })}

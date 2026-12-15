@@ -61,13 +61,20 @@ pub(super) async fn cancel_ended_run_queued(pool: &SqlitePool) -> sqlx::Result<V
          {filter} RETURNING id, origin_id"
     );
     // Audited: `sql` only interpolates constants and a run of `?` placeholders; every value is bound.
+    let mut tx = crate::storage::begin_write(pool).await?;
     let mut query = sqlx::query_as::<_, (i64, i64)>(sqlx::AssertSqlSafe(sql))
         .bind(chrono::Utc::now().to_rfc3339())
         .bind(ORIGIN_VERIFY);
     for status in ENDED_RUN_STATUSES {
         query = query.bind(*status);
     }
-    let ended = query.fetch_all(pool).await?;
+    let ended = query.fetch_all(&mut *tx).await?;
+    // The filter only matches `queued` units.
+    for (id, _) in &ended {
+        let (from, to) = (Some("queued"), "errored");
+        crate::transition::record(&mut *tx, "verify_run", id, from, to, "run_ended", None).await?;
+    }
+    tx.commit().await?;
     // The wake of a ticket whose units were just ended has nothing left to deliver: resolve it, so
     // it stops pinning the run's worktree.
     for (_, ticket) in &ended {

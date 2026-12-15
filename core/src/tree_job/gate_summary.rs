@@ -41,6 +41,86 @@ pub(super) fn failure_digest(output: &str) -> String {
     digest
 }
 
+/// The most test names kept on a gate entry, per list.
+pub(super) const TESTS_MAX: usize = 400;
+
+/// The tests of a `cargo test` style log that ended in `status` (`ok` or `FAILED`), as the full
+/// path the log prints (`module::name`), in order, once each, at most `TESTS_MAX`.
+fn tests_ending(output: &str, status: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for line in output.lines().map(str::trim) {
+        let Some(rest) = line.strip_prefix("test ") else {
+            continue;
+        };
+        let Some((name, result)) = rest.rsplit_once(" ... ") else {
+            continue;
+        };
+        if result.trim() != status || name.contains(char::is_whitespace) {
+            continue;
+        }
+        if names.len() >= TESTS_MAX {
+            break;
+        }
+        if !names.iter().any(|seen| seen == name) {
+            names.push(name.to_owned());
+        }
+    }
+    names
+}
+
+/// The names of the tests that passed in the whole `output`. A test that also failed in the same
+/// log (a retry that ended red) is not listed.
+pub(super) fn passed_tests(output: &str) -> Vec<String> {
+    let failed = failed_tests(output);
+    let mut passed = tests_ending(output, "ok");
+    passed.retain(|name| !failed.contains(name));
+    passed
+}
+
+/// The names of the tests that failed in the whole `output`.
+pub(super) fn failed_tests(output: &str) -> Vec<String> {
+    tests_ending(output, "FAILED")
+}
+
+/// The test names a gate entry kept under `key` (`"passed"` or `"failed_tests"`).
+pub(super) fn kept_tests(entry: &serde_json::Value, key: &str) -> Vec<String> {
+    entry
+        .get(key)
+        .and_then(serde_json::Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(|name| name.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What the tree's last gate entry says about tests: whether it was green and the test names it
+/// kept. A green entry keeps no names (only the verdict is stored).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FinalGate {
+    pub green: bool,
+    pub passed: Vec<String>,
+    pub failed: Vec<String>,
+}
+
+/// The tree's final gate entry: the latest decided (`green` or `red`) entry over all branches, by
+/// its `at` stamp. `None` when no branch was ever gated to a verdict.
+pub fn final_gate(manifest: &super::model::Manifest) -> Option<FinalGate> {
+    let entry = manifest
+        .branches
+        .values()
+        .flat_map(|branch| branch.gates.iter())
+        .filter(|entry| matches!(entry["verdict"].as_str(), Some("green" | "red")))
+        .max_by(|a, b| a["at"].as_str().cmp(&b["at"].as_str()))?;
+    Some(FinalGate {
+        green: entry["verdict"].as_str() == Some("green"),
+        passed: kept_tests(entry, "passed"),
+        failed: kept_tests(entry, "failed_tests"),
+    })
+}
+
 /// The findings a fix relaunch or an inbox question shows: the failing lines first, then as much of
 /// the log tail as `max` leaves room for.
 pub(super) fn findings(failures: &str, log_tail: &str, max: usize) -> String {
@@ -161,6 +241,79 @@ mod tests {
         log.push_str("FAIL core: test\n");
         let digest = failure_digest(&log);
         assert_eq!(digest, "test tree_job::a::b ... FAILED\nFAIL core: test");
+    }
+
+    #[test]
+    fn passed_test_names_are_kept_apart_from_failed_ones() {
+        let log = "running 4 tests\n\
+                   test a::tests::it_works ... ok\n\
+                   test a::tests::it_works ... ok\n\
+                   test a::tests::it_breaks ... FAILED\n\
+                   test b::tests::flaky ... ok\n\
+                   test b::tests::flaky ... FAILED\n\
+                   test b::tests::skipped ... ignored\n\
+                   test result: FAILED. 1 passed; 2 failed\n";
+        assert_eq!(passed_tests(log), vec!["a::tests::it_works".to_owned()]);
+        assert_eq!(
+            failed_tests(log),
+            vec![
+                "a::tests::it_breaks".to_owned(),
+                "b::tests::flaky".to_owned()
+            ]
+        );
+        assert!(passed_tests("all green\n").is_empty());
+    }
+
+    #[test]
+    fn kept_tests_read_back_what_an_entry_stored() {
+        let entry = serde_json::json!({"passed": ["a::b", "c"], "failures": ""});
+        assert_eq!(kept_tests(&entry, "passed"), vec!["a::b", "c"]);
+        assert!(kept_tests(&entry, "failed_tests").is_empty());
+    }
+
+    fn manifest_with(gates: &[(&str, serde_json::Value)]) -> super::super::model::Manifest {
+        let mut manifest = super::super::model::Manifest::new("t", "feature", "goal", "C:/p", &[]);
+        for (name, entry) in gates {
+            let mut branch = super::super::model::Branch::new(name, &[], "leaf", None);
+            branch.gates.push(entry.clone());
+            manifest.branches.insert((*name).to_owned(), branch);
+        }
+        manifest
+    }
+
+    #[test]
+    fn the_final_gate_is_the_latest_decided_entry_with_its_tests() {
+        let manifest = manifest_with(&[
+            (
+                "a",
+                serde_json::json!({"at": "2026-01-01T00:00:00Z", "verdict": "red",
+                    "passed": ["x::old"], "failed_tests": ["x::bad"]}),
+            ),
+            (
+                "b",
+                serde_json::json!({"at": "2026-01-02T00:00:00Z", "verdict": "red",
+                    "passed": ["x::good"], "failed_tests": ["x::other"]}),
+            ),
+            (
+                "c",
+                serde_json::json!({"at": "2026-01-03T00:00:00Z", "verdict": "undecided"}),
+            ),
+        ]);
+        let gate = final_gate(&manifest).expect("a decided entry");
+        assert!(!gate.green);
+        assert_eq!(gate.passed, vec!["x::good"]);
+        assert_eq!(gate.failed, vec!["x::other"]);
+    }
+
+    #[test]
+    fn a_green_final_gate_keeps_no_names_and_an_ungated_tree_has_none() {
+        let green = manifest_with(&[(
+            "a",
+            serde_json::json!({"at": "2026-01-01T00:00:00Z", "verdict": "green"}),
+        )]);
+        let gate = final_gate(&green).expect("green entry");
+        assert!(gate.green && gate.passed.is_empty() && gate.failed.is_empty());
+        assert_eq!(final_gate(&manifest_with(&[])), None);
     }
 
     #[test]

@@ -1,0 +1,228 @@
+"""Streams the daemon's decision events, one JSON line each, for a Monitor.
+
+    python scripts/decision_watch.py [--since N] [--owner-only] [--kind K ...] [--once]
+                                     [--long-poll] [--verbose]
+
+Reads `GET /api/decisions/events` (spec 2026-12-14, 3.5): SSE by default, long-poll with
+`--long-poll` or when the server does not answer with an event stream. stdout carries only the
+event lines (flushed), diagnostics go to stderr. The last `seq` seen is kept in memory and asked
+for again (`since=`) after every drop; the wait between attempts grows 1s -> 15s. An event whose
+`seq` is not past the last one is skipped, so a resume never repeats one.
+
+The token comes from `NUCLEOS_TOKEN` or `nucleos-core --print-token` (or the checkout's control
+token, as scripts/refresh-models.py reads it); the port from `NUCLEOS_PORT`. The token is sent
+only as the Authorization header and is never printed, not even by `--verbose`.
+
+Exit: 0 after `--once` (or Ctrl+C); 2 when the daemon refuses the token or no token is found.
+"""
+from __future__ import annotations
+
+import argparse
+import http.client
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_PORT = "8791"  # daemon_client::DEFAULT_PORT
+PATH = "/api/decisions/events"
+WAIT_S = 25  # long-poll wait; the server caps it at 55
+BACKOFF_MIN, BACKOFF_MAX = 1.0, 15.0
+
+_secret: list[str] = []  # the token, kept only to scrub it from anything written
+
+
+def log(msg: str) -> None:
+    for s in _secret:
+        msg = msg.replace(s, "***")
+    print(f"decision_watch: {msg}", file=sys.stderr, flush=True)
+
+
+def daemon_url() -> str:
+    return f"http://127.0.0.1:{os.environ.get('NUCLEOS_PORT') or DEFAULT_PORT}"
+
+
+def read_token() -> str | None:
+    override = os.environ.get("NUCLEOS_TOKEN")
+    if override:
+        return override.strip() or None
+    on_path = shutil.which("nucleos-core")
+    if on_path:
+        try:
+            out = subprocess.run([on_path, "--print-token"], capture_output=True, text=True,
+                                 timeout=20)
+            if out.returncode == 0 and out.stdout.strip():
+                return out.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        spec = importlib.util.spec_from_file_location("ask_daemon",
+                                                      ROOT / "core" / "hooks" / "ask_daemon.py")
+        hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook)
+        token, _ = hook.read_control_token(str(ROOT))
+        return token or None
+    except Exception:  # no token is reported by the caller, without detail
+        return None
+
+
+def build_url(args, since: int | None, wait: int | None) -> str:
+    q: list[tuple[str, str]] = []
+    if since is not None:
+        q.append(("since", str(since)))
+    if args.owner_only:
+        q.append(("owner_only", "true"))
+    q += [("kind", k) for k in args.kind or []]
+    if wait is not None:
+        q.append(("wait", str(wait)))
+    return f"{daemon_url()}{PATH}" + ("?" + urllib.parse.urlencode(q) if q else "")
+
+
+def emit(event: dict) -> None:
+    sys.stdout.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+class Refused(Exception):
+    """The daemon answered 401/403: retrying cannot help."""
+
+
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # loopback: no proxy
+
+
+def open_stream(url: str, token: str, sse: bool, timeout: float):
+    headers = {"Authorization": f"Bearer {token}"}
+    if sse:
+        headers["Accept"] = "text/event-stream"
+    try:
+        return OPENER.open(urllib.request.Request(url, headers=headers), timeout=timeout)
+    except urllib.error.HTTPError as err:
+        err.close()
+        if err.code in (401, 403):
+            raise Refused(f"daemon answered {err.code}") from None
+        raise ConnectionError(f"daemon answered {err.code}") from None
+
+
+class Watcher:
+    def __init__(self, args, token: str):
+        self.args, self.token = args, token
+        self.last: int | None = args.since  # last seq seen, or the `--since` start
+        self.sse = not args.long_poll
+
+    def take(self, event: dict) -> None:
+        seq = event.get("seq")
+        if isinstance(seq, int):
+            if self.last is not None and seq <= self.last:
+                return
+            self.last = seq
+        emit(event)
+
+    def long_poll_once(self) -> int:
+        """One long-poll request; returns the number of events emitted."""
+        wait = 0 if self.args.once else WAIT_S
+        url = build_url(self.args, self.last, wait)
+        with open_stream(url, self.token, False, wait + 20) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        n = 0
+        for ev in body.get("events") or []:
+            before = self.last
+            self.take(ev)
+            n += self.last != before
+        if body.get("truncated"):
+            log("history truncated: events before the first retained one were pruned")
+        last_seq = body.get("last_seq")
+        if isinstance(last_seq, int) and (self.last is None or last_seq > self.last):
+            self.last = last_seq  # filters never hold the cursor back
+        return n
+
+    def sse_session(self) -> bool:
+        """Reads an SSE stream until it ends. False when the server did not send one."""
+        url = build_url(self.args, self.last, None)
+        with open_stream(url, self.token, True, WAIT_S + 35) as resp:
+            if "text/event-stream" not in (resp.headers.get("Content-Type") or ""):
+                return False
+            data: list[str] = []
+            for raw in resp:
+                line = raw.decode("utf-8").rstrip("\r\n")
+                if line.startswith(":"):
+                    continue  # ping
+                if line.startswith("data:"):
+                    data.append(line[5:].lstrip(" "))
+                elif line == "" and data:
+                    try:
+                        ev = json.loads("\n".join(data))
+                    except ValueError:
+                        log("skipped an unparsable SSE frame")
+                    else:
+                        if isinstance(ev, dict):
+                            self.take(ev)
+                    data = []
+                    if self.args.once:
+                        return True
+            return True
+
+    def run(self) -> int:
+        delay = BACKOFF_MIN
+        while True:
+            try:
+                if self.sse and not self.args.once:
+                    if self.sse_session():
+                        delay = BACKOFF_MIN
+                        log("stream ended, reconnecting")
+                    else:
+                        log("server sent no event stream, using long-poll")
+                        self.sse = False
+                        continue
+                else:
+                    self.long_poll_once()
+                    delay = BACKOFF_MIN
+                if self.args.once:
+                    return 0
+                continue
+            except Refused as exc:
+                log(str(exc))
+                return 2
+            except (urllib.error.URLError, OSError, http.client.HTTPException,
+                    ConnectionError, ValueError) as exc:
+                # Only the class and the status text: a URL or header never goes in here.
+                log(f"{type(exc).__name__}; retrying in {delay:.0f}s")
+            if self.args.once:
+                return 1
+            time.sleep(delay)
+            delay = min(delay * 2, BACKOFF_MAX)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="One JSON line per decision event on stdout.")
+    ap.add_argument("--since", type=int, default=None,
+                    help="start after this seq (0 = retained history); default: only new events")
+    ap.add_argument("--owner-only", action="store_true", help="only owner-bound events")
+    ap.add_argument("--kind", action="append", default=[], help="decision kind (repeatable)")
+    ap.add_argument("--once", action="store_true", help="exit after the first response")
+    ap.add_argument("--long-poll", action="store_true", help="never use SSE")
+    ap.add_argument("--verbose", action="store_true", help="log each connection to stderr")
+    args = ap.parse_args(argv)
+    token = read_token()
+    if not token:
+        log("no daemon token found; set NUCLEOS_TOKEN")
+        return 2
+    _secret.append(token)
+    if args.verbose:
+        log(f"watching {daemon_url()}{PATH} since={args.since} owner_only={args.owner_only} "
+            f"kind={args.kind} mode={'long-poll' if args.long_poll or args.once else 'sse'}")
+    try:
+        return Watcher(args, token).run()
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

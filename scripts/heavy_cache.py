@@ -229,7 +229,10 @@ def source_state(cwd: str) -> tuple[str, str] | None:
         src = idx.decode("utf-8", "replace").strip() if idx else ""
         env = dict(os.environ, GIT_INDEX_FILE=tmp)
         if src and os.path.isfile(src):
-            shutil.copyfile(src, tmp)  # keeps the stat cache: only changed files are re-hashed
+            # Keeps the stat cache: only changed files are re-hashed. copy2 keeps the index's
+            # mtime too: git rehashes entries not older than it ("racy"), and a fresh mtime would
+            # let a same-size edit inside one timestamp tick pass as unchanged.
+            shutil.copy2(src, tmp)
         elif head:
             if _git(top_s, "read-tree", "HEAD", env=env) is None:
                 return None

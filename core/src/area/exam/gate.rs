@@ -56,6 +56,7 @@ pub async fn raise_owner_decision(pool: &SqlitePool, question: &str) -> sqlx::Re
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    crate::decision_events::kick::notify();
     Ok(true)
 }
 

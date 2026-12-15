@@ -396,6 +396,20 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "get_project_map_states",
     },
     RouteEntry {
+        method: "GET",
+        path: "/projects/{id}/map/states/live",
+        purpose: "Get states live.",
+        body: Body::None,
+        handler: "get_states_live",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/projects/{id}/map/states/path",
+        purpose: "Get states path.",
+        body: Body::None,
+        handler: "get_states_path",
+    },
+    RouteEntry {
         method: "POST",
         path: "/projects/{id}/map/triage",
         purpose: "In no table in `auth.rs`: it spends a model per decision.",
@@ -422,6 +436,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "The write boundary, served so a client need not guess it.",
         body: Body::None,
         handler: "get_project_ownership",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/projects/{id}/postgate/transitions",
+        purpose: "The owner's: in no table in `auth.rs`, like `/rules`.",
+        body: Body::None,
+        handler: "get_project_postgate_transitions",
     },
     RouteEntry {
         method: "GET",

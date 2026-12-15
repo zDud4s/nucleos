@@ -73,7 +73,60 @@ impl RedPhase {
     }
 }
 
-fn probe_text(probe: Probe) -> &'static str {
+/// The gate's states as the Master diagram draws them. The map's states extractor
+/// (`map::states::enum_machines`) reads the edges out of the variant docs below, so a change to
+/// how the worker moves between states is made there too. [`State::diagram_state`] says which one
+/// a stored row is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostgateState {
+    /// Nothing has been measured green yet. Leaves for `Held`, `Covered`, `Running`.
+    Idle,
+    /// A gate start is held for the interval or a busy machine. Leaves for `Running`.
+    Held,
+    /// A daemon verification already passed the tip's tree, so no full gate ran for it.
+    Covered,
+    /// A gate is measuring the tip. Leaves for `Green`, `FlakeCheck`.
+    Running,
+    /// The last measured tip passed.
+    Green,
+    /// The gate is being repeated on the red sha. Leaves for `Green`, `Bisect`.
+    FlakeCheck,
+    /// Looking for the commit that broke the target. Leaves for `Probe`, `Reported`.
+    Bisect,
+    /// One bisection probe is being measured. Leaves for `Bisect`.
+    Probe,
+    /// The red is reported and still open. Leaves for `Reverting`, `Green`.
+    Reported,
+    /// A revert of the culprit is being published. Leaves for `Reverted`, `Reported`.
+    Reverting,
+    /// The revert is published. Leaves for `FixBranch`.
+    Reverted,
+    /// The `fix/` branch holding the reverted work exists.
+    FixBranch,
+}
+
+impl PostgateState {
+    /// The word the rules read serves for this state.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PostgateState::Idle => "idle",
+            PostgateState::Held => "held",
+            PostgateState::Covered => "covered",
+            PostgateState::Running => "running",
+            PostgateState::Green => "green",
+            PostgateState::FlakeCheck => "flake_check",
+            PostgateState::Bisect => "bisect",
+            PostgateState::Probe => "probe",
+            PostgateState::Reported => "reported",
+            PostgateState::Reverting => "reverting",
+            PostgateState::Reverted => "reverted",
+            PostgateState::FixBranch => "fix_branch",
+        }
+    }
+}
+
+/// The stored word of a probe result, the inverse of `probe_from_text`.
+pub fn probe_text(probe: Probe) -> &'static str {
     match probe {
         Probe::Green => "green",
         Probe::Red => "red",
@@ -146,6 +199,27 @@ impl State {
     /// A gate is running for this project.
     pub fn running(&self) -> bool {
         self.running_sha.is_some()
+    }
+
+    /// Which state of [`PostgateState`] this row is in. An open red outranks a running gate.
+    pub fn diagram_state(&self) -> PostgateState {
+        let red = self.red_since_sha.is_some() || self.reported_sha.is_some();
+        match self.red_phase {
+            Some(RedPhase::FlakeCheck) => PostgateState::FlakeCheck,
+            Some(RedPhase::Bisect) if self.probe_sha.is_some() => PostgateState::Probe,
+            Some(RedPhase::Bisect) => PostgateState::Bisect,
+            None if red && self.fix_branch.is_some() => PostgateState::FixBranch,
+            None if red && self.revert_sha.is_some() => PostgateState::Reverted,
+            None if red && self.revert_merge_sha.is_some() => PostgateState::Reverting,
+            None if red => PostgateState::Reported,
+            None if self.running() => PostgateState::Running,
+            None if self.held_note.is_some() => PostgateState::Held,
+            None if self.covered_sha.is_some() && self.covered_sha == self.last_attempted_sha => {
+                PostgateState::Covered
+            }
+            None if self.last_green_sha.is_some() => PostgateState::Green,
+            None => PostgateState::Idle,
+        }
     }
 
     /// `tip` was attempted, every gate of it ended without a verdict, and it is still within
@@ -523,6 +597,48 @@ pub async fn record_transition(
     .execute(&mut *conn)
     .await?;
     Ok(true)
+}
+
+/// One `postgate_transitions` row, as `history` hands it to a reader.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Transition {
+    pub at: String,
+    pub to_state: String,
+    pub sha: Option<String>,
+    pub red_groups: Vec<String>,
+    pub reason: Option<String>,
+    pub reverted: bool,
+}
+
+/// `at, to_state, sha, red_groups, reason, reverted`, as stored.
+type TransitionColumns = (String, String, Option<String>, String, Option<String>, bool);
+
+/// The newest `limit` colour changes of `project_id`, newest first.
+pub async fn history(
+    pool: &SqlitePool,
+    project_id: &str,
+    limit: i64,
+) -> sqlx::Result<Vec<Transition>> {
+    let rows: Vec<TransitionColumns> = sqlx::query_as(
+        "SELECT at, to_state, sha, red_groups, reason, reverted \
+         FROM postgate_transitions WHERE project_id = ? \
+         ORDER BY at DESC, id DESC LIMIT ?",
+    )
+    .bind(project_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(at, to_state, sha, groups, reason, reverted)| Transition {
+            at,
+            to_state,
+            sha,
+            red_groups: decode_list(project_id, "red_groups", &groups),
+            reason,
+            reverted,
+        })
+        .collect())
 }
 
 /// The gate running for `sha` passed. A finish for a sha that is not the running one changes
@@ -925,6 +1041,16 @@ pub async fn flake_green(pool: &SqlitePool, project_id: &str, red_sha: &str) -> 
     if done.rows_affected() == 0 {
         return Ok(false);
     }
+    crate::transition::record(
+        &mut *tx,
+        "postgate",
+        project_id,
+        Some("flake_check"),
+        "green",
+        "flake",
+        None,
+    )
+    .await?;
     record_transition(
         &mut tx,
         project_id,
@@ -1104,15 +1230,15 @@ async fn report_inner(
     revert: bool,
 ) -> sqlx::Result<bool> {
     let mut tx = crate::storage::begin_write(pool).await?;
-    let earlier: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT culprit_sha FROM postgate_state \
+    let earlier: Option<(Option<String>, String)> = sqlx::query_as(
+        "SELECT culprit_sha, red_phase FROM postgate_state \
          WHERE project_id = ? AND red_phase IS NOT NULL AND red_sha = ?",
     )
     .bind(project_id)
     .bind(red_sha)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(earlier) = earlier else {
+    let Some((earlier, phase)) = earlier else {
         return Ok(false);
     };
     let none: &[String] = &[];
@@ -1146,6 +1272,19 @@ async fn report_inner(
         return Ok(false);
     }
     let repeats = culprit.is_some() && culprit == earlier.as_deref();
+    if repeats {
+        // Nothing is announced for a repeat, so this row is the only trace of the verdict.
+        crate::transition::record(
+            &mut *tx,
+            "postgate",
+            project_id,
+            Some(&phase),
+            "red",
+            "repeated_culprit",
+            None,
+        )
+        .await?;
+    }
     if revert
         && !repeats
         && let Some(culprit) = culprit
@@ -1825,6 +1964,62 @@ mod tests {
     }
 
     #[test]
+    fn diagram_state_names_held_covered_and_each_step_of_a_red() {
+        let mut state = State::from(Row {
+            project_id: "p".to_owned(),
+            target: "main".to_owned(),
+            last_green_sha: None,
+            last_attempted_sha: None,
+            running_sha: None,
+            running_request_id: None,
+            red_groups: "[]".to_owned(),
+            red_since_sha: None,
+            red_phase: None,
+            red_sha: None,
+            red_base_sha: None,
+            probe_sha: None,
+            probe_request_id: None,
+            probes: "[]".to_owned(),
+            reported_sha: None,
+            culprit_sha: None,
+            candidates: "[]".to_owned(),
+            also_suspect: "[]".to_owned(),
+            revert_merge_sha: None,
+            revert_request_id: None,
+            revert_sha: None,
+            fix_branch: None,
+            fix_run_id: None,
+            covered_sha: None,
+            green_targets: None,
+            running_targets: None,
+            held_note: None,
+            unmeasured_runs: 0,
+        });
+        assert_eq!(state.diagram_state(), PostgateState::Idle);
+
+        state.held_note = Some("busy".to_owned());
+        assert_eq!(state.diagram_state(), PostgateState::Held);
+        state.held_note = None;
+
+        state.covered_sha = Some("c1".to_owned());
+        state.last_attempted_sha = Some("c1".to_owned());
+        assert_eq!(state.diagram_state(), PostgateState::Covered);
+
+        state.red_since_sha = Some("r1".to_owned());
+        state.red_phase = Some(RedPhase::Bisect);
+        assert_eq!(state.diagram_state(), PostgateState::Bisect);
+        state.probe_sha = Some("m1".to_owned());
+        assert_eq!(state.diagram_state(), PostgateState::Probe);
+
+        state.red_phase = None;
+        assert_eq!(state.diagram_state(), PostgateState::Reported);
+        state.revert_merge_sha = Some("m1".to_owned());
+        assert_eq!(state.diagram_state(), PostgateState::Reverting);
+        state.revert_sha = Some("v1".to_owned());
+        assert_eq!(state.diagram_state(), PostgateState::Reverted);
+    }
+
+    #[test]
     fn already_failing_annotates_only_a_red_group_with_the_target_and_red_sha() {
         let mut state = State {
             project_id: "p".to_owned(),
@@ -2329,6 +2524,39 @@ mod tests {
         assert!(flake_green(&pool, "p", "r1").await.unwrap());
         assert!(!flake_green(&pool, "p", "r1").await.unwrap());
         assert_eq!(transitions(&pool).await.len(), 2);
+        assert_eq!(state_moves(&pool).await, ["flake_check>green:flake"]);
+    }
+
+    async fn state_moves(pool: &SqlitePool) -> Vec<String> {
+        crate::transition::list_since(pool, 0, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.entity_kind == "postgate")
+            .map(|row| {
+                let from = row.from_state.unwrap_or_default();
+                format!("{from}>{}:{}", row.to_state, row.cause)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_repeated_culprit_leaves_a_transition_though_nothing_is_announced() {
+        let pool = crate::testdb::fresh_pool().await;
+        red_project(&pool, "g0", "r1").await;
+        sqlx::query("UPDATE postgate_state SET culprit_sha = 'c1' WHERE project_id = 'p'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let verdict = Verdict::Culprit {
+            sha: "c1".to_owned(),
+            also_suspect: Vec::new(),
+        };
+        assert!(report(&pool, "p", "r1", &verdict, "again").await.unwrap());
+        assert_eq!(
+            state_moves(&pool).await,
+            ["flake_check>red:repeated_culprit"]
+        );
     }
 
     /// Conservative: a cover is `→ green` only when there was a red.

@@ -5,6 +5,10 @@
 //! module reads those statements out of any scanned text file and groups them per (table, column),
 //! so the lifecycle is extracted from the code and never drawn by hand.
 //!
+//! A Rust file may also declare a lifecycle in docs: an enum named `*State` (column `enum`), or a
+//! string-array constant `<NAME>_STATES: [&str; N]` (column `const`), whose variants or elements
+//! say "Arrives from `a`" or "Leaves for `b`, `c`".
+//!
 //! Sentinels: a transition whose guard names no literal state comes from `"*"` (any state); one
 //! whose new value is bound at runtime goes to `"?"`. Test files and comment lines are not read.
 
@@ -42,12 +46,98 @@ pub struct Machine {
     /// The literal states only, sorted: neither sentinel is listed.
     pub states: Vec<String>,
     pub transitions: Vec<Transition>,
+    /// The code writes a state that the diagram of this machine does not draw
+    /// ([`KNOWN_STATES`]): the diagram is shown marked, never silently wrong.
+    pub stale: bool,
+}
+
+/// The states each lifecycle diagram draws, per table with a `status` column. A state the núcleo's
+/// code gains marks its machine `stale` and fails the test in `ratchet_tests.rs` until it is added
+/// here, together with its place in the diagram.
+pub(crate) const KNOWN_STATES: [(&str, &[&str]); 5] = [
+    (
+        "job_nodes",
+        &[
+            "pending",
+            "running",
+            "implemented",
+            "passed",
+            "failed",
+            "cancelled",
+            "gate_failed",
+            "gate_errored",
+            "skipped",
+            "superseded",
+            "merging",
+            "conflicted",
+            "reverted",
+            "revert_failed",
+            "orphaned",
+        ],
+    ),
+    (
+        "proposals",
+        &[
+            "pending",
+            "approved",
+            "rejected",
+            "expired",
+            "awaiting_approval",
+            "declined",
+        ],
+    ),
+    (
+        "specs",
+        &[
+            "discovered",
+            "extracting",
+            "extracted",
+            "audited",
+            "queued",
+            "in_progress",
+            "done",
+            "blocked",
+            "needs_owner",
+            "abandoned",
+        ],
+    ),
+    (
+        "task_claims",
+        &["probing", "open", "claimed", "done", "abandoned"],
+    ),
+    (
+        "verify_runs",
+        &[
+            "queued",
+            "running",
+            "passed",
+            "failed",
+            "errored",
+            "infra",
+            "skipped_cached",
+            "superseded",
+        ],
+    ),
+];
+
+/// Whether the diagram of `(table, column)` draws `state`. A machine nothing draws by hand is its
+/// own diagram, so every state of it is known.
+pub(crate) fn drawn(table: &str, column: &str, state: &str) -> bool {
+    if column != "status" || state == ANY || state == COMPUTED {
+        return true;
+    }
+    KNOWN_STATES
+        .iter()
+        .find(|(known, _)| *known == table)
+        .is_none_or(|(_, states)| states.contains(&state))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct States {
     pub machines: Vec<Machine>,
     pub files_read: usize,
+    /// Tables holding a `status` their diagram skeleton does not draw: that diagram is outdated.
+    pub outdated: Vec<String>,
 }
 
 static UPDATE: LazyLock<Regex> = LazyLock::new(|| {
@@ -326,6 +416,18 @@ static ENUM_HEAD: LazyLock<Regex> = LazyLock::new(|| {
         .expect("the enum pattern")
 });
 
+/// The head of a `*_STATES` string array written one element per line, the only shape whose
+/// elements can carry docs.
+static CONST_HEAD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?const[ \t]+(\w+_STATES)[ \t]*:[ \t]*\[[ \t]*&(?:'static[ \t]+)?str[ \t]*;[^\]\n]*\][ \t]*=[ \t]*\[[ \t]*\r?$",
+    )
+    .expect("the state-list pattern")
+});
+
+static ELEMENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""(\w+)""#).expect("the list-element pattern"));
+
 static DOC_EDGE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:arrives from|leaves for)\b").expect("the doc-edge pattern")
 });
@@ -336,8 +438,9 @@ static BACKTICKED: LazyLock<Regex> =
 static VARIANT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([A-Z]\w*)").expect("the variant pattern"));
 
-/// One variant of an enum as written: its name, its line and its doc comment on one line.
-struct EnumVariant {
+/// One declared state (an enum variant or a list element) as written: its name, its line and its
+/// doc comment on one line.
+struct Declared {
     name: String,
     line: usize,
     doc: String,
@@ -345,7 +448,7 @@ struct EnumVariant {
 
 /// The variants of the enum whose head sits on line `head_line` (0-based): whatever starts a line
 /// at brace depth one. Fields of a struct-like variant sit deeper and are not read.
-fn enum_variants(text: &str, head_line: usize) -> Vec<EnumVariant> {
+fn enum_variants(text: &str, head_line: usize) -> Vec<Declared> {
     let mut variants = Vec::new();
     let mut depth = 1usize;
     let mut doc: Vec<String> = Vec::new();
@@ -367,7 +470,7 @@ fn enum_variants(text: &str, head_line: usize) -> Vec<EnumVariant> {
         if depth == 1
             && let Some(caps) = VARIANT.captures(trimmed)
         {
-            variants.push(EnumVariant {
+            variants.push(Declared {
                 name: caps[1].to_string(),
                 line: offset + 1,
                 doc: doc.join(" "),
@@ -390,6 +493,103 @@ fn enum_variants(text: &str, head_line: usize) -> Vec<EnumVariant> {
     variants
 }
 
+/// The edges the docs of `declared` states spell, each anchored at the state whose doc says it.
+/// Only a backticked name that is itself declared counts.
+fn doc_edges(path: &str, declared: &[Declared]) -> Vec<Transition> {
+    let mut transitions: Vec<Transition> = Vec::new();
+    for state in declared {
+        let keywords: Vec<_> = DOC_EDGE.find_iter(&state.doc).collect();
+        for (index, keyword) in keywords.iter().enumerate() {
+            let rest = &state.doc[keyword.end()..];
+            let next = keywords
+                .get(index + 1)
+                .map_or(rest.len(), |next| next.start() - keyword.end());
+            let stop = [rest.find(';'), rest.find(". ")]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(rest.len())
+                .min(next);
+            let arrives = keyword.as_str().to_ascii_lowercase().starts_with("arrives");
+            for named in BACKTICKED.captures_iter(&rest[..stop]) {
+                let other = &named[1];
+                if other == state.name || !declared.iter().any(|d| d.name == other) {
+                    continue;
+                }
+                let (from, to) = if arrives {
+                    (other.to_string(), state.name.clone())
+                } else {
+                    (state.name.clone(), other.to_string())
+                };
+                if transitions.iter().any(|t| t.from == from && t.to == to) {
+                    continue;
+                }
+                transitions.push(Transition {
+                    from,
+                    to,
+                    function: None,
+                    path: path.to_string(),
+                    line: state.line,
+                });
+            }
+        }
+    }
+    transitions
+}
+
+/// The elements of the list whose head sits on line `head_line` (0-based), up to its `]`.
+fn list_elements(text: &str, head_line: usize) -> Vec<Declared> {
+    let mut elements = Vec::new();
+    let mut doc: Vec<&str> = Vec::new();
+    for (offset, line) in text.lines().enumerate().skip(head_line + 1) {
+        let trimmed = line.trim();
+        if let Some(doc_line) = trimmed.strip_prefix("///") {
+            if !doc_line.starts_with('/') {
+                doc.push(doc_line.trim());
+            }
+            continue;
+        }
+        if trimmed.starts_with("//") || trimmed.starts_with("#[") {
+            continue;
+        }
+        let code = trimmed.split("//").next().unwrap_or_default();
+        for caps in ELEMENT.captures_iter(code) {
+            elements.push(Declared {
+                name: caps[1].to_string(),
+                line: offset + 1,
+                doc: doc.join(" "),
+            });
+            doc.clear();
+        }
+        doc.clear();
+        if code.contains(']') {
+            break;
+        }
+    }
+    elements
+}
+
+/// The Rust `*_STATES` string arrays whose elements' docs declare edges, read by the same rules as
+/// [`enum_machines`]: (constant name, every element in order, edges).
+fn const_machines(path: &str, source: &str) -> Vec<(String, Vec<String>, Vec<Transition>)> {
+    if !path.ends_with(".rs") {
+        return Vec::new();
+    }
+    let text = production_part(path, source);
+    let mut found = Vec::new();
+    for caps in CONST_HEAD.captures_iter(text) {
+        let head = caps.get(0).expect("the whole match");
+        let head_line = text[..head.start()].matches('\n').count();
+        let elements = list_elements(text, head_line);
+        let transitions = doc_edges(path, &elements);
+        if !transitions.is_empty() {
+            let names = elements.into_iter().map(|e| e.name).collect();
+            found.push((caps[1].to_string(), names, transitions));
+        }
+    }
+    found
+}
+
 /// The Rust enums named `*State` whose variants' docs declare edges: "Arrives from `A`" is the
 /// edge A -> this variant, "Leaves for `B`, `C`" the edges this variant -> B and C. Each is
 /// (enum name, every variant in declaration order, edges); an edge is anchored at the variant
@@ -408,44 +608,7 @@ pub fn enum_machines(path: &str, source: &str) -> Vec<(String, Vec<String>, Vec<
         let variants = enum_variants(text, head_line);
         let names: Vec<String> = variants.iter().map(|v| v.name.clone()).collect();
 
-        let mut transitions: Vec<Transition> = Vec::new();
-        for variant in &variants {
-            let keywords: Vec<_> = DOC_EDGE.find_iter(&variant.doc).collect();
-            for (index, keyword) in keywords.iter().enumerate() {
-                let rest = &variant.doc[keyword.end()..];
-                let next = keywords
-                    .get(index + 1)
-                    .map_or(rest.len(), |next| next.start() - keyword.end());
-                let stop = [rest.find(';'), rest.find(". ")]
-                    .into_iter()
-                    .flatten()
-                    .min()
-                    .unwrap_or(rest.len())
-                    .min(next);
-                let arrives = keyword.as_str().to_ascii_lowercase().starts_with("arrives");
-                for named in BACKTICKED.captures_iter(&rest[..stop]) {
-                    let other = &named[1];
-                    if other == variant.name || !names.iter().any(|name| name == other) {
-                        continue;
-                    }
-                    let (from, to) = if arrives {
-                        (other.to_string(), variant.name.clone())
-                    } else {
-                        (variant.name.clone(), other.to_string())
-                    };
-                    if transitions.iter().any(|t| t.from == from && t.to == to) {
-                        continue;
-                    }
-                    transitions.push(Transition {
-                        from,
-                        to,
-                        function: None,
-                        path: path.to_string(),
-                        line: variant.line,
-                    });
-                }
-            }
-        }
+        let transitions = doc_edges(path, &variants);
         if !transitions.is_empty() {
             found.push((caps[1].to_string(), names, transitions));
         }
@@ -459,6 +622,7 @@ fn is_test_path(path: &str) -> bool {
         || path.contains("/tests/")
         || name.ends_with(".test.ts")
         || name.ends_with(".test.tsx")
+        || name.ends_with("_tests.rs")
         || name.ends_with("_test.go")
         || name.ends_with("_test.py")
         || name.starts_with("test_")
@@ -470,7 +634,7 @@ pub fn machines(root: &Path) -> std::io::Result<States> {
     super::collect(root, root, &mut files)?;
     files.sort();
     let mut grouped: BTreeMap<(String, String), Vec<Transition>> = BTreeMap::new();
-    let mut variants: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut declared_states: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     let mut files_read = 0;
     for path in files {
         if !super::scanned(&path) || is_test_path(&path) {
@@ -481,13 +645,33 @@ pub fn machines(root: &Path) -> std::io::Result<States> {
         for (table, column, transition) in transitions(&path, &source) {
             grouped.entry((table, column)).or_default().push(transition);
         }
-        for (name, names, edges) in enum_machines(&path, &source) {
-            let key = (name, "enum".to_string());
-            variants.entry(key.clone()).or_default().extend(names);
-            grouped.entry(key).or_default().extend(edges);
+        for (column, documented) in [
+            ("enum", enum_machines(&path, &source)),
+            ("const", const_machines(&path, &source)),
+        ] {
+            for (name, names, edges) in documented {
+                let key = (name, column.to_string());
+                declared_states
+                    .entry(key.clone())
+                    .or_default()
+                    .extend(names);
+                grouped.entry(key).or_default().extend(edges);
+            }
+        }
+        // A branch's states are a declared list, not SQL literals: most of its writes bind them.
+        if path.ends_with("tree_job/model.rs") {
+            let declared = branch_states(&source);
+            if !declared.is_empty() {
+                let key = ("tree_branches".to_string(), "state".to_string());
+                declared_states
+                    .entry(key.clone())
+                    .or_default()
+                    .extend(declared);
+                grouped.entry(key).or_default();
+            }
         }
     }
-    let machines = grouped
+    let machines: Vec<Machine> = grouped
         .into_iter()
         .map(|((table, column), mut transitions)| {
             transitions.sort_by(|a, b| {
@@ -499,22 +683,67 @@ pub fn machines(root: &Path) -> std::io::Result<States> {
                 .flat_map(|t| [t.from.clone(), t.to.clone()])
                 .filter(|state| state != ANY && state != COMPUTED)
                 .collect();
-            if let Some(declared) = variants.remove(&(table.clone(), column.clone())) {
+            if let Some(declared) = declared_states.remove(&(table.clone(), column.clone())) {
                 states.extend(declared);
             }
+            // Only the núcleo's own writes: another project's `proposals` is not the diagram's.
+            let stale = transitions
+                .iter()
+                .filter(|t| t.path.starts_with("core/src/"))
+                .flat_map(|t| [&t.from, &t.to])
+                .any(|state| !drawn(&table, &column, state));
             Machine {
                 table,
                 column,
                 states: states.into_iter().collect(),
                 transitions,
+                stale,
             }
         })
         .collect();
+    // The skeletons are this repository's: a mapped project that carries none is never outdated.
+    let outdated = if root.join(SKELETON).is_file() {
+        machines
+            .iter()
+            .filter(|m| m.column == "status")
+            .filter(|m| !crate::transition::skeleton::unknown(&m.table, &m.states).is_empty())
+            .map(|m| m.table.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(States {
         machines,
         files_read,
+        outdated,
     })
 }
+
+const SKELETON: &str = "core/src/transition/skeleton.rs";
+
+/// The string literals of `BRANCH_STATES`.
+fn branch_states(source: &str) -> Vec<String> {
+    let Some((_, after)) = source.split_once("const BRANCH_STATES") else {
+        return Vec::new();
+    };
+    let Some((_, list)) = after.split_once("= [") else {
+        return Vec::new();
+    };
+    let list = list.split_once(']').map_or(list, |(list, _)| list);
+    list.split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(test)]
+#[path = "../transition/ratchet_tests.rs"]
+mod transition_ratchet;
+
+#[cfg(test)]
+#[path = "ratchet_tests.rs"]
+mod ratchet_tests;
 
 #[cfg(test)]
 mod tests {
@@ -743,6 +972,119 @@ mod tests {
         assert_eq!(machine.states, ["Done", "Lonely", "Open"]);
         assert_eq!(machine.transitions.len(), 1);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_state_the_skeleton_does_not_know_marks_the_table_outdated() {
+        let root = scratch("outdated");
+        write(
+            &root,
+            "a.rs",
+            "fn one() { q(\"UPDATE runs SET status = 'levitating' WHERE status = 'running'\"); }\n",
+        );
+        assert!(
+            machines(&root).expect("walk").outdated.is_empty(),
+            "a project without the skeleton is never outdated"
+        );
+        write(&root, SKELETON, "");
+
+        assert_eq!(machines(&root).expect("walk").outdated, ["runs"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Diagramas vivos spec §0.2: the code gaining a state the skeleton does not know fails here.
+    #[test]
+    fn this_repository_has_no_state_its_skeleton_does_not_know() {
+        let found = machines(&repository()).expect("the repository should be readable");
+
+        for machine in found.machines.iter().filter(|m| m.column == "status") {
+            assert_eq!(
+                crate::transition::skeleton::unknown(&machine.table, &machine.states),
+                Vec::<&str>::new(),
+                "add these states of {} to transition/skeleton.rs",
+                machine.table
+            );
+        }
+        assert!(found.outdated.is_empty());
+    }
+
+    #[test]
+    fn the_branch_states_are_read_from_their_declared_list() {
+        let root = scratch("branches");
+        write(
+            &root,
+            "tree_job/model.rs",
+            "pub const BRANCH_STATES: [&str; 2] = [\n    \"queued\",\n    \"open\",\n];\n",
+        );
+
+        let found = machines(&root).expect("walk");
+
+        assert_eq!(found.machines[0].table, "tree_branches");
+        assert_eq!(found.machines[0].states, ["open", "queued"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A `*_STATES` list draws the edges its elements' docs say, and every element is a state; one
+    /// with no edge, or in a test-module tail, is not a machine.
+    #[test]
+    fn a_documented_state_list_is_a_machine_and_a_quiet_or_test_tail_one_is_not() {
+        let source = "pub const JOB_STATES: [&str; 4] = [\n    /// Leaves for `done`, `gone`.\n    \"open\",\n    /// Arrives from `open`. Also see `lonely`.\n    \"done\",\n    \"lost\",\n    \"lonely\",\n];\n";
+        let quiet = "const PANEL_STATES: [&str; 2] = [\n    \"open\",\n    \"closed\",\n];\nconst LINE_STATES: [&str; 1] = [\"a\"];\n";
+        let tail = format!("fn real() {{}}\n\n#[cfg(test)]\nmod tests {{\n{source}}}\n");
+
+        let found = const_machines("a.rs", source);
+
+        assert_eq!(found.len(), 1, "{found:?}");
+        let (name, states, edges) = &found[0];
+        assert_eq!(name, "JOB_STATES");
+        assert_eq!(states, &["open", "done", "lost", "lonely"]);
+        let edges: Vec<(&str, &str, usize)> = edges
+            .iter()
+            .map(|t| (t.from.as_str(), t.to.as_str(), t.line))
+            .collect();
+        assert_eq!(edges, [("open", "done", 3)]);
+        assert!(const_machines("a.rs", quiet).is_empty());
+        assert!(const_machines("a.rs", &tail).is_empty());
+        assert!(const_machines("a.ts", source).is_empty(), "Rust only");
+    }
+
+    /// The tree branch lifecycle, read from this repository's docs: its declared edges are exactly
+    /// the moves the engine allows a code-layer branch.
+    #[test]
+    fn this_repository_s_branch_state_list_is_a_machine_matching_the_engine() {
+        use crate::tree_job::engine::can_transition;
+        use crate::tree_job::model::BRANCH_STATES;
+        let root = repository();
+
+        let found = machines(&root).expect("the repository should be readable");
+
+        let branch = found
+            .machines
+            .iter()
+            .find(|m| m.table == "BRANCH_STATES" && m.column == "const")
+            .expect("the BRANCH_STATES machine");
+        for state in BRANCH_STATES {
+            assert!(branch.states.iter().any(|s| s == state), "missing {state}");
+        }
+        let declared: BTreeSet<(&str, &str)> = branch
+            .transitions
+            .iter()
+            .map(|t| (t.from.as_str(), t.to.as_str()))
+            .collect();
+        for edge in [
+            ("open", "building"),
+            ("building", "gating"),
+            ("gating", "green"),
+            ("green", "merged"),
+        ] {
+            assert!(declared.contains(&edge), "missing {edge:?}: {declared:?}");
+        }
+        let allowed: BTreeSet<(&str, &str)> = BRANCH_STATES
+            .iter()
+            .flat_map(|&from| BRANCH_STATES.iter().map(move |&to| (from, to)))
+            .filter(|(from, to)| can_transition("code", from, to))
+            .collect();
+        assert_eq!(declared, allowed);
     }
 
     /// AC7
