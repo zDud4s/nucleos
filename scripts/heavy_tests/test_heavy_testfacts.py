@@ -148,6 +148,31 @@ class RowTests(unittest.TestCase):
         self.assertIn("FLAKY", err.getvalue())
         self.assertIn("judge_deadline", err.getvalue())
 
+    def test_flaky_names_are_logged_capped_at_eight(self):
+        f = feed("nextest", NEXTEST_FLAKY)
+        row = {"run_s": 10.0}
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            heavy._log_test_facts(row, f, False)
+        self.assertEqual(row["tests_flaky_names"], f.flaky_names())
+        self.assertIn("judge_deadline", " ".join(row["tests_flaky_names"]))
+
+        class Many:
+            def fields(self, run_s):
+                return {}
+
+            def flaky_names(self):
+                return [f"t{i}" for i in range(12)]
+
+        row = {"run_s": 1.0}
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            heavy._log_test_facts(row, Many(), False)
+        self.assertEqual(row["tests_flaky_names"], [f"t{i}" for i in range(8)])
+
+    def test_no_flaky_names_key_when_none(self):
+        row = {"run_s": 1.0}
+        heavy._log_test_facts(row, feed("go", ""), False)
+        self.assertNotIn("tests_flaky_names", row)
+
     def test_full_false_when_the_variable_is_zero(self):
         row = {"run_s": 1.0}
         with mock.patch.dict("os.environ", {"NUCLEOS_HEAVY_FULL": "0"}):

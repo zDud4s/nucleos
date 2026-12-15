@@ -25,6 +25,8 @@ import { validateBrainSearch, type BrainSearch } from "../brain/search";
 
 export { validateBrainSearch, type BrainSearch };
 import { Segments } from "../brain/Segments";
+import { FolderTree } from "../brain/folders/FolderTree";
+import { useFolderTree } from "../data/brain-folders";
 import { useOpenCaptures } from "../data/captures";
 import { useKnowledge, type Known } from "../data/knowledge";
 import { useLoadoutTools } from "../data/loadout-tools";
@@ -51,7 +53,7 @@ export function Brain() {
   // carries it, so back/forward and shared links keep meaning what they say.
   useEffect(() => {
     const remembered = rememberedView();
-    if (rawView !== undefined || remembered === null || remembered === "list") return;
+    if (rawView !== undefined || remembered === null || remembered === "folders") return;
     void navigate({
       to: "/brain",
       search: (prev: Record<string, unknown>) => brainSearch({ ...validateBrainSearch(prev), view: remembered }),
@@ -109,6 +111,12 @@ export function Brain() {
         <div className="brain-page">
           <AreasView slug={area} onSlug={showArea} />
         </div>
+      ) : view === "folders" ? (
+        <div className="brain-page">
+          <Capture />
+          <FolderTree onItem={showItem} />
+          <BrainItemPanel item={item} onItem={showItem} onClose={closeItem} />
+        </div>
       ) : (
         <div className="brain-page">
           <Capture />
@@ -139,6 +147,8 @@ function Tally() {
     (knowledge.data?.filter((row) => row.status === "proposed").length ?? 0) +
     (Array.isArray(tools.data) ? tools.data.length : 0);
   const open = asked.data?.length ?? 0;
+  const folders = useFolderTree();
+  const unfiled = folders.data?.unfiled ?? 0;
   return (
     <p className="brain-tally">
       <span>
@@ -169,7 +179,43 @@ function Tally() {
           </span>
         )
       )}
+      {folders.isError ? (
+        <span className="brain-tally-asks" title="The unfiled count could not be read">
+          <b>—</b> unfiled
+        </span>
+      ) : (
+        unfiled > 0 && (
+          <span className="brain-tally-asks">
+            <b>{unfiled}</b> unfiled
+          </span>
+        )
+      )}
     </p>
+  );
+}
+
+/** The item picked in the folder tree, in the same aside the List view uses. */
+function BrainItemPanel({
+  item,
+  onItem,
+  onClose,
+}: {
+  item?: string;
+  onItem: (item: string) => void;
+  onClose: () => void;
+}) {
+  const ref = parseItem(item);
+  if (ref === null) return null;
+  return (
+    <aside className="brain-aside" aria-label="Selected">
+      <div className="brain-aside-bar">
+        <button type="button" className="brain-aside-close" onClick={onClose}>
+          <X aria-hidden="true" size={14} strokeWidth={2} />
+          Close
+        </button>
+      </div>
+      <ItemPanel item={ref} onItem={onItem} />
+    </aside>
   );
 }
 
@@ -177,16 +223,17 @@ function Tally() {
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 
 const VIEWS: readonly (readonly [BrainView, string])[] = [
+  ["folders", "Folders"],
   ["list", "List"],
   ["graph", "Graph"],
-  ["areas", "Areas"],
+  ["areas", "Principles"],
 ];
 
 /** What goes back into the address: no empty keys, and the default view left out. */
 function brainSearch(search: BrainSearch): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (search.capture !== undefined) out.capture = search.capture;
-  if (search.view !== "list") out.view = search.view;
+  if (search.view !== "folders") out.view = search.view;
   if (search.item !== undefined) out.item = search.item;
   // The area belongs to the areas view alone; leaving it must not leave the slug behind.
   if (search.area !== undefined && search.view === "areas") out.area = search.area;
@@ -344,13 +391,15 @@ export function BrainGraphView({
   const knowledge = useKnowledge();
   const projects = useProjects();
   const themes = useGraphThemes();
+  const folderTree = useFolderTree(filters.nodeKinds.has("folder"));
   const knownRows = knowledge.data ?? EMPTY_KNOWLEDGE;
   const projectRows = projects.data;
   const canvasHeight = useElementHeight(stage);
 
   const model = useMemo(
-    () => (graph.data === undefined ? null : buildModel(graph.data, knownRows, projectRows, filters, themes)),
-    [graph.data, knownRows, projectRows, filters, themes],
+    () =>
+      graph.data === undefined ? null : buildModel(graph.data, knownRows, projectRows, filters, themes, folderTree.data),
+    [graph.data, knownRows, projectRows, filters, themes, folderTree.data],
   );
 
   const ref = parseItem(item);

@@ -42,6 +42,10 @@ pub struct Report {
     pub commands: Vec<String>,
     /// The paths a leaf asks the daemon to delete (it may not delete them itself).
     pub pending_deletions: Vec<String>,
+    /// The new `tests.groups` groups a leaf asks the daemon to add to `nucleos.tests.yaml` (it may
+    /// not edit that governed file): one fenced yaml block each, the group as it sits under
+    /// `tests.groups`.
+    pub shared_rows: Vec<String>,
     pub open_items: String,
     pub contract_request: String,
     pub blocked_reason: String,
@@ -97,7 +101,7 @@ pub fn parse_report(text: &str) -> Report {
         contract_used.clear();
     }
 
-    Report {
+    let mut report = Report {
         node_id: header("Node ID").to_string(),
         root_id: header("Root ID").to_string(),
         status: header("Status").to_lowercase(),
@@ -111,10 +115,55 @@ pub fn parse_report(text: &str) -> Report {
         files: items(&body("files touched")),
         commands: items(&body("commands for the root")),
         pending_deletions: items(&body("pending deletions")),
+        shared_rows: fenced_blocks(&body("shared rows")),
         open_items: prose("open items / next step"),
         contract_request: prose("contract request"),
         blocked_reason: prose("blocked reason"),
         line_count: lines.iter().filter(|line| !line.trim().is_empty()).count(),
+    };
+    keep_red_expected(&mut report, &cleaned);
+    report
+}
+
+impl Report {
+    /// The tests the node declared as red on purpose (`red_expected: [a, b]`); empty when none.
+    pub fn red_expected(&self) -> Vec<String> {
+        parse_red_expected(&render_handoff(self))
+    }
+}
+
+/// The names on every `red_expected: [a, b]` line of `text`, without repeats. The line may be a
+/// bullet and may be wrapped in backticks, and so may each name.
+fn parse_red_expected(text: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line = strip_bullet(line.trim()).trim_start_matches('`');
+        let Some((list, _)) = line
+            .strip_prefix("red_expected:")
+            .and_then(|rest| rest.trim_start_matches([' ', '\t', '`']).strip_prefix('['))
+            .and_then(|rest| rest.rsplit_once(']'))
+        else {
+            continue;
+        };
+        for name in list.split(',') {
+            let name = name.trim_matches([' ', '\t', '`', '"', '\'']);
+            if !is_none(name) && !names.iter().any(|known| known == name) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    names
+}
+
+/// The daemon rewrites a handoff with [`render_handoff`], which drops a header line or a section it
+/// does not know; a declaration found only there is repeated under the decisions so it survives.
+fn keep_red_expected(report: &mut Report, text: &str) {
+    let declared = parse_red_expected(text);
+    let kept = report.red_expected();
+    if declared.iter().any(|name| !kept.contains(name)) {
+        report
+            .decisions
+            .push(format!("red_expected: [{}]", declared.join(", ")));
     }
 }
 
@@ -214,7 +263,8 @@ pub fn render_handoff(report: &Report) -> String {
          Contract used: {}\n\n## Summary\n{}\n\n## What was done\n{}\n\n## Decisions\n{}\n\n\
          ## Files touched\n{}\n\n## Commands for the root\n{}\n\n\
          ## Pending deletions\n{}\n\n\
-         ## Open items / next step\n{}\n\n## Contract request\n{}\n\n## Blocked reason\n{}\n",
+         ## Open items / next step\n{}\n\n## Contract request\n{}\n\n## Blocked reason\n{}\n\n\
+         ## Shared rows\n{}\n",
         report.node_id,
         report.root_id,
         report.status,
@@ -230,7 +280,43 @@ pub fn render_handoff(report: &Report) -> String {
         or_none(&report.open_items),
         or_none(&report.contract_request),
         or_none(&report.blocked_reason),
+        render_blocks(&report.shared_rows),
     )
+}
+
+/// The body of each fenced code block of `text`, in order, without the fence lines. An unclosed
+/// fence ends at the end of the text; an empty block is dropped.
+fn fenced_blocks(text: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut open: Option<Vec<&str>> = None;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            match open.take() {
+                Some(lines) => blocks.push(lines),
+                None => open = Some(Vec::new()),
+            }
+        } else if let Some(lines) = open.as_mut() {
+            lines.push(line);
+        }
+    }
+    blocks.extend(open);
+    blocks
+        .into_iter()
+        .map(|lines| lines.join("\n").trim_matches('\n').to_owned())
+        .filter(|block| !block.trim().is_empty())
+        .collect()
+}
+
+/// The inverse of [`fenced_blocks`]: each block fenced as yaml, or `none` when there are none.
+fn render_blocks(blocks: &[String]) -> String {
+    if blocks.is_empty() {
+        return "none".to_owned();
+    }
+    blocks
+        .iter()
+        .map(|block| format!("```yaml\n{block}\n```"))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// Removes every closed `<!-- ... -->`, across lines. An unclosed `<!--` stays as text.
@@ -395,6 +481,54 @@ None.
             "expected {fragment:?} in {:?}",
             found[0]
         );
+    }
+
+    fn with_decision(line: &str) -> String {
+        FILLED.replace("- kept it pure", line)
+    }
+
+    #[test]
+    fn red_expected_is_read_from_a_line_in_a_section() {
+        let report = parse_report(&with_decision("- red_expected: [a::one, two]"));
+        assert_eq!(report.red_expected(), ["a::one", "two"]);
+    }
+
+    #[test]
+    fn red_expected_is_empty_when_absent_or_none() {
+        assert!(parse_report(FILLED).red_expected().is_empty());
+        for line in [
+            "red_expected: []",
+            "red_expected: none",
+            "red_expected: [none]",
+            "close with `red_expected: [<names>]`",
+        ] {
+            let report = parse_report(&with_decision(line));
+            assert!(report.red_expected().is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn red_expected_ignores_whitespace_and_backticks() {
+        for line in [
+            "- `red_expected: [ a::one ,two ]`",
+            "red_expected:   [`a::one`, `two`,]",
+        ] {
+            let report = parse_report(&with_decision(line));
+            assert_eq!(report.red_expected(), ["a::one", "two"], "{line}");
+        }
+    }
+
+    #[test]
+    fn a_red_expected_header_line_survives_the_rewrite_of_the_handoff() {
+        let text = FILLED.replace(
+            "Contract used: A1, E2 B3",
+            "Contract used: A1, E2 B3\nred_expected: [two]",
+        );
+        let report = parse_report(&text);
+        assert_eq!(report.red_expected(), ["two"]);
+        let rewritten = parse_report(&render_handoff(&report));
+        assert_eq!(rewritten.red_expected(), ["two"]);
+        assert_eq!(rewritten.decisions, report.decisions);
     }
 
     #[test]
@@ -701,6 +835,9 @@ none
 
 ## Blocked reason
 none
+
+## Shared rows
+none
 "
         );
     }
@@ -719,6 +856,7 @@ none
             "## Open items / next step\nnone\n",
             "## Contract request\nnone\n",
             "## Blocked reason\nnone\n",
+            "## Shared rows\nnone\n",
         ] {
             assert!(rendered.contains(expected), "{expected:?} in {rendered:?}");
         }
@@ -765,6 +903,40 @@ none
                 .is_empty()
         );
         assert!(parse_report(FILLED).pending_deletions.is_empty());
+    }
+
+    /// A leaf may not edit `nucleos.tests.yaml`, so it declares its new groups as fenced yaml blocks;
+    /// the daemon's rewrite of the handoff must keep them.
+    #[test]
+    fn shared_rows_survive_parse_then_render() {
+        let text = format!(
+            "{FILLED}\n## Shared rows\n```yaml\n    extra:\n      paths: [core/src/x.rs]\n```\n\n\
+             ```yaml\n    other:\n      paths: [core/src/y.rs]\n```\n"
+        );
+        let parsed = parse_report(&text);
+        assert_eq!(
+            parsed.shared_rows,
+            vec![
+                "    extra:\n      paths: [core/src/x.rs]",
+                "    other:\n      paths: [core/src/y.rs]"
+            ]
+        );
+
+        let rendered = render_handoff(&parsed);
+        assert!(
+            rendered.contains("## Shared rows\n```yaml\n    extra:\n"),
+            "got {rendered:?}"
+        );
+        assert_eq!(parse_report(&rendered).shared_rows, parsed.shared_rows);
+
+        assert!(
+            parse_report("## Shared rows\nnone\n")
+                .shared_rows
+                .is_empty()
+        );
+        assert!(parse_report(FILLED).shared_rows.is_empty());
+        let empty = render_handoff(&parse_report(FILLED));
+        assert!(empty.ends_with("## Shared rows\nnone\n"), "got {empty:?}");
     }
 
     #[test]

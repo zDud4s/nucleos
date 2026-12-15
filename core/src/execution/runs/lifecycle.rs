@@ -20,6 +20,8 @@ pub(super) struct RunStopRow {
     pub(super) status: String,
     pub(super) mode: String,
     pub(super) exit_code: Option<i64>,
+    /// Not selected: filled from the run-output reader after the fetch.
+    #[sqlx(default)]
     pub(super) stderr: Option<String>,
     pub(super) successor_run_id: Option<i64>,
     pub(super) created_at: String,
@@ -79,8 +81,8 @@ pub async fn get_run_stop(
     Path(id): Path<i64>,
     Query(query): Query<StopQuery>,
 ) -> Result<Json<crate::execution::run_stop::RunStopResponse>, StatusCode> {
-    let row = sqlx::query_as::<_, RunStopRow>(
-        "SELECT status, mode, exit_code, stderr, successor_run_id, created_at, completed_at
+    let mut row = sqlx::query_as::<_, RunStopRow>(
+        "SELECT status, mode, exit_code, successor_run_id, created_at, completed_at
          FROM runs WHERE id = ?",
     )
     .bind(id)
@@ -88,6 +90,9 @@ pub async fn get_run_stop(
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .ok_or(StatusCode::NOT_FOUND)?;
+    row.stderr = super::run_output::stderr(&state.pool, id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let kind = crate::execution::run_stop::derive_kind(&row.status)
         .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -185,20 +190,25 @@ pub(super) async fn record_the_cut_stream(pool: &sqlx::SqlitePool, id: i64, seen
     let answer = cut_chat_answer(seen);
     // A chat turn's `stdout` is its answer (the chat reads it as such), so it gets the extracted
     // assistant text, or NULL when there is none; every other run keeps the raw stream.
-    let written = sqlx::query(
-        "UPDATE runs SET stdout = CASE WHEN chat_id IS NOT NULL THEN ? ELSE ? END, num_turns = ?, input_tokens = ?, cache_read_tokens = ?, \
-         cache_creation_tokens = ?, context_peak = ?, tools_used = ? WHERE id = ? AND stdout IS NULL",
-    )
-    .bind(answer)
-    .bind(seen)
-    .bind(usage.num_turns)
-    .bind(usage.input_tokens)
-    .bind(usage.cache_read_tokens)
-    .bind(usage.cache_creation_tokens)
-    .bind(peak_of(seen))
-    .bind(tools_of(seen))
-    .bind(id)
-    .execute(pool)
+    // Guarded by `stdout IS NULL`, so a repeat after a landed write matches nothing.
+    let peak = peak_of(seen);
+    let tools = tools_of(seen);
+    let written = crate::storage::retry_write(|| {
+        sqlx::query(
+            "UPDATE runs SET stdout = CASE WHEN chat_id IS NOT NULL THEN ? ELSE ? END, num_turns = ?, input_tokens = ?, cache_read_tokens = ?, \
+             cache_creation_tokens = ?, context_peak = ?, tools_used = ? WHERE id = ? AND stdout IS NULL",
+        )
+        .bind(answer.clone())
+        .bind(seen)
+        .bind(usage.num_turns)
+        .bind(usage.input_tokens)
+        .bind(usage.cache_read_tokens)
+        .bind(usage.cache_creation_tokens)
+        .bind(peak)
+        .bind(tools.clone())
+        .bind(id)
+        .execute(pool)
+    })
     .await;
     match written {
         Ok(done) if done.rows_affected() == 1 => append_run_events(pool, id, seen).await,
@@ -226,12 +236,18 @@ async fn write_terminal_status(
     status: &str,
     now: &str,
 ) -> sqlx::Result<sqlx::sqlite::SqliteQueryResult> {
-    sqlx::query("UPDATE runs SET status = ?, completed_at = ? WHERE id = ? AND status = 'running'")
+    // One autocommit statement, and a compare-and-set: a busy attempt did not apply it, and a
+    // repeat after a landed one would match no row, so retrying on a busy database is safe.
+    crate::storage::retry_write(|| {
+        sqlx::query(
+            "UPDATE runs SET status = ?, completed_at = ? WHERE id = ? AND status = 'running'",
+        )
         .bind(status)
         .bind(now)
         .bind(id)
         .execute(pool)
-        .await
+    })
+    .await
 }
 
 /// Terminates an in-flight run: aborts its task (which, via `kill_on_drop`, kills the CLI process)
@@ -256,21 +272,16 @@ pub async fn finalize_termination(state: &AppState, id: i64, status: &str) -> bo
             h.abort();
             let now = chrono::Utc::now().to_rfc3339();
             // First writer wins: no rows means the run finalised itself while this call was on its
-            // way, which is an outcome, not a failure — nothing to retry and nothing to report. An
-            // ERROR is retried a few times, since no second cancel can reach the gone handle.
-            let mut result = write_terminal_status(&state.pool, id, status, &now).await;
-            for wait_ms in [100u64, 400, 1600] {
-                if result.is_ok() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
-                result = write_terminal_status(&state.pool, id, status, &now).await;
-            }
+            // way, which is an outcome, not a failure — nothing to retry and nothing to report. A
+            // busy ERROR is retried, since no second cancel can reach the gone handle.
+            // The retry on a busy database lives in `write_terminal_status`.
+            let result = write_terminal_status(&state.pool, id, status, &now).await;
             warn_on_terminal_write_err(&result, id, status);
             // Only for the terminator that won: no rows means the body wrote its own real result.
             let won = matches!(&result, Ok(done) if done.rows_affected() == 1);
             // After the CAS and only for the winner: a woken reader finds the new status.
             if won {
+                super::run_events::wake(id);
                 nucleos_base::wake::bump(nucleos_base::wake::Topic::Runs);
             }
             if won && let Some(stream) = stream {
@@ -504,7 +515,7 @@ pub(super) fn transcript_retention_days() -> i64 {
 }
 
 /// How many `run_events` rows one DELETE of the transcript prune removes.
-const PRUNE_BATCH: u64 = 500;
+pub(super) const PRUNE_BATCH: u64 = 500;
 
 /// What one retention pass removed.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -673,11 +684,12 @@ pub(super) async fn prune_scope_in_batches(
     // exempt from this half: their `stdout` is the reply the chat history is rebuilt from.
     // Batched like the events above; the guard shrinks the selection each pass, so the loop ends.
     let update_sql = format!(
-        "UPDATE runs SET stdout = NULL, stderr = NULL, gate_output = NULL
+        "UPDATE runs SET stdout = NULL, stderr = NULL, stdout_ref = NULL, stderr_ref = NULL, gate_output = NULL
           WHERE id IN (SELECT id FROM runs
                         WHERE {past_the_window}
                           AND (mode IS NULL OR mode <> 'assistant')
-                          AND (stdout IS NOT NULL OR stderr IS NOT NULL OR gate_output IS NOT NULL)
+                          AND (stdout IS NOT NULL OR stderr IS NOT NULL OR gate_output IS NOT NULL
+                               OR stdout_ref IS NOT NULL OR stderr_ref IS NOT NULL)
                         LIMIT {batch})"
     );
     let mut runs = 0;
@@ -708,9 +720,9 @@ pub(super) async fn prune_scope_in_batches(
 pub(super) const RETENTION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// How long after the retention loop starts before the first automatic backup is considered. The
-/// copy is a full, unthrottled `VACUUM INTO`, which on top of startup work stalls every statement.
+/// copy reads the whole database, which on top of startup work slows every statement.
 pub(super) const AUTO_BACKUP_STARTUP_GRACE: std::time::Duration =
-    std::time::Duration::from_secs(15 * 60);
+    std::time::Duration::from_secs(30 * 60);
 
 /// When automatic backups are considered: once the startup grace is over, then every
 /// [`RETENTION_INTERVAL`].
@@ -721,12 +733,36 @@ pub(super) fn auto_backup_ticker() -> tokio::time::Interval {
     )
 }
 
-/// The only caller of [`run_auto_backup_step`] in the daemon, so automatic copies never overlap.
+/// `main` calls it once startup's resumes are done; [`auto_backup_gate`] waits for it.
+pub use nucleos_base::maintenance::mark_startup_settled;
+
+/// Whether an automatic backup may start now: startup has settled, the shared pool is idle and no
+/// other maintenance task runs. The guard is held for the whole copy; `None` skips the tick.
+pub(super) fn auto_backup_gate(
+    pool: &sqlx::SqlitePool,
+    lock: &nucleos_base::maintenance::MaintenanceLock,
+    startup_settled: bool,
+) -> Option<nucleos_base::maintenance::MaintenanceGuard> {
+    if !startup_settled {
+        return None;
+    }
+    lock.try_acquire_when_idle(pool)
+}
+
+/// The only caller of [`run_auto_backup_step`] in the daemon, always behind [`auto_backup_gate`].
 async fn run_auto_backup_loop(pool: &sqlx::SqlitePool) {
     let mut ticker = auto_backup_ticker();
     let mut failing = false;
     loop {
         ticker.tick().await;
+        let Some(_guard) = auto_backup_gate(
+            pool,
+            nucleos_base::maintenance::global(),
+            nucleos_base::maintenance::startup_settled(),
+        ) else {
+            tracing::debug!("backup: not a quiet moment; skipping this tick");
+            continue;
+        };
         run_auto_backup_step(pool, chrono::Utc::now(), &mut failing).await;
     }
 }
@@ -810,6 +846,7 @@ async fn run_retention_sweeps(
 ) {
     let mut ticker = tokio::time::interval(RETENTION_INTERVAL);
     let mut last_consolidated: Option<std::time::Instant> = None;
+    let mut orphan_cursor: Option<String> = None;
     loop {
         ticker.tick().await;
         let now = chrono::Utc::now();
@@ -832,6 +869,23 @@ async fn run_retention_sweeps(
                 "runs: worktree and shadow transcripts past the short retention window"
             ),
             Err(error) => tracing::warn!(%error, "runs: bulk transcript retention sweep failed"),
+        }
+        // Large JSON columns of finished tree jobs, closed work nodes and old verify output.
+        match super::retention::prune_hot_rows(&state.pool, now).await {
+            Ok(pruned) if pruned == super::retention::PrunedHotRows::default() => {}
+            Ok(pruned) => tracing::info!(
+                tree_jobs = pruned.tree_jobs,
+                work_nodes = pruned.work_nodes,
+                verify_outputs = pruned.verify_outputs,
+                "runs: hot-table JSON columns past the retention window"
+            ),
+            Err(error) => tracing::warn!(%error, "runs: hot-row retention sweep failed"),
+        }
+        // Blob files no row refers to any more (a crash between file and row, or a row the sweep
+        // above just cleared). One batch an hour, resuming from where the last one stopped.
+        match super::run_output::sweep_batch(&state.pool, orphan_cursor.take()).await {
+            Ok(next) => orphan_cursor = next,
+            Err(error) => tracing::warn!(%error, "runs: orphan blob sweep failed"),
         }
         if let Some(data) = crate::daemon_client::data_dir() {
             match crate::execution::output_filter::prune_logs(
@@ -875,6 +929,7 @@ async fn run_retention_sweeps(
             Ok(pruned) => tracing::info!(pruned, "vcs: outputs past the retention window"),
             Err(error) => tracing::warn!(%error, "vcs: retention sweep failed"),
         }
+        crate::retention::sweep(&state.pool, now).await;
         match crate::brief::prune(&state.pool, crate::brief::retention_days(), now).await {
             Ok(0) => {}
             Ok(pruned) => {
@@ -927,6 +982,16 @@ async fn run_retention_sweeps(
             consolidation
                 .step_if_due(&state.pool, now, &mut last_consolidated)
                 .await;
+        }
+        // Hands back a slice of the freelist (G12) when the pool is idle; a no-op until a requested
+        // compaction has switched the file to incremental auto-vacuum. Before the checkpoint, so
+        // its pages are folded in with the rest.
+        match nucleos_base::maintenance::vacuum::incremental_vacuum_step(&state.pool).await {
+            Ok(nucleos_base::maintenance::vacuum::VacuumStep::Freed(pages)) => {
+                tracing::info!(pages, "storage: incremental vacuum returned free pages")
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "storage: incremental vacuum failed"),
         }
         // Last, so the pass's deletes are in the file before the log is folded back into it.
         // Best-effort: a reader holding the log open just means the next hour tries again.
@@ -1037,6 +1102,61 @@ mod terminal_write_ratchet {
             offenders.is_empty(),
             "terminal writes discarded with `let _ =`; use storage::settle_write: {offenders:#?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod busy_retry_tests {
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+    use sqlx::{Connection, Executor};
+
+    /// A terminal status write that meets a briefly held write lock lands on a later attempt.
+    /// The pool has no busy_timeout, so the first attempt fails at once with SQLITE_BUSY.
+    #[tokio::test]
+    async fn the_terminal_status_write_retries_through_a_briefly_held_lock() {
+        let db = crate::storage::TempDb::new().await;
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO runs (project_id, cwd, prompt, status, created_at)
+             VALUES ('proj', '/tmp', 'ask', 'running', '2026-01-01T00:00:00+00:00')
+             RETURNING id",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+
+        let options = SqliteConnectOptions::new()
+            .filename(db.path().join("nucleos.db"))
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(std::time::Duration::ZERO);
+        let impatient = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await
+            .unwrap();
+        let mut holder = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        holder.execute("BEGIN IMMEDIATE").await.unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            holder.execute("COMMIT").await.unwrap();
+        });
+
+        let done =
+            super::write_terminal_status(&impatient, id, "completed", "2026-01-01T00:00:01+00:00")
+                .await
+                .expect("the write must outlast the held lock");
+        release.await.unwrap();
+
+        assert_eq!(done.rows_affected(), 1);
+        let status: String = sqlx::query_scalar("SELECT status FROM runs WHERE id = ?")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "completed");
+        impatient.close().await;
+        db.close().await;
     }
 }
 

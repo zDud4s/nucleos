@@ -76,7 +76,11 @@ def forced(environ=None) -> bool:
     return (environ if environ is not None else os.environ).get("NUCLEOS_HEAVY_FORCE") == "1"
 
 
-_FINAL_GATE_TREE = re.compile(r"/\.nucleos/worktrees/(?:postgate|integration)-[^/]+(?:/|$)")
+# Matches the old `/.nucleos/worktrees/<kind>-*` and the daemon's `/.nucleos-trees/<project>/<kind>-*`.
+_FINAL_GATE_TREE = re.compile(
+    r"/\.nucleos/worktrees/(?:postgate|integration)-[^/]+(?:/|$)"
+    r"|/\.nucleos-trees/[^/]+/(?:postgate|integration)-[^/]+(?:/|$)"
+)
 
 
 def final_gate_tree(cwd) -> bool:

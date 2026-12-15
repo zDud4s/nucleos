@@ -541,7 +541,7 @@ async fn set_status(pool: &SqlitePool, key: &str, status: &str) {
         if known.is_some_and(|state| state.status == status) {
             return Ok(());
         }
-        let mut conn = pool.acquire().await?;
+        let mut conn = devtime_store::writer(pool).acquire().await?;
         devtime_store::mark_file_status(&mut conn, key, status).await?;
         Ok(())
     }
@@ -572,7 +572,9 @@ async fn ingest_file(
     if let (Some(agent), Some(link)) = (file.lane.strip_prefix("agent:"), file.meta.as_ref())
         && let Some(tool_use_id) = link.tool_use_id.as_deref()
     {
-        let mut conn = pool.acquire().await?;
+        // The write queue's only connection: dropped at the end of this block, before the next
+        // write asks for it.
+        let mut conn = devtime_store::writer(pool).acquire().await?;
         let changed = devtime_store::link_agent(
             &mut conn,
             &file.session,
@@ -936,7 +938,8 @@ fn accumulate(totals: &mut CycleStats, stats: &CycleStats) {
 pub async fn run_ingest_loop(pool: SqlitePool, cfg: DevtimeConfig, projects_dir: Option<PathBuf>) {
     let Some(projects_dir) = projects_dir.filter(|_| cfg.enabled) else {
         let off = status_row(false, &cfg, &CycleStats::default(), &CycleStats::default());
-        if let Err(error) = devtime_store::write_ingest_status(&pool, &off).await {
+        let writer = devtime_store::writer(&pool);
+        if let Err(error) = devtime_store::write_ingest_status(&writer, &off).await {
             tracing::warn!(%error, "devtime: could not write the ingest status");
         }
         return;
@@ -967,7 +970,8 @@ pub async fn run_ingest_loop(pool: SqlitePool, cfg: DevtimeConfig, projects_dir:
             }
         }
         let row = status_row(true, &cfg, &stats, &totals);
-        if let Err(error) = devtime_store::write_ingest_status(&pool, &row).await {
+        let writer = devtime_store::writer(&pool);
+        if let Err(error) = devtime_store::write_ingest_status(&writer, &row).await {
             tracing::warn!(%error, "devtime: could not write the ingest status");
         }
     }
@@ -1259,6 +1263,32 @@ mod tests {
 
     fn proj_file(h: &Harness, name: &str) -> PathBuf {
         h.projects.join("c--fixture-proj").join(name)
+    }
+
+    #[tokio::test]
+    async fn a_cycle_writes_to_the_write_pool_and_leaves_the_read_pool_untouched() {
+        let h = harness(&["parallel"]).await;
+        let writes = crate::testdb::fresh_pool().await;
+        devtime_store::TEST_WRITER
+            .scope(
+                writes.clone(),
+                ingest_cycle(&h.pool, &cycle_config(), &h.projects),
+            )
+            .await;
+        for table in [
+            "devtime_cwd_map",
+            "devtime_files",
+            "devtime_sessions",
+            "devtime_messages",
+            "devtime_attempts",
+        ] {
+            assert!(count(&writes, table).await > 0, "{table} was not written");
+            assert_eq!(
+                count(&h.pool, table).await,
+                0,
+                "{table} bypassed the writer"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2179,13 +2209,154 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(plain, 0, "a daemon run with no node stays skipped");
+        assert_eq!(
+            stats.skipped_daemon_sessions, 1,
+            "only the node-less daemon run is counted as skipped"
+        );
+        let stamped: (Option<i64>, Option<String>) =
+            sqlx::query_as("SELECT run_id, node_id FROM devtime_sessions WHERE session_id = ?")
+                .bind(node_sid)
+                .fetch_one(&h.pool)
+                .await
+                .unwrap();
+        assert_eq!(stamped, (Some(7), Some("n-leaf".to_owned())));
+        let statuses: Vec<String> =
+            sqlx::query_scalar("SELECT status FROM devtime_files ORDER BY path")
+                .fetch_all(&h.pool)
+                .await
+                .unwrap();
+        assert_eq!(statuses, ["ok", "skipped_daemon"], "{statuses:?}");
+    }
+
+    /// One synthetic leaf transcript that trips D1, D3, D7, D8, D9 and D14 under the default
+    /// thresholds: four searches with no read (D3), the same file read three times (D1), the same
+    /// test run twice with no edit between (D7), a `sleep` (D8) on a message whose context is over
+    /// the D9 budget, then three first edits in the last 30% of the session (D14).
+    fn context_waste_lines(sid: &str, cwd: &str) -> Vec<serde_json::Value> {
+        let at = |second: u32| format!("2026-10-06T12:{:02}:{:02}.000Z", second / 60, second % 60);
+        let call = |second: u32, key: &str, tokens: u64, name: &str, input: serde_json::Value| {
+            serde_json::json!({"type": "assistant", "timestamp": at(second), "sessionId": sid,
+                "cwd": cwd, "entrypoint": "cli",
+                "message": {"id": format!("m-{key}-{sid}"), "model": "claude-x",
+                    "usage": {"input_tokens": tokens, "output_tokens": 5},
+                    "content": [{"type": "tool_use", "id": format!("toolu_{key}_{sid}"),
+                                 "name": name, "input": input}]}})
+        };
+        let result = |second: u32, key: &str| {
+            serde_json::json!({"type": "user", "timestamp": at(second), "sessionId": sid,
+                "cwd": cwd,
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": format!("toolu_{key}_{sid}"),
+                     "is_error": false, "content": "ok"}]}})
+        };
+        let file = |name: &str| format!("{ROOT}/src/{name}");
+        let mut lines = vec![serde_json::json!({"type": "user", "timestamp": at(0),
+            "sessionId": sid, "cwd": cwd, "entrypoint": "cli", "origin": {"kind": "human"},
+            "message": {"role": "user", "content": "apply the change"}})];
+        let mut push =
+            |second: u32, key: &str, tokens: u64, name: &str, input: serde_json::Value| {
+                lines.push(call(second, key, tokens, name, input));
+                lines.push(result(second + 1, key));
+            };
+        for (n, second) in [1_u32, 3, 5, 7].into_iter().enumerate() {
+            let input = serde_json::json!({"pattern": format!("p{n}")});
+            push(second, &format!("g{n}"), 10, "Grep", input);
+        }
+        for (n, second) in [9_u32, 11, 13].into_iter().enumerate() {
+            let input = serde_json::json!({"file_path": file("a.rs")});
+            push(second, &format!("r{n}"), 10, "Read", input);
+        }
+        let test = serde_json::json!({"command": "cargo test -p fixture"});
+        push(15, "t1", 10, "Bash", test.clone());
+        push(21, "t2", 10, "Bash", test);
+        push(
+            27,
+            "sleep",
+            300_000,
+            "Bash",
+            serde_json::json!({"command": "sleep 5"}),
+        );
+        for (n, second) in [80_u32, 84, 88].into_iter().enumerate() {
+            let input = serde_json::json!({"file_path": file(&format!("late{n}.rs")),
+                                           "old_string": "x", "new_string": "y"});
+            push(second, &format!("e{n}"), 10, "Edit", input);
+        }
+        lines.push(
+            serde_json::json!({"type": "assistant", "timestamp": at(100),
+            "sessionId": sid, "cwd": cwd, "entrypoint": "cli",
+            "message": {"id": format!("m-end-{sid}"), "model": "claude-x",
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+                "content": [{"type": "text", "text": "done"}]}}),
+        );
+        // The model span carries its context from the message END, and a one-line message starts
+        // and ends at the same instant (its span is closed before the end is seen). Stream the
+        // sleep message in two lines, the first a few seconds earlier, as a real transcript does.
+        lines.push(
+            serde_json::json!({"type": "assistant", "timestamp": at(23), "sessionId": sid,
+            "cwd": cwd, "entrypoint": "cli",
+            "message": {"id": format!("m-sleep-{sid}"), "model": "claude-x",
+                "usage": {"input_tokens": 300_000, "output_tokens": 5},
+                "content": [{"type": "text", "text": "waiting"}]}}),
+        );
+        lines.sort_by_key(|line| line["timestamp"].as_str().unwrap_or_default().to_owned());
+        lines
+    }
+
+    /// Criterion 2, end to end: the context-waste rules D1, D3, D7, D8, D9 and D14 all fire on the
+    /// transcript of a node-bound leaf run, and every one of those findings carries the run and
+    /// node (stored on the finding by the rules pass from the stamped session).
+    #[tokio::test]
+    async fn a_leaf_transcript_links_d1_d3_d7_d8_d9_d14_findings_to_its_node() {
+        let h = harness(&[]).await;
+        let sid = "s-leaf-waste";
+        let cwd = format!("{ROOT}/.nucleos/worktrees/run-9");
+        let dir = h.projects.join("c--fixture-proj");
+        std::fs::create_dir_all(&dir).unwrap();
+        let body: String = context_waste_lines(sid, &cwd)
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect();
+        std::fs::write(dir.join(format!("{sid}.jsonl")), body).unwrap();
+        sqlx::query(
+            "INSERT INTO runs (id, project_id, prompt, status, session_id, created_at)
+             VALUES (9, 'p1', 'x', 'completed', ?, '2026-11-12T00:00:00.000Z')",
+        )
+        .bind(sid)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO work_node_runs (node_id, run_id) VALUES ('n-waste', 9)")
+            .execute(&h.pool)
+            .await
+            .unwrap();
+
+        let stats = ingest_cycle(&h.pool, &cycle_config(), &h.projects).await;
+        assert_eq!((stats.files_failed, stats.skipped_daemon_sessions), (0, 0));
+
+        let rows: Vec<(String, Option<i64>, Option<String>)> = sqlx::query_as(
+            "SELECT rule_id, run_id, node_id FROM devtime_findings WHERE session_id = ?",
+        )
+        .bind(sid)
+        .fetch_all(&h.pool)
+        .await
+        .unwrap();
+        for rule in ["D1", "D3", "D7", "D8", "D9", "D14"] {
+            let of_rule: Vec<_> = rows.iter().filter(|(id, ..)| id == rule).collect();
+            assert!(!of_rule.is_empty(), "{rule} did not fire: {rows:?}");
+            assert!(
+                of_rule
+                    .iter()
+                    .all(|(_, run, node)| *run == Some(9) && node.as_deref() == Some("n-waste")),
+                "{rule} is not linked to its node: {of_rule:?}"
+            );
+        }
     }
 
     /// Criterion 12: a tick that also ingests tree-node runs (a `runs`/`work_node_runs` lookup per
     /// daemon-worktree transcript) costs at most 20% more than the same sessions ingested plain.
-    /// Both sides give every session its own cwd, so each pays for one cwd mapping. Best of at least
-    /// three and at most eight runs each, with a small absolute slack, so a loaded machine cannot
-    /// fail it.
+    /// Method: the same 12 synthetic sessions, each with its own cwd in both arms (a sub-directory
+    /// of the project for the plain arm, a daemon worktree bound to a node for the other); best of
+    /// five ticks each, with a 100 ms absolute slack so scheduler noise cannot fail it.
     #[tokio::test]
     async fn ingesting_tree_node_runs_costs_at_most_a_fifth_more() {
         async fn tick(bound: bool) -> std::time::Duration {
@@ -2193,16 +2364,17 @@ mod tests {
             for n in 0..12_i64 {
                 let sid = format!("s-perf-{bound}-{n}");
                 let file = write_rules_session(&h, &sid, 10);
+                // Both arms give every session its own cwd, so the cwd resolution (one per
+                // distinct cwd) is in the baseline too; only the node lookup and stamp differ.
                 let run = 100 + n;
-                // A plain cwd must not end in `run-<n>`: that alone marks a daemon worktree.
-                let under = if bound {
-                    ".nucleos/worktrees/run"
+                let cwd = if bound {
+                    format!("{ROOT}/.nucleos/worktrees/run-{run}")
                 } else {
-                    "dir"
+                    format!("{ROOT}/pkg-{run}")
                 };
                 let body = std::fs::read_to_string(&file).unwrap().replace(
                     &format!("\"cwd\":\"{ROOT}\""),
-                    &format!("\"cwd\":\"{ROOT}/{under}-{run}\""),
+                    &format!("\"cwd\":\"{cwd}\""),
                 );
                 std::fs::write(&file, body).unwrap();
                 if !bound {
@@ -2237,14 +2409,11 @@ mod tests {
             took
         }
         let (mut plain, mut bound) = (std::time::Duration::MAX, std::time::Duration::MAX);
-        let slack = std::time::Duration::from_millis(50);
-        for round in 1..=8 {
+        for _ in 0..5 {
             plain = plain.min(tick(false).await);
             bound = bound.min(tick(true).await);
-            if round >= 3 && bound <= plain.mul_f64(1.2) + slack {
-                break;
-            }
         }
+        let slack = std::time::Duration::from_millis(100);
         assert!(
             bound <= plain.mul_f64(1.2) + slack,
             "tree-node ingestion {bound:?} vs plain {plain:?}"

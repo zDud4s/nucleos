@@ -424,16 +424,18 @@ async fn gather(pool: &SqlitePool, row: &QueueRow) -> sqlx::Result<Option<Dossie
 
     // A run's stage is its graph node's id: the built-in graph says `review`, the owner's own
     // graphs say `reviewer` (the same pair as the `distill_review_blocking` trigger, 0239).
-    let review_rows: Vec<(i64, Option<String>)> = sqlx::query_as(
-        "SELECT id, stdout FROM runs WHERE job_id = ? AND stage IN ('review', 'reviewer') ORDER BY id",
+    let review_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM runs WHERE job_id = ? AND stage IN ('review', 'reviewer') ORDER BY id",
     )
     .bind(job_id)
     .fetch_all(pool)
     .await?;
-    let reviews: Vec<(i64, String)> = review_rows
-        .into_iter()
-        .filter_map(|(id, stdout)| stdout.map(|s| (id, clip_tail(&reply_of(s), ENTRY_CHARS))))
-        .collect();
+    let mut reviews: Vec<(i64, String)> = Vec::new();
+    for id in review_ids {
+        if let Some(s) = crate::execution::runs::run_output::stdout(pool, id).await? {
+            reviews.push((id, clip_tail(&reply_of(s), ENTRY_CHARS)));
+        }
+    }
 
     let item_rows: Vec<(i64, String, String)> = sqlx::query_as(
         "SELECT ordinal, description, status FROM job_nodes WHERE job_id = ? AND ordinal IS NOT NULL ORDER BY ordinal",
@@ -462,13 +464,8 @@ async fn gather(pool: &SqlitePool, row: &QueueRow) -> sqlx::Result<Option<Dossie
             }
             None => None,
         };
-        let passing: Option<Option<String>> = match row.run_id {
-            Some(run_id) => {
-                sqlx::query_scalar("SELECT stdout FROM runs WHERE id = ?")
-                    .bind(run_id)
-                    .fetch_optional(pool)
-                    .await?
-            }
+        let passing: Option<String> = match row.run_id {
+            Some(run_id) => crate::execution::runs::run_output::stdout(pool, run_id).await?,
             None => None,
         };
         Some(Recovery {
@@ -479,7 +476,6 @@ async fn gather(pool: &SqlitePool, row: &QueueRow) -> sqlx::Result<Option<Dossie
             passing_run: (
                 row.run_id.unwrap_or_default(),
                 passing
-                    .flatten()
                     .map(|s| clip_tail(&reply_of(s), ENTRY_CHARS))
                     .unwrap_or_default(),
             ),

@@ -101,6 +101,7 @@ tests:
         # Writes .githooks/ (gitignored); the post-checkout hook it writes is run by the test.
         - scripts/install-hooks.sh
         - scripts/test-post-checkout.py
+        - scripts/test-commit-msg.py
         - scripts/test-reference-transaction.py
         - scripts/migrate-ai-layout.py
         - scripts/test-migrate-ai-layout.py
@@ -129,8 +130,14 @@ tests:
         - scripts/begin_allowlist.txt
         - scripts/ensure_dir_allowlist.txt
         - scripts/test_begin_invariants.py
+        - scripts/tx_io_allowlist.txt
+        - scripts/db_health.py
+        - scripts/db_health_tests/
         - scripts/check-landing-branch-literal.py
         - scripts/test-check-landing-branch-literal.py
+        # The offline database measurement script and its hermetic test.
+        - scripts/db_measure.py
+        - scripts/tests/test_db_measure.py
       reads:
         - core/
         - sidecars/
@@ -172,6 +179,7 @@ tests:
         - scripts/test-refresh-models.py
         - scripts/install-hooks.sh
         - scripts/test-post-checkout.py
+        - scripts/test-commit-msg.py
         - scripts/test-reference-transaction.py
         - scripts/migrate-ai-layout.py
         - scripts/test-migrate-ai-layout.py
@@ -197,8 +205,14 @@ tests:
         - scripts/begin_allowlist.txt
         - scripts/ensure_dir_allowlist.txt
         - scripts/test_begin_invariants.py
+        - scripts/tx_io_allowlist.txt
+        - scripts/db_health.py
+        - scripts/db_health_tests/
         - scripts/check-landing-branch-literal.py
         - scripts/test-check-landing-branch-literal.py
+        # The offline database measurement script and its hermetic test.
+        - scripts/db_measure.py
+        - scripts/tests/test_db_measure.py
       command: bash scripts/gates.sh hooks
     broker:
       # The machine-wide build broker, its classifier and hook, and their tests.
@@ -212,6 +226,7 @@ tests:
         - scripts/heavy_cache_report.py
         - scripts/heavy_reuse_report.py
         - scripts/heavy_failfirst.py
+        - scripts/heavy_leaf.py
         - scripts/heavy_sccache_server.py
         - scripts/heavy_event.py
         # Its test, heavy_tests/test_heavy_watch.py, is picked up by the same unittest discovery.
@@ -224,6 +239,7 @@ tests:
         - scripts/heavy_dedup.py
         - scripts/tree_view.py
         - scripts/broker_view.py
+        - scripts/dev_anomalies.py
         - scripts/heavy_tests/
         # The gate script runs the broker's unittest line itself.
         - scripts/gates.sh
@@ -237,6 +253,7 @@ tests:
         - scripts/heavy_cache_report.py
         - scripts/heavy_reuse_report.py
         - scripts/heavy_failfirst.py
+        - scripts/heavy_leaf.py
         - scripts/heavy_sccache_server.py
         - scripts/heavy_event.py
         - scripts/heavy_watch.py
@@ -248,6 +265,7 @@ tests:
         - scripts/heavy_dedup.py
         - scripts/tree_view.py
         - scripts/broker_view.py
+        - scripts/dev_anomalies.py
         - scripts/heavy_tests/
         - scripts/gates.sh
       command: bash scripts/gates.sh broker
@@ -282,6 +300,9 @@ tests:
     # Context-fit verdict measurement, run by hand; no gate calls it or its test.
     - scripts/context_fit_measure.py
     - scripts/metrics_tests/test_context_fit_measure.py
+    # DB size measurement run by hand; no gate calls it or its test.
+    - scripts/db_measure.py
+    - scripts/tests/test_db_measure.py
     - scripts/stage-bundle-bins.sh
     # Ticket queue helper run by hand; no gate calls it.
     - scripts/queues.py
