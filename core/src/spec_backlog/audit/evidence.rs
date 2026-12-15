@@ -18,6 +18,7 @@ use crate::spec_backlog::review::gather_cited;
 use crate::spec_backlog::store;
 use crate::spec_backlog::test_proof::{GateResult, TestProof, prove};
 use crate::spec_backlog::verdict::{ReviewerRun, VerifyState};
+use crate::tree_job::landing::FinalGate;
 use crate::tree_job::report::{CriterionEvidence, Report};
 
 /// `reviewed_by` of a criterion the gate proved.
@@ -38,6 +39,8 @@ pub struct EvidenceInput<'a> {
     pub rounds: u32,
     /// The reports of the spec's tree.
     pub reports: &'a [Report],
+    /// The tree's final gate entry with the tests it kept; `None` when it has none.
+    pub gate: Option<&'a FinalGate>,
 }
 
 /// No report declares an `## Evidence` section: a tree from before the contract.
@@ -122,7 +125,17 @@ pub(super) async fn decide(
     let gate = if verify == VerifyState::Green {
         GateResult::Green
     } else {
-        GateResult::Red { failed: Vec::new() }
+        // Red verify: the tree's final gate entry may still show the named test passing.
+        GateResult::Red {
+            failed: input
+                .gate
+                .map(|gate| gate.failed.clone())
+                .unwrap_or_default(),
+            passed: input
+                .gate
+                .map(|gate| gate.passed.clone())
+                .unwrap_or_default(),
+        }
     };
     let mut decisions = Vec::new();
     let mut runs = Vec::new();

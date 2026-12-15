@@ -20,6 +20,9 @@ pub enum GateResult {
     /// The names of the tests that failed; empty when the gate failed before running any.
     Red {
         failed: Vec<String>,
+        /// The tests the gate's log shows as passed; one named here and not in `failed` is proven
+        /// although the gate as a whole is red.
+        passed: Vec<String>,
     },
 }
 
@@ -149,7 +152,12 @@ pub fn prove(
         match find_test(worktree, &test.name) {
             Found::At(location) => {
                 let name = last_segment(&test.name);
-                if let GateResult::Red { failed } = gate {
+                let seen_passing = matches!(gate, GateResult::Red { failed, passed }
+                    if passed.iter().any(|ok| last_segment(ok) == name)
+                        && !failed.iter().any(|bad| last_segment(bad) == name));
+                if let GateResult::Red { failed, .. } = gate
+                    && !seen_passing
+                {
                     let reason = if failed.iter().any(|failed| last_segment(failed) == name) {
                         format!("the test `{}` failed in the gate", test.name)
                     } else {
@@ -462,10 +470,25 @@ mod tests {
         );
         let red = GateResult::Red {
             failed: vec!["widget::tests::it_renders".to_owned()],
+            passed: Vec::new(),
         };
         assert!(refuted(prove_hint("test `it_renders`", &red)).contains("failed"));
-        let broken = GateResult::Red { failed: Vec::new() };
+        let broken = GateResult::Red {
+            failed: Vec::new(),
+            passed: Vec::new(),
+        };
         assert!(refuted(prove_hint("test `it_renders`", &broken)).contains("not proven"));
+        // A red gate whose log shows the test passing still proves it.
+        let other_red = GateResult::Red {
+            failed: vec!["other::tests::broken".to_owned()],
+            passed: vec!["widget::tests::it_renders".to_owned()],
+        };
+        assert_eq!(
+            prove_hint("test `it_renders`", &other_red),
+            Some(TestProof::Proven {
+                evidence: "src/widget.rs:7".to_owned()
+            })
+        );
         assert!(refuted(prove_hint("test `it_scrolls`", &green)).contains("ignored"));
         assert!(refuted(prove_hint("test `it_is_missing`", &green)).contains("does not exist"));
         assert!(refuted(prove_hint("test `not_a_test`", &green)).contains("does not exist"));
