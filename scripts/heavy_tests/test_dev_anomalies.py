@@ -153,6 +153,12 @@ class DetectorTests(unittest.TestCase):
         _, alerts = da.evaluate(rows, None, end(rows))
         self.assertEqual([a["signal"] for a in alerts], ["test_slow"])
 
+    def test_test_slow_ignores_near_zero_baseline(self):
+        rows = [row(i, 50.0, test_s=1.0, tests_total=10) for i in range(15)]
+        rows += [row(15 + i, 50.0, test_s=300.0, tests_total=10) for i in range(3)]
+        _, alerts = da.evaluate(rows, None, end(rows))
+        self.assertEqual(alerts, [])
+
     def test_sccache_cold(self):
         rows = steady()
         rows += [row(15 + i, 100.0 + i % 3, sccache_hits=10, sccache_misses=90) for i in range(3)]
