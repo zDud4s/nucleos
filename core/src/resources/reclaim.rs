@@ -3,7 +3,8 @@
 //! One pass (`pass`) is: the age-based prunes (`prune::run_all`), then every due tree target and
 //! worktree site, ordered by `order::order`, each gated by the 10.1 safety rules before the
 //! junction-safe deleter runs. Nothing here decides a deletion on its own: `retention::evaluate`
-//! says a site is due, `rules::check` says it may go, `delete::remove_site` removes it.
+//! says a site is due, `rules::check` says it may go, `delete::remove_site` removes it. The size
+//! caps (`caps::enforce_caps`) run last, over the same path.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -18,10 +19,12 @@ use crate::resources::prune::{self, PruneReport};
 use crate::resources::retention::{self, Due, EvalInput, OwnerState};
 use crate::tree_job::open;
 
+pub mod caps;
 pub mod delete;
 pub mod order;
 pub mod rules;
 
+pub use caps::{CapAction, CapTable, cap_table, enforce_caps};
 use order::Candidate;
 use rules::{GitProof, SafetyInput, Verdict};
 
@@ -124,15 +127,7 @@ pub async fn pass(
         }
     }
 
-    let candidates = due
-        .iter()
-        .map(|p| Candidate {
-            id: p.site.id,
-            kind: p.site.kind,
-            bytes: p.bytes,
-            age_secs: now.saturating_sub(p.site.last_used_at.unwrap_or(p.site.created_at)),
-        })
-        .collect();
+    let candidates = due.iter().map(|p| candidate_of(p, now)).collect();
     for candidate in order::order(candidates) {
         let Some(pending) = due.iter().find(|p| p.site.id == candidate.id) else {
             continue;
@@ -140,8 +135,42 @@ pub async fn pass(
         reclaim_one(pool, cfg, dev_home, pending, now, &mut report).await?;
     }
 
-    // T14 seam: `enforce_caps(pool, cfg, ...)` goes here, after retention and before returning.
+    for action in enforce_caps(pool, cfg, &cap_table(cfg), dev_home, now, false).await? {
+        match action {
+            CapAction::Evicted { path, bytes_freed } => {
+                report.bytes_freed = report.bytes_freed.saturating_add(bytes_freed);
+                report.deleted.push(path);
+            }
+            CapAction::Failed { path, error } => report.failed.push((path, error)),
+            CapAction::WouldEvict { .. } | CapAction::Breach(_) | CapAction::Warn(_) => {}
+        }
+    }
     Ok(report)
+}
+
+fn candidate_of(pending: &Pending, now: i64) -> Candidate {
+    let site = &pending.site;
+    Candidate {
+        id: site.id,
+        kind: site.kind,
+        bytes: pending.bytes,
+        age_secs: now.saturating_sub(site.last_used_at.unwrap_or(site.created_at)),
+    }
+}
+
+/// The owner of a site, and the manifest branch when a tree owns it.
+async fn owner_of(
+    pool: &SqlitePool,
+    owners: &OwnerMap,
+    site: &SiteRow,
+) -> sqlx::Result<(OwnerState, Option<BranchOwner>)> {
+    let owner_id = site.owner_id.clone().unwrap_or_default();
+    let (raw, branch) = match site.owner_kind.as_str() {
+        "branch" => (owners.for_leaf(&owner_id), owners.get(&owner_id).cloned()),
+        kind => (owners::run_owner(pool, kind, &owner_id).await?, None),
+    };
+    let since = site.last_used_at.unwrap_or(site.created_at);
+    Ok((owners::with_since(raw, since), branch))
 }
 
 /// Resolves the owner, refreshes `reclaim_at` and answers the site when it is due.
@@ -151,13 +180,7 @@ async fn evaluate_site(
     site: SiteRow,
     now: i64,
 ) -> sqlx::Result<Option<Pending>> {
-    let owner_id = site.owner_id.clone().unwrap_or_default();
-    let (raw, branch) = match site.owner_kind.as_str() {
-        "branch" => (owners.for_leaf(&owner_id), owners.get(&owner_id).cloned()),
-        kind => (owners::run_owner(pool, kind, &owner_id).await?, None),
-    };
-    let since = site.last_used_at.unwrap_or(site.created_at);
-    let owner = owners::with_since(raw, since);
+    let (owner, branch) = owner_of(pool, owners, &site).await?;
     let bytes = site.bytes_last.map_or(0, |b| u64::try_from(b).unwrap_or(0));
     let input = EvalInput {
         site: &site,
@@ -217,18 +240,12 @@ fn fence_of(pending: &Pending, dev_home: &Path) -> Option<PathBuf> {
     }
 }
 
-async fn reclaim_one(
-    pool: &SqlitePool,
-    cfg: &ResourceConfig,
-    dev_home: &Path,
-    pending: &Pending,
-    now: i64,
-    report: &mut PassReport,
-) -> sqlx::Result<()> {
+/// What the safety rules say about a due site; reads only.
+async fn verdict_of(cfg: &ResourceConfig, dev_home: &Path, pending: &Pending, now: i64) -> Verdict {
     let site = &pending.site;
     let path = PathBuf::from(&site.path);
     let Some(fence) = fence_of(pending, dev_home) else {
-        return hold(pool, pending, "outside_fence", now, report).await;
+        return Verdict::Skip("outside_fence".to_owned());
     };
     let git = match (&pending.branch, site.kind) {
         (Some(branch), SiteKind::WorktreeBranch) => {
@@ -240,7 +257,7 @@ async fn reclaim_one(
         }
         _ => None,
     };
-    let verdict = rules::check(&SafetyInput {
+    rules::check(&SafetyInput {
         kind: site.kind,
         path: &path,
         pinned: site.pinned,
@@ -250,8 +267,20 @@ async fn reclaim_one(
         fence: &fence,
         git,
     })
-    .await;
-    match verdict {
+    .await
+}
+
+async fn reclaim_one(
+    pool: &SqlitePool,
+    cfg: &ResourceConfig,
+    dev_home: &Path,
+    pending: &Pending,
+    now: i64,
+    report: &mut PassReport,
+) -> sqlx::Result<()> {
+    let site = &pending.site;
+    let path = PathBuf::from(&site.path);
+    match verdict_of(cfg, dev_home, pending, now).await {
         Verdict::Skip(reason) if reason == "missing" => {
             ledger::set_state(pool, site.id, SiteState::Gone).await?;
             ledger::set_held(pool, site.id, None).await
@@ -337,10 +366,10 @@ mod tests {
     use crate::tree_job::store::{self, TreeJob};
     use serde_json::json;
 
-    const HOUR: i64 = 3600;
+    pub(super) const HOUR: i64 = 3600;
     const STAMP: &str = "2026-12-01T10:00:00+00:00";
 
-    fn secs(text: &str) -> i64 {
+    pub(super) fn secs(text: &str) -> i64 {
         chrono::DateTime::parse_from_rfc3339(text)
             .unwrap()
             .timestamp()
@@ -348,17 +377,22 @@ mod tests {
 
     /// A stamp from the real clock, for tests that need the rules to run: the fixture files carry
     /// real write times, so a `now` behind them holds the site as `too_young`.
-    fn stamp_now() -> String {
+    pub(super) fn stamp_now() -> String {
         chrono::Utc::now().to_rfc3339()
     }
 
-    fn cfg() -> ResourceConfig {
+    pub(super) fn cfg() -> ResourceConfig {
         let mut cfg = ResourceConfig::defaults();
         cfg.reclaim_min_age = Duration::ZERO;
         cfg
     }
 
-    async fn save_tree(pool: &SqlitePool, tree: &str, root: &Path, branches: Vec<Branch>) {
+    pub(super) async fn save_tree(
+        pool: &SqlitePool,
+        tree: &str,
+        root: &Path,
+        branches: Vec<Branch>,
+    ) {
         let mut manifest = Manifest::new(tree, "feat/tree", "goal", &root.to_string_lossy(), &[]);
         for branch in branches {
             manifest.branches.insert(branch.name.clone(), branch);
@@ -378,7 +412,7 @@ mod tests {
         store::save(pool, &job).await.unwrap();
     }
 
-    fn ended(name: &str, state: &str, key: &str, at: &str) -> Branch {
+    pub(super) fn ended(name: &str, state: &str, key: &str, at: &str) -> Branch {
         let mut branch = Branch::new(name, &[], "core", None);
         branch.state = state.to_owned();
         branch.git_branch = Some(open::git_branch_name("t1", name));
@@ -386,14 +420,19 @@ mod tests {
         branch
     }
 
-    fn live(name: &str) -> Branch {
+    pub(super) fn live(name: &str) -> Branch {
         let mut branch = Branch::new(name, &[], "core", None);
         branch.state = "building".to_owned();
         branch
     }
 
     /// Registers a branch target under `dev_home/cargo-target/<leaf>` with one file in it.
-    async fn target_site(pool: &SqlitePool, dev_home: &Path, tree: &str, name: &str) -> SiteRow {
+    pub(super) async fn target_site(
+        pool: &SqlitePool,
+        dev_home: &Path,
+        tree: &str,
+        name: &str,
+    ) -> SiteRow {
         let dir = open::target_dir(dev_home, tree, name);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("artifact.bin"), b"x").unwrap();
@@ -428,7 +467,7 @@ mod tests {
         ledger::get(pool, id).await.unwrap().unwrap()
     }
 
-    async fn actions(pool: &SqlitePool) -> Vec<(Option<String>, Option<String>)> {
+    pub(super) async fn actions(pool: &SqlitePool) -> Vec<(Option<String>, Option<String>)> {
         sqlx::query_as("SELECT target, outcome FROM resource_actions ORDER BY id")
             .fetch_all(pool)
             .await
@@ -661,5 +700,202 @@ mod tests {
         assert!(pool_dir.exists());
         let row = ledger::get(&pool, site.id).await.unwrap().unwrap();
         assert_eq!(row.state, site.state);
+    }
+}
+
+#[cfg(test)]
+mod caps_tests {
+    use super::caps::{CapBreach, CapScope, SiteUsage, over_cap};
+    use super::tests::{HOUR, actions, cfg, ended, live, save_tree, secs, stamp_now, target_site};
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+    const KIND: SiteKind = SiteKind::CargoTargetBranch;
+
+    /// Fakes what the sizer would have measured, and when the site was last written.
+    async fn seed(pool: &SqlitePool, site: &SiteRow, gib: u64, last_used_at: i64) {
+        ledger::set_size(pool, site.id, gib * GIB, 0).await.unwrap();
+        sqlx::query("UPDATE write_sites SET last_used_at = ?1 WHERE id = ?2")
+            .bind(last_used_at)
+            .bind(site.id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn over_cap_reports_each_scope_above_its_cap() {
+        let caps = cap_table(&ResourceConfig::defaults());
+        let usage = |id, kind, project: &str, gib: u64| SiteUsage {
+            id,
+            kind,
+            project: Some(project.to_owned()),
+            bytes: gib * GIB,
+        };
+        let sites = [
+            usage(1, KIND, "p", 26),
+            usage(2, SiteKind::WorktreeBranch, "p", 40),
+            usage(3, SiteKind::WorktreeBranch, "p", 30),
+            usage(4, SiteKind::WorktreeBranch, "q", 59),
+            usage(5, SiteKind::Db, "p", 500),
+        ];
+
+        assert_eq!(
+            over_cap(&sites, &caps),
+            vec![
+                CapBreach {
+                    kind: KIND,
+                    scope: CapScope::Site(1),
+                    bytes: 26 * GIB,
+                    cap: 25 * GIB,
+                },
+                CapBreach {
+                    kind: SiteKind::WorktreeBranch,
+                    scope: CapScope::Project(Some("p".to_owned())),
+                    bytes: 70 * GIB,
+                    cap: 60 * GIB,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn kind_total_over_cap_evicts_eligible_sites_oldest_first() {
+        let pool = crate::testdb::fresh_pool().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, dev_home) = (tmp.path().join("repo"), tmp.path().join("dev"));
+        let stamp = stamp_now();
+        let branches = ["new", "old", "mid"]
+            .map(|name| ended(name, "merged", "merged_at", &stamp))
+            .to_vec();
+        save_tree(&pool, "t1", &root, branches).await;
+        let new = target_site(&pool, &dev_home, "t1", "new").await;
+        let old = target_site(&pool, &dev_home, "t1", "old").await;
+        let mid = target_site(&pool, &dev_home, "t1", "mid").await;
+        seed(&pool, &new, 20, 3000).await;
+        seed(&pool, &old, 20, 1000).await;
+        seed(&pool, &mid, 20, 2000).await;
+        let mut caps = CapTable::default();
+        caps.global.insert(KIND, 25 * GIB);
+        let now = secs(&stamp) + HOUR + 1;
+
+        let dry = enforce_caps(&pool, &cfg(), &caps, &dev_home, now, true)
+            .await
+            .unwrap();
+        let would = |site: &SiteRow| CapAction::WouldEvict {
+            path: PathBuf::from(&site.path),
+            bytes: 20 * GIB,
+        };
+        assert_eq!(dry, vec![would(&old), would(&mid)]);
+        assert!(Path::new(&old.path).exists() && Path::new(&mid.path).exists());
+        assert!(actions(&pool).await.is_empty());
+
+        let done = enforce_caps(&pool, &cfg(), &caps, &dev_home, now, false)
+            .await
+            .unwrap();
+        let evicted = |site: &SiteRow| CapAction::Evicted {
+            path: PathBuf::from(&site.path),
+            bytes_freed: 20 * GIB,
+        };
+        assert_eq!(done, vec![evicted(&old), evicted(&mid)]);
+        assert!(!Path::new(&old.path).exists() && !Path::new(&mid.path).exists());
+        assert!(Path::new(&new.path).exists());
+    }
+
+    #[tokio::test]
+    async fn cap_never_evicts_a_live_or_unproven_site_it_records_a_breach() {
+        let pool = crate::testdb::fresh_pool().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, dev_home) = (tmp.path().join("repo"), tmp.path().join("dev"));
+        save_tree(&pool, "t1", &root, vec![live("busy")]).await;
+        let busy = target_site(&pool, &dev_home, "t1", "busy").await;
+        let unproven = target_site(&pool, &dev_home, "gone", "x").await;
+        let now = secs(&stamp_now()) + HOUR + 1;
+        seed(&pool, &busy, 20, now - HOUR).await;
+        seed(&pool, &unproven, 20, now - HOUR).await;
+        let mut caps = CapTable::default();
+        caps.per_site.insert(KIND, 15 * GIB);
+        caps.global.insert(KIND, 25 * GIB);
+
+        let done = enforce_caps(&pool, &cfg(), &caps, &dev_home, now, false)
+            .await
+            .unwrap();
+
+        let breach = |scope, gib: u64, cap: u64| CapBreach {
+            kind: KIND,
+            scope,
+            bytes: gib * GIB,
+            cap: cap * GIB,
+        };
+        assert_eq!(
+            done,
+            vec![
+                CapAction::Warn(breach(CapScope::Site(busy.id), 20, 15)),
+                CapAction::Breach(breach(CapScope::Site(unproven.id), 20, 15)),
+                CapAction::Breach(breach(CapScope::Global, 40, 25)),
+            ]
+        );
+        assert!(Path::new(&busy.path).join("artifact.bin").exists());
+        assert!(Path::new(&unproven.path).join("artifact.bin").exists());
+        let recorded = vec![
+            (Some(unproven.path.clone()), Some("breach".to_owned())),
+            (
+                Some("cargo_target_branch:global".to_owned()),
+                Some("breach".to_owned()),
+            ),
+        ];
+        assert_eq!(actions(&pool).await, recorded);
+        let breaches: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM resource_actions WHERE action = 'cap_breach'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(breaches, 2);
+
+        // A breach that lasts is not recorded again by the next pass.
+        enforce_caps(&pool, &cfg(), &caps, &dev_home, now + 300, false)
+            .await
+            .unwrap();
+        assert_eq!(actions(&pool).await, recorded);
+    }
+
+    #[tokio::test]
+    async fn no_kind_is_over_cap_after_one_pass() {
+        let pool = crate::testdb::fresh_pool().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, dev_home) = (tmp.path().join("repo"), tmp.path().join("dev"));
+        let stamp = stamp_now();
+        let names: Vec<String> = (0..13).map(|i| format!("b{i}")).collect();
+        let branches = names
+            .iter()
+            .map(|name| ended(name, "merged", "merged_at", &stamp))
+            .collect();
+        save_tree(&pool, "t1", &root, branches).await;
+        for name in &names {
+            let site = target_site(&pool, &dev_home, "t1", name).await;
+            seed(&pool, &site, 10, 0).await;
+        }
+        let cfg = cfg();
+        let now = secs(&stamp) + HOUR + 1;
+
+        pass(&pool, &cfg, tmp.path(), &dev_home, now).await.unwrap();
+
+        let filter = SiteFilter {
+            kind: Some(KIND),
+            ..SiteFilter::default()
+        };
+        let left: Vec<SiteUsage> = ledger::list(&pool, &filter, LIST_LIMIT)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|site| site.state != SiteState::Gone)
+            .map(|site| SiteUsage {
+                id: site.id,
+                kind: site.kind,
+                project: site.project_id,
+                bytes: site.bytes_last.unwrap_or(0) as u64,
+            })
+            .collect();
+        assert_eq!(over_cap(&left, &cap_table(&cfg)), Vec::new());
     }
 }
