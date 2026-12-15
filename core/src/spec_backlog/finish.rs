@@ -744,7 +744,10 @@ async fn drive_spec(
         }
         let lineage = lineage_for(pool, &spec.id, &outcomes).await?;
         let audited = preparer.audit(&spec.id, &lineage).await;
-        if audited.as_ref().is_ok_and(|report| !unmeasured_inconclusive(report)) {
+        if audited
+            .as_ref()
+            .is_ok_and(|report| !unmeasured_inconclusive(report))
+        {
             gate::measured(pool, &spec.id).await;
         }
         match audited {
@@ -2090,13 +2093,10 @@ mod tests {
         loop {
             // The backoff window of the previous hold is over.
             let streak = gate::unmeasured_key(&id);
-            if let Some(state) = crate::backoff_store::get(
-                &pool,
-                crate::backoff_store::KIND_SPEC_RESUME,
-                &streak,
-            )
-            .await
-            .unwrap()
+            if let Some(state) =
+                crate::backoff_store::get(&pool, crate::backoff_store::KIND_SPEC_RESUME, &streak)
+                    .await
+                    .unwrap()
             {
                 crate::backoff_store::record_failure(
                     &pool,
@@ -2133,7 +2133,9 @@ mod tests {
         let spec = store::get_spec(&pool, &id).await.unwrap().unwrap();
         assert_eq!(spec.status, SpecStatus::NeedsOwner);
         assert!(
-            spec.status_reason.unwrap_or_default().contains("could not measure verify"),
+            spec.status_reason
+                .unwrap_or_default()
+                .contains("could not measure verify"),
         );
         assert_eq!(launcher.requests().len(), gate::RESUME_ATTEMPTS as usize);
     }
