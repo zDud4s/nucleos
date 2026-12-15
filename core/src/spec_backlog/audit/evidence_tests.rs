@@ -57,6 +57,7 @@ impl ReviewerRunner for Reviewer {
         Some(EvidenceInput {
             rounds: self.rounds,
             reports: &self.reports,
+            gate: None,
         })
     }
 }
