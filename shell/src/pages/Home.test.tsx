@@ -66,6 +66,14 @@ describe("Home", () => {
     expect(screen.getAllByRole("article")).toHaveLength(4);
   });
 
+  it("leads to the Operation page", async () => {
+    daemon.apiFetch.mockImplementation(daemonFetch(daemonState({})));
+
+    await renderWithRouter(<Home />);
+
+    expect((await screen.findByRole("link", { name: "Operation" })).getAttribute("href")).toBe("/operation");
+  });
+
   it("the headline counts the whole waiting queue", async () => {
     const answer = daemonFetch(daemonState({ proposals: [proposal({ id: 1 })] }));
     // The badge reads the daemon's own count; one approval and one team action are two lists.

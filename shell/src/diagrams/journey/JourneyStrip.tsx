@@ -1,5 +1,6 @@
 // §spec diagramas-vivos D1: the Journey strip. Fixed stages, each live job a token where it is.
 import { useMemo } from "react";
+import { useRouter } from "@tanstack/react-router";
 import { ReactFlow, ReactFlowProvider, type Node, type NodeProps, type NodeTypes } from "@xyflow/react";
 // Through the bundle, never a CDN: the window's CSP is `default-src 'self'`.
 import "@xyflow/react/dist/style.css";
@@ -31,7 +32,8 @@ import "./journey.css";
 export const MAX_TOKENS = 5;
 
 type LinksData = { journey: Journey; links: Link[]; store?: OpsStore };
-type StageData = { view: StageView; onOpen: (stage: StageDef) => void };
+type StageData = { view: StageView; onOpen: (stage: StageDef) => void; onOpenToken: OpenToken };
+type OpenToken = (token: Token, stage: StageDef) => void;
 type AwaitingData = { tokens: Token[]; onOpen: () => void };
 
 function LinksNode({ data }: NodeProps<Node<LinksData>>) {
@@ -69,39 +71,46 @@ function StageNode({ data }: NodeProps<Node<StageData>>) {
   const age = view.oldestAgeS === null ? null : formatAge(view.oldestAgeS);
   const name = view.observed ? `${view.def.label}, ${view.count}` : `${view.def.label}, never observed`;
   return (
-    <button
-      type="button"
+    <div
       className="journey-stage nodrag nopan"
       data-stage={view.def.id}
       data-observed={view.observed ? "true" : "false"}
-      aria-label={name}
-      title={age === null ? name : `${name}, oldest ${age}`}
-      onClick={() => data.onOpen(view.def)}
     >
-      <svg width={NODE_W} height={CIRCLE_CY * 2} aria-hidden="true">
-        <circle className="journey-node" cx={NODE_W / 2} cy={CIRCLE_CY} r={r} />
-        {view.observed ? (
-          <text className="journey-count" x={NODE_W / 2} y={CIRCLE_CY} textAnchor="middle" dominantBaseline="central">
-            {view.count}
-          </text>
-        ) : null}
-      </svg>
-      <span className="journey-label">{view.def.label}</span>
-      <span className="journey-age">{age ?? " "}</span>
+      <button
+        type="button"
+        className="journey-head"
+        aria-label={name}
+        title={age === null ? name : `${name}, oldest ${age}`}
+        onClick={() => data.onOpen(view.def)}
+      >
+        <svg width={NODE_W} height={CIRCLE_CY * 2} aria-hidden="true">
+          <circle className="journey-node" cx={NODE_W / 2} cy={CIRCLE_CY} r={r} />
+          {view.observed ? (
+            <text className="journey-count" x={NODE_W / 2} y={CIRCLE_CY} textAnchor="middle" dominantBaseline="central">
+              {view.count}
+            </text>
+          ) : null}
+        </svg>
+        <span className="journey-label">{view.def.label}</span>
+        <span className="journey-age">{age ?? " "}</span>
+      </button>
       {shown.map((token) => (
-        <span
+        <button
+          type="button"
           key={token.id}
           className="journey-token"
           data-token={token.id}
           data-state={token.state}
+          aria-label={token.cause === null ? token.label : `${token.label}, ${token.cause}`}
           title={token.ageS === null ? token.label : `${token.label}, ${formatAge(token.ageS)}`}
+          onClick={() => data.onOpenToken(token, view.def)}
         >
           <span className="journey-dot" style={{ background: hueFor(token.state) }} />
           {token.cause === null ? null : <span style={{ color: hueFor(token.state) }}>{token.cause}</span>}
-        </span>
+        </button>
       ))}
       {more > 0 && shown.length > 0 ? <span className="journey-more">+{more}</span> : null}
-    </button>
+    </div>
   );
 }
 
@@ -156,6 +165,14 @@ export function JourneyStrip(props: JourneyStripProps) {
 function Strip({ snapshot, recent, store, onOpenStage, onOpenAwaiting }: JourneyStripProps) {
   const { paused, setPaused } = usePause();
   const journey = useMemo(() => buildJourney(snapshot, recent), [snapshot, recent]);
+  // No router, no run page to open: the token then opens its stage, like anything without one.
+  const router = useRouter({ warn: false });
+  const onOpenToken: OpenToken = (token, stage) => {
+    if (token.state === "waiting") onOpenAwaiting();
+    else if (router && token.kind === "run" && Number(token.id) > 0) {
+      void router.navigate({ to: "/runs/$runId", params: { runId: token.id } });
+    } else onOpenStage(stage);
+  };
   const nodes: Node[] = [
     {
       id: "links",
@@ -178,7 +195,7 @@ function Strip({ snapshot, recent, store, onOpenStage, onOpenAwaiting }: Journey
       id: view.def.id,
       type: "journeyStage",
       position: nodePosition(view),
-      data: { view, onOpen: onOpenStage },
+      data: { view, onOpen: onOpenStage, onOpenToken },
       ...sized(NODE_W, 200),
       ...fixed,
     })),

@@ -43,6 +43,18 @@
   width: 110px;
 }
 
+/* The stage and each of its tokens are separate buttons. */
+.journey-head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  cursor: pointer;
+}
+
+.journey-token {
+  cursor: pointer;
+}
+
 /* Waves reach past the circle's box. */
 .journey-stage svg,
 .journey-awaiting svg {
