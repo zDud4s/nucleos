@@ -44,6 +44,7 @@ fn is_test_file(relative: &str) -> bool {
     relative.split('/').any(|part| part == "tests")
         || name.starts_with("tests")
         || name.ends_with("_tests.rs")
+        || name.contains("_tests_")
 }
 
 fn scan(root: &Path, dir: &Path, found: &mut BTreeMap<String, Vec<usize>>) {
