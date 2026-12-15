@@ -8780,6 +8780,110 @@ mod tests {
         assert_eq!(queued_ops(&state).await, vec![expected; 4]);
     }
 
+    /// A rostered repository standing on `branch`, which has one commit of its own, as `master`
+    /// does since the branch point. `master_file` equal to `work.txt` makes the two conflict.
+    async fn repo_to_sync(state: &AppState, branch: &str, master_file: &str) -> tempfile::TempDir {
+        let repo = rostered_repo(state, "hook-session-sync").await;
+        let git = |args: &[&str]| {
+            let args: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsStr::new).collect();
+            assert!(
+                crate::execution::git_exec::testkit::git_ok(repo.path(), &args),
+                "{args:?}"
+            );
+        };
+        let commit = |file: &str, body: &str| {
+            std::fs::write(repo.path().join(file), body).unwrap();
+            git(&["add", file]);
+            git(&["commit", "-m", body]);
+        };
+        git(&["branch", "-M", "master"]);
+        git(&["checkout", "-b", branch]);
+        commit("work.txt", "ours");
+        git(&["checkout", "master"]);
+        commit(master_file, "theirs");
+        git(&["checkout", branch]);
+        repo
+    }
+
+    /// Landing does a real merge, so a `fix/` or `spec/` branch that merges cleanly with the
+    /// integration branch has nothing to sync. A prefix on another segment does not ask for it.
+    #[tokio::test]
+    async fn a_clean_sync_of_a_fix_or_spec_branch_is_refused_unqueued() {
+        for branch in ["fix/x", "spec/x"] {
+            let state = test_state().await;
+            let repo = repo_to_sync(&state, branch, "base.txt").await;
+            for command in [
+                "git merge master",
+                "NUCLEOS_ALLOW_DIRECT_GIT=1 git merge --no-ff master",
+                "NUCLEOS_NEEDS_BASE=1 git status && git merge master",
+            ] {
+                let decision = session_decision(&state, command, repo.path()).await;
+                assert_eq!(decision.decision, "deny", "{command}: {}", decision.reason);
+                assert!(
+                    decision.reason.contains("is unnecessary")
+                        && decision.reason.contains("NUCLEOS_NEEDS_BASE=1"),
+                    "{command}: {}",
+                    decision.reason
+                );
+                assert_eq!(decision.request_id, None, "{command}");
+            }
+            assert!(queued_rows(&state).await.is_empty(), "{branch}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sync_that_says_it_needs_the_base_is_queued() {
+        let state = test_state().await;
+        let repo = repo_to_sync(&state, "fix/x", "base.txt").await;
+        for command in [
+            "NUCLEOS_NEEDS_BASE=1 git merge master",
+            "git status && NUCLEOS_ALLOW_DIRECT_GIT=1 NUCLEOS_NEEDS_BASE=1 git merge --no-ff master",
+        ] {
+            let decision = session_decision(&state, command, repo.path()).await;
+            assert!(
+                decision.reason.contains("queued as vcs request"),
+                "{command}: {}",
+                decision.reason
+            );
+        }
+        assert_eq!(queued_rows(&state).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_conflicting_sync_of_a_fix_branch_is_queued() {
+        let state = test_state().await;
+        let repo = repo_to_sync(&state, "fix/x", "work.txt").await;
+        let decision = session_decision(&state, "git merge master", repo.path()).await;
+        assert!(
+            decision.reason.contains("queued as vcs request"),
+            "{}",
+            decision.reason
+        );
+        assert_eq!(queued_rows(&state).await.len(), 1);
+    }
+
+    /// Only the integration branch into `fix/` or `spec/` is judged: another target, or another
+    /// source, queues although it would merge cleanly.
+    #[tokio::test]
+    async fn a_clean_merge_that_is_not_a_fix_or_spec_sync_is_queued() {
+        for (branch, source) in [("tree/x", "master"), ("side", "master"), ("fix/x", "other")] {
+            let state = test_state().await;
+            let repo = repo_to_sync(&state, branch, "base.txt").await;
+            assert!(crate::execution::git_exec::testkit::git_ok(
+                repo.path(),
+                &["branch", "other", "master"].map(std::ffi::OsStr::new)
+            ));
+            let command = format!("git merge {source}");
+            let decision = session_decision(&state, &command, repo.path()).await;
+            assert!(
+                decision.reason.contains("queued as vcs request"),
+                "{branch}: {}",
+                decision.reason
+            );
+            assert_eq!(queued_rows(&state).await.len(), 1, "{branch}");
+        }
+    }
+
     /// The other half: where the line moves the directory in a way the hook does not follow, or
     /// names one that is not a working tree, the merge is refused with nothing queued — never
     /// performed on the session's own branch.
