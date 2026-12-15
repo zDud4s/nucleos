@@ -549,7 +549,9 @@ mod tests {
             &cfg(),
             data.path(),
             home.path(),
-            secs(merged_at) + HOUR - 1, false)
+            secs(merged_at) + HOUR - 1,
+            false,
+        )
         .await
         .unwrap();
 
@@ -572,7 +574,9 @@ mod tests {
             &cfg(),
             data.path(),
             home.path(),
-            secs(STAMP) + 90 * 24 * HOUR, false)
+            secs(STAMP) + 90 * 24 * HOUR,
+            false,
+        )
         .await
         .unwrap();
 
@@ -605,7 +609,9 @@ mod tests {
             &cfg(),
             data.path(),
             home.path(),
-            secs(merged_at) + 10 * HOUR, false)
+            secs(merged_at) + 10 * HOUR,
+            false,
+        )
         .await
         .unwrap();
 
@@ -681,7 +687,9 @@ mod tests {
             &cfg(),
             data.path(),
             home.path(),
-            secs(dropped_at) + 24 * HOUR - 1, false)
+            secs(dropped_at) + 24 * HOUR - 1,
+            false,
+        )
         .await
         .unwrap();
 
@@ -782,9 +790,16 @@ mod tests {
             .await
             .unwrap();
 
-        let early = pass(&pool, &cfg(), data.path(), home.path(), seen + 23 * HOUR, false)
-            .await
-            .unwrap();
+        let early = pass(
+            &pool,
+            &cfg(),
+            data.path(),
+            home.path(),
+            seen + 23 * HOUR,
+            false,
+        )
+        .await
+        .unwrap();
         assert!(early.deleted.is_empty());
         assert!(Path::new(&site.path).exists());
 
@@ -889,7 +904,10 @@ mod tests {
         )
         .await;
         // A due target that does not sit under `<dev home>/cargo-target`: the fence holds it.
-        let stray = home.path().join("elsewhere").join(open::dir_leaf("t1", "a"));
+        let stray = home
+            .path()
+            .join("elsewhere")
+            .join(open::dir_leaf("t1", "a"));
         fs::create_dir_all(&stray).unwrap();
         let site = register(&pool, SiteKind::CargoTargetBranch, &stray, "t1", "a").await;
 
@@ -1117,7 +1135,9 @@ mod caps_tests {
         let cfg = cfg();
         let now = secs(&stamp) + HOUR + 1;
 
-        pass(&pool, &cfg, tmp.path(), &dev_home, now, false).await.unwrap();
+        pass(&pool, &cfg, tmp.path(), &dev_home, now, false)
+            .await
+            .unwrap();
 
         let filter = SiteFilter {
             kind: Some(KIND),
