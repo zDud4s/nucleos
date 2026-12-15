@@ -227,7 +227,8 @@ fn valid_name(name: &str) -> bool {
 }
 
 /// A fenced block as a [`Group`], or why it is not one: exactly one key, a mapping with a `paths`
-/// list of strings, the key written as `name:` on the first line.
+/// list of strings and a `reads` list of strings (every group in the manifest has one; an empty
+/// list is accepted, a missing key is not), the key written as `name:` on the first line.
 fn parse_group(block: &str) -> Result<Group, String> {
     if block.contains('\t') {
         return Err("tabs are not allowed".to_owned());
@@ -275,6 +276,15 @@ fn parse_group(block: &str) -> Result<Group, String> {
         .ok_or("`paths` holds a non-string")?;
     if paths.is_empty() {
         return Err("the group claims no path".to_owned());
+    }
+    // Every group in nucleos.tests.yaml declares `reads`, and the core test
+    // `the_real_core_reads_cover_its_paths_and_the_root_files_its_tests_read` fails on one without.
+    let reads = body
+        .get("reads")
+        .and_then(serde_yaml::Value::as_sequence)
+        .ok_or("the group has no `reads` list")?;
+    if reads.iter().any(|r| r.as_str().is_none()) {
+        return Err("`reads` holds a non-string".to_owned());
     }
     Ok(Group {
         name: name.to_owned(),
@@ -430,7 +440,8 @@ mod tests {
     async fn a_new_group_goes_in_alphabetical_position_and_is_an_append() {
         let dir = repo();
         let root = dir.path();
-        let block = "extra:\n  paths: [core/src/x.rs]\n  command: bash x".to_owned();
+        let block = "extra:\n  paths: [core/src/x.rs]\n  reads: [core/src/x.rs]\n  command: bash x"
+            .to_owned();
 
         let applied = apply(root, &owned(), &[block]).await;
 
@@ -441,7 +452,7 @@ mod tests {
             after,
             MANIFEST_TEXT.replace(
                 "    shell:",
-                "    extra:\n      paths: [core/src/x.rs]\n      command: bash x\n    shell:"
+                "    extra:\n      paths: [core/src/x.rs]\n      reads: [core/src/x.rs]\n      command: bash x\n    shell:"
             )
         );
         assert!(appends_only(MANIFEST_TEXT, &after));
@@ -456,8 +467,9 @@ mod tests {
         let dir = repo();
         let root = dir.path();
         let blocks = vec![
-            "    zeta:\n      paths: [core/src/y.rs]".to_owned(),
-            "  alpha:\n    paths:\n      - core/src/x.rs".to_owned(),
+            "    zeta:\n      paths: [core/src/y.rs]\n      reads: []".to_owned(),
+            "  alpha:\n    paths:\n      - core/src/x.rs\n    reads:\n      - core/src/x.rs"
+                .to_owned(),
         ];
 
         let applied = apply(root, &owned(), &blocks).await;
@@ -466,7 +478,7 @@ mod tests {
         let after = manifest(root);
         assert_eq!(
             after,
-            "version: 1\ntests:\n  groups:\n    alpha:\n      paths:\n        - core/src/x.rs\n    core:\n      paths: [core/]\n      command: bash a\n    shell:\n      paths: [shell/]\n    zeta:\n      paths: [core/src/y.rs]\n  tools:\n    go: {}\n"
+            "version: 1\ntests:\n  groups:\n    alpha:\n      paths:\n        - core/src/x.rs\n      reads:\n        - core/src/x.rs\n    core:\n      paths: [core/]\n      command: bash a\n    shell:\n      paths: [shell/]\n    zeta:\n      paths: [core/src/y.rs]\n      reads: []\n  tools:\n    go: {}\n"
         );
         assert!(appends_only(MANIFEST_TEXT, &after));
         assert_eq!(
@@ -479,7 +491,7 @@ mod tests {
     async fn an_existing_group_name_is_skipped_and_nothing_changes() {
         let dir = repo();
         let root = dir.path();
-        let block = "core:\n  paths: [core/src/x.rs]".to_owned();
+        let block = "core:\n  paths: [core/src/x.rs]\n  reads: []".to_owned();
 
         let applied = apply(root, &owned(), &[block]).await;
 
@@ -498,12 +510,15 @@ mod tests {
         let dir = repo();
         let root = dir.path();
         let blocks = vec![
-            "outside:\n  paths: [shell/a.ts]".to_owned(),
-            "missing:\n  paths: [core/src/none.rs]".to_owned(),
-            "dir:\n  paths: [core/src]".to_owned(),
-            "glob:\n  paths: [core/src/**]".to_owned(),
+            "outside:\n  paths: [shell/a.ts]\n  reads: []".to_owned(),
+            "missing:\n  paths: [core/src/none.rs]\n  reads: []".to_owned(),
+            "dir:\n  paths: [core/src]\n  reads: []".to_owned(),
+            "glob:\n  paths: [core/src/**]\n  reads: []".to_owned(),
             "broken:\n  paths: [".to_owned(),
-            "two:\n  paths: [core/src/x.rs]\nthree:\n  paths: [core/src/y.rs]".to_owned(),
+            "two:\n  paths: [core/src/x.rs]\n  reads: []\nthree:\n  paths: [core/src/y.rs]\n  reads: []"
+                .to_owned(),
+            "noreads:\n  paths: [core/src/x.rs]".to_owned(),
+            "badreads:\n  paths: [core/src/x.rs]\n  reads: [[a]]".to_owned(),
         ];
 
         let applied = apply(root, &owned(), &blocks).await;
@@ -517,6 +532,11 @@ mod tests {
         assert!(reasons[3].contains("plain relative"), "{reasons:?}");
         assert!(reasons[4].contains("malformed"), "{reasons:?}");
         assert!(reasons[5].contains("exactly one"), "{reasons:?}");
+        assert!(reasons[6].contains("no `reads` list"), "{reasons:?}");
+        assert!(
+            reasons[7].contains("`reads` holds a non-string"),
+            "{reasons:?}"
+        );
         assert_eq!(manifest(root), MANIFEST_TEXT);
         assert_eq!(last_subject(root), "init");
     }
@@ -530,7 +550,7 @@ mod tests {
         let applied = apply(
             root,
             &owned(),
-            &["extra:\n  paths: [core/src/x.rs]".to_owned()],
+            &["extra:\n  paths: [core/src/x.rs]\n  reads: []".to_owned()],
         )
         .await;
 
