@@ -1,0 +1,49 @@
+/* Hue means state (spec §0); nothing here uses the reserved accent. */
+.capacity-bar {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+}
+
+.capacity-pause {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.capacity-canvas {
+  display: block;
+  width: 100%;
+  max-width: 1020px;
+  color: var(--text);
+  overflow: visible;
+}
+
+.capacity-node {
+  fill: var(--surface-raised);
+  stroke-width: 1.5;
+}
+
+/* Free capacity: a faint smaller ring, no label, solid. */
+.capacity-free {
+  fill: none;
+  stroke: var(--border);
+  stroke-width: 1.5;
+}
+
+.capacity-name {
+  fill: var(--text);
+  font-size: 13px;
+}
+
+.capacity-occupancy {
+  fill: var(--text);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.capacity-label,
+.capacity-reason {
+  fill: var(--text-muted);
+  font-size: 11px;
+}

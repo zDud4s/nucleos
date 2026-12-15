@@ -25,10 +25,11 @@ pub const ASK_WAIT_GRACE: std::time::Duration = std::time::Duration::from_secs(1
 
 /// One tool call a conversation is waiting to be allowed.
 ///
-/// In memory and nowhere else, deliberately. A proposal is a durable row because the run it belongs
-/// to is not being watched; this exists only while a hook call is blocked on it, and a daemon that
-/// restarts has killed the turn that was asking. A question outliving the turn that asked it is a
-/// question about nothing.
+/// The live wait (the hook's channel) is in memory; the record of the question is also a
+/// `chat_asks` row (migration 0419), written in order by one task (`attach_ask_store`). A restart
+/// reloads the pending rows (`reload_pending_asks`) so the question still shows and counts as
+/// waiting on a person, even though the turn that asked is gone: such a restored question has no
+/// hook behind it, and answering it only closes the row.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Ask {
     pub id: String,
@@ -72,15 +73,170 @@ pub(super) struct Pending {
     pub(super) heard: Option<tokio::sync::oneshot::Receiver<bool>>,
     /// When it was asked, so a question no hook came to wait on can expire (`ASK_WAIT_GRACE`).
     pub(super) asked_at: std::time::Instant,
+    /// Reloaded from its row after a restart: no hook waits on it, so only a person (or the chat
+    /// ending) closes it.
+    pub(super) restored: bool,
+}
+
+/// One write to the `chat_asks` table. Applied in order by the single writer task.
+#[derive(Debug)]
+enum Op {
+    Insert(Ask),
+    Answer {
+        id: String,
+        allow: bool,
+        /// The machine that answered, or `None` for a person.
+        by: Option<&'static str>,
+    },
+    Expire(Vec<String>),
+}
+
+async fn apply(pool: &sqlx::SqlitePool, op: &Op) -> sqlx::Result<()> {
+    let now = chrono::Utc::now().to_rfc3339();
+    match op {
+        Op::Insert(ask) => {
+            sqlx::query(
+                "INSERT OR IGNORE INTO chat_asks (id, chat_id, run_id, tool, detail, status, created_at)
+                 VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+            )
+            .bind(&ask.id)
+            .bind(&ask.chat_id)
+            .bind(ask.run_id)
+            .bind(&ask.tool)
+            .bind(&ask.detail)
+            .bind(&now)
+            .execute(pool)
+            .await?;
+        }
+        Op::Answer { id, allow, by } => {
+            sqlx::query(
+                "UPDATE chat_asks SET status = 'answered', allowed = ?, answered_by = ?,
+                        resolved_at = ?
+                  WHERE id = ? AND status = 'pending'",
+            )
+            .bind(*allow)
+            .bind(*by)
+            .bind(&now)
+            .bind(id)
+            .execute(pool)
+            .await?;
+        }
+        Op::Expire(ids) => {
+            for id in ids {
+                sqlx::query(
+                    "UPDATE chat_asks SET status = 'expired', resolved_at = ?
+                      WHERE id = ? AND status = 'pending'",
+                )
+                .bind(&now)
+                .bind(id)
+                .execute(pool)
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+static STORE: std::sync::LazyLock<
+    std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<Op>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+/// Starts the one task that writes asks to `pool`, in the order they happened. Without it (tests,
+/// a process with no database) asks stay in memory only. Must be called inside a runtime.
+pub fn attach_ask_store(pool: sqlx::SqlitePool) {
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<Op>();
+    tokio::spawn(async move {
+        while let Some(op) = receiver.recv().await {
+            if let Err(error) = apply(&pool, &op).await {
+                tracing::warn!(%error, "writing a chat ask failed");
+            }
+        }
+    });
+    *STORE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sender);
+}
+
+fn record(op: Op) {
+    if let Some(sender) = STORE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+    {
+        let _ = sender.send(op);
+    }
+}
+
+fn expire(ids: Vec<String>) {
+    if !ids.is_empty() {
+        record(Op::Expire(ids));
+    }
+}
+
+/// Writes one question's row. The path the writer task takes, public for the callers that hold a
+/// pool and want the row before they go on.
+pub async fn persist_ask(pool: &sqlx::SqlitePool, ask: &Ask) -> sqlx::Result<()> {
+    apply(pool, &Op::Insert(ask.clone())).await
+}
+
+/// How many questions are standing in the table: what `/waiting/count` reports for asks.
+pub async fn count_pending_asks(pool: &sqlx::SqlitePool) -> sqlx::Result<usize> {
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_asks WHERE status = 'pending'")
+        .fetch_one(pool)
+        .await?;
+    Ok(count as usize)
+}
+
+/// Brings the pending rows back into memory after a restart. A question already standing in memory
+/// is left alone. Returns how many were restored.
+pub async fn reload_pending_asks(pool: &sqlx::SqlitePool) -> sqlx::Result<usize> {
+    let rows: Vec<(String, String, i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, chat_id, run_id, tool, detail FROM chat_asks
+          WHERE status = 'pending' ORDER BY created_at, id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut asks = ASKS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut restored = 0;
+    for (id, chat_id, run_id, tool, detail) in rows {
+        if asks.contains_key(&id) {
+            continue;
+        }
+        asks.insert(
+            id.clone(),
+            Pending {
+                ask: Ask {
+                    id,
+                    chat_id,
+                    run_id,
+                    tool,
+                    detail,
+                },
+                call: None,
+                answer: None,
+                heard: None,
+                asked_at: std::time::Instant::now(),
+                restored: true,
+            },
+        );
+        restored += 1;
+    }
+    Ok(restored)
 }
 
 /// Takes down every question whose hook never started waiting (`heard` still there) within
 /// `ASK_WAIT_GRACE`. Called wherever the map is read or written to decide something, which is
 /// exactly where a ghost would otherwise be seen, kept alive by `chat_has_open_ask`, or answered.
 fn forget_ghosts(asks: &mut std::collections::HashMap<String, Pending>) {
-    asks.retain(|_, pending| {
-        !(pending.heard.is_some() && pending.asked_at.elapsed() >= ASK_WAIT_GRACE)
+    let mut gone = Vec::new();
+    asks.retain(|id, pending| {
+        let ghost = pending.heard.is_some() && pending.asked_at.elapsed() >= ASK_WAIT_GRACE;
+        if ghost {
+            gone.push(id.clone());
+        }
+        !ghost
     });
+    expire(gone);
 }
 
 /// Makes a question look `by` older than it is, so a test can cross the grace without sleeping.
@@ -128,21 +284,32 @@ fn register_ask(
     // so an older question of the same run is a ghost: its hook died between asking and waiting.
     // Left standing, the judge could still answer it `true`, and `wait_for_run` — which finds a
     // question by its run — could hand that yes to THIS call, which nobody judged.
-    asks.retain(|_, pending| pending.ask.run_id != run_id);
+    let mut replaced = Vec::new();
+    asks.retain(|old, pending| {
+        let keep = pending.ask.run_id != run_id;
+        if !keep {
+            replaced.push(old.clone());
+        }
+        keep
+    });
+    expire(replaced);
+    let ask = Ask {
+        id: id.clone(),
+        chat_id: chat_id.to_owned(),
+        run_id,
+        tool: tool.to_owned(),
+        detail,
+    };
+    record(Op::Insert(ask.clone()));
     asks.insert(
         id.clone(),
         Pending {
-            ask: Ask {
-                id: id.clone(),
-                chat_id: chat_id.to_owned(),
-                run_id,
-                tool: tool.to_owned(),
-                detail,
-            },
+            ask,
             call,
             answer: Some(answer),
             heard: Some(heard),
             asked_at: std::time::Instant::now(),
+            restored: false,
         },
     );
     id
@@ -175,9 +342,17 @@ pub fn chat_has_open_ask(chat_id: &str) -> bool {
 /// while its process lives; this is for a CLI that died with its hook, which nothing else would
 /// ever clear.
 pub fn forget_asks_for_chat(chat_id: &str) {
+    let mut gone = Vec::new();
     ASKS.lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .retain(|_, pending| pending.ask.chat_id != chat_id);
+        .retain(|id, pending| {
+            let keep = pending.ask.chat_id != chat_id;
+            if !keep {
+                gone.push(id.clone());
+            }
+            keep
+        });
+    expire(gone);
 }
 
 /// The first `ReadsUntrusted` tool each chat's current session called. In memory only, like `ASKS`:
@@ -240,13 +415,41 @@ pub(super) fn open_calls(chat_id: &str) -> Vec<(String, i64, String, AskedCall)>
 /// Answers one question. `false` when there was nothing to answer, which is a race a person loses
 /// harmlessly: the turn moved on, or somebody answered a moment sooner.
 pub fn answer_ask(id: &str, allow: bool) -> bool {
+    answer_from(id, allow, None)
+}
+
+/// `answer_ask` for an answer no person gave: `by` names the machine (`judge`, `selector`), and the
+/// row keeps it so the waiting listing can say who answered.
+pub fn answer_ask_as(id: &str, allow: bool, by: &'static str) -> bool {
+    answer_from(id, allow, Some(by))
+}
+
+fn answer_from(id: &str, allow: bool, by: Option<&'static str>) -> bool {
     let answer = {
         let mut asks = ASKS.lock().unwrap();
         forget_ghosts(&mut asks);
+        // A restored question has no hook to tell: answering it closes the row and takes it down.
+        if asks.get(id).is_some_and(|pending| pending.restored) {
+            asks.remove(id);
+            drop(asks);
+            record(Op::Answer {
+                id: id.to_owned(),
+                allow,
+                by,
+            });
+            return true;
+        }
         asks.get_mut(id).and_then(|pending| pending.answer.take())
     };
     match answer {
-        Some(answer) => answer.send(allow).is_ok(),
+        Some(answer) => {
+            record(Op::Answer {
+                id: id.to_owned(),
+                allow,
+                by,
+            });
+            answer.send(allow).is_ok()
+        }
         None => false,
     }
 }
@@ -286,8 +489,100 @@ struct TakeDown(String);
 
 impl Drop for TakeDown {
     fn drop(&mut self) {
-        ASKS.lock()
+        let removed = ASKS
+            .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&self.0);
+        // A no-op when it was answered first: the row only leaves `pending` once.
+        if removed.is_some() {
+            expire(vec![self.0.clone()]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+
+    async fn status_of(pool: &sqlx::SqlitePool, id: &str) -> (String, Option<bool>) {
+        sqlx::query_as("SELECT status, allowed FROM chat_asks WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// A pending row comes back after a "restart" (memory emptied, rows kept), counts, and is
+    /// closed by an answer.
+    #[tokio::test]
+    async fn a_pending_ask_survives_a_restart_and_an_answer_closes_its_row() {
+        let pool = crate::testdb::fresh_pool().await;
+        let chat = "persist-chat-1";
+        let id = ask_about(chat, 9_300_001, "Bash", Some("npm publish".to_owned()));
+        let ask = asks_for(chat).pop().expect("the question stands");
+        persist_ask(&pool, &ask).await.unwrap();
+        assert_eq!(count_pending_asks(&pool).await.unwrap(), 1);
+
+        // The restart: the process memory is gone, the row is not.
+        ASKS.lock().unwrap().remove(&id);
+        assert!(asks_for(chat).is_empty());
+        assert_eq!(reload_pending_asks(&pool).await.unwrap(), 1);
+        let back = asks_for(chat);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].detail.as_deref(), Some("npm publish"));
+        // Loading twice does not stand the question twice.
+        assert_eq!(reload_pending_asks(&pool).await.unwrap(), 0);
+
+        assert!(answer_ask(&id, true), "a restored question can be answered");
+        assert!(asks_for(chat).is_empty());
+        apply(
+            &pool,
+            &Op::Answer {
+                id: id.clone(),
+                allow: true,
+                by: Some("judge"),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            status_of(&pool, &id).await,
+            ("answered".to_owned(), Some(true))
+        );
+        let by: Option<String> =
+            sqlx::query_scalar("SELECT answered_by FROM chat_asks WHERE id = ?")
+                .bind(&id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(by.as_deref(), Some("judge"), "the machine that answered");
+        assert_eq!(count_pending_asks(&pool).await.unwrap(), 0);
+        assert_eq!(reload_pending_asks(&pool).await.unwrap(), 0);
+    }
+
+    /// An expired row is not reloaded and does not count.
+    #[tokio::test]
+    async fn an_expired_ask_is_neither_reloaded_nor_counted() {
+        let pool = crate::testdb::fresh_pool().await;
+        let chat = "persist-chat-2";
+        let id = ask_about(chat, 9_300_002, "Edit", None);
+        let ask = asks_for(chat).pop().unwrap();
+        persist_ask(&pool, &ask).await.unwrap();
+        apply(&pool, &Op::Expire(vec![id.clone()])).await.unwrap();
+        // A late answer cannot reopen it.
+        apply(
+            &pool,
+            &Op::Answer {
+                id: id.clone(),
+                allow: true,
+                by: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(status_of(&pool, &id).await.0, "expired");
+        forget_asks_for_chat(chat);
+        assert_eq!(reload_pending_asks(&pool).await.unwrap(), 0);
+        assert_eq!(count_pending_asks(&pool).await.unwrap(), 0);
     }
 }

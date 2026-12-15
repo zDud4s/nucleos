@@ -54,7 +54,7 @@ pub async fn submit_on<'e, E>(
     origin: Origin,
 ) -> sqlx::Result<i64>
 where
-    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    E: sqlx::Acquire<'e, Database = sqlx::Sqlite>,
 {
     let status = if origin.needs_approval() {
         "awaiting_approval"
@@ -88,7 +88,7 @@ pub(super) async fn admit<'e, E>(
     from_resolution: bool,
 ) -> sqlx::Result<i64>
 where
-    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    E: sqlx::Acquire<'e, Database = sqlx::Sqlite>,
 {
     if !origin.may_queue(op) {
         return Err(sqlx::Error::Protocol(format!(
@@ -98,6 +98,9 @@ where
         )));
     }
     let created_at = chrono::Utc::now().to_rfc3339();
+    // The INSERT and its transition row commit together (a savepoint when the caller holds a
+    // transaction already).
+    let mut tx = executor.begin().await?;
     let result = sqlx::query(
         "INSERT INTO vcs_requests (op, args, project_id, project_root, repo_key, origin, run_id, status, created_at, from_resolution, automation_rule)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -113,15 +116,29 @@ where
     .bind(created_at)
     .bind(i64::from(from_resolution))
     .bind(origin.automation_rule())
-    .execute(executor)
+    .execute(&mut *tx)
     .await?;
+    let id = result.last_insert_rowid();
+    crate::transition::record(
+        &mut *tx,
+        VCS_REQUEST,
+        id,
+        None,
+        status,
+        "admit",
+        origin.run_id(),
+    )
+    .await?;
+    tx.commit().await?;
     // Fired even when `executor` is an open transaction that has not committed yet: the worker then
     // finds nothing on this pass and the 30s fallback picks the row up, which is late, not lost.
     if status == "queued" {
         wake_worker();
     }
-    Ok(result.last_insert_rowid())
+    Ok(id)
 }
+/// `entity_kind` of every transition row this module family writes.
+pub(super) const VCS_REQUEST: &str = "vcs_request";
 /// A request the caller now holds: its row is already `running`, so nothing else for the same
 /// repository can be claimed until `finish` writes a terminal status.
 #[derive(Debug, Clone)]
@@ -258,6 +275,16 @@ pub async fn claim_next(
         // Nothing was changed, so the rollback this drop performs is the same as a commit.
         return Ok(None);
     };
+    crate::transition::record(
+        &mut *transaction,
+        VCS_REQUEST,
+        id,
+        Some("queued"),
+        "running",
+        "claim_next",
+        run_id,
+    )
+    .await?;
     // A row whose stored operation will not parse is an error, never `Ok(None)`: `None` means "come
     // back later", and no amount of waiting makes an unexecutable row executable. Left claimed, it
     // would hold this repository's only slot until the next daemon restart.
@@ -314,7 +341,7 @@ pub async fn claim_next(
 /// Releases the repository by writing the claimed request's terminal status; columns an outcome does
 /// not carry are written NULL. Scoped to `status = 'running'`: a zero-row match is `RowNotFound`, so
 /// a late worker cannot overwrite a row a restart reconcile already marked `interrupted`.
-pub async fn finish<'e, E: sqlx::SqliteExecutor<'e>>(
+pub async fn finish<'e, E: sqlx::Acquire<'e, Database = sqlx::Sqlite>>(
     executor: E,
     id: i64,
     outcome: Outcome,
@@ -357,14 +384,16 @@ pub async fn finish<'e, E: sqlx::SqliteExecutor<'e>>(
         // pruned for a non-terminal row, and `result_sha` stays NULL: nothing was pushed.
         Outcome::AwaitingGate { sha, reason } => (None, Some(reason), None, Some(sha)),
     };
-    let finished = sqlx::query(
+    let mut tx = executor.begin().await?;
+    let finished: Option<Option<i64>> = sqlx::query_scalar(
         "UPDATE vcs_requests
             SET status = ?1,
                 finished_at = CASE WHEN ?1 IN ('awaiting_owner', 'awaiting_gate') THEN NULL ELSE ?2 END,
                 result_sha = ?3, failure_reason = ?4, exit_code = ?5, output_tail = ?6,
                 pending_map_blob = COALESCE(?8, pending_map_blob),
                 unexecutable = ?9
-          WHERE id = ?7 AND status = 'running'",
+          WHERE id = ?7 AND status = 'running'
+          RETURNING run_id",
     )
     .bind(status)
     .bind(finished_at)
@@ -375,10 +404,223 @@ pub async fn finish<'e, E: sqlx::SqliteExecutor<'e>>(
     .bind(id)
     .bind(pending_map_blob)
     .bind(unexecutable)
-    .execute(executor)
+    .fetch_optional(&mut *tx)
     .await?;
-    if finished.rows_affected() != 1 {
+    let Some(run_id) = finished else {
         return Err(sqlx::Error::RowNotFound);
+    };
+    crate::transition::record(
+        &mut *tx,
+        VCS_REQUEST,
+        id,
+        Some("running"),
+        status,
+        "finish",
+        run_id,
+    )
+    .await?;
+    tx.commit().await
+}
+
+#[cfg(test)]
+mod transition_tests {
+    use super::*;
+    use crate::transition::{Transition, list_since};
+
+    fn repo() -> ResolvedRepo {
+        ResolvedRepo::synthetic("alpha", "C:/repo", "alpha")
     }
-    Ok(())
+
+    fn merge_op() -> Op {
+        Op::Merge {
+            source: "feat/x".into(),
+            target: "master".into(),
+        }
+    }
+
+    async fn log(pool: &sqlx::SqlitePool) -> Vec<Transition> {
+        list_since(pool, 0, 100).await.unwrap()
+    }
+
+    async fn set_status(pool: &sqlx::SqlitePool, id: i64, status: &str) {
+        sqlx::query("UPDATE vcs_requests SET status = ? WHERE id = ?")
+            .bind(status)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn admit_claim_and_finish_each_leave_one_row_in_order() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = submit(&pool, &repo(), &merge_op(), Origin::Run(7))
+            .await
+            .unwrap();
+        // An autonomous origin starts awaiting approval; approving it is not a site of this node.
+        set_status(&pool, id, "queued").await;
+        let claimed = claim_next(&pool, "alpha").await.unwrap().unwrap();
+        assert_eq!(claimed.id, id);
+        finish(
+            &pool,
+            id,
+            Outcome::Failed {
+                reason: "boom".into(),
+                exit_code: Some(1),
+                output_tail: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let rows = log(&pool).await;
+        let shape: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.from_state.as_deref(),
+                    row.to_state.as_str(),
+                    row.cause.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                (None, "awaiting_approval", "admit"),
+                (Some("queued"), "running", "claim_next"),
+                (Some("running"), "failed", "finish"),
+            ]
+        );
+        assert!(rows.iter().all(|row| row.entity_kind == "vcs_request"
+            && row.entity_id == id.to_string()
+            && row.run_id == Some(7)));
+    }
+
+    #[tokio::test]
+    async fn an_admit_inside_a_rolled_back_transaction_leaves_no_row() {
+        let pool = crate::testdb::fresh_pool().await;
+        let mut tx = crate::storage::begin_write(&pool).await.unwrap();
+        submit_on(&mut *tx, &repo(), &merge_op(), Origin::Human)
+            .await
+            .unwrap();
+        drop(tx);
+        assert!(log(&pool).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_owner_decisions_record_their_transition() {
+        let pool = crate::testdb::fresh_pool().await;
+        let approved = submit(&pool, &repo(), &merge_op(), Origin::Human)
+            .await
+            .unwrap();
+        let refused = submit(&pool, &repo(), &merge_op(), Origin::Human)
+            .await
+            .unwrap();
+        let cancelled = submit(&pool, &repo(), &merge_op(), Origin::Human)
+            .await
+            .unwrap();
+        set_status(&pool, approved, "awaiting_owner").await;
+        set_status(&pool, refused, "awaiting_owner").await;
+
+        approve_for_owner(&pool, approved).await.unwrap();
+        refuse_for_owner(&pool, refused).await.unwrap();
+        cancel_request(&pool, cancelled).await.unwrap();
+
+        let later: Vec<_> = log(&pool)
+            .await
+            .into_iter()
+            .filter(|row| row.cause != "admit")
+            .map(|row| (row.entity_id, row.from_state, row.to_state, row.cause))
+            .collect();
+        assert_eq!(
+            later,
+            vec![
+                (
+                    approved.to_string(),
+                    Some("awaiting_owner".into()),
+                    "queued".into(),
+                    "owner_approve".into()
+                ),
+                (
+                    refused.to_string(),
+                    Some("awaiting_owner".into()),
+                    "rejected".into(),
+                    "owner_refuse".into()
+                ),
+                (
+                    cancelled.to_string(),
+                    Some("queued".into()),
+                    "cancelled".into(),
+                    "owner_cancel".into()
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_decision_that_matches_no_row_records_nothing() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = submit(&pool, &repo(), &merge_op(), Origin::Human)
+            .await
+            .unwrap();
+        assert!(
+            approve_for_owner(&pool, id).await.is_err(),
+            "it is not awaiting the owner"
+        );
+        assert_eq!(log(&pool).await.len(), 1, "only the admit");
+    }
+
+    #[tokio::test]
+    async fn release_awaiting_gate_records_each_released_request() {
+        let pool = crate::testdb::fresh_pool().await;
+        let a = submit(&pool, &repo(), &merge_op(), Origin::Human)
+            .await
+            .unwrap();
+        let b = submit(&pool, &repo(), &merge_op(), Origin::Human)
+            .await
+            .unwrap();
+        set_status(&pool, a, "awaiting_gate").await;
+        set_status(&pool, b, "awaiting_gate").await;
+
+        assert_eq!(
+            super::super::drain::release_awaiting_gate(&pool, "alpha").await,
+            2
+        );
+
+        let released: Vec<_> = log(&pool)
+            .await
+            .into_iter()
+            .filter(|row| row.cause == "release_awaiting_gate")
+            .collect();
+        assert_eq!(released.len(), 2);
+        assert!(
+            released
+                .iter()
+                .all(|row| row.from_state.as_deref() == Some("awaiting_gate")
+                    && row.to_state == "queued")
+        );
+    }
+
+    #[tokio::test]
+    async fn requeue_after_moved_target_records_running_to_queued() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = submit(&pool, &repo(), &merge_op(), Origin::Human)
+            .await
+            .unwrap();
+        claim_next(&pool, "alpha").await.unwrap().unwrap();
+
+        let outcome = super::super::drain::requeue_after_moved_target(&pool, id)
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            super::super::drain::MovedTargetRetry::Requeued
+        ));
+
+        let last = log(&pool).await.pop().unwrap();
+        assert_eq!(last.from_state.as_deref(), Some("running"));
+        assert_eq!(last.to_state, "queued");
+        assert_eq!(last.cause, "requeue_after_moved_target");
+    }
 }
