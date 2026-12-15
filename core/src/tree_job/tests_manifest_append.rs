@@ -92,6 +92,14 @@ fn is_new_groups(before: &[&str], block: &[&str], after: &[&str]) -> bool {
     };
     let depth = indent(first);
     let (mut chain, group_indent) = chain_of(before);
+    // A group inserted first has no sibling ahead of it; its sibling behind it gives the indent.
+    let group_indent = group_indent.or_else(|| {
+        after
+            .iter()
+            .find(|l| significant(l))
+            .map(|l| indent(l))
+            .filter(|n| *n == depth)
+    });
     while chain.last().is_some_and(|(top, _)| *top >= depth) {
         chain.pop();
     }
