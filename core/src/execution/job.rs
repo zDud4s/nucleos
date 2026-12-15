@@ -36,6 +36,7 @@ mod ingest;
 mod landing;
 mod plan;
 mod prompts;
+pub mod recorded;
 mod spawn;
 mod start;
 mod store;

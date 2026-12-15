@@ -253,6 +253,8 @@ mod tests {
             commands: Vec::new(),
             pending_deletions: Vec::new(),
             shared_rows: Vec::new(),
+            evidence: Vec::new(),
+            evidence_declared: false,
             open_items: open.to_owned(),
             contract_request: String::new(),
             blocked_reason: blocked.to_owned(),

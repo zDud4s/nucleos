@@ -46,6 +46,7 @@ mod chats;
 mod commands;
 mod common;
 mod context_fit;
+mod decision_events;
 mod email;
 mod engines;
 mod files;
@@ -146,6 +147,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(chats::routes())
         .merge(commands::routes())
         .merge(context_fit::routes())
+        .merge(decision_events::routes())
         .merge(tree_diff::routes())
         .merge(email::routes())
         .merge(files::routes())
@@ -161,6 +163,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(map_flows::routes())
         .merge(map_states::routes())
         .merge(nodes::routes())
+        .merge(crate::ops::routes())
         .merge(tasks::routes())
         .merge(crate::task_claims::approve_merges_route::routes())
         .merge(projects::routes())
@@ -20885,6 +20888,265 @@ mod tests {
 
         let counted = read(app).await;
         assert_eq!(counted["approvals"], 1, "only the pending approval counts");
+    }
+
+    async fn decision_row(pool: &sqlx::SqlitePool, id: &str, status: &str) {
+        sqlx::query(
+            "INSERT INTO decisions (id, tree_id, question, at, status)
+             VALUES (?, 'tree-x', 'q?', '2026-12-14T10:00:00Z', ?)",
+        )
+        .bind(id)
+        .bind(status)
+        .execute(pool)
+        .await
+        .expect("insert the decision");
+    }
+
+    /// Each of the five families is counted, in `families` and in `total`, and the legacy fields
+    /// stay where they were.
+    #[tokio::test]
+    async fn the_waiting_count_reports_each_of_the_five_families() {
+        let state = test_state().await;
+        let pool = state.pool.clone();
+
+        let (status, empty) = waiting_call(&state, "GET", "/waiting/count").await;
+        assert_eq!(status, StatusCode::OK);
+        for family in [
+            "asks",
+            "proposals",
+            "runs_awaiting_approval",
+            "tree_decisions",
+            "vcs_owner_merges",
+        ] {
+            assert_eq!(
+                empty["families"][family], 0,
+                "{family} on an empty database"
+            );
+        }
+        assert_eq!(empty["total"], 0);
+
+        // Family 1: a chat ask (the row, as the writer task leaves it).
+        let chat = "waiting-count-chat";
+        crate::hooks::ask_about(chat, 9_400_001, "Bash", Some("rm x".to_owned()));
+        let ask = crate::hooks::asks_for(chat).pop().expect("the ask stands");
+        crate::hooks::persist_ask(&pool, &ask).await.unwrap();
+
+        // Family 2: a pending proposal, whose run is in flight and counts once, not twice.
+        sqlx::query(
+            "INSERT INTO runs (id, prompt, status, mode, created_at)
+             VALUES (30, 'r', 'awaiting_approval', 'worktree', '2026-12-14T10:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        proposals::create_action_approval(&pool, 30, Some("s"), Some("p"), "Bash", "x", None)
+            .await
+            .unwrap();
+
+        // Family 3: a run paused for approval with no proposal behind it.
+        sqlx::query(
+            "INSERT INTO runs (id, prompt, status, mode, created_at)
+             VALUES (31, 'r', 'awaiting_approval', 'worktree', '2026-12-14T10:01:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Family 4: an open decision, and a closed one that does not count.
+        decision_row(&pool, "d-open", "open").await;
+        decision_row(&pool, "d-closed", "answered").await;
+
+        // Family 5: a merge waiting for the owner, with its twin `land-owner-*` decision.
+        let request = vcs_row_in(&pool, "feat/a", "awaiting_owner").await;
+        decision_row(&pool, &format!("land-owner-{request}-abc"), "open").await;
+
+        let (_, counted) = waiting_call(&state, "GET", "/waiting/count").await;
+        let families = &counted["families"];
+        assert_eq!(families["asks"], 1);
+        assert_eq!(families["proposals"], 1);
+        assert_eq!(
+            families["runs_awaiting_approval"], 1,
+            "the run with a proposal is not twice"
+        );
+        assert_eq!(
+            families["tree_decisions"], 1,
+            "the land-owner decision is the merge's twin"
+        );
+        assert_eq!(families["vcs_owner_merges"], 1);
+        assert_eq!(counted["total"], 5);
+        // The legacy fields keep their meaning.
+        assert_eq!(counted["approvals"], 1);
+        assert_eq!(counted["git"], 1);
+
+        // A land-owner decision with no merge behind it is a stale wait and still shows.
+        decision_row(&pool, "land-owner-stale", "open").await;
+        let (_, stale) = waiting_call(&state, "GET", "/waiting/count").await;
+        assert_eq!(stale["families"]["tree_decisions"], 2);
+        assert_eq!(stale["total"], 6);
+
+        crate::hooks::forget_asks_for_chat(chat);
+    }
+
+    /// A pending ask written before a restart is counted again after the memory is lost and the
+    /// rows are reloaded, and answering it stops the count.
+    #[tokio::test]
+    async fn the_waiting_count_keeps_asks_across_a_restart() {
+        let state = test_state().await;
+        let pool = state.pool.clone();
+        let chat = "waiting-restart-chat";
+        let id = crate::hooks::ask_about(chat, 9_400_002, "Edit", None);
+        let ask = crate::hooks::asks_for(chat).pop().expect("the ask stands");
+        crate::hooks::persist_ask(&pool, &ask).await.unwrap();
+
+        // The restart: memory gone, rows kept.
+        crate::hooks::forget_asks_for_chat(chat);
+        assert!(crate::hooks::asks_for(chat).is_empty());
+        let (_, before) = waiting_call(&state, "GET", "/waiting/count").await;
+        assert_eq!(before["families"]["asks"], 1, "the row outlives the memory");
+        assert_eq!(crate::hooks::reload_pending_asks(&pool).await.unwrap(), 1);
+        assert_eq!(crate::hooks::asks_for(chat).len(), 1);
+
+        sqlx::query("UPDATE chat_asks SET status = 'answered', allowed = 1 WHERE id = ?")
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (_, after) = waiting_call(&state, "GET", "/waiting/count").await;
+        assert_eq!(after["families"]["asks"], 0);
+        crate::hooks::forget_asks_for_chat(chat);
+    }
+
+    /// The listing carries each of the five families once, says what each blocks, and shows a
+    /// waiting merge and its `land-owner-*` decision as one item.
+    #[tokio::test]
+    async fn the_waiting_listing_shows_each_family_once() {
+        let state = test_state().await;
+        let pool = state.pool.clone();
+        let chat = "waiting-listing-chat";
+        crate::hooks::ask_about(chat, 9_400_003, "Bash", Some("rm x".to_owned()));
+        let ask = crate::hooks::asks_for(chat).pop().expect("the ask stands");
+        crate::hooks::persist_ask(&pool, &ask).await.unwrap();
+        for id in [30, 31] {
+            sqlx::query(
+                "INSERT INTO runs (id, prompt, status, mode, created_at)
+                 VALUES (?, 'r', 'awaiting_approval', 'worktree', '2026-12-14T10:00:00Z')",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        proposals::create_action_approval(&pool, 30, Some("s"), Some("p"), "Bash", "x", None)
+            .await
+            .unwrap();
+        decision_row(&pool, "d-open", "open").await;
+        let request = vcs_row_in(&pool, "feat/a", "awaiting_owner").await;
+        let twin = format!("land-owner-{request}-abc");
+        decision_row(&pool, &twin, "open").await;
+
+        let (status, listed) = waiting_call(&state, "GET", "/waiting/blocking").await;
+        assert_eq!(status, StatusCode::OK);
+        let items = listed["items"].as_array().expect("items");
+        let shown: Vec<(&str, &str)> = items
+            .iter()
+            .map(|item| {
+                (
+                    item["family"].as_str().unwrap(),
+                    item["blocks"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("asks", "chat"),
+                ("proposals", "run"),
+                ("runs_awaiting_approval", "run"),
+                ("tree_decisions", "tree"),
+                ("vcs_owner_merges", "merge"),
+            ]
+        );
+        assert_eq!(items[2]["run_id"], 31);
+        assert_eq!(items[4]["decision_ids"], serde_json::json!([twin]));
+        assert_eq!(listed["machine_answers"], serde_json::json!([]));
+        crate::hooks::forget_asks_for_chat(chat);
+    }
+
+    /// A pending ask is still listed after the memory is lost and the rows are reloaded.
+    #[tokio::test]
+    async fn the_waiting_listing_keeps_asks_across_a_restart() {
+        let state = test_state().await;
+        let pool = state.pool.clone();
+        let chat = "waiting-listing-restart-chat";
+        let id = crate::hooks::ask_about(chat, 9_400_004, "Edit", None);
+        let ask = crate::hooks::asks_for(chat).pop().expect("the ask stands");
+        crate::hooks::persist_ask(&pool, &ask).await.unwrap();
+
+        crate::hooks::forget_asks_for_chat(chat);
+        assert_eq!(crate::hooks::reload_pending_asks(&pool).await.unwrap(), 1);
+
+        let (_, listed) = waiting_call(&state, "GET", "/waiting/blocking").await;
+        assert_eq!(listed["items"][0]["id"], id.as_str());
+        assert_eq!(listed["items"][0]["chat_id"], chat);
+        crate::hooks::forget_asks_for_chat(chat);
+    }
+
+    /// Who answered is shown when a machine did, and a person's answers are left out.
+    #[tokio::test]
+    async fn the_waiting_listing_says_which_machine_answered() {
+        let state = test_state().await;
+        let pool = state.pool.clone();
+        for (id, by) in [("a-judge", Some("judge")), ("a-person", None)] {
+            sqlx::query(
+                "INSERT INTO chat_asks
+                     (id, chat_id, run_id, tool, status, allowed, created_at, resolved_at, answered_by)
+                 VALUES (?, 'c', 1, 'Bash', 'answered', 1, '2026-12-14T10:00:00Z',
+                         '2026-12-14T10:03:00Z', ?)",
+            )
+            .bind(id)
+            .bind(by)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        for (id, origin, at) in [
+            ("d-default", "auto_default", "2026-12-14T10:02:00Z"),
+            ("d-auto", "auto", "2026-12-14T10:01:00Z"),
+            ("d-person", "owner", "2026-12-14T10:04:00Z"),
+        ] {
+            sqlx::query(
+                "INSERT INTO decisions (id, tree_id, question, answer, origin, at, status)
+                 VALUES (?, 'tree-x', 'q?', 'yes', ?, ?, 'answered')",
+            )
+            .bind(id)
+            .bind(origin)
+            .bind(at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let (_, listed) = waiting_call(&state, "GET", "/waiting/blocking").await;
+        let answered: Vec<(&str, &str)> = listed["machine_answers"]
+            .as_array()
+            .expect("machine_answers")
+            .iter()
+            .map(|answer| {
+                (
+                    answer["id"].as_str().unwrap(),
+                    answer["answered_by"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            answered,
+            [
+                ("a-judge", "judge"),
+                ("d-default", "auto_default"),
+                ("d-auto", "auto_resolve"),
+            ]
+        );
+        assert_eq!(listed["items"], serde_json::json!([]));
     }
 
     /// A git-queue row admitted through the real INSERT and moved to `status`.

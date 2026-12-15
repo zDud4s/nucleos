@@ -8,6 +8,7 @@ use super::*;
 /// `tag` is not harmless, so the row stays `interrupted` with a reason a human can act on.
 pub async fn reconcile_interrupted(pool: &sqlx::SqlitePool) -> sqlx::Result<u64> {
     let finished_at = chrono::Utc::now().to_rfc3339();
+    let mut tx = crate::storage::begin_write(pool).await?;
     let reconciled: Vec<(i64, String, Option<i64>)> = sqlx::query_as(
         "UPDATE vcs_requests
             SET status = 'interrupted', finished_at = ?,
@@ -16,8 +17,21 @@ pub async fn reconcile_interrupted(pool: &sqlx::SqlitePool) -> sqlx::Result<u64>
          RETURNING id, project_id, run_id",
     )
     .bind(finished_at)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
+    for (id, _, run_id) in &reconciled {
+        crate::transition::record(
+            &mut *tx,
+            queue::VCS_REQUEST,
+            id,
+            Some("running"),
+            "interrupted",
+            "startup_recovery",
+            *run_id,
+        )
+        .await?;
+    }
+    tx.commit().await?;
     for (id, project_id, run_id) in &reconciled {
         let _ = crate::feed::append(
             pool,
@@ -98,9 +112,10 @@ pub async fn reconcile_stranded_running(
             _ => None,
         };
         let finished_at = chrono::Utc::now().to_rfc3339();
+        let mut tx = crate::storage::begin_write(pool).await?;
         let (changed, what) = match landed {
-            Some(Some(sha)) => (
-                sqlx::query(
+            Some(Some(sha)) => {
+                let written = sqlx::query(
                     "UPDATE vcs_requests SET status = 'succeeded', result_sha = ?, finished_at = ?
                       WHERE id = ? AND status = 'running' AND started_at = ?",
                 )
@@ -108,25 +123,53 @@ pub async fn reconcile_stranded_running(
                 .bind(&finished_at)
                 .bind(id)
                 .bind(&started_at)
-                .execute(pool)
-                .await?
-                .rows_affected(),
-                format!("vcs request {id} succeeded: it had already landed at {sha}"),
-            ),
-            Some(None) => (
-                sqlx::query(
+                .execute(&mut *tx)
+                .await?;
+                crate::transition::record_on(
+                    &mut *tx,
+                    &written,
+                    queue::VCS_REQUEST,
+                    id,
+                    "running",
+                    "succeeded",
+                    "executor_gone",
+                    run_id,
+                )
+                .await?;
+                (
+                    written.rows_affected(),
+                    format!("vcs request {id} succeeded: it had already landed at {sha}"),
+                )
+            }
+            Some(None) => {
+                let written = sqlx::query(
                     "UPDATE vcs_requests SET status = 'queued', started_at = NULL
                       WHERE id = ? AND status = 'running' AND started_at = ?",
                 )
                 .bind(id)
                 .bind(&started_at)
-                .execute(pool)
-                .await?
-                .rows_affected(),
-                format!("vcs request {id} re-queued: its executor was gone and it had not landed"),
-            ),
-            None => (
-                sqlx::query(
+                .execute(&mut *tx)
+                .await?;
+                crate::transition::record_on(
+                    &mut *tx,
+                    &written,
+                    queue::VCS_REQUEST,
+                    id,
+                    "running",
+                    "queued",
+                    "executor_gone",
+                    run_id,
+                )
+                .await?;
+                (
+                    written.rows_affected(),
+                    format!(
+                        "vcs request {id} re-queued: its executor was gone and it had not landed"
+                    ),
+                )
+            }
+            None => {
+                let written = sqlx::query(
                     "UPDATE vcs_requests SET status = 'interrupted', finished_at = ?,
                             failure_reason = 'its executor was gone before it recorded an outcome'
                       WHERE id = ? AND status = 'running' AND started_at = ?",
@@ -134,12 +177,26 @@ pub async fn reconcile_stranded_running(
                 .bind(&finished_at)
                 .bind(id)
                 .bind(&started_at)
-                .execute(pool)
-                .await?
-                .rows_affected(),
-                format!("vcs request {id} interrupted: its executor was gone"),
-            ),
+                .execute(&mut *tx)
+                .await?;
+                crate::transition::record_on(
+                    &mut *tx,
+                    &written,
+                    queue::VCS_REQUEST,
+                    id,
+                    "running",
+                    "interrupted",
+                    "executor_gone",
+                    run_id,
+                )
+                .await?;
+                (
+                    written.rows_affected(),
+                    format!("vcs request {id} interrupted: its executor was gone"),
+                )
+            }
         };
+        tx.commit().await?;
         if changed == 1 {
             settled += 1;
             let _ = crate::feed::append(
@@ -166,6 +223,15 @@ pub async fn reconcile_stranded_running(
 /// `running` (and filtered out) or still `queued` when this commits.
 pub async fn cancel_for_run(pool: &sqlx::SqlitePool, run_id: i64) -> sqlx::Result<u64> {
     let finished_at = chrono::Utc::now().to_rfc3339();
+    let mut tx = crate::storage::begin_write(pool).await?;
+    // RETURNING only shows the new status, so what each row was is read first, under the same lock.
+    let before: std::collections::HashMap<i64, String> =
+        sqlx::query_as::<_, (i64, String)>("SELECT id, status FROM vcs_requests WHERE run_id = ?")
+            .bind(run_id)
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
     let cancelled: Vec<(i64, String)> = sqlx::query_as(
         "UPDATE vcs_requests
             SET status = 'cancelled', finished_at = ?,
@@ -176,8 +242,21 @@ pub async fn cancel_for_run(pool: &sqlx::SqlitePool, run_id: i64) -> sqlx::Resul
     )
     .bind(finished_at)
     .bind(run_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
+    for (id, _) in &cancelled {
+        crate::transition::record(
+            &mut *tx,
+            queue::VCS_REQUEST,
+            id,
+            before.get(id).map(String::as_str),
+            "cancelled",
+            "run_ended",
+            Some(run_id),
+        )
+        .await?;
+    }
+    tx.commit().await?;
 
     for (id, project_id) in &cancelled {
         let _ = crate::feed::append(
@@ -233,7 +312,29 @@ pub async fn reap_requests_of_ended_runs(
     for status in crate::execution::runs::ENDED_RUN_STATUSES {
         query = query.bind(*status);
     }
-    let reaped = query.fetch_all(pool).await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
+    let before: std::collections::HashMap<i64, String> = sqlx::query_as::<_, (i64, String)>(
+        "SELECT id, status FROM vcs_requests WHERE repo_key = ? AND run_id IS NOT NULL",
+    )
+    .bind(repo_key)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .collect();
+    let reaped = query.fetch_all(&mut *tx).await?;
+    for (id, _, run_id) in &reaped {
+        crate::transition::record(
+            &mut *tx,
+            queue::VCS_REQUEST,
+            id,
+            before.get(id).map(String::as_str),
+            "cancelled",
+            "run_ended",
+            *run_id,
+        )
+        .await?;
+    }
+    tx.commit().await?;
 
     // Best-effort per row, this crate's convention for observational writes: a feed row that cannot
     // be written must not undo the cancellation it is only reporting on.

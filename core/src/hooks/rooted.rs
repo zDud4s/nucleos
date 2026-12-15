@@ -471,7 +471,7 @@ pub async fn reconsider_asks(
         .await;
         if let Rung::Decided(decision) = verdict
             && decision.decision == "allow"
-            && crate::hooks::answer_ask(&id, true)
+            && crate::hooks::answer_ask_as(&id, true, "selector")
         {
             answered += 1;
         }

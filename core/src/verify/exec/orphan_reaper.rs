@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use super::{Executor, HARD_DEADLINE_GRACE, verify_runs};
+use crate::execution::job::recorded::{Watch, record_on};
 
 impl Executor {
     /// Ends every `running` row no task of this executor owns (its task panicked or was lost, or a
@@ -44,7 +45,7 @@ impl Executor {
                     .saturating_add(HARD_DEADLINE_GRACE.saturating_mul(2));
                 let elapsed = (now_at - started).to_std().unwrap_or_default();
                 if elapsed > budget {
-                    touched += sqlx::query(
+                    let query = sqlx::query(
                         "UPDATE verify_runs SET status = 'errored', finished_at = ?, \
                          duration_ms = ?, output_tail = ?, interruptions = interruptions + 1 \
                          WHERE id = ? AND status = 'running'",
@@ -52,14 +53,15 @@ impl Executor {
                     .bind(&now)
                     .bind(i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
                     .bind("orphaned: still running long past its timeout; the result was lost")
-                    .bind(id)
-                    .execute(&self.writes())
-                    .await?
-                    .rows_affected();
+                    .bind(id);
+                    let watch = Watch::verify_run(id);
+                    touched += record_on(&self.writes(), watch, "orphaned", query)
+                        .await?
+                        .rows_affected();
                     continue;
                 }
             }
-            let given_up = sqlx::query(
+            let give_up = sqlx::query(
                 "UPDATE verify_runs SET status = 'errored', finished_at = ?, output_tail = ?, \
                  interruptions = interruptions + 1 \
                  WHERE id = ? AND status = 'running' AND interruptions + 1 >= ?",
@@ -67,19 +69,21 @@ impl Executor {
             .bind(&now)
             .bind("orphaned: no process or task owned this unit")
             .bind(id)
-            .bind(verify_runs::MAX_INTERRUPTIONS)
-            .execute(&self.writes())
-            .await?
-            .rows_affected();
+            .bind(verify_runs::MAX_INTERRUPTIONS);
+            let watch = Watch::verify_run(id);
+            let given_up = record_on(&self.writes(), watch, "interrupted_too_often", give_up)
+                .await?
+                .rows_affected();
             // Back to the queue, not to the machine: the unit waits its turn under the global cap.
-            let requeued = sqlx::query(
+            let requeue = sqlx::query(
                 "UPDATE verify_runs SET status = 'queued', started_at = NULL, \
                  interruptions = interruptions + 1 WHERE id = ? AND status = 'running'",
             )
-            .bind(id)
-            .execute(&self.writes())
-            .await?
-            .rows_affected();
+            .bind(id);
+            let watch = Watch::verify_run(id);
+            let requeued = record_on(&self.writes(), watch, "interrupted", requeue)
+                .await?
+                .rows_affected();
             if given_up > 0 {
                 tracing::warn!(
                     id,
