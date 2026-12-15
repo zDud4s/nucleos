@@ -1126,7 +1126,9 @@ if [ "$target" = broker ]; then
     failures="$failures  broker: python not installed"$'\n'
   else
     # NUCLEOS_HEAVY_LOCAL: the code under test is this checkout's broker, not master's staged one.
-    NUCLEOS_HEAVY_LOCAL=1 run "broker: tests" . "$py" -m unittest discover -s scripts/heavy_tests -p 'test_*.py'
+    # NUCLEOS_DEV_ANOMALIES=0: unittest does not load conftest.py, and a detached anomaly tick
+    # spawned by a test's broker run writes into (and holds files open in) that test's temp dir.
+    NUCLEOS_HEAVY_LOCAL=1 NUCLEOS_DEV_ANOMALIES=0 run "broker: tests" . "$py" -m unittest discover -s scripts/heavy_tests -p 'test_*.py'
   fi
 fi
 
