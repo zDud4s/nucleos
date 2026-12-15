@@ -65,6 +65,7 @@
 1 core/src/sandbox/empty_dir.rs
 2 core/src/sandbox/repo.rs
 1 core/src/seed.rs
+1 core/src/spec_backlog/audit/evidence_tests.rs
 1 core/src/spec_backlog/daemon.rs
 1 core/src/spec_backlog/rekey_tests.rs
 1 core/src/supervisor.rs
