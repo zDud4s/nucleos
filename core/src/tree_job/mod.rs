@@ -71,6 +71,7 @@ pub mod partition;
 mod path_fence;
 mod pending_deletions;
 mod pending_order;
+mod pending_rebase;
 mod pending_start;
 mod registry_wait;
 mod relaunch;
