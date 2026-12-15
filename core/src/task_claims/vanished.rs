@@ -90,7 +90,7 @@ async fn conflict_vanished(
     if !git_exec::branch_exists(root, source, deadline).await.ok()? {
         return Some(format!("source branch {source} no longer exists"));
     }
-    let landed = git_exec::is_ancestor(
+    let landed = git_exec::is_landed(
         root,
         &format!("refs/heads/{source}"),
         &format!("refs/heads/{target}"),
