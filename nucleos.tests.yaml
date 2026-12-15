@@ -45,6 +45,15 @@ tests:
         # The model adapters and the routing advice built on them.
         - paths: [core/src/models.rs, core/src/models/**]
           expr: 'test(/^models::/)'
+    devtime-bench:
+      paths:
+        - scripts/devtime_tick_bench.py
+        - scripts/tests/test_devtime_tick_bench.py
+      reads:
+        - scripts/devtime_tick_bench.py
+        - scripts/context_fit_measure.py
+        - scripts/tests/test_devtime_tick_bench.py
+      command: python scripts/tests/test_devtime_tick_bench.py
     sidecars:
       paths: [sidecars/, scripts/build-sidecars.sh]
       reads: [sidecars/, scripts/build-sidecars.sh]
