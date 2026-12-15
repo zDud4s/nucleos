@@ -185,7 +185,7 @@ fn parse_evidence(body: &str) -> Vec<CriterionEvidence> {
 }
 
 /// One line, like `- 3 -> src/x.rs:40-62, src/y.rs:7; test: x::tests::a; commit abc1234`.
-fn parse_evidence_line(line: &str) -> Option<CriterionEvidence> {
+pub fn parse_evidence_line(line: &str) -> Option<CriterionEvidence> {
     let (ordinal, rest) = strip_bullet(line.trim()).split_once("->")?;
     let mut evidence = CriterionEvidence {
         ordinal: ordinal.trim().parse().ok()?,
