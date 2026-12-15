@@ -1,4 +1,4 @@
-//! The states each diagram skeleton knows (spec 2026-12-13-diagramas-vivos §0.2).
+//! The states each diagram skeleton knows (diagramas vivos spec §0.2).
 //!
 //! The extractor (`map/states.rs`) reads the states the code writes; a table holding one that is not
 //! listed here is reported in `States::outdated`, so its diagram is shown as outdated.

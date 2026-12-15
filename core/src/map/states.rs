@@ -992,8 +992,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// Spec 2026-12-13-diagramas-vivos §0.2: the code gaining a state the skeleton does not know
-    /// fails here.
+    /// Diagramas vivos spec §0.2: the code gaining a state the skeleton does not know fails here.
     #[test]
     fn this_repository_has_no_state_its_skeleton_does_not_know() {
         let found = machines(&repository()).expect("the repository should be readable");

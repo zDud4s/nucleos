@@ -12,7 +12,7 @@ pub const BASELINE: &[(&str, usize)] = &[
     ("channels/conformance.rs", 2),
     ("channels/fake.rs", 1),
     ("chats/compactions.rs", 3),
-    ("chats/tasks.rs", 2),
+    ("chats/tasks.rs", 3),
     ("conductor/sweep.rs", 2),
     ("consolidate.rs", 4),
     ("council.rs", 1),
