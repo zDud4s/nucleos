@@ -5,6 +5,10 @@
 //! module reads those statements out of any scanned text file and groups them per (table, column),
 //! so the lifecycle is extracted from the code and never drawn by hand.
 //!
+//! A Rust file may also declare a lifecycle in docs: an enum named `*State` (column `enum`), or a
+//! string-array constant `<NAME>_STATES: [&str; N]` (column `const`), whose variants or elements
+//! say "Arrives from `a`" or "Leaves for `b`, `c`".
+//!
 //! Sentinels: a transition whose guard names no literal state comes from `"*"` (any state); one
 //! whose new value is bound at runtime goes to `"?"`. Test files and comment lines are not read.
 
@@ -326,6 +330,18 @@ static ENUM_HEAD: LazyLock<Regex> = LazyLock::new(|| {
         .expect("the enum pattern")
 });
 
+/// The head of a `*_STATES` string array written one element per line, the only shape whose
+/// elements can carry docs.
+static CONST_HEAD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?const[ \t]+(\w+_STATES)[ \t]*:[ \t]*\[[ \t]*&(?:'static[ \t]+)?str[ \t]*;[^\]\n]*\][ \t]*=[ \t]*\[[ \t]*\r?$",
+    )
+    .expect("the state-list pattern")
+});
+
+static ELEMENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""(\w+)""#).expect("the list-element pattern"));
+
 static DOC_EDGE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:arrives from|leaves for)\b").expect("the doc-edge pattern")
 });
@@ -336,8 +352,9 @@ static BACKTICKED: LazyLock<Regex> =
 static VARIANT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([A-Z]\w*)").expect("the variant pattern"));
 
-/// One variant of an enum as written: its name, its line and its doc comment on one line.
-struct EnumVariant {
+/// One declared state (an enum variant or a list element) as written: its name, its line and its
+/// doc comment on one line.
+struct Declared {
     name: String,
     line: usize,
     doc: String,
@@ -345,7 +362,7 @@ struct EnumVariant {
 
 /// The variants of the enum whose head sits on line `head_line` (0-based): whatever starts a line
 /// at brace depth one. Fields of a struct-like variant sit deeper and are not read.
-fn enum_variants(text: &str, head_line: usize) -> Vec<EnumVariant> {
+fn enum_variants(text: &str, head_line: usize) -> Vec<Declared> {
     let mut variants = Vec::new();
     let mut depth = 1usize;
     let mut doc: Vec<String> = Vec::new();
@@ -367,7 +384,7 @@ fn enum_variants(text: &str, head_line: usize) -> Vec<EnumVariant> {
         if depth == 1
             && let Some(caps) = VARIANT.captures(trimmed)
         {
-            variants.push(EnumVariant {
+            variants.push(Declared {
                 name: caps[1].to_string(),
                 line: offset + 1,
                 doc: doc.join(" "),
@@ -390,6 +407,103 @@ fn enum_variants(text: &str, head_line: usize) -> Vec<EnumVariant> {
     variants
 }
 
+/// The edges the docs of `declared` states spell, each anchored at the state whose doc says it.
+/// Only a backticked name that is itself declared counts.
+fn doc_edges(path: &str, declared: &[Declared]) -> Vec<Transition> {
+    let mut transitions: Vec<Transition> = Vec::new();
+    for state in declared {
+        let keywords: Vec<_> = DOC_EDGE.find_iter(&state.doc).collect();
+        for (index, keyword) in keywords.iter().enumerate() {
+            let rest = &state.doc[keyword.end()..];
+            let next = keywords
+                .get(index + 1)
+                .map_or(rest.len(), |next| next.start() - keyword.end());
+            let stop = [rest.find(';'), rest.find(". ")]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(rest.len())
+                .min(next);
+            let arrives = keyword.as_str().to_ascii_lowercase().starts_with("arrives");
+            for named in BACKTICKED.captures_iter(&rest[..stop]) {
+                let other = &named[1];
+                if other == state.name || !declared.iter().any(|d| d.name == other) {
+                    continue;
+                }
+                let (from, to) = if arrives {
+                    (other.to_string(), state.name.clone())
+                } else {
+                    (state.name.clone(), other.to_string())
+                };
+                if transitions.iter().any(|t| t.from == from && t.to == to) {
+                    continue;
+                }
+                transitions.push(Transition {
+                    from,
+                    to,
+                    function: None,
+                    path: path.to_string(),
+                    line: state.line,
+                });
+            }
+        }
+    }
+    transitions
+}
+
+/// The elements of the list whose head sits on line `head_line` (0-based), up to its `]`.
+fn list_elements(text: &str, head_line: usize) -> Vec<Declared> {
+    let mut elements = Vec::new();
+    let mut doc: Vec<&str> = Vec::new();
+    for (offset, line) in text.lines().enumerate().skip(head_line + 1) {
+        let trimmed = line.trim();
+        if let Some(doc_line) = trimmed.strip_prefix("///") {
+            if !doc_line.starts_with('/') {
+                doc.push(doc_line.trim());
+            }
+            continue;
+        }
+        if trimmed.starts_with("//") || trimmed.starts_with("#[") {
+            continue;
+        }
+        let code = trimmed.split("//").next().unwrap_or_default();
+        for caps in ELEMENT.captures_iter(code) {
+            elements.push(Declared {
+                name: caps[1].to_string(),
+                line: offset + 1,
+                doc: doc.join(" "),
+            });
+            doc.clear();
+        }
+        doc.clear();
+        if code.contains(']') {
+            break;
+        }
+    }
+    elements
+}
+
+/// The Rust `*_STATES` string arrays whose elements' docs declare edges, read by the same rules as
+/// [`enum_machines`]: (constant name, every element in order, edges).
+fn const_machines(path: &str, source: &str) -> Vec<(String, Vec<String>, Vec<Transition>)> {
+    if !path.ends_with(".rs") {
+        return Vec::new();
+    }
+    let text = production_part(path, source);
+    let mut found = Vec::new();
+    for caps in CONST_HEAD.captures_iter(text) {
+        let head = caps.get(0).expect("the whole match");
+        let head_line = text[..head.start()].matches('\n').count();
+        let elements = list_elements(text, head_line);
+        let transitions = doc_edges(path, &elements);
+        if !transitions.is_empty() {
+            let names = elements.into_iter().map(|e| e.name).collect();
+            found.push((caps[1].to_string(), names, transitions));
+        }
+    }
+    found
+}
+
 /// The Rust enums named `*State` whose variants' docs declare edges: "Arrives from `A`" is the
 /// edge A -> this variant, "Leaves for `B`, `C`" the edges this variant -> B and C. Each is
 /// (enum name, every variant in declaration order, edges); an edge is anchored at the variant
@@ -408,44 +522,7 @@ pub fn enum_machines(path: &str, source: &str) -> Vec<(String, Vec<String>, Vec<
         let variants = enum_variants(text, head_line);
         let names: Vec<String> = variants.iter().map(|v| v.name.clone()).collect();
 
-        let mut transitions: Vec<Transition> = Vec::new();
-        for variant in &variants {
-            let keywords: Vec<_> = DOC_EDGE.find_iter(&variant.doc).collect();
-            for (index, keyword) in keywords.iter().enumerate() {
-                let rest = &variant.doc[keyword.end()..];
-                let next = keywords
-                    .get(index + 1)
-                    .map_or(rest.len(), |next| next.start() - keyword.end());
-                let stop = [rest.find(';'), rest.find(". ")]
-                    .into_iter()
-                    .flatten()
-                    .min()
-                    .unwrap_or(rest.len())
-                    .min(next);
-                let arrives = keyword.as_str().to_ascii_lowercase().starts_with("arrives");
-                for named in BACKTICKED.captures_iter(&rest[..stop]) {
-                    let other = &named[1];
-                    if other == variant.name || !names.iter().any(|name| name == other) {
-                        continue;
-                    }
-                    let (from, to) = if arrives {
-                        (other.to_string(), variant.name.clone())
-                    } else {
-                        (variant.name.clone(), other.to_string())
-                    };
-                    if transitions.iter().any(|t| t.from == from && t.to == to) {
-                        continue;
-                    }
-                    transitions.push(Transition {
-                        from,
-                        to,
-                        function: None,
-                        path: path.to_string(),
-                        line: variant.line,
-                    });
-                }
-            }
-        }
+        let transitions = doc_edges(path, &variants);
         if !transitions.is_empty() {
             found.push((caps[1].to_string(), names, transitions));
         }
@@ -470,7 +547,7 @@ pub fn machines(root: &Path) -> std::io::Result<States> {
     super::collect(root, root, &mut files)?;
     files.sort();
     let mut grouped: BTreeMap<(String, String), Vec<Transition>> = BTreeMap::new();
-    let mut variants: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut declared_states: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     let mut files_read = 0;
     for path in files {
         if !super::scanned(&path) || is_test_path(&path) {
@@ -481,10 +558,18 @@ pub fn machines(root: &Path) -> std::io::Result<States> {
         for (table, column, transition) in transitions(&path, &source) {
             grouped.entry((table, column)).or_default().push(transition);
         }
-        for (name, names, edges) in enum_machines(&path, &source) {
-            let key = (name, "enum".to_string());
-            variants.entry(key.clone()).or_default().extend(names);
-            grouped.entry(key).or_default().extend(edges);
+        for (column, documented) in [
+            ("enum", enum_machines(&path, &source)),
+            ("const", const_machines(&path, &source)),
+        ] {
+            for (name, names, edges) in documented {
+                let key = (name, column.to_string());
+                declared_states
+                    .entry(key.clone())
+                    .or_default()
+                    .extend(names);
+                grouped.entry(key).or_default().extend(edges);
+            }
         }
     }
     let machines = grouped
@@ -499,7 +584,7 @@ pub fn machines(root: &Path) -> std::io::Result<States> {
                 .flat_map(|t| [t.from.clone(), t.to.clone()])
                 .filter(|state| state != ANY && state != COMPUTED)
                 .collect();
-            if let Some(declared) = variants.remove(&(table.clone(), column.clone())) {
+            if let Some(declared) = declared_states.remove(&(table.clone(), column.clone())) {
                 states.extend(declared);
             }
             Machine {
@@ -743,6 +828,69 @@ mod tests {
         assert_eq!(machine.states, ["Done", "Lonely", "Open"]);
         assert_eq!(machine.transitions.len(), 1);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A `*_STATES` list draws the edges its elements' docs say, and every element is a state; one
+    /// with no edge, or in a test-module tail, is not a machine.
+    #[test]
+    fn a_documented_state_list_is_a_machine_and_a_quiet_or_test_tail_one_is_not() {
+        let source = "pub const JOB_STATES: [&str; 4] = [\n    /// Leaves for `done`, `gone`.\n    \"open\",\n    /// Arrives from `open`. Also see `lonely`.\n    \"done\",\n    \"lost\",\n    \"lonely\",\n];\n";
+        let quiet = "const PANEL_STATES: [&str; 2] = [\n    \"open\",\n    \"closed\",\n];\nconst LINE_STATES: [&str; 1] = [\"a\"];\n";
+        let tail = format!("fn real() {{}}\n\n#[cfg(test)]\nmod tests {{\n{source}}}\n");
+
+        let found = const_machines("a.rs", source);
+
+        assert_eq!(found.len(), 1, "{found:?}");
+        let (name, states, edges) = &found[0];
+        assert_eq!(name, "JOB_STATES");
+        assert_eq!(states, &["open", "done", "lost", "lonely"]);
+        let edges: Vec<(&str, &str, usize)> = edges
+            .iter()
+            .map(|t| (t.from.as_str(), t.to.as_str(), t.line))
+            .collect();
+        assert_eq!(edges, [("open", "done", 3)]);
+        assert!(const_machines("a.rs", quiet).is_empty());
+        assert!(const_machines("a.rs", &tail).is_empty());
+        assert!(const_machines("a.ts", source).is_empty(), "Rust only");
+    }
+
+    /// The tree branch lifecycle, read from this repository's docs: its declared edges are exactly
+    /// the moves the engine allows a code-layer branch.
+    #[test]
+    fn this_repository_s_branch_state_list_is_a_machine_matching_the_engine() {
+        use crate::tree_job::engine::can_transition;
+        use crate::tree_job::model::BRANCH_STATES;
+        let root = repository();
+
+        let found = machines(&root).expect("the repository should be readable");
+
+        let branch = found
+            .machines
+            .iter()
+            .find(|m| m.table == "BRANCH_STATES" && m.column == "const")
+            .expect("the BRANCH_STATES machine");
+        for state in BRANCH_STATES {
+            assert!(branch.states.iter().any(|s| s == state), "missing {state}");
+        }
+        let declared: BTreeSet<(&str, &str)> = branch
+            .transitions
+            .iter()
+            .map(|t| (t.from.as_str(), t.to.as_str()))
+            .collect();
+        for edge in [
+            ("open", "building"),
+            ("building", "gating"),
+            ("gating", "green"),
+            ("green", "merged"),
+        ] {
+            assert!(declared.contains(&edge), "missing {edge:?}: {declared:?}");
+        }
+        let allowed: BTreeSet<(&str, &str)> = BRANCH_STATES
+            .iter()
+            .flat_map(|&from| BRANCH_STATES.iter().map(move |&to| (from, to)))
+            .filter(|(from, to)| can_transition("code", from, to))
+            .collect();
+        assert_eq!(declared, allowed);
     }
 
     /// AC7
