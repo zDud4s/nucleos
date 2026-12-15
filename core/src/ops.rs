@@ -57,14 +57,10 @@
 //! The JSON of `python scripts/heavy.py status --json` (`capacity`, `held_weight`, `queue`,
 //! `slots`, `locks`), cached for 3 s. `503 {"error": "…"}` when the script cannot be run.
 
-// This file is loaded by a `#[path]` from `fleet/route.rs`, so its children need one too.
-#[path = "ops/hub.rs"]
 mod hub;
-#[path = "ops/snapshot.rs"]
 mod snapshot;
 
 use std::future::Future;
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -189,21 +185,8 @@ impl HeavyCache {
     }
 }
 
-/// `NUCLEOS_HEAVY_SCRIPT`, else `scripts/heavy.py` under the daemon's working directory: the rule
-/// `execution::capacity_auto` probes by.
-fn heavy_script() -> Option<PathBuf> {
-    if let Some(script) = std::env::var_os("NUCLEOS_HEAVY_SCRIPT").filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(script));
-    }
-    let script = std::env::current_dir()
-        .ok()?
-        .join("scripts")
-        .join("heavy.py");
-    script.is_file().then_some(script)
-}
-
 async fn run_heavy_status() -> Result<Value, String> {
-    let script = heavy_script().ok_or_else(|| "scripts/heavy.py not found".to_string())?;
+    let script = crate::execution::capacity_auto::probe_script().ok_or_else(|| "scripts/heavy.py not found".to_string())?;
     let mut command = tokio::process::Command::new("python");
     command
         .arg(script)
