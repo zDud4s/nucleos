@@ -1080,6 +1080,17 @@ pub async fn transition_in_transaction(
     .execute(&mut **transaction)
     .await?;
 
+    crate::transition::record(
+        &mut **transaction,
+        "proposal",
+        id,
+        Some("pending"),
+        to_status,
+        "decided",
+        None,
+    )
+    .await?;
+
     Ok(true)
 }
 
@@ -1151,6 +1162,16 @@ pub(crate) async fn record_expiries(
         .bind(note)
         .bind(at)
         .execute(&mut **transaction)
+        .await?;
+        crate::transition::record(
+            &mut **transaction,
+            "proposal",
+            id,
+            Some("pending"),
+            "expired",
+            "expired",
+            None,
+        )
         .await?;
     }
     Ok(())
@@ -1921,6 +1942,49 @@ mod tests {
         assert_eq!(details, vec!["step 3", "step 4", "step 5"]);
         assert_eq!(pending[1].run_status, None);
         assert_eq!(pending[1].run_recent, None);
+    }
+
+    #[tokio::test]
+    async fn deciding_and_expiring_a_proposal_each_leave_one_transition() {
+        let pool = test_pool().await;
+        let decided = create_action_approval(&pool, 10, None, Some("p"), "Bash", "asked", None)
+            .await
+            .unwrap();
+        let expired = create_action_approval(&pool, 11, None, Some("p"), "Bash", "asked", None)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let now = chrono::Utc::now().to_rfc3339();
+            let mut tx = crate::storage::begin_write(&pool).await.unwrap();
+            transition_in_transaction(&mut tx, decided, "rejected", "no", &now)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            expire_for_run(&pool, 11, "gone").await.unwrap();
+        }
+        let moves: Vec<(String, Option<String>, String)> =
+            crate::transition::list_since(&pool, 0, 20)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|moved| moved.entity_kind == "proposal")
+                .map(|moved| (moved.entity_id, moved.from_state, moved.to_state))
+                .collect();
+        assert_eq!(
+            moves,
+            vec![
+                (
+                    decided.to_string(),
+                    Some("pending".into()),
+                    "rejected".into()
+                ),
+                (
+                    expired.to_string(),
+                    Some("pending".into()),
+                    "expired".into()
+                ),
+            ]
+        );
     }
 
     async fn seed_department(pool: &sqlx::SqlitePool) {

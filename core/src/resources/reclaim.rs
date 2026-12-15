@@ -52,6 +52,8 @@ const TREES_MARKER: &str = ".nucleos-trees";
 pub struct PassReport {
     pub pruned: PruneReport,
     pub deleted: Vec<PathBuf>,
+    /// A dry run only: what a real pass would have deleted. Empty otherwise.
+    pub would_delete: Vec<PathBuf>,
     /// Due sites the safety rules held, with the reason.
     pub skipped: Vec<(PathBuf, String)>,
     pub failed: Vec<(PathBuf, String)>,
@@ -74,7 +76,7 @@ pub async fn run_loop(pool: SqlitePool, cfg: ResourceConfig) {
     loop {
         interval.tick().await;
         let now = chrono::Utc::now().timestamp();
-        match pass(&pool, &cfg, &data_dir, &dev_home, now).await {
+        match pass(&pool, &cfg, &data_dir, &dev_home, now, false).await {
             Ok(report) => {
                 if !report.deleted.is_empty() || !report.failed.is_empty() {
                     tracing::info!(
@@ -98,18 +100,20 @@ struct Pending {
     branch: Option<BranchOwner>,
 }
 
-/// One retention pass at `now` (Unix seconds).
+/// One retention pass at `now` (Unix seconds). With `dry_run` nothing is deleted, pruned, written
+/// to the ledger or marked: the paths a real pass would delete come back in `would_delete`.
 pub async fn pass(
     pool: &SqlitePool,
     cfg: &ResourceConfig,
     data_dir: &Path,
     dev_home: &Path,
     now: i64,
+    dry_run: bool,
 ) -> sqlx::Result<PassReport> {
-    let mut report = PassReport {
-        pruned: prune::run_all(pool, data_dir, dev_home, now).await,
-        ..PassReport::default()
-    };
+    let mut report = PassReport::default();
+    if !dry_run {
+        report.pruned = prune::run_all(pool, data_dir, dev_home, now).await;
+    }
     let owners = owners::load_branch_owners(pool, now).await?;
     let mut due = Vec::new();
     for kind in PASS_KINDS {
@@ -121,7 +125,7 @@ pub async fn pass(
             if matches!(site.state, SiteState::Gone | SiteState::Reclaiming) {
                 continue;
             }
-            if let Some(pending) = evaluate_site(pool, &owners, site, now).await? {
+            if let Some(pending) = evaluate_site(pool, &owners, site, now, dry_run).await? {
                 due.push(pending);
             }
         }
@@ -132,17 +136,22 @@ pub async fn pass(
         let Some(pending) = due.iter().find(|p| p.site.id == candidate.id) else {
             continue;
         };
-        reclaim_one(pool, cfg, dev_home, pending, now, &mut report).await?;
+        if dry_run {
+            preview_one(cfg, dev_home, pending, now, &mut report).await;
+        } else {
+            reclaim_one(pool, cfg, dev_home, pending, now, &mut report).await?;
+        }
     }
 
-    for action in enforce_caps(pool, cfg, &cap_table(cfg), dev_home, now, false).await? {
+    for action in enforce_caps(pool, cfg, &cap_table(cfg), dev_home, now, dry_run).await? {
         match action {
             CapAction::Evicted { path, bytes_freed } => {
                 report.bytes_freed = report.bytes_freed.saturating_add(bytes_freed);
                 report.deleted.push(path);
             }
             CapAction::Failed { path, error } => report.failed.push((path, error)),
-            CapAction::WouldEvict { .. } | CapAction::Breach(_) | CapAction::Warn(_) => {}
+            CapAction::WouldEvict { path, .. } => report.would_delete.push(path),
+            CapAction::Breach(_) | CapAction::Warn(_) => {}
         }
     }
     Ok(report)
@@ -179,6 +188,7 @@ async fn evaluate_site(
     owners: &OwnerMap,
     site: SiteRow,
     now: i64,
+    dry_run: bool,
 ) -> sqlx::Result<Option<Pending>> {
     let (owner, branch) = owner_of(pool, owners, &site).await?;
     let bytes = site.bytes_last.map_or(0, |b| u64::try_from(b).unwrap_or(0));
@@ -189,7 +199,7 @@ async fn evaluate_site(
         bytes,
     };
     let reclaim_at = retention::compute_reclaim_at(&input);
-    if reclaim_at != site.reclaim_at {
+    if !dry_run && reclaim_at != site.reclaim_at {
         ledger::set_reclaim_at(pool, site.id, reclaim_at).await?;
     }
     if !matches!(retention::evaluate(&input), Due::Due { .. }) {
@@ -268,6 +278,22 @@ async fn verdict_of(cfg: &ResourceConfig, dev_home: &Path, pending: &Pending, no
         git,
     })
     .await
+}
+
+/// The dry-run twin of `reclaim_one`: the same verdict, no write of any kind.
+async fn preview_one(
+    cfg: &ResourceConfig,
+    dev_home: &Path,
+    pending: &Pending,
+    now: i64,
+    report: &mut PassReport,
+) {
+    let path = PathBuf::from(&pending.site.path);
+    match verdict_of(cfg, dev_home, pending, now).await {
+        Verdict::Skip(reason) if reason == "missing" => {}
+        Verdict::Skip(reason) => report.skipped.push((path, reason)),
+        Verdict::Delete => report.would_delete.push(path),
+    }
 }
 
 async fn reclaim_one(
@@ -490,7 +516,7 @@ mod tests {
         let site = target_site(&pool, home.path(), "t1", "a").await;
         let now = secs(&merged_at) + HOUR + 1;
 
-        let report = pass(&pool, &cfg(), data.path(), home.path(), now)
+        let report = pass(&pool, &cfg(), data.path(), home.path(), now, false)
             .await
             .unwrap();
 
@@ -524,6 +550,7 @@ mod tests {
             data.path(),
             home.path(),
             secs(merged_at) + HOUR - 1,
+            false,
         )
         .await
         .unwrap();
@@ -548,6 +575,7 @@ mod tests {
             data.path(),
             home.path(),
             secs(STAMP) + 90 * 24 * HOUR,
+            false,
         )
         .await
         .unwrap();
@@ -582,6 +610,7 @@ mod tests {
             data.path(),
             home.path(),
             secs(merged_at) + 10 * HOUR,
+            false,
         )
         .await
         .unwrap();
@@ -610,7 +639,7 @@ mod tests {
         let site = register(&pool, SiteKind::WorktreeBranch, &worktree, "t1", "a").await;
         let now = secs(&dropped_at) + 48 * HOUR;
 
-        let report = pass(&pool, &cfg(), data.path(), home.path(), now)
+        let report = pass(&pool, &cfg(), data.path(), home.path(), now, false)
             .await
             .unwrap();
 
@@ -630,7 +659,7 @@ mod tests {
         assert_eq!(actions(&pool).await.len(), 1);
 
         // The same hold on the next pass is not logged again.
-        pass(&pool, &cfg(), data.path(), home.path(), now + 300)
+        pass(&pool, &cfg(), data.path(), home.path(), now + 300, false)
             .await
             .unwrap();
         assert_eq!(actions(&pool).await.len(), 1);
@@ -659,6 +688,7 @@ mod tests {
             data.path(),
             home.path(),
             secs(dropped_at) + 24 * HOUR - 1,
+            false,
         )
         .await
         .unwrap();
@@ -676,11 +706,238 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let before = prune::run_all(&pool, data.path(), home.path(), 0).await;
 
-        let report = pass(&pool, &cfg(), data.path(), home.path(), 0)
+        let report = pass(&pool, &cfg(), data.path(), home.path(), 0, false)
             .await
             .unwrap();
 
         assert_eq!(report.pruned, before);
+    }
+
+    #[tokio::test]
+    async fn a_target_is_kept_at_59_minutes_and_deleted_at_61() {
+        let pool = crate::testdb::fresh_pool().await;
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let merged_at = stamp_now();
+        save_tree(
+            &pool,
+            "t1",
+            home.path(),
+            vec![ended("a", "merged", "merged_at", &merged_at)],
+        )
+        .await;
+        let site = target_site(&pool, home.path(), "t1", "a").await;
+        let at = secs(&merged_at);
+
+        let early = pass(&pool, &cfg(), data.path(), home.path(), at + 59 * 60, false)
+            .await
+            .unwrap();
+        assert!(early.deleted.is_empty());
+        assert!(Path::new(&site.path).exists());
+
+        let late = pass(&pool, &cfg(), data.path(), home.path(), at + 61 * 60, false)
+            .await
+            .unwrap();
+        assert_eq!(late.deleted, vec![PathBuf::from(&site.path)]);
+        assert!(!Path::new(&site.path).exists());
+    }
+
+    #[tokio::test]
+    async fn target_of_an_abandoned_tree_is_deleted_too() {
+        let pool = crate::testdb::fresh_pool().await;
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        // Both branches are still moving; only the tree's own end retires them.
+        save_tree(&pool, "t1", home.path(), vec![live("a"), live("b")]).await;
+        let finished_at = stamp_now();
+        sqlx::query("UPDATE tree_jobs SET state = ?1, updated_at = ?2 WHERE id = 't1'")
+            .bind(crate::tree_job::model::JOB_TERMINAL_STATE)
+            .bind(&finished_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let a = target_site(&pool, home.path(), "t1", "a").await;
+        let b = target_site(&pool, home.path(), "t1", "b").await;
+
+        let report = pass(
+            &pool,
+            &cfg(),
+            data.path(),
+            home.path(),
+            secs(&finished_at) + HOUR + 1,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.deleted.len(), 2);
+        assert!(!Path::new(&a.path).exists());
+        assert!(!Path::new(&b.path).exists());
+    }
+
+    #[tokio::test]
+    async fn orphan_target_waits_24h_of_absence() {
+        let pool = crate::testdb::fresh_pool().await;
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        // No tree knows this branch: the owner is missing from the moment the site was last used.
+        let site = target_site(&pool, home.path(), "gone", "x").await;
+        let seen = secs(&stamp_now());
+        sqlx::query("UPDATE write_sites SET last_used_at = ?1 WHERE id = ?2")
+            .bind(seen)
+            .bind(site.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let early = pass(
+            &pool,
+            &cfg(),
+            data.path(),
+            home.path(),
+            seen + 23 * HOUR,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(early.deleted.is_empty());
+        assert!(Path::new(&site.path).exists());
+
+        let late = pass(
+            &pool,
+            &cfg(),
+            data.path(),
+            home.path(),
+            seen + 24 * HOUR + 1,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(late.deleted, vec![PathBuf::from(&site.path)]);
+        assert!(!Path::new(&site.path).exists());
+    }
+
+    #[tokio::test]
+    async fn target_in_worktree_goes_when_the_item_ends_but_checkout_stays() {
+        let pool = crate::testdb::fresh_pool().await;
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let merged_at = stamp_now();
+        save_tree(
+            &pool,
+            "t1",
+            home.path(),
+            vec![ended("a", "merged", "merged_at", &merged_at)],
+        )
+        .await;
+        let checkout = home.path().join(TREES_MARKER).join("item-1");
+        let target = checkout.join(TARGET_DIR_NAME);
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("artifact.bin"), b"x").unwrap();
+        fs::write(checkout.join("lib.rs"), b"work").unwrap();
+        register(&pool, SiteKind::TargetInWorktree, &target, "t1", "a").await;
+
+        let report = pass(
+            &pool,
+            &cfg(),
+            data.path(),
+            home.path(),
+            secs(&merged_at) + HOUR + 1,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.deleted, vec![target.clone()]);
+        assert!(!target.exists());
+        assert!(checkout.join("lib.rs").exists());
+    }
+
+    #[tokio::test]
+    async fn dry_run_reports_without_deleting() {
+        let pool = crate::testdb::fresh_pool().await;
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let merged_at = stamp_now();
+        save_tree(
+            &pool,
+            "t1",
+            home.path(),
+            vec![ended("a", "merged", "merged_at", &merged_at)],
+        )
+        .await;
+        let site = target_site(&pool, home.path(), "t1", "a").await;
+
+        let report = pass(
+            &pool,
+            &cfg(),
+            data.path(),
+            home.path(),
+            secs(&merged_at) + HOUR + 1,
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.would_delete, vec![PathBuf::from(&site.path)]);
+        assert!(report.deleted.is_empty());
+        assert_eq!(report.bytes_freed, 0);
+        assert!(Path::new(&site.path).join("artifact.bin").exists());
+        assert!(actions(&pool).await.is_empty());
+        let row = ledger::get(&pool, site.id).await.unwrap().unwrap();
+        assert_eq!(row.state, site.state);
+        assert_eq!(row.reclaim_at, site.reclaim_at);
+        assert_eq!(row.held_reason, site.held_reason);
+    }
+
+    #[tokio::test]
+    async fn a_skipped_site_writes_a_skip_action_row() {
+        let pool = crate::testdb::fresh_pool().await;
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let merged_at = stamp_now();
+        save_tree(
+            &pool,
+            "t1",
+            home.path(),
+            vec![ended("a", "merged", "merged_at", &merged_at)],
+        )
+        .await;
+        // A due target that does not sit under `<dev home>/cargo-target`: the fence holds it.
+        let stray = home
+            .path()
+            .join("elsewhere")
+            .join(open::dir_leaf("t1", "a"));
+        fs::create_dir_all(&stray).unwrap();
+        let site = register(&pool, SiteKind::CargoTargetBranch, &stray, "t1", "a").await;
+
+        let report = pass(
+            &pool,
+            &cfg(),
+            data.path(),
+            home.path(),
+            secs(&merged_at) + HOUR + 1,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert!(report.deleted.is_empty());
+        assert!(stray.exists());
+        assert_eq!(
+            report.skipped,
+            vec![(stray.clone(), "outside_fence".to_owned())]
+        );
+        assert_eq!(
+            actions(&pool).await,
+            vec![(
+                // The ledger stores paths with forward slashes on every platform.
+                Some(stray.to_string_lossy().replace('\\', "/")),
+                Some("skipped:outside_fence".to_owned())
+            )]
+        );
+        let row = ledger::get(&pool, site.id).await.unwrap().unwrap();
+        assert_eq!(row.held_reason.as_deref(), Some("outside_fence"));
     }
 
     #[tokio::test]
@@ -692,7 +949,7 @@ mod tests {
         fs::create_dir_all(&pool_dir).unwrap();
         let site = register(&pool, SiteKind::TargetPool, &pool_dir, "t1", "a").await;
 
-        let report = pass(&pool, &cfg(), data.path(), home.path(), 1 << 40)
+        let report = pass(&pool, &cfg(), data.path(), home.path(), 1 << 40, false)
             .await
             .unwrap();
 
@@ -879,7 +1136,9 @@ mod caps_tests {
         let cfg = cfg();
         let now = secs(&stamp) + HOUR + 1;
 
-        pass(&pool, &cfg, tmp.path(), &dev_home, now).await.unwrap();
+        pass(&pool, &cfg, tmp.path(), &dev_home, now, false)
+            .await
+            .unwrap();
 
         let filter = SiteFilter {
             kind: Some(KIND),

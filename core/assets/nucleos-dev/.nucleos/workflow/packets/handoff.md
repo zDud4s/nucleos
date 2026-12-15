@@ -29,6 +29,9 @@ Contract used: <!-- ids from contract.md, e.g. A3, E2; or none -->
 ## Commands for the root
 <!-- exact test/build commands the root must run for this node's work. Nodes never run them. Or `none`. -->
 
+## Evidence
+<!-- where each acceptance criterion of the spec you completed is proven, one line per criterion: its ordinal, `->`, one or more `file:line` or `file:line-line` separated by commas, then optionally `; test: <names>` and `; commit <sha>`, e.g. `3 -> core/src/x.rs:40-62; test: x::tests::rejects_empty; commit abc1234`; or `none`. A root leaf closing `done` on a spec with criteria must have this section. -->
+
 ## Open items / next step
 <!-- for `handoff`: enough for a fresh node to resume from the daemon tree (node_tree brief) without this file's author: what is done, what remains, in what order. Otherwise `none`. -->
 

@@ -519,6 +519,8 @@ const REMOTE_ADMIN_SEGMENTS: &[&str] = &[
     "knowledge",
     "loadout",
     "notifications",
+    // The diagrams' live feed and aggregates (`/ops/*`): the daemon's own state, admin only.
+    "ops",
     "owner-notes",
     "pii",
     "quota",

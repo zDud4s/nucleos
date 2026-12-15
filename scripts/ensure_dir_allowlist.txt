@@ -50,7 +50,7 @@
 3 core/src/files.rs
 2 core/src/governance/autopilot.rs
 2 core/src/governance/classifier/approved_scripts/tests.rs
-1 core/src/governance/classifier/leaf_self_check/tests.rs
+3 core/src/governance/classifier/leaf_self_check/tests.rs
 2 core/src/governance/triage/sandbox.rs
 1 core/src/hooks/pretool/tests/additive_claims.rs
 3 core/src/http/accounts/tests.rs
@@ -65,6 +65,7 @@
 1 core/src/sandbox/empty_dir.rs
 2 core/src/sandbox/repo.rs
 1 core/src/seed.rs
+1 core/src/spec_backlog/audit/evidence_tests.rs
 1 core/src/spec_backlog/daemon.rs
 1 core/src/spec_backlog/rekey_tests.rs
 1 core/src/supervisor.rs

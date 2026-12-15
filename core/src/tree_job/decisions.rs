@@ -216,6 +216,7 @@ async fn write_manifest(
     manifest: &str,
     updated_at: &str,
 ) -> Result<(), DecisionError> {
+    super::store::record_branches(conn, tree_id, manifest, "decision").await?;
     let updated = sqlx::query("UPDATE tree_jobs SET manifest = ?, updated_at = ? WHERE id = ?")
         .bind(manifest)
         .bind(updated_at)
@@ -325,6 +326,7 @@ pub async fn park(
     )
     .await?;
     tx.commit().await?;
+    crate::decision_events::kick::notify();
     // The parked branch gave up its slot, and this write did not go through `store::update`.
     crate::conductor::sweep::wake();
     journal_asked(pool, &decision).await;
@@ -435,6 +437,7 @@ pub(super) async fn ask_pending_with_id(
     )
     .await?;
     tx.commit().await?;
+    crate::decision_events::kick::notify();
     journal_asked(pool, &decision).await;
     Ok(decision)
 }
@@ -485,6 +488,7 @@ pub async fn ask_ownerless(
     }
     crate::feed::append_on(&mut tx, None, FEED_KIND, &line, None, None).await?;
     tx.commit().await?;
+    crate::decision_events::kick::notify();
     Ok(decision)
 }
 
@@ -628,6 +632,7 @@ async fn ask_root(
         .await?;
     }
     tx.commit().await?;
+    crate::decision_events::kick::notify();
     journal_asked(pool, &decision).await;
     Ok(Some(decision))
 }
@@ -752,6 +757,7 @@ pub async fn answer_widening(
         write_manifest(&mut tx, tree_id, manifest, &at).await?;
     }
     tx.commit().await?;
+    crate::decision_events::kick::notify();
     journal_answered(pool, &decision, origin, text).await;
     if resumed.is_some()
         && let Some(node_id) = decision.node_id.as_deref()
@@ -876,6 +882,7 @@ pub async fn answer_dropping(
             .await?;
     }
     tx.commit().await?;
+    crate::decision_events::kick::notify();
     // The dropped branch freed its room, and this write did not go through `store::update`.
     crate::conductor::sweep::wake();
     journal_answered(pool, &decision, origin, text).await;

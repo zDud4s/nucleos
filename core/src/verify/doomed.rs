@@ -91,7 +91,7 @@ pub async fn sweep(pool: &SqlitePool) -> sqlx::Result<Vec<i64>> {
         let Some(reason) = doomed_by(&mut tx, &unit, target).await? else {
             continue;
         };
-        let rows = sqlx::query(
+        let query = sqlx::query(
             "UPDATE verify_runs SET status = ?, finished_at = ?, output_tail = ? \
              WHERE id = ? AND status = ? \
              AND NOT EXISTS (SELECT 1 FROM verify_requests n WHERE n.id >= ? AND n.worktree = ? \
@@ -105,10 +105,11 @@ pub async fn sweep(pool: &SqlitePool) -> sqlx::Result<Vec<i64>> {
         .bind(STATUS_QUEUED)
         // A request this young with no plan yet may have joined the unit: wait for its plan.
         .bind(unit.origin_id - REQUEST_SLACK)
-        .bind(&unit.worktree)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        .bind(&unit.worktree);
+        let watch = crate::execution::job::recorded::Watch::verify_run(unit.id);
+        let rows = crate::execution::job::recorded::record_query(&mut tx, &watch, "doomed", query)
+            .await?
+            .rows_affected();
         tx.commit().await?;
         if rows > 0 {
             tracing::info!(unit = unit.id, %reason, "verify: ended a unit of a red gate");

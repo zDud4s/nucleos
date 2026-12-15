@@ -231,4 +231,106 @@ mod tests {
         assert_eq!(outcome, Reaudit::Superseded);
         assert_eq!(preparer.audits.load(Ordering::SeqCst), 1);
     }
+
+    /// A preparer wired as the daemon's: its audit goes through the `(content_sha, branch_sha)` memo.
+    struct MemoPreparer {
+        pool: SqlitePool,
+        reviews: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl super::super::audit::ReviewerRunner for MemoPreparer {
+        async fn review(
+            &self,
+            _spec: &Spec,
+            _criteria: &[super::super::model::Criterion],
+        ) -> Result<super::super::audit::ReviewerAnswer, String> {
+            let call = self.reviews.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(super::super::audit::ReviewerAnswer {
+                run: super::super::verdict::ReviewerRun {
+                    run_id: format!("review-{call}"),
+                    lineage_root_id: None,
+                },
+                reviews: Vec::new(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl super::super::audit::VerifyRunner for MemoPreparer {
+        async fn verify(
+            &self,
+            _spec: &Spec,
+            _criteria: &[super::super::model::Criterion],
+        ) -> VerifyState {
+            VerifyState::Red
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SpecPreparer for MemoPreparer {
+        async fn extract(&self, _spec_id: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn audit(&self, _id: &str, _lineage: &SpecLineage) -> Result<AuditReport, String> {
+            Err("not used".to_owned())
+        }
+
+        async fn audit_before_tree(
+            &self,
+            id: &str,
+            lineage: &SpecLineage,
+        ) -> Result<AuditReport, String> {
+            let spec = store::get_spec(&self.pool, id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("no spec")?;
+            let key = super::super::audit_memo::AuditKey {
+                spec: &spec,
+                branch_sha: Some("head-1"),
+            };
+            let mode = super::super::audit::AuditMode {
+                raise_questions: false,
+                declared_implemented: false,
+            };
+            let worktree = tempfile::tempdir().map_err(|e| e.to_string())?;
+            super::super::audit_memo::audit_once(
+                &self.pool,
+                key,
+                worktree.path(),
+                lineage,
+                self,
+                self,
+                mode,
+            )
+            .await
+            .map_err(|e| format!("{e:?}"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_spec_and_branch_pair_opens_no_second_reviewer() {
+        let (pool, spec) = seeded().await;
+        let item = super::super::model::NewCriterion {
+            text: "the widget renders".to_owned(),
+            kind: super::super::model::CriterionKind::Behavior,
+            verify_hint: None,
+            status: super::super::model::CriterionStatus::Open,
+        };
+        store::replace_criteria(&pool, &spec.id, &spec.content_sha, &[item])
+            .await
+            .unwrap();
+        let launcher = Launcher::new(true);
+        let preparer = MemoPreparer {
+            pool: pool.clone(),
+            reviews: AtomicUsize::new(0),
+        };
+
+        let first = reaudit_if_stuck(&pool, &launcher, &preparer, &spec, "tree-1").await;
+        let second = reaudit_if_stuck(&pool, &launcher, &preparer, &spec, "tree-1").await;
+
+        assert_eq!((first, second), (Reaudit::Continue, Reaudit::Continue));
+        assert_eq!(preparer.reviews.load(Ordering::SeqCst), 1);
+    }
 }

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use sqlx::SqlitePool;
 
+use crate::execution::job::recorded::{Watch, record_on, record_unfinished};
 use crate::gate::GateOutcome;
 
 pub const ORIGIN_JOB_ITEM: &str = "job_item";
@@ -201,9 +202,19 @@ pub async fn timed_gate(
         finished_at: &finished_at,
         output_tail: output_tail.as_deref(),
     };
-    if let Err(error) = record(pool, &row).await {
-        tracing::warn!(origin = ctx.origin, origin_id = ?ctx.origin_id, %error,
-            "could not record the gate in verify_runs; the verdict stands");
+    match record(pool, &row).await {
+        Ok(id) => {
+            // `tail` above keeps only the end; the names are read from the whole output, replacing
+            // the unnamed marker `record` stored for a red row.
+            if let GateOutcome::Failed { output, .. } = &outcome
+                && let Some(failures) = crate::verify::failures::extract(output)
+                && let Err(error) = set_failed_tests(pool, id, &failures).await
+            {
+                tracing::warn!(%error, id, "could not record the gate's failed test ids");
+            }
+        }
+        Err(error) => tracing::warn!(origin = ctx.origin, origin_id = ?ctx.origin_id, %error,
+            "could not record the gate in verify_runs; the verdict stands"),
     }
     outcome
 }
@@ -533,6 +544,7 @@ pub async fn claim(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<Claimed>> 
     let started_at = chrono::Utc::now().to_rfc3339();
     // The tuple is the `RETURNING` clause's own shape and lives only until the `map` below builds
     // `Claimed`; a named struct would repeat the column order in two places.
+    let mut tx = crate::storage::begin_write(pool).await?;
     #[allow(clippy::type_complexity)]
     let row: Option<(
         i64,
@@ -549,8 +561,13 @@ pub async fn claim(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<Claimed>> 
     )
     .bind(started_at)
     .bind(id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
+    if row.is_some() {
+        let (from, to) = (Some(STATUS_QUEUED), STATUS_RUNNING);
+        crate::transition::record(&mut *tx, "verify_run", id, from, to, "claimed", None).await?;
+    }
+    tx.commit().await?;
     Ok(row.map(
         |(id, project_id, worktree, requested_by, argv, weight, timeout_ms)| Claimed {
             id,
@@ -576,7 +593,7 @@ pub async fn finish(
 ) -> sqlx::Result<()> {
     let finished_at = chrono::Utc::now().to_rfc3339();
     let output_tail = output_tail.map(tail);
-    sqlx::query(
+    let query = sqlx::query(
         "UPDATE verify_runs SET status = ?1, exit_code = ?2, duration_ms = ?3, finished_at = ?4, \
          output_tail = ?5, failed_tests = CASE WHEN ?1 = 'failed' AND failed_tests IS NULL \
          THEN json_object('tests', json_array(?7 || COALESCE(group_name, argv)), \
@@ -589,9 +606,9 @@ pub async fn finish(
     .bind(finished_at)
     .bind(output_tail)
     .bind(id)
-    .bind(crate::verify::failures::UNNAMED_PREFIX)
-    .execute(pool)
-    .await?;
+    .bind(crate::verify::failures::UNNAMED_PREFIX);
+    let watch = Watch::verify_run(id);
+    record_on(pool, watch, "finished", query).await?;
     Ok(())
 }
 
@@ -606,16 +623,15 @@ pub async fn cancel_queued(
     reason: &str,
 ) -> sqlx::Result<u64> {
     let finished_at = chrono::Utc::now().to_rfc3339();
-    let result = sqlx::query(
+    let query = sqlx::query(
         "UPDATE verify_runs SET status = 'errored', finished_at = ?, output_tail = ? \
          WHERE origin = ? AND origin_id = ? AND status = 'queued'",
     )
     .bind(finished_at)
     .bind(tail(reason))
     .bind(origin)
-    .bind(origin_id)
-    .execute(pool)
-    .await?;
+    .bind(origin_id);
+    let result = record_unfinished(pool, "cancelled", query).await?;
     Ok(result.rows_affected())
 }
 
@@ -679,15 +695,14 @@ async fn cancel_missing_worktree_queued(pool: &SqlitePool) -> sqlx::Result<Vec<(
             "orphaned: the worktree of this verification ({worktree}) no longer exists, so it \
              cannot run and nobody can read the result"
         ));
-        let result = sqlx::query(
+        let query = sqlx::query(
             "UPDATE verify_runs SET status = 'errored', finished_at = ?, output_tail = ? \
              WHERE id = ? AND status = 'queued'",
         )
         .bind(&finished_at)
         .bind(reason)
-        .bind(id)
-        .execute(pool)
-        .await?;
+        .bind(id);
+        let result = record_on(pool, Watch::verify_run(id), "worktree_gone", query).await?;
         if result.rows_affected() > 0 {
             ended.push((id, ticket));
         }
@@ -785,15 +800,14 @@ pub async fn expire_vanished_worktrees(pool: &SqlitePool) -> sqlx::Result<Vec<i6
     let finished_at = chrono::Utc::now().to_rfc3339();
     let mut ended = Vec::with_capacity(doomed.len());
     for id in doomed {
-        let result = sqlx::query(
+        let query = sqlx::query(
             "UPDATE verify_runs SET status = 'errored', finished_at = ?, output_tail = ? \
              WHERE id = ? AND status = 'queued'",
         )
         .bind(&finished_at)
         .bind("expired:orphan: the worktree this verification was queued for no longer exists")
-        .bind(id)
-        .execute(pool)
-        .await;
+        .bind(id);
+        let result = record_on(pool, Watch::verify_run(id), "expired", query).await;
         match result {
             Ok(done) if done.rows_affected() > 0 => ended.push(id),
             Ok(_) => {}
@@ -907,7 +921,7 @@ pub async fn set_failed_tests(
 /// `(requeued, given_up)`.
 pub async fn requeue_interrupted(pool: &SqlitePool) -> sqlx::Result<(u64, u64)> {
     let now = chrono::Utc::now().to_rfc3339();
-    let given_up = sqlx::query(
+    let give_up = sqlx::query(
         "UPDATE verify_runs SET status = 'errored', finished_at = ?, \
          output_tail = ?, interruptions = interruptions + 1 \
          WHERE status = 'running' AND interruptions + 1 >= ?",
@@ -916,33 +930,33 @@ pub async fn requeue_interrupted(pool: &SqlitePool) -> sqlx::Result<(u64, u64)> 
     .bind(format!(
         "interrupted by daemon restarts {MAX_INTERRUPTIONS} times"
     ))
-    .bind(MAX_INTERRUPTIONS)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    let requeued = sqlx::query(
+    .bind(MAX_INTERRUPTIONS);
+    let given_up = record_unfinished(pool, "interrupted_too_often", give_up)
+        .await?
+        .rows_affected();
+    let requeue = sqlx::query(
         "UPDATE verify_runs SET status = 'queued', started_at = NULL, \
          interruptions = interruptions + 1 WHERE status = 'running'",
-    )
-    .execute(pool)
-    .await?
-    .rows_affected();
+    );
+    let requeued = record_unfinished(pool, "interrupted", requeue)
+        .await?
+        .rows_affected();
     Ok((requeued, given_up))
 }
 
 /// Puts a `running` row whose process died of an infrastructure failure back in the queue, unless
 /// it has already been retried `MAX_INFRA_RETRIES` times. `true` when it was requeued.
 pub async fn requeue_infra(pool: &SqlitePool, id: i64) -> sqlx::Result<bool> {
-    let done = sqlx::query(
+    let query = sqlx::query(
         "UPDATE verify_runs SET status = 'queued', started_at = NULL, \
          interruptions = interruptions + 1 \
          WHERE id = ? AND status = 'running' AND interruptions < ?",
     )
     .bind(id)
-    .bind(MAX_INFRA_RETRIES)
-    .execute(pool)
-    .await?
-    .rows_affected();
+    .bind(MAX_INFRA_RETRIES);
+    let done = record_on(pool, Watch::verify_run(id), "infra", query)
+        .await?
+        .rows_affected();
     Ok(done > 0)
 }
 
@@ -952,14 +966,14 @@ pub async fn requeue_infra(pool: &SqlitePool, id: i64) -> sqlx::Result<bool> {
 /// requeues of a row and stops calling this after `MAX_QUEUE_TIMEOUT_REQUEUES`. `true` when it
 /// was requeued.
 pub async fn requeue_queue_timeout(pool: &SqlitePool, id: i64) -> sqlx::Result<bool> {
-    let done = sqlx::query(
+    let query = sqlx::query(
         "UPDATE verify_runs SET status = 'queued', started_at = NULL \
          WHERE id = ? AND status = 'running'",
     )
-    .bind(id)
-    .execute(pool)
-    .await?
-    .rows_affected();
+    .bind(id);
+    let done = record_on(pool, Watch::verify_run(id), "exit_75", query)
+        .await?
+        .rows_affected();
     Ok(done > 0)
 }
 
@@ -968,16 +982,15 @@ pub async fn requeue_queue_timeout(pool: &SqlitePool, id: i64) -> sqlx::Result<b
 /// either ended here or ended by whoever got there first, never both.
 pub async fn end_unit(pool: &SqlitePool, id: i64, from: &str, reason: &str) -> sqlx::Result<bool> {
     let finished_at = chrono::Utc::now().to_rfc3339();
-    let result = sqlx::query(
+    let query = sqlx::query(
         "UPDATE verify_runs SET status = 'errored', finished_at = ?, output_tail = ? \
          WHERE id = ? AND status = ?",
     )
     .bind(finished_at)
     .bind(tail(reason))
     .bind(id)
-    .bind(from)
-    .execute(pool)
-    .await?;
+    .bind(from);
+    let result = record_on(pool, Watch::verify_run(id), "ended", query).await?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -1853,6 +1866,32 @@ mod tests {
         let second = enqueue(&pool, &request(Some("fp"), 1), 200).await.unwrap();
         assert!(!second.joined);
         assert_ne!(first.id, second.id);
+    }
+
+    #[tokio::test]
+    async fn each_requeue_of_a_unit_leaves_one_transition_with_its_cause() {
+        let pool = test_pool().await;
+        let id = enqueue(&pool, &request(None, 1), 100).await.unwrap().id;
+        claim(&pool, id).await.unwrap().unwrap();
+        assert!(requeue_queue_timeout(&pool, id).await.unwrap());
+        // No longer running: nothing moves, so nothing is recorded.
+        assert!(!requeue_queue_timeout(&pool, id).await.unwrap());
+        claim(&pool, id).await.unwrap().unwrap();
+        assert!(requeue_infra(&pool, id).await.unwrap());
+        claim(&pool, id).await.unwrap().unwrap();
+        requeue_interrupted(&pool).await.unwrap();
+        let causes: Vec<_> = crate::transition::list_since(&pool, 0, 20)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.from_state.as_deref() == Some("running") && t.to_state == "queued")
+            .map(|t| (t.entity_kind, t.entity_id, t.cause))
+            .collect();
+        let requeue = |cause: &str| ("verify_run".to_string(), id.to_string(), cause.to_string());
+        assert_eq!(
+            causes,
+            [requeue("exit_75"), requeue("infra"), requeue("interrupted")]
+        );
     }
 
     #[tokio::test]

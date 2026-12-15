@@ -331,7 +331,7 @@ impl SpecPreparer for DaemonPreparer<'_> {
     }
 
     async fn audit(&self, spec_id: &str, lineage: &SpecLineage) -> Result<AuditReport, String> {
-        self.audit_with(spec_id, lineage, false, true).await
+        self.audit_with(spec_id, lineage, false).await
     }
 
     async fn audit_before_tree(
@@ -339,21 +339,67 @@ impl SpecPreparer for DaemonPreparer<'_> {
         spec_id: &str,
         lineage: &SpecLineage,
     ) -> Result<AuditReport, String> {
-        self.audit_with(spec_id, lineage, true, false).await
+        self.audit_with(spec_id, lineage, true).await
+    }
+}
+
+/// The cited-evidence reviewer that also hands the audit the tree's reports and round limit.
+struct EvidenceReviewer<'a> {
+    inner: ReviewerKind<'a>,
+    input: Option<(u32, &'a [crate::tree_job::report::Report])>,
+    /// The tree's final gate entry, for the deterministic test proof.
+    gate: Option<crate::tree_job::landing::FinalGate>,
+}
+
+/// The whole-checkout reviewer of the old path, or the cited-evidence one.
+enum ReviewerKind<'a> {
+    Plain(NoToolsReviewer<'a>),
+    Cited(super::review::CitedReviewer<'a>),
+}
+
+#[async_trait::async_trait]
+impl audit::ReviewerRunner for EvidenceReviewer<'_> {
+    async fn review(
+        &self,
+        spec: &Spec,
+        criteria: &[Criterion],
+    ) -> Result<audit::ReviewerAnswer, String> {
+        self.review_with_answers(spec, criteria, &[]).await
+    }
+
+    async fn review_with_answers(
+        &self,
+        spec: &Spec,
+        criteria: &[Criterion],
+        answers: &[super::model::Question],
+    ) -> Result<audit::ReviewerAnswer, String> {
+        match &self.inner {
+            ReviewerKind::Plain(reviewer) => {
+                audit::ReviewerRunner::review_with_answers(reviewer, spec, criteria, answers).await
+            }
+            ReviewerKind::Cited(reviewer) => {
+                audit::ReviewerRunner::review_with_answers(reviewer, spec, criteria, answers).await
+            }
+        }
+    }
+
+    fn evidence(&self) -> Option<audit::EvidenceInput<'_>> {
+        self.input.map(|(rounds, reports)| audit::EvidenceInput {
+            rounds,
+            reports,
+            gate: self.gate.as_ref(),
+        })
     }
 }
 
 impl DaemonPreparer<'_> {
-    /// The audit both entry points share; `before_tree` raises no owner question and reads the
-    /// integration branch. After a tree, `use_memo` returns the previous report instead of running
-    /// the reviewer again when neither the spec nor the branch head moved since it
-    /// (`audit_memo`); an owner asking for an audit passes false and always gets a fresh one.
+    /// The audit every entry point shares; `before_tree` raises no owner question and reads the
+    /// integration branch. It runs once per (spec content, branch head): see `audit_memo`.
     async fn audit_with(
         &self,
         spec_id: &str,
         lineage: &SpecLineage,
         before_tree: bool,
-        use_memo: bool,
     ) -> Result<AuditReport, String> {
         let cwd = self.project_root.to_string_lossy().into_owned();
         let spec = store::get_spec(&self.state.pool, spec_id)
@@ -369,26 +415,57 @@ impl DaemonPreparer<'_> {
             before_tree,
         )
         .await;
-        // Keyed on the audited checkout's HEAD; the project root fallback says nothing about the
-        // branch, so it is never remembered.
-        let head = if before_tree || checkout.path == self.project_root {
-            None
-        } else {
+        // Keyed on the audited checkout's HEAD. The project root fallback says nothing about the
+        // branch, and before a first tree there is no implementation: neither is keyed.
+        let implemented = !before_tree
+            || spec.tree_id.is_some()
+            || branch_exists(&self.project_root, &derived_branch(&spec.path)).await;
+        let head = if implemented && checkout.path != self.project_root {
             head_sha(&checkout.path).await
+        } else {
+            None
         };
-        if use_memo
-            && let Some(head) = &head
-            && let Some(report) = super::audit_memo::recall(spec_id, &spec.content_sha, head)
-        {
-            tracing::info!(spec = %spec_id, %head, "the spec and its branch did not move since the last audit; not run again");
-            return Ok(report);
-        }
         let worktree = checkout.path;
-        let reviewer = NoToolsReviewer {
+        let base = NoToolsReviewer {
             state: self.state,
             cwd: &cwd,
             worktree: &worktree,
             diff_base: &checkout.diff_base,
+        };
+        let settings = spec
+            .project_id
+            .as_deref()
+            .and_then(|project| crate::config::audit_settings(project).ok())
+            .unwrap_or_default();
+        // Before a tree exists there is no evidence to judge by: the old path stays.
+        let by_evidence = settings.by_evidence && !before_tree;
+        let reports = if by_evidence {
+            audit::tree_reports(&self.state.pool, &spec).await
+        } else {
+            Vec::new()
+        };
+        let citations: Vec<_> = reports
+            .iter()
+            .flat_map(|report| report.evidence.iter().cloned())
+            .collect();
+        // Reports that cite no evidence (an old tree) get the legacy whole-checkout review: the
+        // cited reviewer would be shown nothing.
+        let cites = reports.iter().any(|report| report.evidence_declared);
+        let reviewer = EvidenceReviewer {
+            inner: if by_evidence && cites {
+                ReviewerKind::Cited(base.citing(&citations))
+            } else {
+                ReviewerKind::Plain(base)
+            },
+            input: by_evidence.then_some((settings.evidence_rounds, reports.as_slice())),
+            gate: match (by_evidence, spec.tree_id.as_deref()) {
+                (true, Some(tree_id)) => crate::tree_job::store::load(&self.state.pool, tree_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|job| crate::tree_job::landing::final_gate(&job.manifest)),
+                _ => None,
+            },
         };
         let verify = DaemonVerify {
             worktree: worktree.clone(),
@@ -399,14 +476,13 @@ impl DaemonPreparer<'_> {
             raise_questions: !before_tree,
             declared_implemented: self.declares_implemented(&spec),
         };
-        let report =
-            audit::audit_with_mode(pool, spec_id, &worktree, lineage, &reviewer, &verify, mode)
-                .await
-                .map_err(|error| format!("{error:?}"))?;
-        if let Some(head) = &head {
-            super::audit_memo::remember(spec_id, &spec.content_sha, head, &report);
-        }
-        Ok(report)
+        let key = super::audit_memo::AuditKey {
+            spec: &spec,
+            branch_sha: head.as_deref(),
+        };
+        super::audit_memo::audit_once(pool, key, &worktree, lineage, &reviewer, &verify, mode)
+            .await
+            .map_err(|error| format!("{error:?}"))
     }
 
     /// Whether the spec file's header says it is implemented; a file that cannot be found or read
@@ -683,9 +759,8 @@ pub async fn audit_one(state: &AppState, spec_id: &str) -> Result<AuditReport, S
     let lineage = super::finish::lineage_for(&state.pool, spec_id, &[])
         .await
         .map_err(|error| error.to_string())?;
-    // Asked for by hand: always a fresh audit, whatever the last one saw.
     daemon_preparer(state, &paths)
-        .audit_with(spec_id, &lineage, false, false)
+        .audit_with(spec_id, &lineage, false)
         .await
 }
 
