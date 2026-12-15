@@ -172,13 +172,13 @@ Not justified: the test_slow alerts on the full nextest series (11 of 16) still 
 
 ### Replay re-measured (2026-12-15)
 
-`python scripts/dev_anomalies.py replay --since 30d` over the real log, run by the conductor (exit 0), before the fix below: 24 alerts in 30 d, on 14 days. By detector: test_slow 18, build_drift 3, contention 3, stall 1; D7-D9 (gate red share, failed nodes, free disk) did not fire. Overall at most 1 alert/day, but 2 on 2026-11-24, 12-04, 12-10 and 3 on 11-25 and 12-06 (bursts of one hour or one incident, not a steady load).
+`python scripts/dev_anomalies.py replay --since 30d` over the real log, run by the conductor (exit 0), before the fix below: 24 alerts in 30 d, on 14 days. By detector: test_slow 18, build_drift 3, contention 3, stall 1; the gate red share, failed nodes and free disk signals did not fire. Overall at most 1 alert/day, but 2 on 2026-11-24, 12-04, 12-10 and 3 on 11-25 and 12-06 (bursts of one hour or one incident, not a steady load).
 
 Thresholds: kept as they are (below ~1 alert/day on average; the spec'd engine parameters are unchanged).
 
 One real finding: several test_slow alerts compared against a median of 1 s for `warm:` series (x2620, x1740, x3134). The warm baseline includes runs that did no testing (cache hit / no-op), so any real test run looks like a huge regression. Fix (small, inside `dev_anomalies.py`): `_drift` treats a baseline whose median is below `DRIFT_MIN_MEDIAN_S` = 30 s as Undecidable (it does not fire and does not reset a streak; the sample still joins the baseline). It applies to build_drift and test_slow; the entry rule already needs median + 30 s, so a baseline under 30 s is where the ratio carries no meaning. Test: `test_test_slow_ignores_near_zero_baseline`. The post-fix replay was not re-run in this node (the hook refuses it); the expected effect is only fewer test_slow alerts (the 3 warm ones at least), so the total stays below the measured 24.
 
-Also checked: heavy.sccache_delta writes `sccache_hits`, `sccache_misses`, `sccache_noncacheable`; D1/D2 read exactly `sccache_hits`/`sccache_misses`.
+Also checked: heavy.sccache_delta writes `sccache_hits`, `sccache_misses`, `sccache_noncacheable`; the build-drift and cold-cache signals read exactly `sccache_hits`/`sccache_misses`.
 
 ### Gate red share, failed nodes and free disk (slice 5)
 
