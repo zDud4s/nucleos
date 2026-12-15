@@ -328,6 +328,98 @@ pub async fn set_criterion_review(
     Ok(())
 }
 
+/// A spec's last audit (migration 0411): the content and branch it judged, and what rebuilds its
+/// `AuditReport`. `verify`, `verdict` and `status` are the caller's own encoding, not read here.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct AuditRecord {
+    pub spec_id: String,
+    pub content_sha: String,
+    pub branch_sha: String,
+    pub reviewer_run_id: String,
+    pub verify: String,
+    pub verdict: String,
+    pub status: String,
+}
+
+fn no_criterion(spec_id: &str, ordinal: i64) -> StoreError {
+    StoreError::NotFound(format!("criterion {ordinal} of spec {spec_id}"))
+}
+
+/// The evidence rounds spent on one criterion. The count lives on the criterion's row, so
+/// `replace_criteria` starts it at zero again.
+pub async fn evidence_rounds(
+    pool: &SqlitePool,
+    spec_id: &str,
+    ordinal: i64,
+) -> Result<u32, StoreError> {
+    sqlx::query_scalar(
+        "SELECT evidence_rounds FROM spec_criteria WHERE spec_id = ? AND ordinal = ?",
+    )
+    .bind(spec_id)
+    .bind(ordinal)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| no_criterion(spec_id, ordinal))
+}
+
+/// Counts one more evidence round on a criterion and returns the new total.
+pub async fn increment_evidence_rounds(
+    pool: &SqlitePool,
+    spec_id: &str,
+    ordinal: i64,
+) -> Result<u32, StoreError> {
+    sqlx::query_scalar(
+        "UPDATE spec_criteria SET evidence_rounds = evidence_rounds + 1 \
+         WHERE spec_id = ? AND ordinal = ? RETURNING evidence_rounds",
+    )
+    .bind(spec_id)
+    .bind(ordinal)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| no_criterion(spec_id, ordinal))
+}
+
+/// Keeps `record` as the spec's last audit, replacing the one before it.
+pub async fn save_audit_record(pool: &SqlitePool, record: &AuditRecord) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO spec_audit_records (spec_id, content_sha, branch_sha, reviewer_run_id, \
+         verify, verdict, status, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (spec_id) DO UPDATE SET content_sha = excluded.content_sha, \
+         branch_sha = excluded.branch_sha, reviewer_run_id = excluded.reviewer_run_id, \
+         verify = excluded.verify, verdict = excluded.verdict, status = excluded.status, \
+         recorded_at = excluded.recorded_at",
+    )
+    .bind(&record.spec_id)
+    .bind(&record.content_sha)
+    .bind(&record.branch_sha)
+    .bind(&record.reviewer_run_id)
+    .bind(&record.verify)
+    .bind(&record.verdict)
+    .bind(&record.status)
+    .bind(now())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The spec's last audit, only if it judged exactly this content and this branch.
+pub async fn load_audit_record(
+    pool: &SqlitePool,
+    spec_id: &str,
+    content_sha: &str,
+    branch_sha: &str,
+) -> Result<Option<AuditRecord>, StoreError> {
+    Ok(sqlx::query_as(
+        "SELECT spec_id, content_sha, branch_sha, reviewer_run_id, verify, verdict, status \
+         FROM spec_audit_records WHERE spec_id = ? AND content_sha = ? AND branch_sha = ?",
+    )
+    .bind(spec_id)
+    .bind(content_sha)
+    .bind(branch_sha)
+    .fetch_optional(pool)
+    .await?)
+}
+
 /// Records an audit's outcome, only when the spec still has the content `sha` the audit read.
 pub async fn set_audit_result(
     pool: &SqlitePool,
@@ -2162,5 +2254,115 @@ mod tests {
             assert_eq!(row.subject, spec.id);
             assert_eq!(row.status, "open");
         }
+    }
+
+    async fn seed_criteria(pool: &SqlitePool) -> String {
+        let spec = seed(pool, None, PATH).await;
+        replace_criteria(pool, &spec.id, "sha-1", &open_items(&["first", "second"]))
+            .await
+            .unwrap();
+        spec.id
+    }
+
+    fn audit_record(spec_id: &str) -> AuditRecord {
+        AuditRecord {
+            spec_id: spec_id.to_owned(),
+            content_sha: "content-1".to_owned(),
+            branch_sha: "branch-1".to_owned(),
+            reviewer_run_id: "run-1".to_owned(),
+            verify: "passed".to_owned(),
+            verdict: r#"{"criteria":[]}"#.to_owned(),
+            status: "implemented".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn evidence_rounds_count_per_criterion_from_zero() {
+        let pool = crate::testdb::fresh_pool().await;
+        let spec = seed_criteria(&pool).await;
+        assert_eq!(evidence_rounds(&pool, &spec, 1).await.unwrap(), 0);
+
+        for total in [1, 2] {
+            let counted = increment_evidence_rounds(&pool, &spec, 1).await.unwrap();
+            assert_eq!(counted, total);
+        }
+
+        assert_eq!(evidence_rounds(&pool, &spec, 1).await.unwrap(), 2);
+        assert_eq!(evidence_rounds(&pool, &spec, 2).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn evidence_rounds_of_a_missing_criterion_are_not_found() {
+        let pool = crate::testdb::fresh_pool().await;
+        let spec = seed_criteria(&pool).await;
+
+        assert!(matches!(
+            evidence_rounds(&pool, &spec, 9).await,
+            Err(StoreError::NotFound(_))
+        ));
+        assert!(matches!(
+            increment_evidence_rounds(&pool, "no-such-spec", 1).await,
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn re_extraction_starts_the_evidence_rounds_again() {
+        let pool = crate::testdb::fresh_pool().await;
+        let spec = seed_criteria(&pool).await;
+        increment_evidence_rounds(&pool, &spec, 1).await.unwrap();
+
+        replace_criteria(&pool, &spec, "sha-1", &open_items(&["first"]))
+            .await
+            .unwrap();
+
+        assert_eq!(evidence_rounds(&pool, &spec, 1).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_audit_record_is_loaded_only_for_the_content_and_branch_it_judged() {
+        let pool = crate::testdb::fresh_pool().await;
+        let spec = seed_criteria(&pool).await;
+        let saved = audit_record(&spec);
+        save_audit_record(&pool, &saved).await.unwrap();
+
+        let loaded = load_audit_record(&pool, &spec, "content-1", "branch-1")
+            .await
+            .unwrap();
+        assert_eq!(loaded, Some(saved));
+        for (spec_id, content, branch) in [
+            (spec.as_str(), "content-2", "branch-1"),
+            (spec.as_str(), "content-1", "branch-2"),
+            ("no-such-spec", "content-1", "branch-1"),
+        ] {
+            let other = load_audit_record(&pool, spec_id, content, branch)
+                .await
+                .unwrap();
+            assert_eq!(other, None, "{spec_id} {content} {branch}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_newer_audit_record_replaces_the_last_one() {
+        let pool = crate::testdb::fresh_pool().await;
+        let spec = seed_criteria(&pool).await;
+        save_audit_record(&pool, &audit_record(&spec))
+            .await
+            .unwrap();
+        let newer = AuditRecord {
+            branch_sha: "branch-2".to_owned(),
+            reviewer_run_id: "run-2".to_owned(),
+            ..audit_record(&spec)
+        };
+        save_audit_record(&pool, &newer).await.unwrap();
+
+        let old = load_audit_record(&pool, &spec, "content-1", "branch-1")
+            .await
+            .unwrap();
+        let new = load_audit_record(&pool, &spec, "content-1", "branch-2")
+            .await
+            .unwrap();
+        assert_eq!(old, None);
+        assert_eq!(new, Some(newer));
     }
 }
