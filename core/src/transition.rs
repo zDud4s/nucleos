@@ -8,6 +8,8 @@
 
 use nucleos_base::wake::{self, Topic};
 
+pub mod skeleton;
+
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct Transition {
     pub seq: i64,
@@ -45,6 +47,89 @@ pub async fn record<'e, E: sqlx::SqliteExecutor<'e>>(
     .await?;
     wake::bump(Topic::Transitions);
     Ok(seq)
+}
+
+/// Completes the cause of a supersede recorded as `seq`, once its successor has an id. Call it in
+/// the transaction that wrote the row, so no reader ever sees the cause without the successor.
+pub async fn name_successor<'e, E: sqlx::SqliteExecutor<'e>>(
+    executor: E,
+    seq: i64,
+    successor_run_id: i64,
+) -> sqlx::Result<()> {
+    sqlx::query("UPDATE state_transitions SET cause = ? WHERE seq = ?")
+        .bind(format!("supersede:run:{successor_run_id}"))
+        .bind(seq)
+        .execute(executor)
+        .await?;
+    Ok(())
+}
+
+/// A status write that can say whether it moved its one row.
+pub trait Applied {
+    fn applied(&self) -> bool;
+}
+
+impl Applied for sqlx::sqlite::SqliteQueryResult {
+    fn applied(&self) -> bool {
+        self.rows_affected() == 1
+    }
+}
+
+impl Applied for sqlx::Result<sqlx::sqlite::SqliteQueryResult> {
+    fn applied(&self) -> bool {
+        self.as_ref().is_ok_and(Applied::applied)
+    }
+}
+
+/// [`record`] behind a CAS: appends the row only when `written` applied, and passes the insert's
+/// failure on, so a caller inside a transaction rolls the change back with it.
+#[allow(clippy::too_many_arguments)]
+pub async fn record_on<'e, E: sqlx::SqliteExecutor<'e>>(
+    executor: E,
+    written: &impl Applied,
+    entity_kind: &str,
+    id: impl std::fmt::Display,
+    from: &str,
+    to: &str,
+    cause: &str,
+    run_id: Option<i64>,
+) -> sqlx::Result<()> {
+    if written.applied() {
+        record(executor, entity_kind, id, Some(from), to, cause, run_id).await?;
+    }
+    Ok(())
+}
+
+/// [`record`] for a run's status CAS: appends `from` → `to` only when `written` applied. It is for
+/// writes that already landed, so a failed insert is logged and never undoes what the caller did.
+/// Cause is `run_started` for a move into `running`, `run_ended` for any other.
+pub async fn record_query<'e, E: sqlx::SqliteExecutor<'e>>(
+    executor: E,
+    written: &impl Applied,
+    run_id: i64,
+    from: &str,
+    to: &str,
+) {
+    if !written.applied() {
+        return;
+    }
+    let cause = match to {
+        "running" => "run_started",
+        _ => "run_ended",
+    };
+    if let Err(error) = record(executor, "run", run_id, Some(from), to, cause, Some(run_id)).await {
+        tracing::warn!(run_id, %error, "could not record the run's transition");
+    }
+}
+
+/// [`record_query`] for the usual case: the run was `running` and `written` ended it as `to`.
+pub async fn run_ended<'e, E: sqlx::SqliteExecutor<'e>>(
+    executor: E,
+    written: &impl Applied,
+    run_id: i64,
+    to: &str,
+) {
+    record_query(executor, written, run_id, "running", to).await;
 }
 
 /// Up to `limit` transitions with `seq` greater than `after`, oldest first.

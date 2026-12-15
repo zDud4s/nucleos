@@ -239,7 +239,7 @@ async fn write_terminal_status(
     // A compare-and-set: a busy attempt did not apply it, and a repeat after a landed one would
     // match no row, so retrying on a busy database is safe.
     crate::storage::retry_write(|| async move {
-        // A transaction, so the pause's transition row commits with the CAS or not at all.
+        // A transaction, so the transition row commits with the CAS or not at all.
         let mut tx = crate::storage::begin_write(pool).await?;
         let done = sqlx::query(
             "UPDATE runs SET status = ?, completed_at = ? WHERE id = ? AND status = 'running'",
@@ -249,14 +249,18 @@ async fn write_terminal_status(
         .bind(id)
         .execute(&mut *tx)
         .await?;
-        if status == "awaiting_approval" && done.rows_affected() == 1 {
+        if done.rows_affected() == 1 {
+            let cause = match status {
+                "awaiting_approval" => "pending_approval",
+                _ => "terminated",
+            };
             crate::transition::record(
                 &mut *tx,
                 "run",
                 id,
                 Some("running"),
-                "awaiting_approval",
-                "pending_approval",
+                status,
+                cause,
                 Some(id),
             )
             .await?;
@@ -420,13 +424,27 @@ pub async fn reconcile_orphaned_runs(pool: &sqlx::SqlitePool) -> Result<u64, sql
         }
     }
     let now = chrono::Utc::now().to_rfc3339();
+    let mut tx = crate::storage::begin_write(pool).await?;
     let reconciled: Vec<ReconcileRow> = sqlx::query_as(
         "UPDATE runs SET status = 'interrupted', completed_at = ? WHERE status = 'running'
          RETURNING id, project_id, chat_id, mode, origin, from_relay_id, read_untrusted",
     )
     .bind(&now)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
+    for row in &reconciled {
+        crate::transition::record(
+            &mut *tx,
+            "run",
+            row.0,
+            Some("running"),
+            "interrupted",
+            "startup_recovery",
+            Some(row.0),
+        )
+        .await?;
+    }
+    tx.commit().await?;
     for (id, project_id, chat_id, mode, origin, from_relay_id, read_untrusted) in &reconciled {
         let _ = crate::feed::append(
             pool,
@@ -488,6 +506,7 @@ pub async fn reconcile_stranded_approvals(pool: &sqlx::SqlitePool) -> Result<u64
     let now = chrono::Utc::now().to_rfc3339();
     // Single statement: the status guard and the proposal check must observe one snapshot, or an
     // approval landing mid-pass would be overwritten by a decision taken before it existed.
+    let mut tx = crate::storage::begin_write(pool).await?;
     let reconciled: Vec<(i64, Option<String>)> = sqlx::query_as(
         "UPDATE runs SET status = 'interrupted', completed_at = ?
          WHERE status = 'awaiting_approval'
@@ -499,8 +518,21 @@ pub async fn reconcile_stranded_approvals(pool: &sqlx::SqlitePool) -> Result<u64
          RETURNING id, project_id",
     )
     .bind(&now)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
+    for (id, _) in &reconciled {
+        crate::transition::record(
+            &mut *tx,
+            "run",
+            id,
+            Some("awaiting_approval"),
+            "interrupted",
+            "startup_recovery",
+            Some(*id),
+        )
+        .await?;
+    }
+    tx.commit().await?;
     for (id, project_id) in &reconciled {
         let _ = crate::feed::append(
             pool,
@@ -1214,7 +1246,7 @@ mod transition_tests {
     }
 
     #[tokio::test]
-    async fn a_cas_that_matches_no_row_or_ends_the_run_otherwise_records_nothing() {
+    async fn only_the_cas_that_applies_records_a_transition() {
         let pool = crate::testdb::fresh_pool().await;
         let id = running_run(&pool).await;
         super::write_terminal_status(&pool, id, "completed", "2026-01-01T00:00:01+00:00")
@@ -1230,12 +1262,9 @@ mod transition_tests {
         .unwrap();
 
         assert_eq!(late.rows_affected(), 0);
-        assert!(
-            crate::transition::list_since(&pool, 0, 10)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        let rows = crate::transition::list_since(&pool, 0, 10).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].to_state, "completed");
     }
 }
 

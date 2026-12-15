@@ -638,6 +638,17 @@ pub(super) async fn continue_paused_run(
             "the paused run is no longer awaiting approval",
         ));
     }
+    // Recorded here and its cause completed once the successor has an id, both inside `tx`.
+    let superseded_seq = crate::transition::record(
+        &mut *tx,
+        "run",
+        original_run_id,
+        Some("awaiting_approval"),
+        "superseded",
+        "supersede",
+        Some(original_run_id),
+    )
+    .await?;
     // Admitted inside this transaction, and that is the whole reason `submit_on` exists.
     let queued_request_id = match &queueable {
         Some((repo, op)) => Some(
@@ -700,16 +711,7 @@ pub(super) async fn continue_paused_run(
     }
     let resume_id = result.last_insert_rowid();
     // The supersede is a run-to-run change, so its cause names the successor.
-    crate::transition::record(
-        &mut *tx,
-        "run",
-        original_run_id,
-        Some("awaiting_approval"),
-        "superseded",
-        &format!("supersede:run:{resume_id}"),
-        Some(original_run_id),
-    )
-    .await?;
+    crate::transition::name_successor(&mut *tx, superseded_seq, resume_id).await?;
     // An approval is only half-delivered until the launch below runs, and the launch is after the
     // commit. A decline is not marked: what it records is a refusal, not a grant to lose.
     if how == Continuation::Approve {
@@ -1052,6 +1054,16 @@ async fn return_unspawned_resume(
             );
             return Ok(false);
         }
+        crate::transition::record(
+            &mut *tx,
+            "vcs_request",
+            request_id,
+            Some("queued"),
+            "cancelled",
+            "resume_never_started",
+            Some(resume_id),
+        )
+        .await?;
     }
     let ended = sqlx::query(
         "UPDATE runs SET status = 'interrupted', completed_at = ?, stderr = ?,
@@ -1067,8 +1079,18 @@ async fn return_unspawned_resume(
     if ended.rows_affected() != 1 {
         return Ok(false);
     }
+    crate::transition::record(
+        &mut *tx,
+        "run",
+        resume_id,
+        Some("running"),
+        "interrupted",
+        "resume_never_started",
+        Some(resume_id),
+    )
+    .await?;
     // `completed_at` keeps the pause time, as the supersede kept it.
-    sqlx::query(
+    let restored = sqlx::query(
         "UPDATE runs SET status = 'awaiting_approval', successor_run_id = NULL,
                 successor_reason = NULL
          WHERE id = ? AND status = 'superseded' AND successor_run_id = ?",
@@ -1077,6 +1099,18 @@ async fn return_unspawned_resume(
     .bind(resume_id)
     .execute(&mut *tx)
     .await?;
+    if restored.rows_affected() == 1 {
+        crate::transition::record(
+            &mut *tx,
+            "run",
+            original,
+            Some("superseded"),
+            "awaiting_approval",
+            "resume_never_started",
+            Some(original),
+        )
+        .await?;
+    }
     // The hand-overs back, in `continue_paused_run`'s order and with its filters: the tree and the
     // slot (a no-op for a job's), the job node, the tree node, and a conflict resolution.
     sqlx::query("UPDATE worktrees SET owner_id = ? WHERE owner_kind = 'run' AND owner_id = ?")
