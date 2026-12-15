@@ -208,6 +208,10 @@ class WarmTests(unittest.TestCase):
             NUCLEOS_HEAVY_DIR=str(self.state),
             NUCLEOS_HEAVY_CAPACITY=str(capacity),
             NUCLEOS_HEAVY_POLL_S="0.1",
+            # The pressure guard reads this machine's real free RAM and, under a busy gate,
+            # suspends the newest job (a `real` request here). A 1 MB floor never trips and
+            # keeps the guard on, with its below-normal start priority.
+            NUCLEOS_HEAVY_GUARD_FLOOR_MB="1",
             CARGO_HOME=str(self.cargo_home),
             CARGO_TARGET_DIR=str(self.td),
             PATH=str(self.bin) + os.pathsep + env.get("PATH", ""),
