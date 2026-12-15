@@ -77,7 +77,11 @@ pub(super) fn routes() -> Router<AppState> {
 pub(super) struct AssistantTurn {
     pub(super) id: i64,
     pub(super) asked: String,
+    /// Not selected: filled from the run-output reader after the fetch.
+    #[sqlx(default)]
     pub(super) answer: Option<String>,
+    /// Not selected, like `answer`.
+    #[sqlx(default)]
     pub(super) error: Option<String>,
     pub(super) status: String,
     pub(super) cost_usd: Option<f64>,
@@ -684,7 +688,7 @@ pub(super) async fn get_assistant_chat(
     // LEFT JOINs: most turns have no relay, and a relay whose source chat was archived still
     // resolves. A null `src.title` is an unnamed conversation, not a missing one.
     let mut turns = sqlx::query_as::<_, AssistantTurn>(
-        "SELECT r.id, r.prompt AS asked, r.stdout AS answer, r.stderr AS error, r.status,
+        "SELECT r.id, r.prompt AS asked, r.status,
                 r.cost_usd, r.answered_by, r.session_id, r.created_at, r.completed_at,
                 r.model, r.cache_ttl, r.context_fill,
                 r.tools_used, r.thought, r.thought_tokens, r.prompt_images, r.compacted,
@@ -712,6 +716,17 @@ pub(super) async fn get_assistant_chat(
     let more = turns.len() as i64 > ASSISTANT_TRANSCRIPT_LIMIT;
     turns.truncate(ASSISTANT_TRANSCRIPT_LIMIT as usize);
     turns.reverse();
+    for turn in &mut turns {
+        let output = crate::execution::runs::run_output::get(&state.pool, turn.id)
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "reading an assistant turn's output failed");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?
+            .unwrap_or_default();
+        turn.answer = output.stdout;
+        turn.error = output.stderr;
+    }
     // One query for the whole transcript, not per turn: this is the most frequently polled route.
     // Empty on a failure rather than a 500: a missing note beats a conversation that will not open.
     let sent = relays_sent_by(&state.pool, &turns)

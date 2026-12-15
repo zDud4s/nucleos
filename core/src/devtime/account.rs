@@ -78,6 +78,7 @@ async fn backfill_with(pool: &SqlitePool, accounts: &[Account], default_dir: &st
     if accounts.is_empty() {
         return 0;
     }
+    let writer = crate::devtime::store::writer(pool);
     let mut updated = 0u64;
     let mut after = String::new();
     loop {
@@ -111,7 +112,7 @@ async fn backfill_with(pool: &SqlitePool, accounts: &[Account], default_dir: &st
                 )
                 .bind(&id)
                 .bind(path)
-                .execute(pool)
+                .execute(&writer)
             })
             .await
             {

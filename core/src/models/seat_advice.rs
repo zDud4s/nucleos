@@ -450,8 +450,8 @@ pub async fn report_team_item(pool: &SqlitePool, router: Option<Arc<Router>>, ru
     let Some(router) = router else {
         return;
     };
-    let row: Option<(String, Option<String>, Option<String>)> =
-        sqlx::query_as("SELECT status, stdout, route_decision_id FROM runs WHERE id = ?")
+    let row: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT status, route_decision_id FROM runs WHERE id = ?")
             .bind(run_id)
             .fetch_optional(pool)
             .await
@@ -459,9 +459,12 @@ pub async fn report_team_item(pool: &SqlitePool, router: Option<Arc<Router>>, ru
                 tracing::warn!(run_id, %error, "could not read a team item's route decision");
                 None
             });
-    let Some((status, stdout, Some(decision_id))) = row else {
+    let Some((status, Some(decision_id))) = row else {
         return;
     };
+    let stdout = crate::execution::runs::run_output::stdout(pool, run_id)
+        .await
+        .unwrap_or_default();
     if decision_id.is_empty() {
         return;
     }

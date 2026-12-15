@@ -73,8 +73,9 @@ pub(super) fn runs_an_approval_command_word(
 }
 
 /// PURE: whether one normalized simple command runs `deploy` or `git tag`. The program is the first
-/// word after leading `NAME=value` assignments, so `grep deploy x`, `echo deploy` and `./deploy.sh`
-/// do not match, and `git -C dir tag v1` does.
+/// word after leading `NAME=value` assignments, so `grep deploy x` and `echo deploy` do not match,
+/// and `git -C dir tag v1` does. A deploy SCRIPT is a deploy too (spec D2, AC26): `./deploy.sh`,
+/// `bash scripts/deploy.sh`, `npm run deploy`, `yarn deploy:prod`, `make deploy`.
 pub(super) fn names_approval_command_word(normalized: &str) -> bool {
     let mut words = normalized
         .split(' ')
@@ -82,8 +83,20 @@ pub(super) fn names_approval_command_word(normalized: &str) -> bool {
     let Some(first) = words.next() else {
         return false;
     };
+    let mut operands = words
+        .clone()
+        .filter(|w| !w.starts_with('-'))
+        .map(|w| w.trim_matches(['"', '\'']));
     match program_name(first) {
         "deploy" => true,
+        // A package script or a build target named `deploy` (`deploy:prod` is the npm convention).
+        "npm" | "pnpm" | "yarn" | "bun" | "make" | "just" => operands
+            .find(|w| !matches!(*w, "run" | "run-script"))
+            .is_some_and(|w| w == "deploy" || w.starts_with("deploy:")),
+        // An interpreter handed a deploy script: its first operand is the program that runs.
+        "sh" | "bash" | "zsh" | "pwsh" | "powershell" | "python" | "python3" | "node" => {
+            operands.next().is_some_and(is_deploy_script)
+        }
         "git" => {
             while let Some(word) = words.next() {
                 if matches!(word, "-c" | "--git-dir" | "--work-tree" | "--namespace") {
@@ -94,6 +107,14 @@ pub(super) fn names_approval_command_word(normalized: &str) -> bool {
             }
             false
         }
-        _ => false,
+        _ => is_deploy_script(first),
     }
+}
+
+/// PURE: whether a word names a script file called `deploy` (`./deploy.sh`, `scripts\deploy.ps1`).
+/// The extension is required, so the bare `deploy` program stays the arm above.
+fn is_deploy_script(word: &str) -> bool {
+    program_name(word)
+        .split_once('.')
+        .is_some_and(|(stem, _)| stem == "deploy")
 }

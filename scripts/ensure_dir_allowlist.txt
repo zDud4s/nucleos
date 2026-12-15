@@ -9,6 +9,8 @@
 # onto ensure_dir (or goes away), drop its count here in the same change.
 1 core/crates/nucleos-base/src/autostart.rs
 2 core/crates/nucleos-base/src/backup.rs
+# Landed on master beside this guard; nucleos-base sits below `resources::sites` and cannot call it.
+1 core/crates/nucleos-base/src/blob_store.rs
 1 core/crates/nucleos-base/src/instance_lock.rs
 2 core/crates/nucleos-base/src/logging.rs
 2 core/crates/nucleos-base/src/storage.rs

@@ -369,6 +369,17 @@ class BrokerTests(unittest.TestCase):
                 self.assertEqual(args, ["test", "--no-fail-fast"])
                 self.assertNotIn("re-running ONLY", err)
 
+    def test_nucleos_trees_final_gate_runs_full(self) -> None:
+        # The daemon's real layout: <root>/.nucleos-trees/<project>/postgate-<project>.
+        for name in ("postgate-demo", "integration-7"):
+            with self.subTest(tree=name):
+                tree = _fp.make_repo(self.tmp / "gt2" / ".nucleos-trees" / "proj" / name)
+                argv = ["cargo", "test"]
+                self.run_cmd(argv, CARGO_OUT, 101, cwd=tree)
+                rc, err, args = self.run_cmd(argv, CARGO_OUT, 101, cwd=tree)
+                self.assertEqual(args, ["test", "--no-fail-fast"])
+                self.assertNotIn("re-running ONLY", err)
+
     def test_no_fail_fast_goes_before_the_double_dash(self) -> None:
         _, _, args = self.run_cmd(["cargo", "test", "--", "--nocapture"], "", 0)
         self.assertEqual(args, ["test", "--no-fail-fast", "--", "--nocapture"])

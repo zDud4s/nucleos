@@ -22,6 +22,7 @@ import {
   Select,
   Tip,
 } from "../../ui";
+import { ProposedFolder } from "../folders/ProposedFolder";
 import { KnownRow } from "./KnownRow";
 import "./knowledge.css";
 
@@ -130,15 +131,18 @@ export function WaitingPanel({ rows }: WaitingPanelProps) {
                         // one-line absence), not faint: it stands in place of the two buttons.
                         <Quiet says="No question">Decide in the daemon.</Quiet>
                       ) : (
-                        <RowDecisions
-                          proposalId={row.proposal_id}
-                          title={row.title}
-                          declaredKind={row.scope_kind}
-                          declaredId={row.scope_id}
-                          approve={approve}
-                          reject={reject}
-                          deciding={deciding}
-                        />
+                        <>
+                          <ProposedFolder lessonId={row.id} title={row.title} />
+                          <RowDecisions
+                            proposalId={row.proposal_id}
+                            title={row.title}
+                            declaredKind={row.scope_kind}
+                            declaredId={row.scope_id}
+                            approve={approve}
+                            reject={reject}
+                            deciding={deciding}
+                          />
+                        </>
                       )
                     }
                   />

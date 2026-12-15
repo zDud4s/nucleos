@@ -136,17 +136,23 @@ pub async fn is_auto(pool: &SqlitePool, run_id: i64) -> sqlx::Result<bool> {
 
 /// Whether there is anything to compact: an answered assistant turn after the last `/clear`.
 pub async fn has_exchanges_since_clear(pool: &SqlitePool, chat_id: &str) -> sqlx::Result<bool> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (
-             SELECT 1 FROM runs
-              WHERE chat_id = ? AND mode = 'assistant' AND status = 'completed'
-                AND stdout IS NOT NULL AND trim(stdout) <> ''
-                AND id > COALESCE((SELECT cleared_after_run_id FROM chats WHERE chat_id = ?), 0))",
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM runs
+          WHERE chat_id = ? AND mode = 'assistant' AND status = 'completed'
+            AND id > COALESCE((SELECT cleared_after_run_id FROM chats WHERE chat_id = ?), 0)
+          ORDER BY id DESC",
     )
     .bind(chat_id)
     .bind(chat_id)
-    .fetch_one(pool)
-    .await
+    .fetch_all(pool)
+    .await?;
+    for id in ids {
+        let answer = crate::execution::runs::run_output::stdout(pool, id).await?;
+        if answer.is_some_and(|text| !text.trim().is_empty()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// What `settle` found or did.
@@ -170,10 +176,11 @@ pub enum Settled {
 /// `failed` even with an answer: its handoff would be replayed ahead of every later turn, past the
 /// untrusted floor the history window keeps and the session drop such a turn gets.
 pub async fn settle(pool: &SqlitePool, run_id: i64) -> sqlx::Result<Settled> {
-    // chat_id, compaction status, run status, run stdout, run read_untrusted.
-    type Row = (String, String, Option<String>, Option<String>, Option<i64>);
+    // chat_id, compaction status, run status, run read_untrusted. The run's reply is read apart,
+    // through the run-output reader.
+    type Row = (String, String, Option<String>, Option<i64>);
     let row: Option<Row> = sqlx::query_as(
-        "SELECT cc.chat_id, cc.status, r.status, r.stdout, r.read_untrusted
+        "SELECT cc.chat_id, cc.status, r.status, r.read_untrusted
            FROM chat_compactions cc
            LEFT JOIN runs r ON r.id = cc.run_id
           WHERE cc.run_id = ?
@@ -183,7 +190,7 @@ pub async fn settle(pool: &SqlitePool, run_id: i64) -> sqlx::Result<Settled> {
     .bind(run_id)
     .fetch_optional(pool)
     .await?;
-    let Some((chat_id, cc_status, run_status, stdout, read_untrusted)) = row else {
+    let Some((chat_id, cc_status, run_status, read_untrusted)) = row else {
         return Ok(Settled::NotACompaction);
     };
     if matches!(run_status.as_deref(), Some("running") | Some("pending")) {
@@ -192,6 +199,7 @@ pub async fn settle(pool: &SqlitePool, run_id: i64) -> sqlx::Result<Settled> {
     if cc_status != Status::Pending.as_str() {
         return Ok(already(chat_id, &cc_status));
     }
+    let stdout = crate::execution::runs::run_output::stdout(pool, run_id).await?;
     let summary = stdout.as_deref().map(str::trim).unwrap_or("");
     let answered = run_status.as_deref() == Some("completed")
         && read_untrusted == Some(0)

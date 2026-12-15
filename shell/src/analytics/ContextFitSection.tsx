@@ -57,6 +57,20 @@ function Body({ data }: { data: ContextFitReport }) {
           <StatCard key={verdict.key} label={verdict.label} value={String(data.by_verdict[verdict.key])} detail={verdict.meaning} />
         ))}
       </div>
+      {data.criteria === undefined ? null : (
+        <div className="an-metrics">
+          <StatCard
+            label="Initial context (median)"
+            value={data.criteria.initial_context.median === null ? undefined : String(Math.round(data.criteria.initial_context.median))}
+            detail={`tokens, over ${data.criteria.initial_context.leaves} leaves`}
+          />
+          <StatCard
+            label="Trees without intervention"
+            value={data.criteria.autonomy.rate === null ? undefined : `${Math.round(data.criteria.autonomy.rate * 100)}%`}
+            detail={`${data.criteria.autonomy.without_intervention} of ${data.criteria.autonomy.terminated} finished`}
+          />
+        </div>
+      )}
       <Table label="Context fit by layer">
         <thead>
           <tr>
