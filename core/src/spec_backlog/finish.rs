@@ -495,6 +495,14 @@ async fn goal_for(
             criterion.text
         ));
     }
+    let gaps = super::audit::goal_lines(&criteria);
+    if !gaps.is_empty() {
+        goal.push_str("\nThe audit judges by evidence. Fix these:\n");
+        for line in gaps {
+            goal.push_str(&line);
+            goal.push('\n');
+        }
+    }
     if let (true, Some(reason)) = (round > 1, previous) {
         goal.push_str(&format!(
             "\nRound {round}: the previous tree did not finish the spec ({reason}). Address what \

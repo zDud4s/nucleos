@@ -6,6 +6,13 @@ use std::path::{Component, Path};
 
 use sqlx::SqlitePool;
 
+mod evidence;
+#[cfg(test)]
+mod evidence_tests;
+
+pub(super) use evidence::goal_lines;
+pub use evidence::{EvidenceInput, tree_reports};
+
 use super::model::{Criterion, CriterionStatus, Question, Spec, SpecKind, SpecStatus};
 use super::store::{self, StoreError};
 use super::verdict::{
@@ -36,6 +43,12 @@ pub trait ReviewerRunner: Send + Sync {
         _answers: &[Question],
     ) -> Result<ReviewerAnswer, String> {
         self.review(spec, criteria).await
+    }
+
+    /// The evidence the spec's tree cites, when this reviewer is to judge by it: the audit then asks
+    /// it only about the criteria the evidence leaves open. Without it the reviewer sees everything.
+    fn evidence(&self) -> Option<EvidenceInput<'_>> {
+        None
     }
 }
 
@@ -198,6 +211,33 @@ pub async fn audit_with_mode(
     verify: &dyn VerifyRunner,
     mode: AuditMode,
 ) -> Result<AuditReport, AuditError> {
+    let input = reviewer.evidence();
+    audit_core(
+        pool,
+        spec_id,
+        worktree,
+        lineage,
+        reviewer,
+        verify,
+        mode,
+        input.as_ref(),
+    )
+    .await
+}
+
+/// `audit_with_mode`, judging by the evidence the tree's reports cite when `input` is given and
+/// they declare any (`evidence.rs`); without either, the whole checkout goes to the reviewer.
+#[allow(clippy::too_many_arguments)]
+async fn audit_core(
+    pool: &SqlitePool,
+    spec_id: &str,
+    worktree: &Path,
+    lineage: &SpecLineage,
+    reviewer: &dyn ReviewerRunner,
+    verify: &dyn VerifyRunner,
+    mode: AuditMode,
+    input: Option<&EvidenceInput<'_>>,
+) -> Result<AuditReport, AuditError> {
     let spec = store::get_spec(pool, spec_id)
         .await?
         .ok_or_else(|| AuditError::NotFound(spec_id.to_owned()))?;
@@ -230,69 +270,46 @@ pub async fn audit_with_mode(
         });
     }
     let answers = store::answered_audit_questions(pool, spec_id, DOUBT_QUESTION_PREFIX).await?;
-    let answer = reviewer
-        .review_with_answers(&spec, &criteria, &answers)
-        .await
-        .map_err(AuditError::Reviewer)?;
-    let mut forbidden: HashSet<&str> = lineage.run_ids.iter().map(String::as_str).collect();
-    forbidden.extend(lineage.lineage_roots.iter().map(String::as_str));
-    forbidden.extend(
-        criteria
-            .iter()
-            .filter_map(|criterion| criterion.reviewer_run_id.as_deref()),
-    );
-    if forbidden.contains(answer.run.run_id.as_str())
-        || answer
-            .run
-            .lineage_root_id
-            .as_deref()
-            .is_some_and(|root| forbidden.contains(root))
-    {
-        return Err(AuditError::ReviewerNotNew {
-            run_id: answer.run.run_id,
-        });
-    }
+    let by_evidence = input.filter(|input| !evidence::is_legacy(input));
+    let decided = match by_evidence {
+        Some(input) => {
+            evidence::decide(
+                pool,
+                &spec,
+                &criteria,
+                worktree,
+                lineage,
+                reviewer,
+                &answers,
+                verify_state,
+                input,
+            )
+            .await?
+        }
+        None => review_all(&spec, &criteria, worktree, lineage, reviewer, &answers).await?,
+    };
     let mut doubts = Vec::new();
-    for criterion in &criteria {
-        let review = answer
-            .reviews
-            .iter()
-            .find(|review| review.ordinal == criterion.ordinal);
-        let (status, evidence) = match review {
-            None => (CriterionStatus::Doubt, None),
-            Some(review)
-                if review
-                    .evidence
-                    .as_deref()
-                    .is_some_and(|evidence| !evidence_exists(worktree, evidence)) =>
-            {
-                (CriterionStatus::Doubt, review.evidence.as_deref())
-            }
-            Some(review)
-                if review.status == CriterionStatus::Met
-                    && review
-                        .evidence
-                        .as_deref()
-                        .is_some_and(|evidence| evidence_exists(worktree, evidence)) =>
-            {
-                (CriterionStatus::Met, review.evidence.as_deref())
-            }
-            Some(review) if review.status == CriterionStatus::Unmet => {
-                (CriterionStatus::Unmet, review.evidence.as_deref())
-            }
-            Some(review) => (CriterionStatus::Doubt, review.evidence.as_deref()),
-        };
+    for decision in &decided.decisions {
         store::set_criterion_review(
             pool,
             spec_id,
-            criterion.ordinal,
-            status,
-            evidence,
-            &answer.run.run_id,
+            decision.ordinal,
+            decision.status,
+            decision.evidence.as_deref(),
+            &decision.run_id,
         )
         .await
         .map_err(stale_or_store)?;
-        if status == CriterionStatus::Doubt {
+        if decision.spend_round {
+            store::increment_evidence_rounds(pool, spec_id, decision.ordinal).await?;
+        }
+        if decision.status != CriterionStatus::Doubt {
+            continue;
+        }
+        if let Some(criterion) = criteria
+            .iter()
+            .find(|criterion| criterion.ordinal == decision.ordinal)
+        {
             doubts.push(format!("{DOUBT_QUESTION_PREFIX}{}", criterion.text));
         }
     }
@@ -309,7 +326,7 @@ pub async fn audit_with_mode(
     let facts = ReviewFacts {
         tree_run_ids: lineage.run_ids.clone(),
         tree_lineage_roots: lineage.lineage_roots.clone(),
-        reviewers: vec![answer.run.clone()],
+        reviewers: decided.runs.clone(),
         existing_evidence,
     };
     let verdict = weigh_doubts(
@@ -336,16 +353,111 @@ pub async fn audit_with_mode(
         inconclusive.as_slice(),
     )
     .await?;
-    let reason = (status != SpecStatus::Done).then(|| format!("{verdict:?}"));
+    let legacy = input.is_some() && by_evidence.is_none();
+    if legacy {
+        tracing::info!(spec = %spec_id, "evidence audit fell back to the legacy review");
+    }
+    let marker = if legacy { evidence::LEGACY_PREFIX } else { "" };
+    let reason = (status != SpecStatus::Done).then(|| format!("{marker}{verdict:?}"));
     store::set_audit_result(pool, spec_id, status, reason.as_deref(), &spec.content_sha)
         .await
         .map_err(stale_or_store)?;
     Ok(AuditReport {
-        reviewer_run_id: answer.run.run_id,
+        reviewer_run_id: decided.reviewer_run_id,
         verify: verify_state,
         verdict,
         status,
     })
+}
+
+/// The reviewer sees every criterion and the whole checkout (the review before the evidence audit).
+async fn review_all(
+    spec: &Spec,
+    criteria: &[Criterion],
+    worktree: &Path,
+    lineage: &SpecLineage,
+    reviewer: &dyn ReviewerRunner,
+    answers: &[Question],
+) -> Result<evidence::Decided, AuditError> {
+    let answer = reviewer
+        .review_with_answers(spec, criteria, answers)
+        .await
+        .map_err(AuditError::Reviewer)?;
+    check_fresh(lineage, criteria, &answer.run)?;
+    let decisions = criteria
+        .iter()
+        .map(|criterion| {
+            let review = answer
+                .reviews
+                .iter()
+                .find(|review| review.ordinal == criterion.ordinal);
+            let (status, evidence) = judge(worktree, review);
+            evidence::Decision {
+                ordinal: criterion.ordinal,
+                status,
+                evidence,
+                run_id: answer.run.run_id.clone(),
+                spend_round: false,
+            }
+        })
+        .collect();
+    Ok(evidence::Decided {
+        decisions,
+        reviewer_run_id: answer.run.run_id.clone(),
+        runs: vec![answer.run],
+    })
+}
+
+/// A reviewer that already judged this spec, or sits in the tree's lineage, is not independent.
+fn check_fresh(
+    lineage: &SpecLineage,
+    criteria: &[Criterion],
+    run: &ReviewerRun,
+) -> Result<(), AuditError> {
+    let mut forbidden: HashSet<&str> = lineage.run_ids.iter().map(String::as_str).collect();
+    forbidden.extend(lineage.lineage_roots.iter().map(String::as_str));
+    forbidden.extend(
+        criteria
+            .iter()
+            .filter_map(|criterion| criterion.reviewer_run_id.as_deref()),
+    );
+    if forbidden.contains(run.run_id.as_str())
+        || run
+            .lineage_root_id
+            .as_deref()
+            .is_some_and(|root| forbidden.contains(root))
+    {
+        return Err(AuditError::ReviewerNotNew {
+            run_id: run.run_id.clone(),
+        });
+    }
+    Ok(())
+}
+
+/// What one reviewer answer settles for a criterion: met only on a citation that exists, a doubt
+/// on a missing answer or a citation that does not exist.
+fn judge(worktree: &Path, review: Option<&CriterionReview>) -> (CriterionStatus, Option<String>) {
+    let (status, evidence) = match review {
+        None => (CriterionStatus::Doubt, None),
+        Some(review)
+            if review
+                .evidence
+                .as_deref()
+                .is_some_and(|evidence| !evidence_exists(worktree, evidence)) =>
+        {
+            (CriterionStatus::Doubt, review.evidence.as_deref())
+        }
+        Some(review)
+            if review.status == CriterionStatus::Met && review.evidence.is_some() =>
+        {
+            (CriterionStatus::Met, review.evidence.as_deref())
+        }
+        Some(review) if review.status == CriterionStatus::Unmet => {
+            (CriterionStatus::Unmet, review.evidence.as_deref())
+        }
+        Some(review) => (CriterionStatus::Doubt, review.evidence.as_deref()),
+    };
+    (status, evidence.map(str::to_owned))
 }
 
 #[cfg(test)]
