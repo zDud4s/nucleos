@@ -134,7 +134,7 @@ type OpenDecision = (String, Option<String>, Option<String>, String, String);
 
 /// The open tree decisions, split into those that stand on their own and those that are a waiting
 /// merge seen from the tree (`land-owner-{request}-{blob}`, keyed here by request). A land-owner
-/// decision whose merge is no longer waiting is a stale wait and stands on its own.
+/// decision whose merge is not waiting is a stale wait and stands on its own.
 async fn open_tree_decisions(
     pool: &sqlx::SqlitePool,
 ) -> sqlx::Result<(Vec<OpenDecision>, HashMap<i64, Vec<String>>)> {
