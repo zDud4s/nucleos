@@ -1,6 +1,6 @@
 //! The one-request aggregate behind the journey diagram (§4.3): what is live in each stage, how
-//! long the oldest has been there and why the stopped ones wait. Read only, in one transaction, so
-//! every count belongs to the same `seq`.
+//! long the oldest has been there and why the stopped ones wait. Read only; `seq` is read before
+//! the counts, so a count is never older than its `seq`.
 
 use serde::Serialize;
 use sqlx::{SqliteConnection, SqlitePool};
@@ -78,7 +78,10 @@ fn stage(stage: &'static str, items: Vec<Item>) -> Stage {
 }
 
 pub async fn collect(pool: &SqlitePool) -> sqlx::Result<Snapshot> {
-    let mut tx = pool.begin().await?;
+    // No transaction: it only reads (a plain `.begin()` is refused by the begin guard, and
+    // `begin_write` would take the write lock for a read). `seq` is read FIRST, so a transition that
+    // lands during the reads is at worst replayed by a client that already reflects it.
+    let mut tx = pool.acquire().await?;
     let seq: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM state_transitions")
         .fetch_one(&mut *tx)
         .await?;
@@ -94,7 +97,7 @@ pub async fn collect(pool: &SqlitePool) -> sqlx::Result<Snapshot> {
     let merge = merge_queue(&mut tx).await?;
     let mut postgate = Vec::new();
     post_merge(&mut tx, &mut postgate, &mut incident, &mut held).await?;
-    tx.commit().await?;
+    drop(tx);
 
     Ok(Snapshot {
         seq,
