@@ -150,10 +150,11 @@ async fn entity(
     .bind(&kind)
     .fetch_all(pool)
     .await?;
-    let counts: Vec<(String, i64)> = sqlx::query_as(&format!(
+    // `LATEST` is a constant of this file, never user input.
+    let counts: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT t.to_state, COUNT(*) FROM state_transitions t
           WHERE t.entity_kind = ? AND {LATEST} GROUP BY t.to_state ORDER BY t.to_state"
-    ))
+    )))
     .bind(&kind)
     .fetch_all(pool)
     .await?;
@@ -166,10 +167,10 @@ async fn entity(
     .bind(since)
     .fetch_all(pool)
     .await?;
-    let instances: Vec<(String, String, String, String)> = sqlx::query_as(&format!(
+    let instances: Vec<(String, String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT t.entity_id, t.to_state, t.at, t.cause FROM state_transitions t
           WHERE t.entity_kind = ? AND {LATEST} ORDER BY t.seq DESC LIMIT ?"
-    ))
+    )))
     .bind(&kind)
     .bind(MAX_INSTANCES)
     .fetch_all(pool)
