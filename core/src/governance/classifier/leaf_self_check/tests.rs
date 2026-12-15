@@ -20,8 +20,9 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn commit_script(root: &Path, name: &str, text: &str) {
-    std::fs::create_dir_all(root.join("scripts")).unwrap();
-    std::fs::write(root.join("scripts").join(name), text).unwrap();
+    let path = root.join("scripts").join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
     git(root, &["add", "--", &format!("scripts/{name}")]);
     git(root, &["commit", "-q", "-m", &format!("{name}: {text}")]);
 }
@@ -89,6 +90,66 @@ fn a_leaf_that_changes_an_imported_module_fails_the_self_check() {
     assert!(leaf_self_check_scripts_intact(&tree, FMT));
     commit_script(&tree, "heavy_lib.py", "rewritten\n");
     assert!(!leaf_self_check_scripts_intact(&tree, FMT));
+}
+
+/// `heavy_tests` is a directory with no `__init__.py`, and the broker imports a module from it.
+#[test]
+fn an_import_from_a_scripts_directory_is_compared_not_refused() {
+    let (_container, main, tree) = main_and_tree();
+    commit_script(&tree, "heavy_tests/heavy_retry.py", "retry v1\n");
+    commit_script(&main, "heavy_tests/heavy_retry.py", "retry v1\n");
+    let broker = "import heavy_lib\n    from heavy_tests import heavy_retry  # type: ignore\n";
+    commit_script(&tree, "heavy.py", broker);
+    commit_script(&main, "heavy.py", broker);
+    assert!(leaf_self_check_scripts_intact(&tree, FMT));
+
+    let submodule = tree.join("scripts/heavy_tests/heavy_retry.py");
+    std::fs::write(&submodule, "rewritten\n").unwrap();
+    assert!(!leaf_self_check_scripts_intact(&tree, FMT));
+    std::fs::write(&submodule, "retry v1\n").unwrap();
+
+    // Files added to run in place of, or ahead of, what is compared.
+    for shadow in [
+        "heavy_tests.py",
+        "heavy_tests/__init__.py",
+        "heavy_lib/__init__.py",
+    ] {
+        let path = tree.join("scripts").join(shadow);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "rewritten\n").unwrap();
+        assert!(!leaf_self_check_scripts_intact(&tree, FMT), "{shadow}");
+        std::fs::remove_file(&path).unwrap();
+    }
+    assert!(leaf_self_check_scripts_intact(&tree, FMT));
+
+    std::fs::remove_file(&submodule).unwrap();
+    assert!(!leaf_self_check_scripts_intact(&tree, FMT));
+}
+
+/// The repository's own scripts: an import the walk cannot resolve refuses every leaf.
+#[test]
+fn the_shipped_scripts_pass_the_self_check() {
+    let (_container, main) = init_contained_repo("leaf-shipped-");
+    let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts");
+    for dir in ["", "heavy_tests"] {
+        std::fs::create_dir_all(main.join("scripts").join(dir)).unwrap();
+        for entry in std::fs::read_dir(shipped.join(dir)).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "py") {
+                let name = Path::new(dir).join(path.file_name().unwrap());
+                std::fs::copy(&path, main.join("scripts").join(name)).unwrap();
+            }
+        }
+    }
+    git(&main, &["add", "--", "scripts"]);
+    git(&main, &["commit", "-q", "-m", "shipped scripts"]);
+    for command in [
+        FMT,
+        "python scripts/check_invariants.py",
+        "python scripts/fix_module_map.py",
+    ] {
+        assert!(leaf_self_check_scripts_intact(&main, command), "{command}");
+    }
 }
 
 #[test]
