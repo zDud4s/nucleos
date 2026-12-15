@@ -7,6 +7,7 @@ use super::store::{
     record_event_on, row_by_id, union, unresolved_by_key,
 };
 use super::{Closer, FailedProbe, PROBE_LEASE_SECONDS, ProbeStart, Status, TaskKey, TaskRow};
+use crate::execution::job::recorded::{Watch, record_query};
 use crate::execution::wave::stamp;
 use chrono::{DateTime, Duration, Utc};
 use sqlx::SqlitePool;
@@ -110,17 +111,21 @@ pub async fn finish_probe(
                     "red_sha": failed.master_sha,
                     "red_since_sha": failed.master_sha,
                 });
-                sqlx::query(
-                    "UPDATE task_claims
-                     SET status = 'open', holder_kind = NULL, holder_id = NULL, holder_worktree = NULL,
-                         lease_until = NULL, title = 'master red', detail = ?, guard_paths = ?, checked_sha = ?
-                     WHERE id = ? AND status = 'probing'",
+                record_query(
+                    &mut tx,
+                    &Watch::task_claim(task_id),
+                    "proved_red_on_master",
+                    sqlx::query(
+                        "UPDATE task_claims
+                         SET status = 'open', holder_kind = NULL, holder_id = NULL, holder_worktree = NULL,
+                             lease_until = NULL, title = 'master red', detail = ?, guard_paths = ?, checked_sha = ?
+                         WHERE id = ? AND status = 'probing'",
+                    )
+                    .bind(merge_detail(&row.detail, &proved).to_string())
+                    .bind(encode_list(&union(&row.guard_paths, &failed.guard_paths)))
+                    .bind(&failed.master_sha)
+                    .bind(task_id),
                 )
-                .bind(merge_detail(&row.detail, &proved).to_string())
-                .bind(encode_list(&union(&row.guard_paths, &failed.guard_paths)))
-                .bind(&failed.master_sha)
-                .bind(task_id)
-                .execute(&mut *tx)
                 .await?;
                 record_event_on(
                     &mut tx,

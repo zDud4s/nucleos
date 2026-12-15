@@ -32,14 +32,18 @@ pub(super) async fn reconcile_nodes_at(
 
     // An item claimed `running` whose run was never linked (the daemon died between the claim and
     // the link) belongs to nobody: passes of a job are serial and this runs at the start of one.
-    sqlx::query(
-        "UPDATE job_nodes
-         SET status = CASE WHEN gate_attempts > 0 THEN 'gate_failed' ELSE 'pending' END,
-             gate_status = CASE WHEN gate_attempts > 0 THEN 'failed' ELSE gate_status END
-         WHERE job_id = ? AND ordinal IS NOT NULL AND status = 'running' AND run_id IS NULL",
+    super::recorded::record_on(
+        pool,
+        super::recorded::Watch::job_nodes(job.id),
+        "unlinked_run",
+        sqlx::query(
+            "UPDATE job_nodes
+             SET status = CASE WHEN gate_attempts > 0 THEN 'gate_failed' ELSE 'pending' END,
+                 gate_status = CASE WHEN gate_attempts > 0 THEN 'failed' ELSE gate_status END
+             WHERE job_id = ? AND ordinal IS NOT NULL AND status = 'running' AND run_id IS NULL",
+        )
+        .bind(job.id),
     )
-    .bind(job.id)
-    .execute(pool)
     .await?;
 
     // The two statuses excluded here are `node_in_flight`'s, written out because sqlx will not take
@@ -84,13 +88,17 @@ pub(super) async fn reconcile_nodes_at(
             .await?;
             if interruptions < MAX_ITEM_RERUNS_AFTER_INTERRUPTION {
                 // `AND status = 'running'` for the reason the write below gives.
-                sqlx::query(
-                    "UPDATE job_nodes SET status = 'pending', interruptions = interruptions + 1
-                     WHERE job_id = ? AND ordinal = ? AND status = 'running'",
+                super::recorded::record_on(
+                    pool,
+                    super::recorded::Watch::job_nodes(job.id),
+                    "interrupted",
+                    sqlx::query(
+                        "UPDATE job_nodes SET status = 'pending', interruptions = interruptions + 1
+                         WHERE job_id = ? AND ordinal = ? AND status = 'running'",
+                    )
+                    .bind(job.id)
+                    .bind(ordinal),
                 )
-                .bind(job.id)
-                .bind(ordinal)
-                .execute(pool)
                 .await?;
                 tracing::info!(
                     job_id = job.id,
@@ -119,13 +127,17 @@ pub(super) async fn reconcile_nodes_at(
             match note_limit_of_run(pool, job, run_id, now).await? {
                 LimitOutcome::NotALimit => {}
                 outcome => {
-                    let moved = sqlx::query(
-                        "UPDATE job_nodes SET status = 'pending', transient_retry_at = NULL
-                         WHERE job_id = ? AND ordinal = ? AND status = 'running'",
+                    let moved = super::recorded::record_on(
+                        pool,
+                        super::recorded::Watch::job_nodes(job.id),
+                        "account_limit",
+                        sqlx::query(
+                            "UPDATE job_nodes SET status = 'pending', transient_retry_at = NULL
+                             WHERE job_id = ? AND ordinal = ? AND status = 'running'",
+                        )
+                        .bind(job.id)
+                        .bind(ordinal),
                     )
-                    .bind(job.id)
-                    .bind(ordinal)
-                    .execute(pool)
                     .await?;
                     if moved.rows_affected() == 1 {
                         let what = match outcome {
@@ -206,15 +218,19 @@ pub(super) async fn reconcile_nodes_at(
                         }
                         Some(due) if now < due => continue,
                         Some(_) => {
-                            sqlx::query(
-                                "UPDATE job_nodes
-                                 SET status = 'pending', transient_retries = transient_retries + 1,
-                                     transient_retry_at = NULL
-                                 WHERE job_id = ? AND ordinal = ? AND status = 'running'",
+                            super::recorded::record_on(
+                                pool,
+                                super::recorded::Watch::job_nodes(job.id),
+                                "transient_retry",
+                                sqlx::query(
+                                    "UPDATE job_nodes
+                                     SET status = 'pending', transient_retries = transient_retries + 1,
+                                         transient_retry_at = NULL
+                                     WHERE job_id = ? AND ordinal = ? AND status = 'running'",
+                                )
+                                .bind(job.id)
+                                .bind(ordinal),
                             )
-                            .bind(job.id)
-                            .bind(ordinal)
-                            .execute(pool)
                             .await?;
                             tracing::info!(
                                 job_id = job.id,
@@ -293,13 +309,17 @@ pub(super) async fn reconcile_nodes_at(
 
         // `AND status = 'running'`: a job cancel marks the item `cancelled` on its own, and this
         // pass, having read the row before that, must not write `implemented` back over it.
-        sqlx::query(
-            "UPDATE job_nodes SET status = ? WHERE job_id = ? AND ordinal = ? AND status = 'running'",
+        super::recorded::record_on(
+            pool,
+            super::recorded::Watch::job_nodes(job.id),
+            "run_ended",
+            sqlx::query(
+                "UPDATE job_nodes SET status = ? WHERE job_id = ? AND ordinal = ? AND status = 'running'",
+            )
+            .bind(item_status)
+            .bind(job.id)
+            .bind(ordinal),
         )
-        .bind(item_status)
-        .bind(job.id)
-        .bind(ordinal)
-        .execute(pool)
         .await?;
         match item_status {
             "failed" => {
@@ -763,15 +783,20 @@ pub(super) async fn open_the_next_round(
     // Only an item that is actually unfinished, from an earlier round, can be superseded - a number
     // naming anything else is ignored rather than trusted, which is what the `WHERE` is for.
     for ordinal in &planned.replaces {
-        sqlx::query(
-            "UPDATE job_nodes SET status = ?
-             WHERE job_id = ? AND ordinal = ? AND round < ? AND status IN ('gate_failed', 'failed')",
+        super::recorded::record_query(
+            &mut tx,
+            &super::recorded::Watch::job_nodes(job.id),
+            "superseded_by_replan",
+            sqlx::query(
+                "UPDATE job_nodes SET status = ?
+                 WHERE job_id = ? AND ordinal = ? AND round < ?
+                   AND status IN ('gate_failed', 'failed')",
+            )
+            .bind(STATUS_SUPERSEDED)
+            .bind(job.id)
+            .bind(*ordinal as i64)
+            .bind(round),
         )
-        .bind(STATUS_SUPERSEDED)
-        .bind(job.id)
-        .bind(*ordinal as i64)
-        .bind(round)
-        .execute(&mut *tx)
         .await?;
     }
 
