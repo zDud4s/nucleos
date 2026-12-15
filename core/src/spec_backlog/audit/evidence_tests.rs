@@ -336,7 +336,10 @@ async fn spec_without_criteria_is_not_audited_by_evidence_nor_marked() {
     )
     .await;
 
-    // Nothing to judge by evidence: no verdict is produced and no reviewer is spent.
+    // Criterion 9 for a spec without criteria: it takes the legacy path, which is no audit at all
+    // (`NoCriteria`: no verdict, so nothing to mark legacy and no reviewer spent), and it is never
+    // refused: `report_problems` only demands `## Evidence` when the tree has criteria
+    // (`close.rs` `evidence_required`).
     assert!(
         matches!(result, Err(super::AuditError::NoCriteria)),
         "{result:?}"
