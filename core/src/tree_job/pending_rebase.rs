@@ -65,6 +65,7 @@ async fn post_pending_rebase(
     };
     crate::door::uncancellable(async move { rebase(&state, &id, &branch, base, &reason).await })
         .await
+        .map_err(|status| refuse(status, "the rebase did not finish".to_owned()))?
         .map(Json)
 }
 
