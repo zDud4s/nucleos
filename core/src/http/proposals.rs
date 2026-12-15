@@ -217,7 +217,15 @@ const MACHINE_ANSWERS_SHOWN: usize = 50;
 async fn list_waiting_items(pool: &sqlx::SqlitePool) -> sqlx::Result<Vec<WaitingItem>> {
     let mut items = Vec::new();
 
-    type AskRow = (String, String, i64, String, Option<String>, String, Option<String>);
+    type AskRow = (
+        String,
+        String,
+        i64,
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+    );
     let asks: Vec<AskRow> = sqlx::query_as(
         "SELECT a.id, a.chat_id, a.run_id, a.tool, a.detail, a.created_at, r.project_id
            FROM chat_asks AS a LEFT JOIN runs AS r ON r.id = a.run_id
