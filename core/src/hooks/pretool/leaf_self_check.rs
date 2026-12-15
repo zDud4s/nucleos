@@ -55,13 +55,22 @@ pub(super) async fn leaf_self_check_admitted(
     // Off the async worker: it reads files and waits on `git`, and the caller's time limit can
     // only fire while this future yields.
     let (command, cwd) = (command.to_owned(), cwd.to_path_buf());
-    let trusted = tokio::task::spawn_blocking(move || {
-        classifier::leaf_self_check_form(&command, leaf_self_check_enabled(&cwd))
-            && classifier::leaf_self_check_scripts_intact(&cwd, &command)
+    // Only a line naming a self-check script is worth explaining when it is refused.
+    let named = command.contains("heavy.py") || command.contains("check_invariants.py");
+    let (form, intact) = tokio::task::spawn_blocking(move || {
+        let form = classifier::leaf_self_check_form(&command, leaf_self_check_enabled(&cwd));
+        (
+            form,
+            form && classifier::leaf_self_check_scripts_intact(&cwd, &command),
+        )
     })
     .await
-    .unwrap_or(false);
-    if !trusted {
+    .unwrap_or_default();
+    if !intact {
+        if named {
+            let refused_by = if form { "scripts" } else { "form" };
+            tracing::info!(run_id, refused_by, "leaf self-check not admitted");
+        }
         return false;
     }
     let caller = crate::role_policy::Caller {
@@ -70,10 +79,19 @@ pub(super) async fn leaf_self_check_admitted(
         // A call with subagent markers but no usable `agent_id` must not resolve to a leaf.
         subagent: payload.subagent,
     };
-    matches!(
-        crate::role_policy::resolve(&state.pool, &caller, Some(run_id)).await,
-        crate::role_policy::Role::Leaf
-    )
+    let role = crate::role_policy::resolve(&state.pool, &caller, Some(run_id)).await;
+    let leaf = matches!(role, crate::role_policy::Role::Leaf);
+    if !leaf {
+        tracing::info!(
+            run_id,
+            ?role,
+            agent_id = ?caller.agent_id,
+            subagent = caller.subagent,
+            refused_by = "role",
+            "leaf self-check not admitted"
+        );
+    }
+    leaf
 }
 
 /// The action class of the cargo refusal. It is information about the rule, so `denials` never
