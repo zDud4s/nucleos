@@ -153,6 +153,16 @@ pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
         );
     }
 
+    // Chat asks are rows now (migration 0419): the writer is attached before anything can ask, and
+    // the questions a restart interrupted stand again so `/waiting/count` still counts them. Best
+    // effort — a daemon that cannot reload them must still start.
+    crate::hooks::attach_ask_store(pool.clone());
+    match step("chat_asks", crate::hooks::reload_pending_asks(pool)).await {
+        Ok(0) => {}
+        Ok(restored) => tracing::info!("{restored} chat ask(s) still waiting after the restart"),
+        Err(error) => tracing::warn!(%error, "could not reload the pending chat asks at startup"),
+    }
+
     // Spec A D14: heals rows a release or a job cancel left before `expire_for_run` existed, and
     // does not `expect` — unlike the two reconciliations above, a pending approval holds no slot,
     // so the daemon must not refuse to start over one.

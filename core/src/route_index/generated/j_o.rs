@@ -299,6 +299,27 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "GET",
+        path: "/ops/heavy",
+        purpose: "Get heavy.",
+        body: Body::None,
+        handler: "get_heavy",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/ops/live",
+        purpose: "Get live.",
+        body: Body::None,
+        handler: "get_live",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/ops/snapshot",
+        purpose: "Get snapshot.",
+        body: Body::None,
+        handler: "get_snapshot",
+    },
+    RouteEntry {
+        method: "GET",
         path: "/owner-notes",
         purpose: "The owner's own notes.",
         body: Body::None,

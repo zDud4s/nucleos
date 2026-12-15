@@ -21,6 +21,10 @@ use super::hub::{Line, Subscription, TranscriptError};
 use super::limits::HEARTBEAT;
 use crate::state::AppState;
 
+/// `/ops/*` is mounted here, beside the fleet: its files and contract are `core/src/ops.rs`.
+#[path = "../ops.rs"]
+mod ops;
+
 /// The pipe between the pump and the HTTP body. Small on purpose: a client that cannot keep up
 /// should fill its hub channel (and be sent a fresh snapshot) rather than a megabyte of pipe.
 const PIPE_BYTES: usize = 64 * 1024;
@@ -30,6 +34,7 @@ pub fn routes() -> Router<AppState> {
         .route("/fleet/live", get(get_live))
         .route("/fleet/nodes/{id}/transcript", get(get_transcript))
         .route("/fleet/pins/{root_id}", post(post_pin).delete(delete_pin))
+        .merge(ops::routes())
 }
 
 async fn get_live(State(state): State<AppState>) -> Response {
