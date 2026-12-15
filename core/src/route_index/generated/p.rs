@@ -426,7 +426,7 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     RouteEntry {
         method: "GET",
         path: "/projects/{id}/postgate/transitions",
-        purpose: "The project's post-merge colour changes, newest first.",
+        purpose: "The owner's: in no table in `auth.rs`, like `/rules`.",
         body: Body::None,
         handler: "get_project_postgate_transitions",
     },
