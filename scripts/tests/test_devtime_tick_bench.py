@@ -52,7 +52,12 @@ class Markdown(unittest.TestCase):
             c.commit()
             c.close()
             start = datetime(2026, 11, 13, tzinfo=timezone.utc)
-            text = cfm.render_markdown(cfm.measure(cfm.connect_ro(path), start, start + timedelta(days=7)))
+            # Windows cannot remove the temporary directory while the database is open.
+            db = cfm.connect_ro(path)
+            try:
+                text = cfm.render_markdown(cfm.measure(db, start, start + timedelta(days=7)))
+            finally:
+                db.close()
             self.assertIn("| fit | 1 | 50.0% |", text)
             self.assertIn("| under | 1 | 50.0% |", text)
             self.assertIn("| u1 | under | 1 |", text)
