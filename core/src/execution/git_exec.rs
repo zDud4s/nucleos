@@ -1192,9 +1192,15 @@ integration_steps:
         };
         assert_ne!(sha_of(&repo, "master"), before, "nothing was published");
         assert_eq!(sha_of(&repo, "master"), published);
+        assert_eq!(
+            sha_of(&repo, "master^"),
+            before,
+            "the integrate commit is folded into the one landing commit"
+        );
         assert!(
-            git_stdout(&repo, &["log", "-1", "--format=%s", "master"]).starts_with("integrate:"),
-            "the published tip is the integrate commit"
+            git_stdout(&repo, &["log", "-1", "--format=%B", "master"])
+                .contains("Landed-Branch: feat/x"),
+            "the published tip is the landing commit"
         );
         assert_eq!(
             git_stdout(&repo, &["cat-file", "-t", "master:moved.txt"]),
@@ -6942,14 +6948,14 @@ integration_steps:
         assert!(reference.contains("0003_c"), "{reference}");
         assert!(!reference.contains("0002_c"), "{reference}");
         assert!(
-            git_stdout(&repo, &["log", "-1", "--format=%s", "master"]).starts_with("integrate:"),
-            "the published tip is the integrate commit"
+            git_stdout(&repo, &["log", "-1", "--format=%B", "master"]).contains("Landed-Branch: "),
+            "the published tip is the landing commit"
         );
-        let merge_parents = git_stdout(&repo, &["rev-list", "--parents", "-n", "1", "master^"]);
+        let parents = git_stdout(&repo, &["rev-list", "--parents", "-n", "1", "master"]);
         assert_eq!(
-            merge_parents.split_whitespace().count(),
-            3,
-            "the integrate commit sits on the merge: {merge_parents}"
+            parents.split_whitespace().count(),
+            2,
+            "the merge and the integrate commit fold into one commit: {parents}"
         );
     }
 
