@@ -1368,7 +1368,7 @@ mod tests {
 
         // The source half: production code cannot open a file for writing nor start a tree.
         let production = include_str!("audit.rs")
-            .split("#[cfg(test)]")
+            .split("mod tests {")
             .next()
             .unwrap();
         for forbidden in [
