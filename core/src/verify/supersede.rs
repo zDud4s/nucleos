@@ -47,7 +47,7 @@ pub async fn supersede_older(
         let (Some(group), Some(fingerprint)) = (&unit.group, &unit.fingerprint) else {
             continue;
         };
-        ended += sqlx::query(
+        let query = sqlx::query(
             "UPDATE verify_runs SET status = ?, finished_at = ?, output_tail = ? \
              WHERE status = ? AND origin = ? AND project_id = ? AND worktree = ? AND kind = ? \
              AND group_name = ? AND fingerprint IS NOT NULL AND fingerprint <> ? \
@@ -69,10 +69,10 @@ pub async fn supersede_older(
         .bind(fingerprint)
         .bind(request_id)
         .bind(caller)
-        .bind(worktree)
-        .execute(pool)
-        .await?
-        .rows_affected();
+        .bind(worktree);
+        ended += crate::execution::job::recorded::record_unfinished(pool, "superseded", query)
+            .await?
+            .rows_affected();
     }
     Ok(ended)
 }

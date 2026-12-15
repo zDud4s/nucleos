@@ -319,16 +319,31 @@ pub async fn dismiss(pool: &sqlx::SqlitePool, id: i64) -> Result<(), DismissErro
 /// The owner approves the map change a paused merge carries: back to `queued`, with the blob it
 /// paused on recorded as the one approved. 404/409 as for `dismiss`.
 pub async fn approve_for_owner(pool: &sqlx::SqlitePool, id: i64) -> Result<(), DismissError> {
-    let approved = sqlx::query(
+    let mut tx = crate::storage::begin_write(pool).await?;
+    let approved: Option<Option<i64>> = sqlx::query_scalar(
         "UPDATE vcs_requests
             SET status = 'queued', approved_map_blob = pending_map_blob, started_at = NULL
-          WHERE id = ? AND status = 'awaiting_owner'",
+          WHERE id = ? AND status = 'awaiting_owner'
+          RETURNING run_id",
     )
     .bind(id)
-    .execute(pool)
+    .fetch_optional(&mut *tx)
     .await?;
+    if let Some(run_id) = approved {
+        crate::transition::record(
+            &mut *tx,
+            queue::VCS_REQUEST,
+            id,
+            Some("awaiting_owner"),
+            "queued",
+            "owner_approve",
+            run_id,
+        )
+        .await?;
+    }
+    tx.commit().await?;
     wake_worker();
-    owner_decided(pool, id, approved.rows_affected()).await
+    owner_decided(pool, id, u64::from(approved.is_some())).await
 }
 /// The `failure_reason` `refuse_for_owner` records; the session hook matches on it to tell the
 /// session not to retry.
@@ -336,19 +351,34 @@ pub const OWNER_REFUSED_REASON: &str = "the owner refused the change to the test
 /// The owner refuses it: `rejected`, terminal, and the target never sees the change.
 pub async fn refuse_for_owner(pool: &sqlx::SqlitePool, id: i64) -> Result<(), DismissError> {
     let finished_at = chrono::Utc::now().to_rfc3339();
-    let refused = sqlx::query(
+    let mut tx = crate::storage::begin_write(pool).await?;
+    let refused: Option<Option<i64>> = sqlx::query_scalar(
         "UPDATE vcs_requests
             SET status = 'rejected', finished_at = ?,
                 failure_reason = ?
-          WHERE id = ? AND status = 'awaiting_owner'",
+          WHERE id = ? AND status = 'awaiting_owner'
+          RETURNING run_id",
     )
     .bind(finished_at)
     .bind(OWNER_REFUSED_REASON)
     .bind(id)
-    .execute(pool)
+    .fetch_optional(&mut *tx)
     .await?;
+    if let Some(run_id) = refused {
+        crate::transition::record(
+            &mut *tx,
+            queue::VCS_REQUEST,
+            id,
+            Some("awaiting_owner"),
+            "rejected",
+            "owner_refuse",
+            run_id,
+        )
+        .await?;
+    }
+    tx.commit().await?;
     wake_ticket_waiters();
-    owner_decided(pool, id, refused.rows_affected()).await
+    owner_decided(pool, id, u64::from(refused.is_some())).await
 }
 /// The `failure_reason` `cancel_request` records.
 pub const OWNER_CANCELLED_REASON: &str = "cancelled by the owner";
@@ -372,17 +402,32 @@ pub async fn cancel_request(pool: &sqlx::SqlitePool, id: i64) -> Result<(), Dism
         _ => return Err(DismissError::NotOpen),
     };
     // `guard` is one of the two fixed literals above, never caller input.
-    let cancelled = sqlx::query(sqlx::AssertSqlSafe(format!(
+    let mut tx = crate::storage::begin_write(pool).await?;
+    let cancelled: Option<Option<i64>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "UPDATE vcs_requests SET status = 'cancelled', finished_at = ?, failure_reason = ?
-          WHERE id = ? AND {guard} AND started_at IS ?"
+          WHERE id = ? AND {guard} AND started_at IS ?
+          RETURNING run_id"
     )))
     .bind(chrono::Utc::now().to_rfc3339())
     .bind(OWNER_CANCELLED_REASON)
     .bind(id)
     .bind(started_at)
-    .execute(pool)
+    .fetch_optional(&mut *tx)
     .await?;
-    let changed = cancelled.rows_affected();
+    if let Some(run_id) = cancelled {
+        crate::transition::record(
+            &mut *tx,
+            queue::VCS_REQUEST,
+            id,
+            Some(status.as_str()),
+            "cancelled",
+            "owner_cancel",
+            run_id,
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    let changed = u64::from(cancelled.is_some());
     if changed == 1 {
         let _ = crate::feed::append(
             pool,

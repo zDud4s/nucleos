@@ -247,6 +247,17 @@ async fn refuse_handoff(
     .bind(run_id)
     .execute(&mut *transaction)
     .await?;
+    crate::transition::record_on(
+        &mut *transaction,
+        &failed,
+        "run",
+        run_id,
+        "completed",
+        "failed",
+        "handoff_failed",
+        Some(run_id),
+    )
+    .await?;
     transaction.commit().await?;
     // After the commit, and only if the status actually moved.
     if failed.rows_affected() == 1 {
@@ -606,13 +617,16 @@ pub(super) async fn prepare_handoff_successor_bounded(
     .await?;
 
     if !record_handoff_if_needed(pool, run_id, successor_id).await? {
-        let settled = crate::storage::settle_write("run (interrupted)", successor_id, || {
-            sqlx::query(
+        let settled = crate::storage::settle_write("run (interrupted)", successor_id, || async move {
+            let written = sqlx::query(
                 "UPDATE runs SET status = 'interrupted', completed_at = ? WHERE id = ? AND status = 'running'",
             )
             .bind(chrono::Utc::now().to_rfc3339())
             .bind(successor_id)
             .execute(pool)
+            .await;
+            crate::transition::run_ended(pool, &written, successor_id, "interrupted").await;
+            written
         })
         .await;
         // After the write, and only if it landed: a woken reader finds the successor interrupted.
@@ -667,6 +681,7 @@ pub(super) async fn prepare_handoff_successor_bounded(
                 .execute(pool)
             })
             .await;
+            crate::transition::run_ended(pool, &failed, successor_id, "failed").await;
             warn_on_terminal_write_err(&failed, successor_id, "failed");
             // After the write, and only if it won the compare-and-set.
             if matches!(&failed, Ok(done) if done.rows_affected() == 1) {

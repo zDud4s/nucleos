@@ -628,11 +628,15 @@ pub(super) async fn stop_nodes_in_flight(state: &AppState, job_id: i64) -> sqlx:
 
     // Only the item that was in someone's hands. The ones still `pending` were never started, and
     // marking them cancelled would claim the job got to them and turned back.
-    sqlx::query("UPDATE job_nodes SET status = ? WHERE job_id = ? AND status = 'running'")
-        .bind(STATUS_CANCELLED)
-        .bind(job_id)
-        .execute(pool)
-        .await?;
+    super::recorded::record_on(
+        pool,
+        super::recorded::Watch::job_nodes(job_id),
+        "job_cancelled",
+        sqlx::query("UPDATE job_nodes SET status = ? WHERE job_id = ? AND status = 'running'")
+            .bind(STATUS_CANCELLED)
+            .bind(job_id),
+    )
+    .await?;
     Ok(())
 }
 
@@ -773,7 +777,7 @@ pub async fn insert_singleton_node(
 
 /// Compare-and-set on a singleton row. `true` means it moved. An empty `from` accepts any status.
 pub async fn set_singleton_status(
-    ex: impl sqlx::SqliteExecutor<'_>,
+    pool: &SqlitePool,
     job_id: i64,
     node_id: &str,
     round: i64,
@@ -798,7 +802,9 @@ pub async fn set_singleton_status(
     for status in from {
         query = query.bind(*status);
     }
-    Ok(query.execute(ex).await?.rows_affected() > 0)
+    let watch = super::recorded::Watch::job_nodes(job_id);
+    let done = super::recorded::record_on(pool, watch, "singleton", query).await?;
+    Ok(done.rows_affected() > 0)
 }
 
 /// Status of the singleton instance for `(node, round)`, `None` if it was never entered.
@@ -1206,6 +1212,23 @@ mod tests {
             !set_singleton_status(&pool, job, "review", 1, &[], "failed")
                 .await
                 .unwrap()
+        );
+        let moves: Vec<_> = crate::transition::list_since(&pool, 0, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.entity_kind, t.from_state, t.to_state))
+            .collect();
+        let moved = |from: &str, to: &str| {
+            (
+                "job_node".to_string(),
+                Some(from.to_string()),
+                to.to_string(),
+            )
+        };
+        assert_eq!(
+            moves,
+            [moved("running", "passed"), moved("passed", "failed")]
         );
     }
 

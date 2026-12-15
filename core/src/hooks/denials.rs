@@ -423,6 +423,14 @@ pub(super) async fn pause_for_approval(
         .bind(run_id)
         .execute(&state.pool)
         .await;
+        crate::transition::record_query(
+            &state.pool,
+            &rolled_back,
+            run_id,
+            "awaiting_approval",
+            "interrupted",
+        )
+        .await;
         // The pause was undone: wake the runs topic (a spurious hint is harmless).
         nucleos_base::wake::bump(nucleos_base::wake::Topic::Runs);
         match rolled_back {
