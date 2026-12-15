@@ -13,17 +13,33 @@ use serde_json::Value;
 /// The manifest version this port reads and writes (`MANIFEST_VERSION`).
 pub const MANIFEST_VERSION: u32 = 1;
 
+/// Every state of a branch. The elements' docs declare the moves `engine::can_transition` allows a
+/// code-layer branch, and the map reads them as a state machine.
+// rustc ignores a doc comment on an array element; here the map is its reader.
+#[allow(unused_doc_comments)]
 pub const BRANCH_STATES: [&str; 11] = [
+    /// Leaves for `open`.
     "queued",
+    /// Leaves for `building`.
     "open",
+    /// Leaves for `gating`, `green`, `red`.
     "building",
+    /// Leaves for `green`, `red`.
     "gating",
+    /// Leaves for `gating`, `red`, `reviewing`, `fixing`, `merged`.
     "green",
+    /// Leaves for `gating`, `green`, `fixing`.
     "red",
+    /// Leaves for `gating`, `green`, `red`, `fixing`.
     "reviewing",
+    /// Leaves for `gating`, `green`, `red`, `reviewing`.
     "fixing",
+    /// Terminal.
     "merged",
+    /// Park: arrives from `queued`, `open`, `building`, `gating`, `green`, `red`, `reviewing`, `fixing`;
+    /// resume: leaves for `queued`, `open`, `building`, `gating`, `green`, `red`, `reviewing`, `fixing`.
     "parked",
+    /// Drop, terminal: arrives from `queued`, `open`, `building`, `red`, `fixing`, `parked`.
     "dropped",
 ];
 
