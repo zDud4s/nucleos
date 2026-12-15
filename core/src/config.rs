@@ -497,6 +497,49 @@ pub struct AutopilotRules {
     /// only the compiled defaults in `governance::command_kind`.
     #[serde(default)]
     pub command_kinds: CommandKinds,
+    /// `audit: { by_evidence, evidence_rounds }`: how a spec's audit treats evidence. Read it with
+    /// [`audit_settings`].
+    // Out of the published schema, and out of the canonical text while unconfigured: the schema is
+    // pinned by `settings/snapshots/autopilot.json`.
+    #[serde(default, skip_serializing_if = "AuditSettings::is_default")]
+    #[schemars(skip)]
+    pub audit: AuditSettings,
+}
+
+/// Evidence rounds allowed per criterion when `audit.evidence_rounds` is absent.
+pub const DEFAULT_EVIDENCE_ROUNDS: u32 = 2;
+
+/// The `audit:` key. Each absent field takes its default.
+#[derive(Debug, Clone, Deserialize, serde::Serialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuditSettings {
+    /// Whether the audit judges each criterion by the evidence the tree presents.
+    pub by_evidence: bool,
+    /// How many times one criterion may go back to the tree for missing evidence; 0 never sends it back.
+    pub evidence_rounds: u32,
+}
+
+impl Default for AuditSettings {
+    fn default() -> Self {
+        AuditSettings {
+            by_evidence: true,
+            evidence_rounds: DEFAULT_EVIDENCE_ROUNDS,
+        }
+    }
+}
+
+impl AuditSettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// One project's audit settings; a project that configured nothing gets the defaults. A stored
+/// document that cannot be read is an `Err`, as for every other rule of the project.
+pub fn audit_settings(
+    project_id: &str,
+) -> Result<AuditSettings, crate::project::rules::DocumentUnreadable> {
+    crate::project::rules::autopilot(project_id).map(|rules| rules.audit)
 }
 
 /// The preconditions for switching `release_branch` on, each refused with its own message. Pure:
@@ -1961,6 +2004,43 @@ hosted_assistant_model: \"  anthropic/claude-sonnet-4.5  \"
         assert_eq!(graph.max_items(), MAX_ITEMS_CEILING);
         assert!(!graph.gate_after_each_item);
         assert!(graph.review);
+    }
+
+    #[test]
+    fn audit_settings_default_to_by_evidence_with_two_rounds() {
+        let expected = AuditSettings {
+            by_evidence: true,
+            evidence_rounds: 2,
+        };
+        for yaml in ["", "gate_command: x\n", "audit: {}\n"] {
+            assert_eq!(rules_from(yaml).unwrap().audit, expected, "{yaml:?}");
+        }
+        let written = serde_json::to_value(AutopilotRules::default()).unwrap();
+        assert!(written.get("audit").is_none());
+    }
+
+    #[test]
+    fn audit_settings_override_each_field_alone_and_refuse_a_misspelt_one() {
+        let rules = rules_from("audit:\n  by_evidence: false\n").unwrap();
+        assert!(!rules.audit.by_evidence);
+        assert_eq!(rules.audit.evidence_rounds, DEFAULT_EVIDENCE_ROUNDS);
+
+        let rules = rules_from("audit:\n  evidence_rounds: 0\n").unwrap();
+        assert!(rules.audit.by_evidence);
+        assert_eq!(rules.audit.evidence_rounds, 0);
+
+        let written = serde_json::to_value(&rules).unwrap();
+        assert_eq!(written["audit"]["evidence_rounds"], 0);
+        assert!(rules_from("audit:\n  evidence_round: 3\n").is_err());
+    }
+
+    #[test]
+    fn audit_settings_are_read_per_project() {
+        let _home = crate::project::rules::testing::Home::new();
+        crate::project::rules::testing::publish_rules("alpha", "audit:\n  evidence_rounds: 5\n");
+
+        assert_eq!(audit_settings("alpha").unwrap().evidence_rounds, 5);
+        assert_eq!(audit_settings("beta").unwrap(), AuditSettings::default());
     }
 
     #[test]

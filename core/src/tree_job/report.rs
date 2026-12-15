@@ -25,6 +25,24 @@ const HEADER_NAMES: [&str; 6] = [
     "Contract used",
 ];
 
+/// One `file:line[-line]` citation of an evidence line. Lines count from 1 and `end >= start`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceRange {
+    pub path: String,
+    pub start: u32,
+    pub end: u32,
+}
+
+/// Where the report says one acceptance criterion of its spec is proven.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CriterionEvidence {
+    /// The criterion's ordinal in the spec.
+    pub ordinal: i64,
+    pub ranges: Vec<EvidenceRange>,
+    pub tests: Vec<String>,
+    pub commit: Option<String>,
+}
+
 /// A filled node handoff. A field the report leaves out or fills with `none` is empty.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
@@ -40,6 +58,10 @@ pub struct Report {
     pub decisions: Vec<String>,
     pub files: Vec<String>,
     pub commands: Vec<String>,
+    /// The citations under `## Evidence`, one per line that reads as evidence.
+    pub evidence: Vec<CriterionEvidence>,
+    /// Whether the report has an `## Evidence` section at all; one that says `none` counts.
+    pub evidence_declared: bool,
     /// The paths a leaf asks the daemon to delete (it may not delete them itself).
     pub pending_deletions: Vec<String>,
     /// The new `tests.groups` groups a leaf asks the daemon to add to `nucleos.tests.yaml` (it may
@@ -114,6 +136,8 @@ pub fn parse_report(text: &str) -> Report {
         decisions: items(&body("decisions")),
         files: items(&body("files touched")),
         commands: items(&body("commands for the root")),
+        evidence: parse_evidence(&body("evidence")),
+        evidence_declared: sections.contains_key("evidence"),
         pending_deletions: items(&body("pending deletions")),
         shared_rows: fenced_blocks(&body("shared rows")),
         open_items: prose("open items / next step"),
@@ -153,6 +177,90 @@ fn parse_red_expected(text: &str) -> Vec<String> {
         }
     }
     names
+}
+
+/// The evidence lines of an `## Evidence` body; a line that is not `<ordinal> -> ...` is skipped.
+fn parse_evidence(body: &str) -> Vec<CriterionEvidence> {
+    body.lines().filter_map(parse_evidence_line).collect()
+}
+
+/// One line, like `- 3 -> src/x.rs:40-62, src/y.rs:7; test: x::tests::a; commit abc1234`.
+fn parse_evidence_line(line: &str) -> Option<CriterionEvidence> {
+    let (ordinal, rest) = strip_bullet(line.trim()).split_once("->")?;
+    let mut evidence = CriterionEvidence {
+        ordinal: ordinal.trim().parse().ok()?,
+        ranges: Vec::new(),
+        tests: Vec::new(),
+        commit: None,
+    };
+    for part in rest.split(';') {
+        let part = part.trim().trim_matches('`');
+        if let Some(names) = part
+            .strip_prefix("tests:")
+            .or_else(|| part.strip_prefix("test:"))
+        {
+            evidence.tests.extend(cited(names).map(str::to_owned));
+        } else if let Some(commit) = part
+            .strip_prefix("commit:")
+            .or_else(|| part.strip_prefix("commit "))
+        {
+            evidence.commit = cited(commit).next().map(str::to_owned);
+        } else {
+            evidence.ranges.extend(cited(part).filter_map(parse_range));
+        }
+    }
+    Some(evidence)
+}
+
+/// The entries of a comma-separated list, without backticks, blanks and `none`.
+fn cited(list: &str) -> impl Iterator<Item = &str> {
+    list.split(',')
+        .map(|entry| entry.trim_matches([' ', '\t', '`']))
+        .filter(|entry| !is_none(entry))
+}
+
+fn parse_range(text: &str) -> Option<EvidenceRange> {
+    let (path, lines) = text.rsplit_once(':')?;
+    let (start, end) = lines.split_once('-').unwrap_or((lines, lines));
+    let start: u32 = start.parse().ok()?;
+    let end: u32 = end.parse().ok()?;
+    (!path.is_empty() && start >= 1 && end >= start).then(|| EvidenceRange {
+        path: path.to_owned(),
+        start,
+        end,
+    })
+}
+
+fn render_evidence_line(evidence: &CriterionEvidence) -> String {
+    let ranges: Vec<String> = evidence
+        .ranges
+        .iter()
+        .map(|range| {
+            if range.start == range.end {
+                format!("{}:{}", range.path, range.start)
+            } else {
+                format!("{}:{}-{}", range.path, range.start, range.end)
+            }
+        })
+        .collect();
+    let mut line = format!("{} -> {}", evidence.ordinal, ranges.join(", "));
+    if !evidence.tests.is_empty() {
+        line.push_str(&format!("; test: {}", evidence.tests.join(", ")));
+    }
+    if let Some(commit) = &evidence.commit {
+        line.push_str(&format!("; commit {commit}"));
+    }
+    line
+}
+
+/// The `## Evidence` section with its trailing blank line, or nothing for a report without one: the
+/// presence of the section is part of what the report says.
+fn render_evidence(report: &Report) -> String {
+    if !report.evidence_declared && report.evidence.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<String> = report.evidence.iter().map(render_evidence_line).collect();
+    format!("## Evidence\n{}\n\n", bullets(&lines))
 }
 
 /// The daemon rewrites a handoff with [`render_handoff`], which drops a header line or a section it
@@ -262,7 +370,7 @@ pub fn render_handoff(report: &Report) -> String {
         "# Node Handoff\n\nNode ID: {}\nRoot ID: {}\nStatus: {}\nRole: {}\nOutcome: {}\n\
          Contract used: {}\n\n## Summary\n{}\n\n## What was done\n{}\n\n## Decisions\n{}\n\n\
          ## Files touched\n{}\n\n## Commands for the root\n{}\n\n\
-         ## Pending deletions\n{}\n\n\
+         {}## Pending deletions\n{}\n\n\
          ## Open items / next step\n{}\n\n## Contract request\n{}\n\n## Blocked reason\n{}\n\n\
          ## Shared rows\n{}\n",
         report.node_id,
@@ -276,6 +384,7 @@ pub fn render_handoff(report: &Report) -> String {
         bullets(&report.decisions),
         bullets(&report.files),
         bullets(&report.commands),
+        render_evidence(report),
         bullets(&report.pending_deletions),
         or_none(&report.open_items),
         or_none(&report.contract_request),
@@ -868,6 +977,54 @@ none
             back.line_count = original.line_count;
             assert_eq!(back, original);
         }
+    }
+
+    #[test]
+    fn evidence_section_is_parsed() {
+        let text = format!(
+            "{FILLED}\n## Evidence\n\
+             - 3 -> core/src/x.rs:40-62; test: x::tests::rejects_empty; commit abc1234\n\
+             4 -> `core/src/y.rs:7`, core/src/z.rs:1-2; tests: y::tests::a, y::tests::b\n\
+             prose that cites nothing\n"
+        );
+        let range = |path: &str, start, end| EvidenceRange {
+            path: path.to_owned(),
+            start,
+            end,
+        };
+        let parsed = parse_report(&text);
+        assert!(parsed.evidence_declared);
+        assert_eq!(
+            parsed.evidence,
+            vec![
+                CriterionEvidence {
+                    ordinal: 3,
+                    ranges: vec![range("core/src/x.rs", 40, 62)],
+                    tests: vec!["x::tests::rejects_empty".to_owned()],
+                    commit: Some("abc1234".to_owned()),
+                },
+                CriterionEvidence {
+                    ordinal: 4,
+                    ranges: vec![range("core/src/y.rs", 7, 7), range("core/src/z.rs", 1, 2)],
+                    tests: vec!["y::tests::a".to_owned(), "y::tests::b".to_owned()],
+                    commit: None,
+                },
+            ]
+        );
+        assert_eq!(
+            parse_report(&render_handoff(&parsed)).evidence,
+            parsed.evidence
+        );
+
+        // `none` is an empty list in a section that is there, and stays there once rendered.
+        let none = parse_report("## Evidence\nnone\n");
+        assert!(none.evidence.is_empty() && none.evidence_declared);
+        assert!(parse_report(&render_handoff(&none)).evidence_declared);
+
+        // No section: an empty list, and the rendering does not invent one.
+        let absent = parse_report(FILLED);
+        assert!(absent.evidence.is_empty() && !absent.evidence_declared);
+        assert!(!render_handoff(&absent).contains("## Evidence"));
     }
 
     /// A leaf may not delete files, so it lists them; the daemon's rewrite of the handoff must keep
