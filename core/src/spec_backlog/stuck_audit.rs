@@ -312,6 +312,15 @@ mod tests {
     #[tokio::test]
     async fn a_repeated_spec_and_branch_pair_opens_no_second_reviewer() {
         let (pool, spec) = seeded().await;
+        let item = super::super::model::NewCriterion {
+            text: "the widget renders".to_owned(),
+            kind: super::super::model::CriterionKind::Behavior,
+            verify_hint: None,
+            status: super::super::model::CriterionStatus::Open,
+        };
+        store::replace_criteria(&pool, &spec.id, &spec.content_sha, &[item])
+            .await
+            .unwrap();
         let launcher = Launcher::new(true);
         let preparer = MemoPreparer {
             pool: pool.clone(),
