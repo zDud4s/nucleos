@@ -130,7 +130,9 @@ pub(super) async fn read(pool: &SqlitePool) -> sqlx::Result<Snapshot> {
         }
     }
     for stage in &mut stages {
-        stage.items.sort_by_key(|item| std::cmp::Reverse(item.age_s));
+        stage
+            .items
+            .sort_by_key(|item| std::cmp::Reverse(item.age_s));
         stage.count = stage.items.len();
         stage.oldest_age_s = stage.items.first().map(|item| item.age_s);
         stage.items.truncate(MAX_ITEMS);
@@ -200,11 +202,10 @@ async fn jobs(pool: &SqlitePool, items: &mut Items) -> sqlx::Result<()> {
 
 /// A tree node is not a branch: the state shown is the branch's, from the manifest.
 async fn branches(pool: &SqlitePool, items: &mut Items) -> sqlx::Result<()> {
-    let rows: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT id, manifest, updated_at FROM tree_jobs WHERE state != 'finished'",
-    )
-    .fetch_all(pool)
-    .await?;
+    let rows: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT id, manifest, updated_at FROM tree_jobs WHERE state != 'finished'")
+            .fetch_all(pool)
+            .await?;
     for (tree, manifest, since) in rows {
         let Ok(manifest) = serde_json::from_str::<Value>(&manifest) else {
             continue;
@@ -337,10 +338,12 @@ mod tests {
         let snapshot = read(&pool).await.unwrap();
         let names: Vec<_> = snapshot.stages.iter().map(|s| s.stage).collect();
         assert_eq!(names, STAGES);
-        assert!(snapshot
-            .stages
-            .iter()
-            .all(|s| s.count == 0 && s.oldest_age_s.is_none()));
+        assert!(
+            snapshot
+                .stages
+                .iter()
+                .all(|s| s.count == 0 && s.oldest_age_s.is_none())
+        );
         assert_eq!(snapshot.seq, 0);
     }
 

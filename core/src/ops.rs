@@ -195,7 +195,10 @@ fn heavy_script() -> Option<PathBuf> {
     if let Some(script) = std::env::var_os("NUCLEOS_HEAVY_SCRIPT").filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(script));
     }
-    let script = std::env::current_dir().ok()?.join("scripts").join("heavy.py");
+    let script = std::env::current_dir()
+        .ok()?
+        .join("scripts")
+        .join("heavy.py");
     script.is_file().then_some(script)
 }
 
