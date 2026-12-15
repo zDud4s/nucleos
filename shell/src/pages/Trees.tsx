@@ -13,7 +13,7 @@ import {
   type Tree,
   type TreeBranch,
 } from "../data/trees";
-import { Button, Disclosure, ErrorNote, Modal, PageHeader, QueryState, Tip } from "../ui";
+import { Button,Disclosure, ErrorNote, Modal, PageHeader, QueryState, Tip } from "../ui";
 import { Diff } from "../ui/Diff";
 
 /** The page's one sentence: how many trees are waiting on the owner. */
@@ -71,6 +71,7 @@ function TreeCard({
   onViewDiff: (branch: string) => void;
 }) {
   const answer = useAnswerOwnerDecision();
+  const [diagram, setDiagram] = useState(false);
   const waiting = tree.waiting;
   const files = waiting === null ? null : fenceParkFiles(waiting.why);
   const diffBranch = waiting?.branch ?? null;
@@ -122,7 +123,18 @@ function TreeCard({
         </section>
       )}
 
-      <TreeDiagram treeId={tree.id} cost={tree.cost} store={store} onViewDiff={onViewDiff} />
+      {/* Mounted only while open: a closed diagram reads nothing. */}
+      <Disclosure label="Diagram" open={diagram} onOpenChange={setDiagram}>
+        {diagram ? (
+          <TreeDiagram
+            treeId={tree.id}
+            cost={tree.cost}
+            store={store}
+            onViewDiff={onViewDiff}
+            journalSeq={Math.max(0, ...tree.branches.flatMap((branch) => branch.journal.map((entry) => entry.seq)))}
+          />
+        ) : null}
+      </Disclosure>
 
       <ul className="flex flex-col gap-3">
         {tree.branches.map((branch) => (

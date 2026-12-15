@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { NodeTree, TreeJob } from "./data";
-import { BRANCH_HUE, branchMachine, buildTree, ladderLine, ladderTicks, layout } from "./model";
+import { BRANCH_HUE, branchMachine, buildTree, ladderLine, ladderTicks, layout, linkBlocked } from "./model";
 
 const moduleUrl = import.meta.url.startsWith("file:") ? import.meta.url : `file://${import.meta.url}`;
 const dir = fileURLToPath(new URL("./", moduleUrl));
@@ -102,6 +102,21 @@ describe("the living tree model", () => {
   it("gives no attempt number when the daemon sends no ladder", () => {
     expect(find(job(), "a").ladder).toBeNull();
     expect(find(job({ ladder: { api: { fixes: 1, fix_cap: 4, rescued: false } } }), "a").ladder?.fixes).toBe(1);
+  });
+
+  it("reads the ladder from the rescue question when the daemon sends none", () => {
+    const park = { question: "Still red after 4 automatic fixes and a rescue run." };
+    const manifest = { branches: { api: { name: "api", state: "parked", node_id: "a", park } } };
+    expect(find(job({ manifest }), "a").ladder).toEqual({ fixes: 4, fix_cap: 4, rescued: true });
+  });
+
+  it("reads the merge queue, the final fix and a conflict from the manifest", () => {
+    const branch = (state: string, extra = {}) => ({ branches: { api: { name: "api", state, node_id: "a", ...extra } } });
+    expect(find(job({ manifest: branch("gating", { merge_request_id: 7 }) }), "a").wait).toBe("merge queue");
+    const fixing = { ...branch("red"), final_fix: { state: "running" } };
+    expect(find(job({ manifest: fixing }), "r").wait).toBe("final verification");
+    expect(linkBlocked(find(job({ manifest: branch("gating", { conflict_request_id: 8 }) }), "a"))).toBe(true);
+    expect(linkBlocked(find(job({ manifest: branch("gating") }), "a"))).toBe(false);
   });
 
   it("takes the branch machine from the extracted skeleton only", () => {

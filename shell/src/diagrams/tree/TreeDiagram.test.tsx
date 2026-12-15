@@ -109,4 +109,10 @@ describe("the living tree", () => {
     await waitFor(() => expect(container.querySelector('[data-lit="true"]')).not.toBeNull());
     expect(container.querySelector('[data-lit="true"]')?.getAttribute("data-machine-state")).toBe("parked");
   });
+
+  it("pauses and resumes the motion", async () => {
+    await open();
+    fireEvent.click(screen.getByRole("button", { name: "Pause motion" }));
+    expect(screen.getByRole("button", { name: "Resume motion" })).toBeTruthy();
+  });
 });
