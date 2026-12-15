@@ -230,7 +230,15 @@ pub async fn close_node(
 
     let parsed = parse_report(report);
     let known = job.contract.as_deref().map(contract_ids);
-    let mut problems = report_problems(&parsed, REPORT_MAX_LINES, known.as_ref());
+    // A root with no node under it did the work itself, so nothing else says where the spec's
+    // criteria are proven.
+    let evidence_required = job.root_node_id == node.id
+        && parsed.outcome == "done"
+        && !parsed.evidence_declared
+        && !has_children(pool, node_id).await?
+        && tree_has_criteria(pool, &job_id).await?;
+    let mut problems =
+        report_problems(&parsed, REPORT_MAX_LINES, known.as_ref(), evidence_required);
     if !parsed.node_id.is_empty() && parsed.node_id != node.id {
         problems.push(format!(
             "Node ID is '{}' but this node is {}",
@@ -247,20 +255,6 @@ pub async fn close_node(
         && let Err(reason) = may_close(text)
     {
         problems.push(reason);
-    }
-    // A root with no node under it did the work itself, so nothing else says where the spec's
-    // criteria are proven.
-    if job.root_node_id == node.id
-        && parsed.outcome == "done"
-        && !parsed.evidence_declared
-        && !has_children(pool, node_id).await?
-        && tree_has_criteria(pool, &job_id).await?
-    {
-        problems.push(
-            "the spec has acceptance criteria: add an '## Evidence' section, one line per \
-             criterion (`<ordinal> -> <file:line[-line]>; test: <name>; commit <sha>`), or `none`"
-                .to_owned(),
-        );
     }
     if !problems.is_empty() {
         return Err(CloseError::Invalid(problems));
@@ -997,7 +991,7 @@ mod tests {
     async fn an_invalid_report_returns_all_its_problems_and_the_corrected_report_closes() {
         let fx = Fixture::new(None).await;
         let broken = report_for(&fx.leaf.id, &fx.leaf.root_id, "shipped", "a1", "");
-        let expected = report_problems(&parse_report(&broken), REPORT_MAX_LINES, None);
+        let expected = report_problems(&parse_report(&broken), REPORT_MAX_LINES, None, false);
         assert_eq!(
             expected.len(),
             3,
@@ -1392,7 +1386,7 @@ mod tests {
             .await;
         set_run(&fx.pool, &top.id, "7").await;
         let broken = report_for(&top.id, &top.root_id, "shipped", "a1", "");
-        let expected = report_problems(&parse_report(&broken), REPORT_MAX_LINES, None);
+        let expected = report_problems(&parse_report(&broken), REPORT_MAX_LINES, None, false);
         assert_eq!(
             expected.len(),
             3,
