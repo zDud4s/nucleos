@@ -78,8 +78,8 @@ fn stage(stage: &'static str, items: Vec<Item>) -> Stage {
 }
 
 pub async fn collect(pool: &SqlitePool) -> sqlx::Result<Snapshot> {
-    // No transaction: it only reads (a plain `.begin()` is refused by the begin guard, and
-    // `begin_write` would take the write lock for a read). `seq` is read FIRST, so a transition that
+    // No transaction: it only reads (a deferred transaction is refused by the begin guard, and
+    // an immediate one would take the write lock for a read). `seq` is read FIRST, so a transition that
     // lands during the reads is at worst replayed by a client that already reflects it.
     let mut tx = pool.acquire().await?;
     let seq: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM state_transitions")
