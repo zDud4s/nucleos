@@ -13,9 +13,24 @@ use std::path::{Path, PathBuf};
 
 use sqlx::SqlitePool;
 
-use super::model::{JOB_TERMINAL_STATE, Manifest};
+use super::model::{Branch, JOB_TERMINAL_STATE, Manifest};
 use super::open::{self, WORKTREES_DIR};
 use super::root::ROOT_BRANCH;
+
+/// A dropped branch keeps its worktree this long after the drop, so a wrong drop can be undone.
+const DROPPED_HOLD_SECS: i64 = 24 * 60 * 60;
+
+/// True for a branch dropped at least `DROPPED_HOLD_SECS` ago. A drop with no readable stamp is not
+/// old enough: every doubt keeps the directory.
+fn dropped_long_ago(branch: &Branch) -> bool {
+    branch.state == "dropped"
+        && branch
+            .extra
+            .get("dropped_at")
+            .and_then(|value| value.as_str())
+            .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+            .is_some_and(|at| chrono::Utc::now().timestamp() - at.timestamp() >= DROPPED_HOLD_SECS)
+}
 
 /// Most worktrees one sweep removes: a backlog of leaks drains over a few passes instead of
 /// holding the GC task for one long one.
@@ -24,7 +39,7 @@ const SWEEP_LIMIT: usize = 100;
 /// True when `git status --porcelain` shows a change that is the branch's own work. What the daemon
 /// itself writes into a worktree (`TREE_EXCLUDES`, which a tracked file keeps showing) and the
 /// project's links (`links`) do not count.
-pub(super) fn has_work_changes(porcelain: &str, links: &[String]) -> bool {
+pub(crate) fn has_work_changes(porcelain: &str, links: &[String]) -> bool {
     porcelain.lines().any(|line| {
         let path = line.get(3..).unwrap_or("").trim().trim_matches('"');
         let path = path.trim_end_matches('/');
@@ -70,10 +85,10 @@ async fn finished_and_clean(
 }
 
 /// Removes the worktrees under `<project>/.claude/worktrees` that a tree is finished with: the
-/// branch is `merged` (or the tree is `finished`, which also takes its root worktree), git says
-/// the branch is contained in the feature branch or the project's HEAD, nothing but daemon files
-/// has changed in it, and it is at least `min_age` old. A worktree of a branch that is still
-/// moving (`open`, `building`, ...), a dirty one, an unmerged one and one with unreadable state
+/// branch is `merged`, or `dropped` at least 24 h ago (or the tree is `finished`, which also takes
+/// its root worktree), git says the branch is contained in the feature branch or the project's
+/// HEAD, nothing but daemon files has changed in it, and it is at least `min_age` old. A worktree
+/// of a branch that is still moving (`open`, `building`, ...), a dirty one, an unmerged one and one with unreadable state
 /// all stay. Returns how many were removed. Fail open: every doubt leaves the directory, and a
 /// failure is logged and goes on to the next.
 ///
@@ -103,7 +118,7 @@ pub async fn sweep_finished_worktrees(pool: &SqlitePool, min_age: std::time::Dur
         let mut candidates: Vec<(PathBuf, String)> = manifest
             .branches
             .values()
-            .filter(|branch| finished || branch.state == "merged")
+            .filter(|branch| finished || branch.state == "merged" || dropped_long_ago(branch))
             .filter_map(|branch| {
                 Some((
                     PathBuf::from(branch.worktree.as_ref()?),
@@ -266,5 +281,29 @@ mod tests {
         initialize_repo(&repo);
         clear(&repo.to_string_lossy().replace('\\', "/"), "job-1").await;
         assert!(!open::worktree_path(&repo, "job-1", ROOT_BRANCH).exists());
+    }
+
+    fn dropped(stamp: Option<chrono::DateTime<chrono::Utc>>) -> Branch {
+        let mut branch = Branch::new("api", &[], "backend", None);
+        branch.state = "dropped".to_owned();
+        if let Some(at) = stamp {
+            branch
+                .extra
+                .insert("dropped_at".to_owned(), serde_json::json!(at.to_rfc3339()));
+        }
+        branch
+    }
+
+    #[test]
+    fn a_dropped_branch_is_swept_only_after_the_24h_hold() {
+        let now = chrono::Utc::now();
+        let old = now - chrono::Duration::hours(25);
+        let recent = now - chrono::Duration::hours(1);
+        assert!(dropped_long_ago(&dropped(Some(old))));
+        assert!(!dropped_long_ago(&dropped(Some(recent))));
+        assert!(!dropped_long_ago(&dropped(None)), "no stamp keeps it");
+        let mut parked = dropped(Some(old));
+        parked.state = "parked".to_owned();
+        assert!(!dropped_long_ago(&parked), "only a dropped branch counts");
     }
 }

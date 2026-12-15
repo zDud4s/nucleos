@@ -44,6 +44,7 @@ BASELINE_MAX_AGE_S = 30 * 86400
 MIN_SAMPLES = 10                # below this: Undecidable
 MIN_DISPERSION_PCT = 0.10       # dispersion floor: 10% of the median ...
 MIN_DISPERSION_ABS = 5.0        # ... or 5 s
+DRIFT_MIN_MEDIAN_S = 30.0       # build_drift/test_slow: a baseline median below this is undecidable
 DRIFT_MADS = 5.0
 DRIFT_RATIO = 1.5
 DRIFT_ABS = 30.0
@@ -282,6 +283,8 @@ def _alert(ts: float, signal: str, series: str, message: str, priority: str = "n
 
 
 def _rate(row: dict):
+    # Field names written by heavy.sccache_delta() into log.jsonl rows: sccache_hits, sccache_misses,
+    # sccache_noncacheable (ints; absent when sccache stats were unavailable).
     hits, misses = row.get("sccache_hits"), row.get("sccache_misses")
     if not isinstance(hits, int) or not isinstance(misses, int) or hits + misses <= 0:
         return None
@@ -317,6 +320,9 @@ def _drift(state, out, signal, label, metric, row, key, ts, entries):
     samples = _baseline(entries, ts)
     sig = state["signals"].get(f"{signal}|{key}")
     verdict, reason, th = judge(value, samples, bool(sig and sig["firing"]))
+    if th and th["median"] < DRIFT_MIN_MEDIAN_S:
+        # near-zero baseline (runs that did no work, e.g. warm cache-hit): a ratio against it is noise
+        verdict, reason = Verdict.Undecidable, f"baseline median {th['median']:.0f}s (< {DRIFT_MIN_MEDIAN_S:.0f}s)"
     sig, speaks = _step(state, signal, key, verdict, reason, ts, STREAK, th or None,
                         src=row.get("src_state"))
     if speaks:

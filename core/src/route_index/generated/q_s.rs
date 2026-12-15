@@ -110,6 +110,27 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "GET",
+        path: "/resources/sites",
+        purpose: "List sites.",
+        body: Body::None,
+        handler: "list_sites",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/resources/sites",
+        purpose: "Post site.",
+        body: Body::Shapeless("SiteBody"),
+        handler: "post_site",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/resources/sites/{id}",
+        purpose: "Get site.",
+        body: Body::None,
+        handler: "get_site",
+    },
+    RouteEntry {
+        method: "GET",
         path: "/route/report",
         purpose: "What the llm-router advised against what launched, for judging shadow -> apply.",
         body: Body::None,
