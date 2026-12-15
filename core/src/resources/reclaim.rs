@@ -714,7 +714,8 @@ mod caps_tests {
 
     /// Fakes what the sizer would have measured, and when the site was last written.
     async fn seed(pool: &SqlitePool, site: &SiteRow, gib: u64, last_used_at: i64) {
-        ledger::set_size(pool, site.id, gib * GIB, 0).await.unwrap();
+        let bytes = i64::try_from(gib * GIB).unwrap();
+        ledger::set_size(pool, site.id, bytes, 0).await.unwrap();
         sqlx::query("UPDATE write_sites SET last_used_at = ?1 WHERE id = ?2")
             .bind(last_used_at)
             .bind(site.id)
