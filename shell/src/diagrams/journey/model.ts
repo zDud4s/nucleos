@@ -143,9 +143,10 @@ export function buildJourney(snapshot: OpsSnapshot | null, recent: readonly OpsT
   };
   for (const stage of snapshot?.stages ?? []) addStage(bucket(stageForName(stage.stage) ?? "other"), stage);
 
-  const find = (id: string): { stage: StageId; index: number } | null => {
+  // Ids are only unique within a kind (run 5 and vcs_request 5 are different things).
+  const find = (id: string, kind?: string): { stage: StageId; index: number } | null => {
     for (const [stage, b] of buckets) {
-      const index = b.items.findIndex((h) => h.item.id === id);
+      const index = b.items.findIndex((h) => h.item.id === id && (kind === undefined || h.item.kind === kind));
       if (index >= 0) return { stage, index };
     }
     return null;
@@ -167,7 +168,7 @@ export function buildJourney(snapshot: OpsSnapshot | null, recent: readonly OpsT
 
   for (const row of recent) {
     const target = stageForName(row.to);
-    const at = find(row.id);
+    const at = find(row.id, row.entity_kind);
     if (at === null) {
       if (row.from === null && target !== null) {
         put(target, { item: { id: row.id, kind: row.entity_kind, state: "", age_s: 0 }, cause: row.cause });
