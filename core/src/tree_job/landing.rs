@@ -280,7 +280,9 @@ pub fn apply_gate_verdict(
         ScopeVerdict::Measured(GateOutcome::Failed { exit_code, output }) => (
             GateResult::Red,
             json!({"at": at, "verdict": "red", "exit": exit_code, "log_tail": tail(output),
-                   "failures": super::gate_summary::failure_digest(output)}),
+                   "failures": super::gate_summary::failure_digest(output),
+                   "passed": super::gate_summary::passed_tests(output),
+                   "failed_tests": super::gate_summary::failed_tests(output)}),
         ),
         undecided => {
             let reason = match undecided {
