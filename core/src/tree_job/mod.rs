@@ -78,6 +78,7 @@ mod relaunch;
 pub(crate) use relaunch::{fits_for_resume, session_resumes_here};
 pub mod report;
 mod rescue;
+mod resume_queue;
 mod retry;
 pub(crate) use retry::is_infra_findings;
 pub mod root;
