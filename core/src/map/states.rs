@@ -48,6 +48,8 @@ pub struct Machine {
 pub struct States {
     pub machines: Vec<Machine>,
     pub files_read: usize,
+    /// Tables holding a `status` their diagram skeleton does not draw: that diagram is outdated.
+    pub outdated: Vec<String>,
 }
 
 static UPDATE: LazyLock<Regex> = LazyLock::new(|| {
@@ -459,6 +461,7 @@ fn is_test_path(path: &str) -> bool {
         || path.contains("/tests/")
         || name.ends_with(".test.ts")
         || name.ends_with(".test.tsx")
+        || name.ends_with("_tests.rs")
         || name.ends_with("_test.go")
         || name.ends_with("_test.py")
         || name.starts_with("test_")
@@ -486,8 +489,17 @@ pub fn machines(root: &Path) -> std::io::Result<States> {
             variants.entry(key.clone()).or_default().extend(names);
             grouped.entry(key).or_default().extend(edges);
         }
+        // A branch's states are a declared list, not SQL literals: most of its writes bind them.
+        if path.ends_with("tree_job/model.rs") {
+            let declared = branch_states(&source);
+            if !declared.is_empty() {
+                let key = ("tree_branches".to_string(), "state".to_string());
+                variants.entry(key.clone()).or_default().extend(declared);
+                grouped.entry(key).or_default();
+            }
+        }
     }
-    let machines = grouped
+    let machines: Vec<Machine> = grouped
         .into_iter()
         .map(|((table, column), mut transitions)| {
             transitions.sort_by(|a, b| {
@@ -510,11 +522,45 @@ pub fn machines(root: &Path) -> std::io::Result<States> {
             }
         })
         .collect();
+    // The skeletons are this repository's: a mapped project that carries none is never outdated.
+    let outdated = if root.join(SKELETON).is_file() {
+        machines
+            .iter()
+            .filter(|m| m.column == "status")
+            .filter(|m| !crate::transition::skeleton::unknown(&m.table, &m.states).is_empty())
+            .map(|m| m.table.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(States {
         machines,
         files_read,
+        outdated,
     })
 }
+
+const SKELETON: &str = "core/src/transition/skeleton.rs";
+
+/// The string literals of `BRANCH_STATES`.
+fn branch_states(source: &str) -> Vec<String> {
+    let Some((_, after)) = source.split_once("const BRANCH_STATES") else {
+        return Vec::new();
+    };
+    let Some((_, list)) = after.split_once("= [") else {
+        return Vec::new();
+    };
+    let list = list.split_once(']').map_or(list, |(list, _)| list);
+    list.split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(test)]
+#[path = "../transition/ratchet_tests.rs"]
+mod transition_ratchet;
 
 #[cfg(test)]
 mod tests {
@@ -742,6 +788,57 @@ mod tests {
             .unwrap_or_else(|| panic!("{:#?}", found.machines));
         assert_eq!(machine.states, ["Done", "Lonely", "Open"]);
         assert_eq!(machine.transitions.len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_state_the_skeleton_does_not_know_marks_the_table_outdated() {
+        let root = scratch("outdated");
+        write(
+            &root,
+            "a.rs",
+            "fn one() { q(\"UPDATE runs SET status = 'levitating' WHERE status = 'running'\"); }\n",
+        );
+        assert!(
+            machines(&root).expect("walk").outdated.is_empty(),
+            "a project without the skeleton is never outdated"
+        );
+        write(&root, SKELETON, "");
+
+        assert_eq!(machines(&root).expect("walk").outdated, ["runs"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Spec 2026-12-13-diagramas-vivos §0.2: the code gaining a state the skeleton does not know
+    /// fails here.
+    #[test]
+    fn this_repository_has_no_state_its_skeleton_does_not_know() {
+        let found = machines(&repository()).expect("the repository should be readable");
+
+        for machine in found.machines.iter().filter(|m| m.column == "status") {
+            assert_eq!(
+                crate::transition::skeleton::unknown(&machine.table, &machine.states),
+                Vec::<&str>::new(),
+                "add these states of {} to transition/skeleton.rs",
+                machine.table
+            );
+        }
+        assert!(found.outdated.is_empty());
+    }
+
+    #[test]
+    fn the_branch_states_are_read_from_their_declared_list() {
+        let root = scratch("branches");
+        write(
+            &root,
+            "tree_job/model.rs",
+            "pub const BRANCH_STATES: [&str; 2] = [\n    \"queued\",\n    \"open\",\n];\n",
+        );
+
+        let found = machines(&root).expect("walk");
+
+        assert_eq!(found.machines[0].table, "tree_branches");
+        assert_eq!(found.machines[0].states, ["open", "queued"]);
         let _ = fs::remove_dir_all(&root);
     }
 
