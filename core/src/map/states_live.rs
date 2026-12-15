@@ -202,7 +202,8 @@ async fn entity(
 
 /// The steps one instance took, oldest first (at most the newest `MAX_STEPS`).
 pub async fn path(pool: &SqlitePool, kind: &str, id: &str) -> sqlx::Result<Vec<Step>> {
-    let rows: Vec<(i64, String, Option<String>, String, String, Option<i64>)> = sqlx::query_as(
+    type PathRow = (i64, String, Option<String>, String, String, Option<i64>);
+    let rows: Vec<PathRow> = sqlx::query_as(
         "SELECT seq, at, from_state, to_state, cause, run_id FROM state_transitions
           WHERE entity_kind = ? AND entity_id = ? ORDER BY seq DESC LIMIT ?",
     )
