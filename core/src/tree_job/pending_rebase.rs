@@ -337,6 +337,8 @@ mod tests {
         let dir = path.join(".nucleos/workflow");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("speed.yaml"), "tree:\n  floor_gb: 0\n").unwrap();
+        // The records are docs starts, which the sweep refuses in a root without the classifier hook.
+        crate::governance::autopilot::wire_classifier_hook(&path).unwrap();
         let created = send(
             super::super::http::routes(),
             &state,
