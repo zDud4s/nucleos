@@ -525,6 +525,48 @@ pub async fn record_transition(
     Ok(true)
 }
 
+/// One `postgate_transitions` row, as `history` hands it to a reader.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Transition {
+    pub at: String,
+    pub to_state: String,
+    pub sha: Option<String>,
+    pub red_groups: Vec<String>,
+    pub reason: Option<String>,
+    pub reverted: bool,
+}
+
+/// `at, to_state, sha, red_groups, reason, reverted`, as stored.
+type TransitionColumns = (String, String, Option<String>, String, Option<String>, bool);
+
+/// The newest `limit` colour changes of `project_id`, newest first.
+pub async fn history(
+    pool: &SqlitePool,
+    project_id: &str,
+    limit: i64,
+) -> sqlx::Result<Vec<Transition>> {
+    let rows: Vec<TransitionColumns> = sqlx::query_as(
+        "SELECT at, to_state, sha, red_groups, reason, reverted \
+         FROM postgate_transitions WHERE project_id = ? \
+         ORDER BY at DESC, id DESC LIMIT ?",
+    )
+    .bind(project_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(at, to_state, sha, groups, reason, reverted)| Transition {
+            at,
+            to_state,
+            sha,
+            red_groups: decode_list(project_id, "red_groups", &groups),
+            reason,
+            reverted,
+        })
+        .collect())
+}
+
 /// The gate running for `sha` passed. A finish for a sha that is not the running one changes
 /// nothing and returns `false`, so a late finish cannot overwrite newer state. Writes the
 /// `→ green` transition in the same transaction when the project was red.
