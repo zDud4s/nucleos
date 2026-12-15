@@ -275,12 +275,18 @@ fn keep_red_expected(report: &mut Report, text: &str) {
     }
 }
 
+/// The problem text for a root leaf that closes `done` on a spec with criteria and no evidence.
+pub const EVIDENCE_REQUIRED: &str = "the spec has acceptance criteria: add an '## Evidence' section, one line per criterion (`<ordinal> -> <file:line[-line]>; test: <name>; commit <sha>`), or `none`";
+
 /// Every reason the report is not acceptable, worded for the agent that wrote it; empty means
 /// valid. `known_ids` is the contract's id set, or `None` to check only the shape of each id.
+/// `evidence_required` is true when the report is a root leaf's on a spec that has acceptance
+/// criteria, so a `done` without an `## Evidence` section (`none` counts as one) is a problem.
 pub fn report_problems(
     report: &Report,
     max_lines: usize,
     known_ids: Option<&HashSet<String>>,
+    evidence_required: bool,
 ) -> Vec<String> {
     let mut problems = Vec::new();
     let role = report.role.as_str();
@@ -348,6 +354,9 @@ pub fn report_problems(
         problems.push(format!(
             "Outcome {outcome} needs text under `## Blocked reason`"
         ));
+    }
+    if evidence_required && outcome == "done" && !report.evidence_declared {
+        problems.push(EVIDENCE_REQUIRED.to_owned());
     }
     if report.line_count > max_lines {
         problems.push(format!(
@@ -575,7 +584,7 @@ None.
     }
 
     fn problems(report: &Report) -> Vec<String> {
-        report_problems(report, MAX_LINES, None)
+        report_problems(report, MAX_LINES, None, false)
     }
 
     fn known(ids: &[&str]) -> HashSet<String> {
@@ -756,7 +765,7 @@ None.
         assert_eq!(problems(&report), Vec::<String>::new());
         let ids = known(&["A1", "E2", "B3"]);
         assert_eq!(
-            report_problems(&report, MAX_LINES, Some(&ids)),
+            report_problems(&report, MAX_LINES, Some(&ids), false),
             Vec::<String>::new()
         );
 
@@ -773,7 +782,7 @@ None.
         let report = parse_report(FILLED);
 
         // Only E2 and B3 are missing from the contract, one problem each.
-        let found = report_problems(&report, MAX_LINES, Some(&known(&["A1"])));
+        let found = report_problems(&report, MAX_LINES, Some(&known(&["A1"])), false);
         assert_eq!(
             found,
             vec![
@@ -788,8 +797,28 @@ None.
         assert!(problems(&malformed)[0].contains("a1"));
 
         // A malformed id is reported as malformed, not also as unknown.
-        let found = report_problems(&malformed, MAX_LINES, Some(&known(&["A1"])));
+        let found = report_problems(&malformed, MAX_LINES, Some(&known(&["A1"])), false);
         assert_eq!(found.len(), 1, "got {found:?}");
+    }
+
+    #[test]
+    fn report_problems_requires_evidence_on_a_spec_with_criteria() {
+        let missing = filled_with(|r| r.evidence_declared = false);
+        let flagged = report_problems(&missing, MAX_LINES, None, true);
+        assert_eq!(flagged, vec![EVIDENCE_REQUIRED.to_owned()]);
+        // `none` is a declared section.
+        let none = filled_with(|r| r.evidence_declared = true);
+        assert!(report_problems(&none, MAX_LINES, None, true).is_empty());
+        // A spec without criteria, or a caller that is not a root leaf, passes `false`.
+        assert!(report_problems(&missing, MAX_LINES, None, false).is_empty());
+        // Only `done` needs evidence.
+        let blocked = filled_with(|r| {
+            r.evidence_declared = false;
+            r.outcome = "blocked".into();
+            r.status = "blocked".into();
+            r.blocked_reason = "x".into();
+        });
+        assert!(report_problems(&blocked, MAX_LINES, None, true).is_empty());
     }
 
     #[test]
