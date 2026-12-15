@@ -743,15 +743,23 @@ async fn drive_spec(
             }
         }
         let lineage = lineage_for(pool, &spec.id, &outcomes).await?;
-        match preparer.audit(&spec.id, &lineage).await {
+        let audited = preparer.audit(&spec.id, &lineage).await;
+        if audited.as_ref().is_ok_and(|report| !unmeasured_inconclusive(report)) {
+            gate::measured(pool, &spec.id).await;
+        }
+        match audited {
             Ok(report) if report.status == SpecStatus::Done && report.verdict == Verdict::Done => {
                 return Ok(SpecRun::ended(trees, true));
             }
-            // Verify measured nothing: held for a later pass (bounded, with back-off) instead of
-            // asking the owner about a doubt the machine could not settle.
+            // Verify measured nothing: held for a later pass instead of asking the owner about a
+            // doubt the machine could not settle. Counted on its own streak, as each hold
+            // launches another tree, which would end the `error:` streak; spent, the owner is asked.
             Ok(report) if unmeasured_inconclusive(&report) => {
-                let why = format!("the audit could not measure: verify {:?}", report.verify);
-                return Ok(held_unless_spent(pool, &spec.id, trees, &why).await);
+                return Ok(if gate::give_up_unmeasured(pool, &spec.id).await {
+                    SpecRun::ended(trees, false)
+                } else {
+                    SpecRun::held(trees)
+                });
             }
             Ok(report) if matches!(report.verdict, Verdict::Inconclusive(_)) => {
                 mark_needs_owner(pool, &spec.id, &inconclusive_reason(&report)).await?;
@@ -2062,6 +2070,72 @@ mod tests {
         assert!(report.needs_owner.is_empty(), "{report:?}");
         let spec = store::get_spec(&pool, &id).await.unwrap().unwrap();
         assert_ne!(spec.status, SpecStatus::NeedsOwner);
+    }
+
+    #[tokio::test]
+    async fn an_unmeasured_audit_after_each_tree_ends_with_the_owner_not_in_endless_trees() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = add_spec(&pool, "unknown-streak", SpecStatus::Extracted).await;
+        seed_criteria(&pool, &id, &[CriterionStatus::Met, CriterionStatus::Doubt]).await;
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        let prep = ScriptedAuditPreparer {
+            verify: VerifyState::Unknown,
+            verdict: inconclusive(),
+        };
+        let mut config = cfg();
+        config.max_rounds = 3;
+        config.owned_paths = disjoint(&[&id]);
+        let mut passes = 0;
+        loop {
+            // The backoff window of the previous hold is over.
+            let streak = gate::unmeasured_key(&id);
+            if let Some(state) = crate::backoff_store::get(
+                &pool,
+                crate::backoff_store::KIND_SPEC_RESUME,
+                &streak,
+            )
+            .await
+            .unwrap()
+            {
+                crate::backoff_store::record_failure(
+                    &pool,
+                    crate::backoff_store::KIND_SPEC_RESUME,
+                    &streak,
+                    state.attempts,
+                    chrono::Utc::now() - chrono::Duration::minutes(1),
+                )
+                .await
+                .unwrap();
+            }
+            finish_with(
+                &pool,
+                &FinishDeps {
+                    launcher: &launcher,
+                    preparer: &prep,
+                },
+                &config,
+                scope_all(),
+            )
+            .await
+            .unwrap();
+            passes += 1;
+            let spec = store::get_spec(&pool, &id).await.unwrap().unwrap();
+            if spec.status == SpecStatus::NeedsOwner || passes > 2 * gate::RESUME_ATTEMPTS {
+                break;
+            }
+            // The real audit leaves a held spec `Audited`, so the next pass launches a new tree.
+            store::set_status(&pool, &id, SpecStatus::Audited, None)
+                .await
+                .unwrap();
+        }
+
+        let spec = store::get_spec(&pool, &id).await.unwrap().unwrap();
+        assert_eq!(spec.status, SpecStatus::NeedsOwner);
+        assert!(
+            spec.status_reason.unwrap_or_default().contains("could not measure verify"),
+        );
+        assert_eq!(launcher.requests().len(), gate::RESUME_ATTEMPTS as usize);
     }
 
     #[tokio::test]
