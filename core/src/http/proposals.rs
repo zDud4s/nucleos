@@ -393,7 +393,7 @@ async fn get_waiting_blocking(
     State(state): State<AppState>,
 ) -> Result<Json<WaitingBlocking>, StatusCode> {
     let read = async {
-        sqlx::Result::Ok(WaitingBlocking {
+        Ok::<_, sqlx::Error>(WaitingBlocking {
             items: list_waiting_items(&state.pool).await?,
             machine_answers: list_machine_answers(&state.pool).await?,
         })
