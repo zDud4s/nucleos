@@ -931,7 +931,8 @@ mod tests {
         assert_eq!(
             actions(&pool).await,
             vec![(
-                Some(stray.to_string_lossy().into_owned()),
+                // The ledger stores paths with forward slashes on every platform.
+                Some(stray.to_string_lossy().replace('\\', "/")),
                 Some("skipped:outside_fence".to_owned())
             )]
         );
