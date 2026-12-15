@@ -15,6 +15,7 @@ use super::model::{
     Criterion, CriterionKind, CriterionStatus, Dep, DepSource, NewCriterion, OwnerDecision,
     Question, Spec, SpecKind, SpecStatus, TriageMeta, spec_id,
 };
+use crate::execution::job::recorded::{Watch, record_on, record_query};
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -141,15 +142,19 @@ pub async fn upsert_by_path(
             .await?;
         }
         Some(stored) if stored != content_sha => {
-            sqlx::query(
-                "UPDATE specs SET title = ?, content_sha = ?, status = 'discovered', \
-                 updated_at = ? WHERE id = ?",
+            record_query(
+                &mut tx,
+                &Watch::spec(&id),
+                "content_changed",
+                sqlx::query(
+                    "UPDATE specs SET title = ?, content_sha = ?, status = 'discovered', \
+                     updated_at = ? WHERE id = ?",
+                )
+                .bind(title)
+                .bind(content_sha)
+                .bind(&stamp)
+                .bind(&id),
             )
-            .bind(title)
-            .bind(content_sha)
-            .bind(&stamp)
-            .bind(&id)
-            .execute(&mut *tx)
             .await?;
             sqlx::query("UPDATE spec_criteria SET status = 'stale' WHERE spec_id = ?")
                 .bind(&id)
@@ -273,15 +278,19 @@ pub async fn set_extraction_result(
     status: SpecStatus,
     reason: Option<&str>,
 ) -> Result<(), StoreError> {
-    let result = sqlx::query(
-        "UPDATE specs SET kind = ?, status = ?, status_reason = ?, updated_at = ? WHERE id = ?",
+    let result = record_on(
+        pool,
+        Watch::spec(spec_id),
+        "extracted",
+        sqlx::query(
+            "UPDATE specs SET kind = ?, status = ?, status_reason = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(kind.as_str())
+        .bind(status.as_str())
+        .bind(reason)
+        .bind(now())
+        .bind(spec_id),
     )
-    .bind(kind.as_str())
-    .bind(status.as_str())
-    .bind(reason)
-    .bind(now())
-    .bind(spec_id)
-    .execute(pool)
     .await?;
     if result.rows_affected() == 0 {
         return Err(StoreError::NotFound(format!("spec {spec_id}")));
@@ -327,8 +336,22 @@ pub async fn set_audit_result(
     reason: Option<&str>,
     sha: &str,
 ) -> Result<(), StoreError> {
-    let result = sqlx::query("UPDATE specs SET status = ?, status_reason = ?, last_audited_sha = ?, updated_at = ? WHERE id = ? AND content_sha = ?")
-        .bind(status.as_str()).bind(reason).bind(sha).bind(now()).bind(spec_id).bind(sha).execute(pool).await?;
+    let result = record_on(
+        pool,
+        Watch::spec(spec_id),
+        "audited",
+        sqlx::query(
+            "UPDATE specs SET status = ?, status_reason = ?, last_audited_sha = ?, updated_at = ? \
+             WHERE id = ? AND content_sha = ?",
+        )
+        .bind(status.as_str())
+        .bind(reason)
+        .bind(sha)
+        .bind(now())
+        .bind(spec_id)
+        .bind(sha),
+    )
+    .await?;
     if result.rows_affected() == 0 {
         let exists: Option<String> = sqlx::query_scalar("SELECT id FROM specs WHERE id = ?")
             .bind(spec_id)
@@ -349,14 +372,17 @@ pub async fn set_status(
     status: SpecStatus,
     reason: Option<&str>,
 ) -> Result<(), StoreError> {
-    let result =
+    let result = record_on(
+        pool,
+        Watch::spec(spec_id),
+        "set_status",
         sqlx::query("UPDATE specs SET status = ?, status_reason = ?, updated_at = ? WHERE id = ?")
             .bind(status.as_str())
             .bind(reason)
             .bind(now())
-            .bind(spec_id)
-            .execute(pool)
-            .await?;
+            .bind(spec_id),
+    )
+    .await?;
     if result.rows_affected() == 0 {
         return Err(StoreError::NotFound(format!("spec {spec_id}")));
     }
@@ -677,13 +703,17 @@ pub async fn answer_question(
     .fetch_one(&mut *tx)
     .await?;
     let reopened = others_open == 0
-        && sqlx::query(
-            "UPDATE specs SET status = 'discovered', status_reason = NULL, updated_at = ? \
-             WHERE id = ? AND status = 'needs_owner'",
+        && record_query(
+            &mut tx,
+            &Watch::spec(&spec_id),
+            "questions_answered",
+            sqlx::query(
+                "UPDATE specs SET status = 'discovered', status_reason = NULL, updated_at = ? \
+                 WHERE id = ? AND status = 'needs_owner'",
+            )
+            .bind(now())
+            .bind(&spec_id),
         )
-        .bind(now())
-        .bind(&spec_id)
-        .execute(&mut *tx)
         .await?
         .rows_affected()
             == 1;
@@ -1220,6 +1250,27 @@ mod tests {
             &[],
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_spec_status_change_leaves_one_transition() {
+        let pool = crate::testdb::fresh_pool().await;
+        let spec = seed(&pool, Some("proj-1"), PATH).await;
+        for _ in 0..2 {
+            set_status(&pool, &spec.id, SpecStatus::Queued, None)
+                .await
+                .unwrap();
+        }
+        let log = crate::transition::list_since(&pool, 0, 20).await.unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].entity_kind, "spec");
+        assert_eq!(log[0].entity_id, spec.id);
+        assert_eq!(
+            log[0].from_state.as_deref(),
+            Some(SpecStatus::Discovered.as_str())
+        );
+        assert_eq!(log[0].to_state, SpecStatus::Queued.as_str());
+        assert_eq!(log[0].cause, "set_status");
     }
 
     #[tokio::test]

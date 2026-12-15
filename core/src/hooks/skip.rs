@@ -63,13 +63,17 @@ pub(super) const NODES_THAT_GIVE_UP: [&str; 2] = ["review", "replan"];
 /// A database error also answers `false`, which parks the run rather than skipping an item that may
 /// still be `running`: loud, and recoverable by hand.
 pub(super) async fn put_the_item_down(pool: &sqlx::SqlitePool, job_id: i64, run_id: i64) -> bool {
-    let marked = sqlx::query(
-        "UPDATE job_nodes SET status = ? WHERE job_id = ? AND run_id = ? AND status = 'running'",
+    let marked = crate::execution::job::recorded::record_on(
+        pool,
+        crate::execution::job::recorded::Watch::job_nodes(job_id),
+        "approval_needed",
+        sqlx::query(
+            "UPDATE job_nodes SET status = ? WHERE job_id = ? AND run_id = ? AND status = 'running'",
+        )
+        .bind(crate::execution::job::STATUS_SKIPPED)
+        .bind(job_id)
+        .bind(run_id),
     )
-    .bind(crate::execution::job::STATUS_SKIPPED)
-    .bind(job_id)
-    .bind(run_id)
-    .execute(pool)
     .await;
     match marked {
         Ok(result) if result.rows_affected() == 1 => true,

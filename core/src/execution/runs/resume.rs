@@ -817,6 +817,16 @@ pub(super) async fn continue_paused_run(
         // the grant all disappear with it, so a lost race leaves nothing half-applied.
         return Err(ResumeError::ProposalNotPending);
     }
+    crate::transition::record(
+        &mut *tx,
+        "proposal",
+        proposal_id,
+        Some("pending"),
+        decided,
+        "decided",
+        Some(resume_id),
+    )
+    .await?;
     let note = match (how, queued_request_id, &queueable) {
         (Continuation::Decline, _, _) => {
             format!("declined the action only; the run continues as run {resume_id}")
@@ -1137,6 +1147,16 @@ async fn return_unspawned_resume(
     if reopened.rows_affected() != 1 {
         return Ok(false);
     }
+    crate::transition::record(
+        &mut *tx,
+        "proposal",
+        proposal_id,
+        Some("approved"),
+        "pending",
+        "launch_refused",
+        Some(original),
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO proposal_events (proposal_id, from_status, to_status, note, at)
          VALUES (?, 'approved', 'pending', ?, ?)",

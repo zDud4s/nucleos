@@ -42,6 +42,90 @@ pub struct Machine {
     /// The literal states only, sorted: neither sentinel is listed.
     pub states: Vec<String>,
     pub transitions: Vec<Transition>,
+    /// The code writes a state that the diagram of this machine does not draw
+    /// ([`KNOWN_STATES`]): the diagram is shown marked, never silently wrong.
+    pub stale: bool,
+}
+
+/// The states each lifecycle diagram draws, per table with a `status` column. A state the núcleo's
+/// code gains marks its machine `stale` and fails the test in `ratchet_tests.rs` until it is added
+/// here, together with its place in the diagram.
+pub(crate) const KNOWN_STATES: [(&str, &[&str]); 5] = [
+    (
+        "job_nodes",
+        &[
+            "pending",
+            "running",
+            "implemented",
+            "passed",
+            "failed",
+            "cancelled",
+            "gate_failed",
+            "gate_errored",
+            "skipped",
+            "superseded",
+            "merging",
+            "conflicted",
+            "reverted",
+            "revert_failed",
+            "orphaned",
+        ],
+    ),
+    (
+        "proposals",
+        &[
+            "pending",
+            "approved",
+            "rejected",
+            "expired",
+            "awaiting_approval",
+            "declined",
+        ],
+    ),
+    (
+        "specs",
+        &[
+            "discovered",
+            "extracting",
+            "extracted",
+            "audited",
+            "queued",
+            "in_progress",
+            "done",
+            "blocked",
+            "needs_owner",
+            "abandoned",
+        ],
+    ),
+    (
+        "task_claims",
+        &["probing", "open", "claimed", "done", "abandoned"],
+    ),
+    (
+        "verify_runs",
+        &[
+            "queued",
+            "running",
+            "passed",
+            "failed",
+            "errored",
+            "infra",
+            "skipped_cached",
+            "superseded",
+        ],
+    ),
+];
+
+/// Whether the diagram of `(table, column)` draws `state`. A machine nothing draws by hand is its
+/// own diagram, so every state of it is known.
+pub(crate) fn drawn(table: &str, column: &str, state: &str) -> bool {
+    if column != "status" || state == ANY || state == COMPUTED {
+        return true;
+    }
+    KNOWN_STATES
+        .iter()
+        .find(|(known, _)| *known == table)
+        .is_none_or(|(_, states)| states.contains(&state))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -514,11 +598,18 @@ pub fn machines(root: &Path) -> std::io::Result<States> {
             if let Some(declared) = variants.remove(&(table.clone(), column.clone())) {
                 states.extend(declared);
             }
+            // Only the núcleo's own writes: another project's `proposals` is not the diagram's.
+            let stale = transitions
+                .iter()
+                .filter(|t| t.path.starts_with("core/src/"))
+                .flat_map(|t| [&t.from, &t.to])
+                .any(|state| !drawn(&table, &column, state));
             Machine {
                 table,
                 column,
                 states: states.into_iter().collect(),
                 transitions,
+                stale,
             }
         })
         .collect();
@@ -561,6 +652,10 @@ fn branch_states(source: &str) -> Vec<String> {
 #[cfg(test)]
 #[path = "../transition/ratchet_tests.rs"]
 mod transition_ratchet;
+
+#[cfg(test)]
+#[path = "ratchet_tests.rs"]
+mod ratchet_tests;
 
 #[cfg(test)]
 mod tests {
