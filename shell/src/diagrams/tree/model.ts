@@ -1,352 +1,213 @@
+/**
+ * The living tree, as pure data: hierarchy from the work nodes, paint from the BRANCH state.
+ * A node is not a branch (its close is deferred), so a node's own status never picks a colour.
+ */
+import type { ProjectStates, StateMachine } from "../../data/project-states";
 import type { StateKey } from "../common/encoding";
-import type { ManifestBranch, TreeDetail, WorkNode } from "./data";
+import type { JobBranch, Ladder, NodeTree, OpenDecision, TreeJob } from "./data";
 
-/** The stem branch the root node works in (`tree_job/root.rs`). */
-export const ROOT_BRANCH = "root";
-export const FEATURE_ID = "feature";
-export const TARGET_ID = "target";
-export const branchId = (name: string) => `branch:${name}`;
-
-export type WaitKind =
-  | "decision"
-  | "waits_for"
-  | "after"
-  | "pending_start"
-  | "merge_queue"
-  | "final_verification";
-
-export const WAIT_LABEL: Record<WaitKind, string> = {
-  decision: "Needs your decision",
-  waits_for: "Waits for a sibling",
-  after: "Waits for another tree",
-  pending_start: "Pending start",
-  merge_queue: "In the merge queue",
-  final_verification: "Final verification",
+/**
+ * Every branch state the engine has (`BRANCH_STATES` in core/src/tree_job/model.rs, plus the docs
+ * layer's `done`) and its hue. A test reads the Rust list and fails when one is missing here.
+ */
+export const BRANCH_HUE: Readonly<Record<string, StateKey>> = {
+  queued: "neutral",
+  open: "neutral",
+  building: "running",
+  gating: "running",
+  reviewing: "running",
+  fixing: "red",
+  red: "red",
+  green: "neutral",
+  merged: "done",
+  done: "done",
+  parked: "neutral",
+  dropped: "cancelled",
 };
 
-export interface Wait {
-  kind: WaitKind;
-  detail: string | null;
-}
-
-export interface Question {
-  decisionId: string;
-  text: string;
-}
-
-export interface Ladder {
-  text: string;
-  /** Known only once the daemon says how many fixes ran; drives the ticks. */
-  ticks: number | null;
-}
-
-export type Role = "root" | "orchestrator" | "leaf" | "feature" | "target";
-
-export interface DiagramNode {
-  id: string;
-  name: string;
-  role: Role;
-  /** The branch state as the daemon spells it; `null` when there is none yet. */
-  state: string | null;
-  /** The single state word under the node. */
-  word: string;
-  hue: StateKey;
-  /** Not real yet: dashed. */
-  future: boolean;
-  waits: Wait[];
-  ladder: Ladder | null;
-  question: Question | null;
-  x: number;
-  y: number;
-}
-
-export interface DiagramLink {
-  id: string;
-  from: string;
-  to: string;
-  future: boolean;
-  blocked: boolean;
-}
-
-export interface Diagram {
-  nodes: DiagramNode[];
-  links: DiagramLink[];
-  width: number;
-  height: number;
-}
-
-export const NODE_W = 96;
-export const NODE_H = 72;
-const ROW = 84;
-const MIN_GAP = 40;
-const MAX_GAP = 300;
-
-const RUNNING = new Set(["open", "building", "gating", "fixing", "reviewing"]);
-const DONE = new Set(["green", "merged", "done"]);
+const WORKING = new Set(["building", "gating", "reviewing", "fixing"]);
+const SETTLED = new Set(["merged", "done", "dropped"]);
+const FINAL_FIX = new Set(["requested", "running", "parked"]);
 const RESCUED = /after (\d+) automatic fixes and a rescue run/i;
 
-/** The paint of a branch, from the BRANCH state (never the node's). */
-export function branchHue(state: string | null, asksOwner: boolean): StateKey {
-  if (state === "dropped") return "cancelled";
-  if (asksOwner) return "waiting";
-  if (state === "red") return "red";
-  if (state !== null && DONE.has(state)) return "done";
-  if (state !== null && RUNNING.has(state)) return "running";
-  return "neutral";
+export type WaitReason = "decision" | "waits_for" | "after" | "pending start" | "merge queue" | "final verification";
+
+export interface TreeNodeModel {
+  /** The work node id, or `branch:<name>` for a branch that has no node yet. */
+  key: string;
+  nodeId: string | null;
+  parentKey: string | null;
+  label: string;
+  branch: JobBranch | null;
+  state: StateKey;
+  /** The one state word under the node: the wait reason when it waits, else the branch state. */
+  word: string;
+  wait: WaitReason | null;
+  waitDetail: string | null;
+  working: boolean;
+  decision: OpenDecision | null;
+  ladder: Ladder | null;
 }
 
-/** `attempt k/N → next step`. `k` is `?` while the daemon does not report it: never guessed. */
-export function ladderFor(state: string | null, question: string | null): Ladder | null {
-  const rescued = question === null ? null : RESCUED.exec(question);
-  if (rescued !== null) {
-    const n = Number(rescued[1]);
-    return { text: `attempt ${n}/${n} and the rescue → your answer`, ticks: n + 1 };
-  }
-  if (state === "fixing") return { text: "attempt ?/4 → gate again", ticks: null };
-  if (state === "red") return { text: "attempt ?/4 → fix run or rescue", ticks: null };
-  return null;
+/** `attempt k/N → next step`, in the daemon ladder's words. */
+export function ladderLine({ fixes, fix_cap, rescued }: Ladder): string {
+  const next = rescued ? "park" : fixes >= fix_cap ? "rescue" : "fix";
+  return `attempt ${Math.min(fixes, fix_cap)}/${fix_cap} → ${next}`;
 }
 
-/** The nearest work-node ancestor that owns a branch; the manifest's own `parent` otherwise. */
-function parentName(
-  branch: ManifestBranch,
-  branches: Record<string, ManifestBranch>,
-  work: Map<string, WorkNode>,
-  owners: Map<string, string>,
-): string | null {
-  if (branch.name === ROOT_BRANCH) return null;
-  const seen = new Set<string>();
-  let id = branch.node_id ? (work.get(branch.node_id)?.parent_id ?? null) : null;
-  while (id !== null && !seen.has(id)) {
-    seen.add(id);
-    const owner = owners.get(id);
-    if (owner !== undefined && owner !== branch.name) return owner;
-    id = work.get(id)?.parent_id ?? null;
-  }
-  if (branch.parent && branch.parent !== branch.name && branches[branch.parent]) return branch.parent;
-  return branches[ROOT_BRANCH] ? ROOT_BRANCH : null;
+/** The arc: one tick per fix attempt, then the rescue tick. */
+export function ladderTicks({ fixes, fix_cap, rescued }: Ladder): { phases: number; done: number } {
+  return { phases: fix_cap + 1, done: rescued ? fix_cap + 1 : Math.min(fixes, fix_cap) };
 }
 
-function treeHue(state: string, waitingAfter: boolean): StateKey {
-  if (state === "done") return "done";
-  if (state === "failed") return "red";
-  if (state === "abandoned" || state === "cancelled") return "cancelled";
-  if (state === "waiting") return "waiting";
-  return waitingAfter ? "neutral" : "running";
+function siblings(waits: string | string[] | null | undefined): string | null {
+  if (waits === null || waits === undefined) return null;
+  const list = Array.isArray(waits) ? waits : [waits];
+  return list.length === 0 ? null : list.join(", ");
 }
 
-export function buildDiagram(detail: TreeDetail, workNodes: WorkNode[]): Diagram {
-  const { manifest } = detail;
-  const branches = manifest.branches ?? {};
-  const work = new Map(workNodes.map((node) => [node.id, node]));
-  const owners = new Map<string, string>();
-  for (const branch of Object.values(branches)) {
-    if (branch.node_id) owners.set(branch.node_id, branch.name);
+function waitOf(job: TreeJob, branch: JobBranch, decision: OpenDecision | null): [WaitReason | null, string | null] {
+  if (decision !== null || branch.park?.decision_id) return ["decision", null];
+  if (branch.state === "parked") {
+    const on = siblings(branch.park?.waits_for);
+    if (on !== null) return ["waits_for", on];
   }
-  const hasRoot = Boolean(branches[ROOT_BRANCH]);
-  const stem = hasRoot ? branchId(ROOT_BRANCH) : FEATURE_ID;
-  const decisions = detail.open_decisions ?? [];
-  const pending = new Map((detail.pending_starts ?? []).map((entry) => [entry.name, entry]));
-  const after = detail.waiting_after ?? null;
-  const afterWait: Wait | null =
-    after === null ? null : { kind: "after", detail: after.reason ?? after.tree };
-
-  const nodes = new Map<string, DiagramNode>();
-  const parents = new Map<string, string>();
-  const add = (node: Omit<DiagramNode, "x" | "y">, parent: string | null) => {
-    nodes.set(node.id, { ...node, x: 0, y: 0 });
-    if (parent !== null) parents.set(node.id, parent);
-  };
-
-  for (const branch of Object.values(branches)) {
-    const park = branch.park ?? null;
-    const sibling = park?.waits_for ?? null;
-    const open = decisions.find((entry) => entry.branch === branch.name);
-    let question: Question | null = null;
-    if (sibling === null) {
-      const decisionId = open?.id ?? park?.decision_id ?? null;
-      const text = open?.question ?? park?.question ?? null;
-      if (decisionId !== null && (branch.state === "parked" || open !== undefined)) {
-        question = { decisionId, text: text ?? "" };
-      }
-    }
-    const waits: Wait[] = [];
-    if (question !== null) waits.push({ kind: "decision", detail: null });
-    if (sibling !== null) waits.push({ kind: "waits_for", detail: sibling });
-    if (afterWait !== null && (branch.name === ROOT_BRANCH || branch.state === "queued")) {
-      waits.push(afterWait);
-    }
-    const start = pending.get(branch.name);
-    if (start !== undefined) waits.push({ kind: "pending_start", detail: start.reason ?? null });
-    if (branch.merge_request_id && branch.state !== "merged" && branch.state !== "dropped") {
-      waits.push({ kind: "merge_queue", detail: null });
-    }
-
-    const parent = parentName(branch, branches, work, owners);
-    const kind = branch.node_id ? work.get(branch.node_id)?.kind : undefined;
-    add(
-      {
-        id: branchId(branch.name),
-        name: branch.name,
-        role: branch.name === ROOT_BRANCH ? "root" : kind === "orchestrator" ? "orchestrator" : "leaf",
-        state: branch.state,
-        word: branch.state,
-        hue: branchHue(branch.state, question !== null),
-        future: branch.state === "queued",
-        waits,
-        ladder: ladderFor(branch.state, question?.text ?? park?.question ?? null),
-        question,
-      },
-      parent === null ? FEATURE_ID : branchId(parent),
-    );
+  const pending = job.pending_starts.find((p) => p.name === branch.name);
+  if (pending !== undefined) return ["pending start", pending.reason];
+  if (branch.state === "queued" && job.waiting_after !== null) return ["after", job.waiting_after.tree ?? null];
+  if (branch.state === "green" || (branch.merge_request_id && !SETTLED.has(branch.state))) {
+    return ["merge queue", null];
   }
-
-  for (const [name, start] of pending) {
-    if (branches[name]) continue;
-    add(
-      {
-        id: branchId(name),
-        name,
-        role: "leaf",
-        state: null,
-        word: "pending",
-        hue: "neutral",
-        future: true,
-        waits: [{ kind: "pending_start", detail: start.reason ?? null }],
-        ladder: null,
-        question: null,
-      },
-      stem,
-    );
-  }
-
-  const finalState = manifest.final_fix?.state ?? null;
-  const featureWaits: Wait[] = [];
-  if (finalState === "requested" || finalState === "running" || finalState === "parked") {
-    featureWaits.push({ kind: "final_verification", detail: finalState });
-  }
-  if (!hasRoot && afterWait !== null) featureWaits.push(afterWait);
-  add(
-    {
-      id: FEATURE_ID,
-      name: detail.feature_branch ?? "feature branch",
-      role: "feature",
-      state: detail.state,
-      word: detail.state,
-      hue: treeHue(detail.state, after !== null),
-      future: false,
-      waits: featureWaits,
-      ladder: null,
-      question: null,
-    },
-    TARGET_ID,
-  );
-
-  const landing = manifest.landing ?? null;
-  add(
-    {
-      id: TARGET_ID,
-      name: landing === "held" ? "held" : "master",
-      role: "target",
-      state: landing,
-      word: landing === "integration" ? "landed" : landing === null ? "pending" : landing,
-      hue: landing === "integration" ? "done" : "neutral",
-      future: landing === null,
-      waits: [],
-      ladder: null,
-      question: null,
-    },
-    null,
-  );
-
-  // A decision of the tree itself has no branch: it belongs to the root.
-  const treeDecision = decisions.find((entry) => !entry.branch || (!hasRoot && entry.branch === ROOT_BRANCH));
-  const stemNode = nodes.get(stem);
-  if (treeDecision !== undefined && stemNode !== undefined && stemNode.question === null) {
-    stemNode.question = { decisionId: treeDecision.id, text: treeDecision.question ?? "" };
-    stemNode.waits = [{ kind: "decision", detail: null }, ...stemNode.waits];
-    stemNode.hue = "waiting";
-  }
-
-  // A manifest that names a parent loop still has to be drawn: cut it at the feature branch.
-  for (const id of parents.keys()) {
-    const seen = new Set([id]);
-    let at = parents.get(id);
-    while (at !== undefined && at !== TARGET_ID) {
-      if (seen.has(at)) {
-        parents.set(id, FEATURE_ID);
-        break;
-      }
-      seen.add(at);
-      at = parents.get(at);
-    }
-  }
-
-  const links: DiagramLink[] = [];
-  for (const [from, to] of parents) {
-    const node = nodes.get(from)!;
-    if (node.state === "dropped") continue;
-    if (node.role === "feature") {
-      links.push({
-        id: `${from}>${to}`,
-        from,
-        to,
-        future: landing !== "integration",
-        blocked: Boolean(manifest.land_failure),
-      });
-      continue;
-    }
-    const branch = branches[node.name];
-    links.push({
-      id: `${from}>${to}`,
-      from,
-      to,
-      future: node.state !== "merged" && node.state !== "done",
-      blocked: node.state === "red" || Boolean(branch?.conflict_request_id && node.state !== "merged"),
-    });
-  }
-
-  return { ...layout(nodes, parents), links };
+  return [null, null];
 }
 
 /**
- * Merges flow left to right: the deepest branches on the left, `master` last. Leaves take
- * consecutive rows and a parent sits between its children. A column gap grows with the tallest
- * rise it has to carry, so links stay horizontal plus 45° wherever the cap allows.
+ * The daemon's ladder when it sends one. Without it, the only count it states in words is the one
+ * in the question it parks on after the rescue run; nothing else is guessed.
  */
-function layout(nodes: Map<string, DiagramNode>, parents: Map<string, string>) {
-  const children = new Map<string, string[]>();
-  for (const [child, parent] of parents) {
-    children.set(parent, [...(children.get(parent) ?? []), child]);
-  }
-  const depth = new Map<string, number>();
-  let row = 0;
-  const place = (id: string, level: number): number => {
-    depth.set(id, level);
-    const kids = children.get(id) ?? [];
-    let y: number;
-    if (kids.length === 0) {
-      y = row * ROW;
-      row += 1;
-    } else {
-      const ys = kids.map((kid) => place(kid, level + 1));
-      y = (ys[0] + ys[ys.length - 1]) / 2;
-    }
-    nodes.get(id)!.y = y;
-    return y;
+function ladderOf(job: TreeJob, branch: JobBranch, decision: OpenDecision | null): Ladder | null {
+  const sent = job.ladder?.[branch.name];
+  if (sent !== undefined) return sent;
+  const hit = RESCUED.exec(decision?.question ?? branch.park?.question ?? "");
+  return hit === null ? null : { fixes: Number(hit[1]), fix_cap: Number(hit[1]), rescued: true };
+}
+
+/** The merge link is blocked by a red branch or by an open conflict with its parent. */
+export function linkBlocked({ state, branch }: TreeNodeModel): boolean {
+  return state === "red" || Boolean(branch?.conflict_request_id && !SETTLED.has(branch.state));
+}
+
+function branchNode(job: TreeJob,branch: JobBranch): Omit<TreeNodeModel, "key" | "nodeId" | "parentKey" | "label"> {
+  const decision = job.open_decisions.find((d) => d.branch === branch.name) ?? null;
+  const [wait, waitDetail] = waitOf(job, branch, decision);
+  return {
+    branch,
+    state: wait === "decision" ? "waiting" : (BRANCH_HUE[branch.state] ?? "neutral"),
+    word: wait ?? branch.state,
+    wait,
+    waitDetail,
+    working: WORKING.has(branch.state),
+    decision,
+    ladder: ladderOf(job, branch, decision),
   };
-  place(TARGET_ID, 0);
+}
 
-  const deepest = Math.max(...depth.values());
-  const columns = new Array<number>(deepest + 1).fill(0);
-  for (let level = deepest - 1; level >= 0; level -= 1) {
-    let rise = 0;
-    for (const [child, parent] of parents) {
-      if (depth.get(parent) === level) rise = Math.max(rise, Math.abs(nodes.get(child)!.y - nodes.get(parent)!.y));
-    }
-    columns[level] = columns[level + 1] + NODE_W + Math.min(MAX_GAP, Math.max(MIN_GAP, rise - NODE_W / 2));
+/** The root owns no branch: it shows the tree-level waits, else the job state. */
+function rootNode(job: TreeJob): Omit<TreeNodeModel, "key" | "nodeId" | "parentKey" | "label"> {
+  const branches = Object.values(job.manifest.branches);
+  const decision = job.open_decisions.find((d) => !d.branch || job.manifest.branches[d.branch] === undefined) ?? null;
+  const finished = job.state === "finished";
+  const verifying =
+    !finished &&
+    (FINAL_FIX.has(job.manifest.final_fix?.state ?? "") ||
+      (branches.length > 0 && !job.manifest.landing && branches.every((b) => SETTLED.has(b.state))));
+  const wait: WaitReason | null =
+    decision !== null ? "decision" : job.waiting_after !== null ? "after" : verifying ? "final verification" : null;
+  return {
+    branch: null,
+    state: wait === "decision" ? "waiting" : finished ? "done" : "neutral",
+    word: wait ?? job.state,
+    wait,
+    waitDetail: wait === "after" ? (job.waiting_after?.tree ?? null) : null,
+    working: false,
+    decision,
+    ladder: null,
+  };
+}
+
+const PLAIN = {
+  branch: null,
+  state: "neutral" as StateKey,
+  word: "",
+  wait: null,
+  waitDetail: null,
+  working: false,
+  decision: null,
+  ladder: null,
+};
+
+/** Root → orchestrators → leaves. Branches without a node yet hang from their parent branch. */
+export function buildTree(job: TreeJob, nodes: NodeTree): TreeNodeModel[] {
+  const branches = Object.values(job.manifest.branches);
+  const byNode = new Map(branches.filter((b) => b.node_id).map((b) => [b.node_id as string, b]));
+  const known = new Set(nodes.nodes.map((n) => n.id));
+  const keyOf = (b: JobBranch) => (b.node_id && known.has(b.node_id) ? b.node_id : `branch:${b.name}`);
+  const out: TreeNodeModel[] = nodes.nodes.map((node) => {
+    const root = node.id === job.root_node_id;
+    const branch = byNode.get(node.id);
+    const paint = root ? rootNode(job) : branch ? branchNode(job, branch) : PLAIN;
+    return {
+      ...paint,
+      key: node.id,
+      nodeId: node.id,
+      parentKey: root ? null : (node.parent_id ?? job.root_node_id),
+      label: branch?.name ?? node.title,
+    };
+  });
+  for (const branch of branches) {
+    if (branch.node_id && known.has(branch.node_id)) continue;
+    const parent = branch.parent ? job.manifest.branches[branch.parent] : undefined;
+    out.push({
+      ...branchNode(job, branch),
+      key: `branch:${branch.name}`,
+      nodeId: branch.node_id ?? null,
+      parentKey: parent ? keyOf(parent) : job.root_node_id,
+      label: branch.name,
+    });
   }
-  for (const node of nodes.values()) node.x = columns[depth.get(node.id) ?? 0];
+  return out;
+}
 
-  return { nodes: [...nodes.values()], width: columns[0] + NODE_W, height: Math.max(1, row) * ROW };
+export interface Placed {
+  node: TreeNodeModel;
+  col: number;
+  row: number;
+}
+
+/** A tidy left-to-right layout: column = depth below the root, leaves take successive rows. */
+export function layout(nodes: TreeNodeModel[]): Placed[] {
+  const keys = new Set(nodes.map((n) => n.key));
+  const children = new Map<string | null, TreeNodeModel[]>();
+  for (const node of nodes) {
+    const parent = node.parentKey !== null && keys.has(node.parentKey) ? node.parentKey : null;
+    children.set(parent, [...(children.get(parent) ?? []), node]);
+  }
+  const placed: Placed[] = [];
+  let nextRow = 0;
+  const visit = (node: TreeNodeModel, col: number): number => {
+    const rows = (children.get(node.key) ?? []).map((child) => visit(child, col + 1));
+    const row = rows.length === 0 ? nextRow++ : (rows[0] + rows[rows.length - 1]) / 2;
+    placed.push({ node, col, row });
+    return row;
+  };
+  for (const root of children.get(null) ?? []) visit(root, 0);
+  return placed;
+}
+
+/**
+ * The extracted machine that describes branches, or `null`. The skeleton is never hand-drawn: when
+ * the extractor has no such machine, nothing is drawn.
+ */
+export function branchMachine(states: ProjectStates | undefined): StateMachine | null {
+  return states?.machines.find((m) => m.states.includes("gating") && m.states.includes("merged")) ?? null;
 }

@@ -3,86 +3,103 @@ import { useEffect, useRef } from "react";
 import { apiFetch } from "../../data/client";
 import { POLL } from "../../data/poll";
 
-/** The parts of `GET /trees/{id}` this view reads. Everything a tree may lack is optional. */
-export interface ManifestBranch {
+/** One branch of the job manifest, as `GET /trees/{id}` sends it. */
+export interface JobBranch {
   name: string;
   state: string;
   node_id?: string | null;
   parent?: string | null;
-  park?: {
-    question?: string | null;
-    decision_id?: string | null;
-    waits_for?: string | null;
-  } | null;
   merge_request_id?: unknown;
   conflict_request_id?: unknown;
+  park?: {
+    waits_for?: string | string[] | null;
+    decision_id?: string | null;
+    reason?: string | null;
+    question?: string | null;
+  } | null;
 }
 
-export interface TreeDetail {
+/** The fix ladder of one branch. Optional on the wire: without it no attempt number is shown. */
+export interface Ladder {
+  fixes: number;
+  fix_cap: number;
+  rescued: boolean;
+}
+
+export interface OpenDecision {
   id: string;
-  root_node_id: string | null;
+  branch: string | null;
+  node_id: string | null;
+  question: string;
+}
+
+export interface TreeJob {
+  id: string;
+  root_node_id: string;
   project_id: string | null;
   feature_branch: string | null;
   state: string;
-  waiting_after?: { tree: string; since?: string; reason?: string | null } | null;
+  waiting_after: { tree?: string; reason?: string } | null;
   manifest: {
-    branches: Record<string, ManifestBranch>;
+    branches: Record<string, JobBranch>;
     landing?: string | null;
-    land_failure?: unknown;
     final_fix?: { state?: string | null } | null;
   };
-  pending_starts?: { name: string; since?: string; reason?: string | null }[];
-  open_decisions?: {
-    id: string;
-    branch?: string | null;
-    question?: string | null;
-  }[];
+  pending_starts: { name: string; since: string; reason: string }[];
+  open_decisions: OpenDecision[];
+  ladder?: Record<string, Ladder>;
 }
 
-/** A work node of `GET /nodes/tree/{root}`: the hierarchy, not the paint. */
 export interface WorkNode {
   id: string;
   parent_id: string | null;
   depth: number;
   kind: string;
+  title: string;
+  status: string;
 }
 
-export const detailKey = (treeId: string) => ["trees", "detail", treeId] as const;
-export const nodesKey = (rootId: string) => ["trees", "nodes", rootId] as const;
+export interface NodeTree {
+  root_id: string;
+  nodes: WorkNode[];
+}
 
-export function useTreeDetail(treeId: string) {
+const jobKey = (treeId: string) => ["tree-diagram", "job", treeId] as const;
+const nodesKey = (rootId: string | null) => ["tree-diagram", "nodes", rootId] as const;
+
+export function useTreeJob(treeId: string) {
   return useQuery({
-    queryKey: detailKey(treeId),
-    queryFn: () => apiFetch<TreeDetail>(`/trees/${encodeURIComponent(treeId)}`),
+    queryKey: jobKey(treeId),
+    queryFn: () => apiFetch<TreeJob>(`/trees/${encodeURIComponent(treeId)}`),
     refetchInterval: POLL.trees,
+    retry: false,
   });
 }
 
-export function useWorkNodes(rootId: string | null) {
+export function useNodeTree(rootId: string | null) {
   return useQuery({
-    queryKey: nodesKey(rootId ?? ""),
-    queryFn: async () =>
-      (await apiFetch<{ nodes?: WorkNode[] }>(`/nodes/tree/${encodeURIComponent(rootId ?? "")}?view=brief`))
-        .nodes ?? [],
-    enabled: rootId !== null && rootId !== "",
+    queryKey: nodesKey(rootId),
+    queryFn: () => apiFetch<NodeTree>(`/nodes/tree/${encodeURIComponent(rootId ?? "")}?view=brief`),
     refetchInterval: POLL.trees,
+    enabled: rootId !== null,
+    retry: false,
   });
 }
 
 /**
- * Reads the tree again as soon as something moved: the ops stream's `seq` or the newest
- * `tree_journal` seq. The queries keep polling, so a silent stream only makes this slower.
+ * Reads again as soon as the ops stream or the tree journal moves past a new seq. The queries'
+ * own interval stays as the fallback when there is no stream.
  */
-export function useRefreshOnSeq(treeId: string, rootId: string | null, opsSeq: unknown, journalSeq: number) {
+export function useRefreshOnSeq(treeId: string, rootId: string | null, opsSeq: number, journalSeq: number) {
   const client = useQueryClient();
   const seen = useRef<string | null>(null);
   useEffect(() => {
-    const mark = `${String(opsSeq)}/${journalSeq}`;
+    const mark = `${opsSeq}/${journalSeq}`;
     const first = seen.current === null;
     if (seen.current === mark) return;
     seen.current = mark;
     if (first) return;
-    void client.invalidateQueries({ queryKey: detailKey(treeId) }, { cancelRefetch: false });
+    void client.invalidateQueries({ queryKey: jobKey(treeId) }, { cancelRefetch: false });
     if (rootId !== null) {
       void client.invalidateQueries({ queryKey: nodesKey(rootId) }, { cancelRefetch: false });
     }

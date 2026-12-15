@@ -66,6 +66,7 @@ const Chats = lazyPage("/chats", () => import("./pages/Chats").then((m) => ({ de
 const Council = lazyPage("/council", () => import("./pages/Council").then((m) => ({ default: m.Council })));
 const Files = lazyPage("/files", () => import("./pages/Files").then((m) => ({ default: m.Files })));
 const Fleet = lazyPage("/fleet", () => import("./pages/Fleet").then((m) => ({ default: m.Fleet })));
+const Operation = lazyPage("/operation", () => import("./pages/Operation").then((m) => ({ default: m.Operation })));
 const System = lazyPage("/system", () => import("./pages/System").then((m) => ({ default: m.System })));
 const Teams = lazyPage("/teams", () => import("./pages/Teams").then((m) => ({ default: m.Teams })));
 
@@ -186,15 +187,24 @@ const DETAIL_ROUTES: {
     path: "/projects/$projectId/$view",
     component: Workspace,
     /*
-      One optional number. Not validated into a range or checked against the daemon — a run id in a
+      An optional number. Not validated into a range or checked against the daemon — a run id in a
       URL is a claim, and the page answers a claim it cannot honour with a refusal rather than the
       router answering it with a dead end. Anything unparseable becomes `undefined`, which is the
       same as not asking.
+
+      `view` and `entity` are the Map mode's address of one state machine (the Operation page links
+      there); strings, kept only when present.
     */
     validateSearch: (search) => {
       const raw = search.run;
       const run = typeof raw === "number" ? raw : Number(raw);
-      return Number.isInteger(run) && run > 0 ? { run } : {};
+      const view = someText(search.view);
+      const entity = someText(search.entity);
+      return {
+        ...(Number.isInteger(run) && run > 0 ? { run } : {}),
+        ...(view === undefined ? {} : { view }),
+        ...(entity === undefined ? {} : { entity }),
+      };
     },
   },
   /**
@@ -254,6 +264,8 @@ const DETAIL_ROUTES: {
   // Old bookmarks and feed rows still point at /browser; it now only forwards to the tab.
   { path: "/browser", component: BrowserRedirect },
   { path: "/system/$view", component: System, validateSearch: validateSystemSearch },
+  // The living picture of what is running now (diagramas-vivos D1 and D5).
+  { path: "/operation", component: Operation },
   // One Waiting queue in full (`$queue` is a `QUEUES` key); `/waiting` shows each queue capped.
   // The filters (tree/project, kind, age) and `?project=` live in the search.
   { path: "/waiting/$queue", component: WaitingQueue, validateSearch: validateWaitingQueueSearch },
