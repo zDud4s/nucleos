@@ -163,7 +163,14 @@ async fn files_changed_since(worktree: &Path, diff_base: &str) -> Vec<String> {
     let Ok(output) = crate::execution::worktree::git()
         .arg("-C")
         .arg(worktree)
-        .args(["diff", "--name-only", "--no-renames", diff_base, "HEAD", "--"])
+        .args([
+            "diff",
+            "--name-only",
+            "--no-renames",
+            diff_base,
+            "HEAD",
+            "--",
+        ])
         .output()
         .await
     else {
@@ -1456,9 +1463,11 @@ mod tests {
             files_changed_since(&checkout.path, &checkout.diff_base).await,
             vec!["verified.txt".to_owned()]
         );
-        assert!(files_changed_since(&checkout.path, "no-such-rev")
-            .await
-            .is_empty());
+        assert!(
+            files_changed_since(&checkout.path, "no-such-rev")
+                .await
+                .is_empty()
+        );
     }
 
     /// Unchanged: a spec branch that has not landed is audited against the integration branch.
