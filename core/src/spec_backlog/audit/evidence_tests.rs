@@ -252,9 +252,20 @@ async fn cited_evidence_must_exist_in_the_worktree() {
 async fn report_without_evidence_uses_the_legacy_review() {
     let fx = Fixture::new(CriterionKind::Behavior, None).await;
     let reviewer = reviewer(2, None);
+    // An old tree's report is not refused: only a new root leaf is held to the section.
+    let old = report(None);
+    assert!(!old.evidence_declared);
+    let problems = crate::tree_job::report::report_problems(&old, 200, None, false);
+    assert!(
+        !problems
+            .iter()
+            .any(|p| p.to_lowercase().contains("evidence")),
+        "an old report must not be refused for Evidence: {problems:?}"
+    );
 
-    fx.run(&reviewer).await;
+    let first = fx.run(&reviewer).await;
 
+    assert_eq!(first.status, crate::spec_backlog::model::SpecStatus::Done);
     let criterion = fx.criterion().await;
     assert_eq!(reviewer.calls.load(Ordering::SeqCst), 1);
     assert_eq!(criterion.status, CriterionStatus::Met);
