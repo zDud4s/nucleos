@@ -1764,6 +1764,22 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(title, "hello");
+
+        // Proposing is all triage does: the calendar stays untouched until a person approves.
+        let (duration, has_start): (i64, bool) = sqlx::query_as(
+            "SELECT json_extract(tool_input, '$.duration_minutes'),
+                    json_extract(tool_input, '$.starts_at_local') IS NOT NULL
+             FROM proposals WHERE kind = 'calendar-event'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!((duration, has_start), (45, true));
+        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM calendar_events")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(events, 0);
     }
 
     #[tokio::test]
@@ -2182,6 +2198,46 @@ mod tests {
         collect_tick(&state, &mut LoopState::default(), chrono::Utc::now()).await;
 
         assert_eq!(feed_kinds(&state.pool).await, vec!["email_urgent"]);
+    }
+
+    #[tokio::test]
+    async fn a_busy_calendar_holds_an_email_notification_from_triage() {
+        let state = state_notifying(&["urgent"]).await;
+        let tz = chrono_tz::Europe::Lisbon;
+        let started = (chrono::Utc::now() - chrono::Duration::minutes(30))
+            .with_timezone(&tz)
+            .naive_local();
+        crate::integrations::calendar::insert_event(
+            &state.pool,
+            "in a meeting",
+            started,
+            120,
+            tz,
+            "human",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let ids = seed_pending(&state.pool, 1, 1).await;
+        let stdout = transcript(serde_json::json!([
+            {"id": ids[0], "class": "urgent", "summary": "server down"},
+        ]));
+        seed_finished_run(&state.pool, "completed", &stdout, &ids).await;
+
+        collect_tick(&state, &mut LoopState::default(), chrono::Utc::now()).await;
+
+        assert!(feed_kinds(&state.pool).await.is_empty());
+        let held: Vec<(String, String)> = sqlx::query_as(
+            "SELECT kind, summary FROM pending_notifications WHERE delivered_at IS NULL",
+        )
+        .fetch_all(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            held,
+            vec![("email_urgent".to_owned(), "server down".to_owned())]
+        );
     }
 
     /// With no notify classes nothing notifies, but operational entries still must.
