@@ -177,11 +177,12 @@ export function buildJourney(snapshot: OpsSnapshot | null, recent: readonly OpsT
     b.items.push(held);
   };
 
-  // The daemon's "waiting" stage (unknown here, so "other") lists again what other stages hold.
-  // One kind and id is one token, and the copy in a known stage wins: it says where the thing is.
+  // The daemon's "waiting" stage lists again what other stages hold. One kind and id is one token,
+  // and the copy in any other known stage wins: it says where the thing is.
   // Done before the transitions, so that each of them moves or ends the only copy.
   const seen = new Map<string, Held>();
-  const knownFirst = [...buckets].sort(([a], [b]) => Number(a === "other") - Number(b === "other"));
+  const rank = (id: StageId): number => (id === "waiting" ? 2 : id === "other" ? 1 : 0);
+  const knownFirst = [...buckets].sort(([a], [b]) => rank(a) - rank(b));
   for (const [stage, b] of knownFirst) {
     for (let index = 0; index < b.items.length; ) {
       const { item } = b.items[index];
