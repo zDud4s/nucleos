@@ -42,6 +42,7 @@ describe("the nav table", () => {
       "Fleet",
       // One row; the switcher owns the project list.
       "Projects",
+      "Operation",
       "Autopilot",
       "Trees",
       "Waiting",

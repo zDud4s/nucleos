@@ -102,6 +102,8 @@ export const PAGES: Record<string, () => ReactNode> = {
   "/analytics": Analytics,
   "/feed": Feed,
   "/projects": Roster,
+  // The living picture of what is running now (diagramas-vivos D1 and D5).
+  "/operation": Operation,
   "/chats": Chats,
   "/teams": Teams,
   "/council": Council,
