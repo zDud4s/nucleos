@@ -366,7 +366,7 @@ pub async fn submit_with(
         )));
     }
 
-    let already_landed = crate::execution::git_exec::is_ancestor(
+    let already_landed = crate::execution::git_exec::is_landed(
         project_root,
         source.as_str(),
         target.as_str(),
@@ -856,9 +856,9 @@ mod tests {
             "succeeded"
         );
         assert_eq!(
-            sha_of(&repo, "master^2"),
+            landed_tip_of(&repo, "master"),
             feat_sha,
-            "master's merge commit has to carry feat/x, not whatever `parked` pointed at"
+            "master's landing commit has to carry feat/x, not whatever `parked` pointed at"
         );
         let checked_out = Command::new("git")
             .arg("-C")
@@ -1002,7 +1002,23 @@ mod tests {
         );
 
         assert_eq!(status_and_blobs(&pool, id).await.0, "succeeded");
-        assert_eq!(sha_of(&repo, "master^2"), sha_of(&repo, "feat/x"));
+        assert_eq!(landed_tip_of(&repo, "master"), sha_of(&repo, "feat/x"));
+    }
+
+    /// The `Landed-Tip` trailer of `rev`: a landing is squashed, so the tip is not its parent.
+    fn landed_tip_of(repo: &Path, rev: &str) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args([
+                "log",
+                "-1",
+                "--format=%(trailers:key=Landed-Tip,valueonly)",
+                rev,
+            ])
+            .output()
+            .expect("git should start");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
     #[tokio::test]
@@ -1362,6 +1378,49 @@ mod tests {
             queued, 0,
             "a refusal this early must never occupy a slot in the queue"
         );
+    }
+
+    /// The same refusal for a squash landing, which leaves the source tip outside the target's
+    /// history: only its trailers say it is there.
+    #[tokio::test]
+    async fn a_source_already_squash_landed_is_refused_with_no_row_in_the_queue() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let pool = test_pool().await;
+        let (_container, repo) = repo_parked_off_target("nucleos-land-squashed-", "chore/other");
+        assert!(git_in(&repo, &["checkout", "-q", "master"]));
+        let tip = sha_of(&repo, "feat/x");
+        let landed =
+            || crate::execution::git_exec::is_landed(&repo, "feat/x", "master", deadline());
+        assert_eq!(landed().await, Ok(false));
+        assert!(git_in(&repo, &["merge", "-q", "--squash", "feat/x"]));
+        let message =
+            crate::execution::git_exec::landing_message("land feat/x", &[], "feat/x", &tip);
+        assert!(git_in(&repo, &["commit", "-q", "-m", &message]));
+        assert_eq!(landed().await, Ok(true));
+        seed_project(&pool, "alpha", &repo, Some("master")).await;
+
+        let repo_id = ResolvedRepo::synthetic("alpha", &repo.to_string_lossy(), "alpha");
+        let refusal = submit(
+            &pool,
+            &repo_id,
+            &repo,
+            "feat/x",
+            None,
+            deadline(),
+            Origin::Shell,
+        )
+        .await
+        .expect_err("feat/x is already landed on master — there is nothing left to land");
+
+        assert!(
+            matches!(refusal, LandRefusal::NothingToLand(_)),
+            "got {refusal:?}"
+        );
+        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vcs_requests")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(queued, 0);
     }
 
     /// Decision #2's other refusal: a project whose declared branch has since been renamed or

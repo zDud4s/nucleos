@@ -13,7 +13,7 @@
 //!    once.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -23,6 +23,7 @@ use super::driver::{Park, git, persist};
 use super::landing::{MergeDecision, check_may_merge};
 use super::merge_recovery;
 use super::store::TreeJob;
+use crate::execution::git_exec::{OPERATION_TIMEOUT, is_landed};
 use crate::execution::vcs::{Branch as VcsBranch, Op};
 use crate::state::AppState;
 
@@ -120,13 +121,8 @@ pub(super) async fn refresh_leaf(worktree: &str, source: &str, target: &str) -> 
         return Refresh::Skipped(format!("the worktree is on {head}, not {source}"));
     }
     let target_ref = format!("refs/heads/{target}");
-    if git(
-        worktree,
-        &["merge-base", "--is-ancestor", &target_ref, "HEAD"],
-    )
-    .await
-    .is_ok()
-    {
+    let deadline = Instant::now() + OPERATION_TIMEOUT;
+    if is_landed(Path::new(worktree), &target_ref, "HEAD", deadline).await == Ok(true) {
         return Refresh::UpToDate;
     }
     // Exit 0 = a clean merge. Any other end falls through to the real merge below, which tells a
@@ -392,15 +388,39 @@ mod tests {
             refresh_leaf(root, "leaf", "feature").await,
             Refresh::NotNeeded
         );
-        assert_eq!(git(root, &["rev-parse", "HEAD"]).await, Ok(before));
+        assert_eq!(git(root, &["rev-parse", "HEAD"]).await, Ok(before.clone()));
         assert!(!dir.path().join("other.txt").exists());
 
-        // The queue's merge of the unsynced leaf still reads as landed.
+        // The queue's landing of the unsynced leaf still reads as landed.
         run(dir.path(), &["checkout", "feature"]);
-        run(dir.path(), &["merge", "--no-ff", "--no-edit", "leaf"]);
-        run(
-            dir.path(),
-            &["merge-base", "--is-ancestor", "leaf", "feature"],
+        run(dir.path(), &["merge", "--squash", "leaf"]);
+        let message =
+            crate::execution::git_exec::landing_message("land", &[], "leaf", before.trim());
+        run(dir.path(), &["commit", "-m", &message]);
+        let deadline = Instant::now() + OPERATION_TIMEOUT;
+        assert_eq!(
+            is_landed(dir.path(), "leaf", "feature", deadline).await,
+            Ok(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_leaf_that_took_its_parent_by_a_squash_is_up_to_date() {
+        let dir = repo();
+        write_commit(dir.path(), "leaf.txt", "x\n", "leaf work");
+        run(dir.path(), &["checkout", "feature"]);
+        write_commit(dir.path(), "other.txt", "y\n", "parent moved");
+        let root = dir.path().to_str().expect("utf8");
+        let tip = git(root, &["rev-parse", "HEAD"]).await.expect("tip");
+        run(dir.path(), &["checkout", "leaf"]);
+        run(dir.path(), &["merge", "--squash", "feature"]);
+        let message =
+            crate::execution::git_exec::landing_message("sync", &[], "feature", tip.trim());
+        run(dir.path(), &["commit", "-m", &message]);
+
+        assert_eq!(
+            refresh_leaf(root, "leaf", "feature").await,
+            Refresh::UpToDate
         );
     }
 

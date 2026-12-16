@@ -57,13 +57,17 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
         let source_ref = format!("refs/heads/{}", source.as_str());
         let target_ref = format!("refs/heads/{}", target.as_str());
         // A source that no longer resolves is an error from `is_ancestor` and reads as "not landed".
-        if !is_ancestor(root, &source_ref, &target_ref, deadline)
+        if is_ancestor(root, &source_ref, &target_ref, deadline)
             .await
             .unwrap_or(false)
         {
-            return None;
+            return revision(root, &target_ref, deadline).await.ok();
         }
-        revision(root, &target_ref, deadline).await.ok()
+        // A squash landing is invisible to ancestry: it is found by its trailers.
+        landing_of(root, &source_ref, &target_ref, deadline)
+            .await
+            .ok()
+            .flatten()
     }
 
     async fn execute(&self, request: &crate::execution::vcs::ClaimedRequest) -> Outcome {
@@ -116,34 +120,56 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
                 {
                     return outcome;
                 }
-                // `git.squash_checkpoints`: a leaf merged into its tree branch is merged as a rebuilt
-                // chain with its checkpoint and autoformat runs collapsed. The leaf branch itself is
-                // untouched, so rollback points stay valid. Fails open to the plain merge.
-                let squashed = if squash_applies(source.as_str(), target.as_str()) {
-                    squashed_tip(project_root, source.as_str(), target.as_str(), deadline).await
-                } else {
-                    None
-                };
-                // The declared `land` flow names `compute_merge` here, so the plain merge keeps
-                // calling it; only a squashed tip goes through `compute_merge_of`.
-                let merged = match squashed.as_deref() {
-                    Some(tip) => {
-                        compute_merge_of(
-                            project_root,
+                // A landing becomes one single-parent commit (`squash.rs`); a refresh stays a merge.
+                let integration = request
+                    .integration_branch
+                    .as_ref()
+                    .map(|branch| branch.as_str());
+                let landing = is_landing(source.as_str(), target.as_str(), integration);
+                if landing
+                    && let Some(sha) = squash_landed_target(
+                        project_root,
+                        source.as_str(),
+                        target.as_str(),
+                        deadline,
+                    )
+                    .await
+                {
+                    return Outcome::Succeeded {
+                        sha: Some(sha),
+                        output_tail: format!(
+                            "{} is already landed in {}",
                             source.as_str(),
-                            tip,
-                            target.as_str(),
-                            deadline,
-                        )
-                        .await
-                    }
-                    None => {
-                        compute_merge(project_root, source.as_str(), target.as_str(), deadline)
-                            .await
-                    }
-                };
-                match merged {
+                            target.as_str()
+                        ),
+                    };
+                }
+                let source_before = revision(
+                    project_root,
+                    &format!("refs/heads/{}", source.as_str()),
+                    deadline,
+                )
+                .await
+                .ok();
+                match compute_merge(project_root, source.as_str(), target.as_str(), deadline).await
+                {
                     Ok(mut computed) => {
+                        // Read now: the integration steps move `computed.new` off the merge.
+                        let landed_tip = if landing && computed.new != computed.old {
+                            match merged_tip(
+                                project_root,
+                                &computed,
+                                source_before.as_deref(),
+                                deadline,
+                            )
+                            .await
+                            {
+                                Ok(tip) => Some(tip),
+                                Err(outcome) => return outcome,
+                            }
+                        } else {
+                            None
+                        };
                         // Integration steps: only a merge INTO the integration
                         // branch runs them, and only when it moved the target. A project with no
                         // active step passes through here untouched.
@@ -267,8 +293,24 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
                         {
                             return outcome;
                         }
-                        // Measured on the commit `compute_merge` left at the integration worktree's
-                        // HEAD — the tree `target` is about to become — and BEFORE `publish` moves
+                        // One commit for everything above (merge and integration steps), made before
+                        // the gate so the measured sha is the published one.
+                        if let Some(tip) = landed_tip.as_deref()
+                            && let Err(outcome) = squash_landing(
+                                project_root,
+                                self.pool.as_ref(),
+                                &request.project_id,
+                                source.as_str(),
+                                tip,
+                                &mut computed,
+                                deadline,
+                            )
+                            .await
+                        {
+                            return outcome;
+                        }
+                        // Measured on the commit left at the integration worktree's HEAD — the
+                        // tree `target` is about to become — and BEFORE `publish` moves
                         // anything. `integration_worktree`, not `prepare_integration_worktree`, which
                         // would reset the checkout being measured. Only a merge INTO the integration
                         // branch can take the combined rule.

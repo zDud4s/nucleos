@@ -9,9 +9,9 @@
 //! what makes every write that got past it visible.
 //!
 //! One row per project and target in `target_watch` (migration 0298) holds the last tip accounted
-//! for. A tick that finds the branch elsewhere lists the first-parent commits since; the queue's
-//! merges are always `--no-ff`, so every commit it puts on that line is one succeeded request's
-//! `result_sha`, and anything else is direct. The row advances only once the move is accounted for.
+//! for. A tick that finds the branch elsewhere lists the first-parent commits since; every commit a
+//! queue landing puts on that line (a squash commit, or a `--no-ff` merge in older history) is one
+//! succeeded request's `result_sha`, and anything else is direct. The row advances only once the move is accounted for.
 //! Runs on the resolver's 60 s tick, fail-open: an error is logged and the next tick tries again.
 
 use std::collections::HashSet;

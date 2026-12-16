@@ -1,5 +1,5 @@
 //! The triage rule `stale_park_landed`: closes the open `stale-park-*` decision of a tree whose
-//! feature branch is already merged into the project's integration branch. Anything it cannot prove
+//! feature branch has already landed on the project's integration branch. Anything it cannot prove
 //! (job, branch, project root or git) leaves the row open.
 
 use std::collections::HashMap;
@@ -10,12 +10,12 @@ use sqlx::SqlitePool;
 
 use super::store::StoreError;
 use super::triage_rules::{Reason, close_decision_by_rule};
-use crate::execution::git_exec::{OPERATION_TIMEOUT, branch_exists, is_ancestor};
+use crate::execution::git_exec::{self, OPERATION_TIMEOUT, branch_exists};
 use crate::execution::land::{IntegrationBranch, integration_branch_reading};
 use crate::tree_job::store;
 
-/// Closes every open, never reopened `stale-park-*` decision whose tree's feature branch tip is an
-/// ancestor of the integration branch. Git is asked once per distinct (project, feature branch).
+/// Closes every open, never reopened `stale-park-*` decision whose tree's feature branch tip has
+/// landed on the integration branch. Git is asked once per distinct (project, feature branch).
 /// Returns how many rows it closed.
 pub(super) async fn close_landed(pool: &SqlitePool, run_id: &str) -> Result<usize, StoreError> {
     let ids: Vec<String> = sqlx::query_scalar(
@@ -61,7 +61,7 @@ pub(super) async fn close_landed(pool: &SqlitePool, run_id: &str) -> Result<usiz
     Ok(closed)
 }
 
-/// Whether the local branch `feature` of `project` is merged into its integration branch. `false`
+/// Whether the local branch `feature` of `project` has landed on its integration branch. `false`
 /// on any doubt. The integration branch is only read, never recorded.
 async fn is_landed(pool: &SqlitePool, project: &str, feature: &str) -> bool {
     let Ok(Some(root)) = crate::inspect::project_root(pool, project).await else {
@@ -84,7 +84,7 @@ async fn is_landed(pool: &SqlitePool, project: &str, feature: &str) -> bool {
     }
     // Full refs, so a tag of the same name is never read instead of the branch.
     matches!(
-        is_ancestor(
+        git_exec::is_landed(
             root,
             &format!("refs/heads/{feature}"),
             &format!("refs/heads/{target}"),
@@ -124,6 +124,27 @@ mod tests {
 
     fn merge_into_master(fx: &Fixture) {
         assert!(git_in(&fx.repo, &["branch", "-f", "master", "feat/tree"]));
+    }
+
+    #[tokio::test]
+    async fn a_squash_landed_feature_branch_closes_its_stale_park() {
+        let fx = parked_tree().await;
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&fx.repo)
+            .args(["rev-parse", "feat/tree"])
+            .output()
+            .unwrap();
+        let tip = String::from_utf8(output.stdout).unwrap();
+        let message =
+            crate::execution::git_exec::landing_message("land", &[], "feat/tree", tip.trim());
+        assert!(git_in(&fx.repo, &["checkout", "-q", "master"]));
+        assert!(git_in(&fx.repo, &["merge", "-q", "--squash", "feat/tree"]));
+        assert!(git_in(&fx.repo, &["commit", "-q", "-m", &message]));
+
+        let report = run_rules(&fx.state.pool, false).await.unwrap();
+
+        assert_eq!(report.closed.get("tree_work_landed"), Some(&1));
     }
 
     async fn row(pool: &SqlitePool) -> (String, Option<String>, Option<String>) {

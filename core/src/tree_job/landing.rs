@@ -1035,7 +1035,7 @@ mod tests {
 
     use crate::config::VerifyConfig;
     use crate::execution::git_exec::testkit::{initialize_repo, space_free_tempdir};
-    use crate::execution::git_exec::tests::{WorktreeRootEnv, sha_of};
+    use crate::execution::git_exec::tests::{WorktreeRootEnv, assert_squash_landing, sha_of};
     use crate::execution::git_exec::{GitExecutor, OPERATION_TIMEOUT};
     use crate::execution::vcs::{Origin, ResolvedRepo, drain_once};
     use crate::execution::worktree::test_env_lock;
@@ -2906,7 +2906,7 @@ mod tests {
             matches!(settled, LandSettlement::Finished { .. }),
             "{settled:?}"
         );
-        assert_eq!(sha_of(&repo, "master^2"), feature);
+        assert_squash_landing(&repo, "master", &feature);
         assert_eq!(job.state, JOB_TERMINAL_STATE);
         assert_eq!(job.manifest.state, JOB_TERMINAL_STATE);
         let loaded = stored(&h.pool, "job-1").await;

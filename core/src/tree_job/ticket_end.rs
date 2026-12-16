@@ -129,7 +129,8 @@ pub(super) async fn landed_target(pool: &SqlitePool, land_id: i64) -> Option<Str
     }
 }
 
-/// The git range of what the `--no-ff` merge `sha` brought in. The queue only merges that way.
+/// The git range of what the landing `sha` brought in: the single squash commit itself, or the
+/// commits an older `--no-ff` merge took in.
 fn merged_range(sha: &str) -> String {
     format!("{sha}^1..{sha}")
 }
@@ -153,7 +154,8 @@ async fn close_named(
     let mut named = tickets_named(&job.goal);
     named.extend(ticket_id_of(&job.id));
     for range in ranges {
-        let args = ["log", "--format=%s%n%(trailers:unfold)", range.as_str()];
+        // The whole message: a squash landing lists the work subjects in its body.
+        let args = ["log", "--format=%B", range.as_str()];
         match git(&job.manifest.project_root, &args).await {
             Ok(messages) => named.extend(tickets_named(&messages)),
             Err(error) => {
@@ -400,6 +402,27 @@ mod tests {
         close_named(&pool, &job, &ranges, "master", "master", Utc::now()).await;
         assert_eq!(row(&pool, subject).await.0, "done");
         assert_eq!(row(&pool, trailer).await.0, "done");
+    }
+
+    #[tokio::test]
+    async fn a_work_subject_in_a_squash_landing_body_closes_its_ticket() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = open_ticket(&pool, "file:core/a.rs").await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init", "-q"]);
+        run_git(root, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let message = crate::execution::git_exec::landing_message(
+            "land work",
+            &[format!("Fix ticket #{id}")],
+            "work",
+            "0123456789012345678901234567890123456789",
+        );
+        run_git(root, &["commit", "-q", "--allow-empty", "-m", &message]);
+        let job = job("hand-tree", "goal", root.to_str().unwrap());
+        let ranges = [merged_range("HEAD")];
+        close_named(&pool, &job, &ranges, "master", "master", Utc::now()).await;
+        assert_eq!(row(&pool, id).await.0, "done");
     }
 
     #[tokio::test]

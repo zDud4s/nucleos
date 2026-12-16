@@ -159,8 +159,9 @@ pub(super) async fn git_read(
 /// What the incoming branch added and the published resolution does not have, worked out from the
 /// commits.
 ///
-/// Computed from the published merge commit alone (`published^2` is the resolution, `published^2^2`
-/// the incoming branch), never from what the agent reports. "Missing" means a line the incoming
+/// Computed from the published commit alone (its `Landed-Tip`, or `published^2` of an old merge
+/// landing, is the resolution and that one's second parent the incoming branch), never from what the
+/// agent reports. "Missing" means a line the incoming
 /// branch added that appears nowhere verbatim in the published file, so a rewritten line is a
 /// deliberate false positive.
 pub async fn discarded_by_resolution(
@@ -168,7 +169,12 @@ pub async fn discarded_by_resolution(
     published: &str,
     deadline: std::time::Instant,
 ) -> Result<String, String> {
-    let resolution = second_parent(project_root, published, deadline).await?;
+    let format = format!("--format=%(trailers:key={LANDED_TIP_TRAILER},valueonly)");
+    let trailer = git_read(project_root, &["log", "-1", &format, published], deadline).await?;
+    let resolution = match trailer.stdout.split_whitespace().next() {
+        Some(tip) if trailer.succeeded() => tip.to_owned(),
+        _ => second_parent(project_root, published, deadline).await?,
+    };
     let incoming = second_parent(project_root, &resolution, deadline).await?;
     let first = format!("{resolution}^1");
 
