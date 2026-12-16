@@ -232,6 +232,7 @@ pub const WORKTREE_BOX_TOOLS: &[&str] = &[
     "tree_abandon",
     "tree_branch_start",
     "tree_launch",
+    "tree_pending_rebase",
     "tree_status",
     "verify",
     "verify_status",
@@ -462,6 +463,23 @@ pub fn tree_run_decision_refusal(served: &McpBox) -> Option<String> {
         "decision_answer and decision_list are not available to a run of a tree job: answering a decision is the \
          owner's act, so a node cannot answer its own or another node's question. Record the \
          question in your handoff and let the conductor answer it."
+            .to_owned()
+    })
+}
+
+/// Why `tree_pending_rebase` is refused here, when it is.
+///
+/// Re-pointing what a pending start waits for is the owner's act, like answering a decision: a node
+/// that could do it would lift its own, or a sibling's, wait. The route is in no run key's table;
+/// this is the second fence, on the same sign `tree_run_decision_refusal` reads.
+pub fn tree_run_rebase_refusal(served: &McpBox) -> Option<String> {
+    let McpBox::Worktree(own) = served else {
+        return None;
+    };
+    let branch = checked_out_branch(own)?;
+    branch.starts_with(TREE_BRANCH_PREFIX).then(|| {
+        "tree_pending_rebase is not available to a run of a tree job: changing what a start waits \
+         for is the owner's act. Say what should change in your handoff and let the conductor do it."
             .to_owned()
     })
 }
@@ -713,6 +731,19 @@ mod tests {
     }
 
     #[test]
+    fn tree_pending_rebase_is_refused_to_a_tree_run_only() {
+        let dir = linked_worktree("ref: refs/heads/tree/job-1/api\n");
+        let own = dir.path().join("tree").to_string_lossy().into_owned();
+        let refusal = tree_run_rebase_refusal(&McpBox::Worktree(own))
+            .expect("a tree branch worktree refuses tree_pending_rebase");
+        assert!(refusal.contains("owner"), "{refusal}");
+        let conductor = linked_worktree("ref: refs/heads/feat/thing\n");
+        let own = conductor.path().join("tree").to_string_lossy().into_owned();
+        assert_eq!(tree_run_rebase_refusal(&McpBox::Worktree(own)), None);
+        assert_eq!(tree_run_rebase_refusal(&McpBox::All), None);
+    }
+
+    #[test]
     fn verify_is_allowed_in_an_ordinary_worktree_and_in_the_other_boxes() {
         let dir = linked_worktree("ref: refs/heads/feat/thing\n");
         let own = dir.path().join("tree").to_string_lossy().into_owned();
@@ -790,6 +821,12 @@ mod tests {
             ("tree_launch", Method::POST, "/trees", true),
             ("tree_status", Method::GET, "/trees/{id}", true),
             ("tree_abandon", Method::POST, "/trees/{id}/abandon", true),
+            (
+                "tree_pending_rebase",
+                Method::POST,
+                "/trees/{id}/pending-rebase",
+                true,
+            ),
             ("spec_backlog", Method::GET, "/backlog", true),
             (
                 "spec_finish_cancel",

@@ -1153,6 +1153,7 @@ mod tests {
                 "tree_abandon",
                 "tree_branch_start",
                 "tree_launch",
+                "tree_pending_rebase",
                 "tree_status",
                 "triage_email",
                 "vcs_discard",
@@ -2911,6 +2912,7 @@ mod tests {
                 "tree_abandon",
                 "tree_branch_start",
                 "tree_launch",
+                "tree_pending_rebase",
                 "tree_status",
                 "verify",
                 "verify_status",
@@ -3147,6 +3149,7 @@ mod tests {
                 "tree_abandon",
                 "tree_branch_start",
                 "tree_launch",
+                "tree_pending_rebase",
             ]
             .contains(&name);
             assert!(
@@ -3190,6 +3193,7 @@ mod tests {
                 "tree_abandon",
                 "tree_branch_start",
                 "tree_launch",
+                "tree_pending_rebase",
                 "tree_status",
                 "verify",
                 "verify_status",

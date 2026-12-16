@@ -45,6 +45,7 @@ pub fn routes() -> Router<AppState> {
         .route("/trees/{id}/branches", post(post_branch))
         .route("/trees/{id}/nodes/{node}/transition", post(post_transition))
         .merge(super::branch_start::routes())
+        .merge(super::pending_rebase::routes())
 }
 
 pub(super) type Refusal = (StatusCode, Json<Value>);
