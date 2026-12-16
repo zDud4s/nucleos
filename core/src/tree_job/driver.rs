@@ -1259,7 +1259,7 @@ pub(crate) mod tests {
         assert!(!findings_show_fmt_failure(findings));
         assert!(fix_suffix(findings).contains(FIX_TAIL));
     }
-    use crate::execution::git_exec::tests::{WorktreeRootEnv, sha_of};
+    use crate::execution::git_exec::tests::{WorktreeRootEnv, assert_squash_landing, sha_of};
     use crate::execution::git_exec::{GitExecutor, OPERATION_TIMEOUT, repo_key};
     use crate::execution::vcs::{Origin, ResolvedRepo, drain_once};
     use crate::execution::worktree::test_env_lock;
@@ -3056,7 +3056,7 @@ pub(crate) mod tests {
         assert_eq!(landed.state, "finished");
         assert_eq!(landed.manifest.state, "finished");
         assert_ne!(landed.manifest.extra.get("landing"), Some(&json!("held")));
-        assert_eq!(sha_of(&fx.repo, "master^2"), feature);
+        assert_squash_landing(&fx.repo, "master", &feature);
         assert!(!fx.open_jobs().await.contains(&JOB.to_owned()));
         assert_eq!(fx.requests().await, 1, "settling queued nothing");
     }
@@ -3519,7 +3519,7 @@ pub(crate) mod tests {
             "finished",
             "the stored land id is settled"
         );
-        assert_eq!(sha_of(&fx.repo, "master^2"), feature);
+        assert_squash_landing(&fx.repo, "master", &feature);
         assert_eq!(fx.requests().await, 2, "no second landing was queued");
     }
 

@@ -221,6 +221,40 @@ pub mod tests {
             .to_owned()
     }
 
+    /// Asserts that `commit` is one single-parent squash landing of `tip`: it carries the
+    /// `Landed-Tip` trailer and its tree is the tree of `tip` (the landed tip is not an ancestor).
+    pub fn assert_squash_landing(repo: &Path, commit: &str, tip: &str) {
+        let parents = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["rev-list", "--parents", "-n", "1", commit])
+            .output()
+            .expect("git should start");
+        let parents = String::from_utf8_lossy(&parents.stdout).into_owned();
+        assert_eq!(
+            parents.split_whitespace().count(),
+            2,
+            "a squash landing has exactly one parent: {parents}"
+        );
+        let trailer = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args([
+                "log",
+                "-1",
+                "--format=%(trailers:key=Landed-Tip,valueonly)",
+                commit,
+            ])
+            .output()
+            .expect("git should start");
+        assert_eq!(String::from_utf8_lossy(&trailer.stdout).trim(), tip);
+        assert_eq!(
+            sha_of(repo, &format!("{commit}^{{tree}}")),
+            sha_of(repo, &format!("{tip}^{{tree}}")),
+            "the landing's tree is the branch result"
+        );
+    }
+
     /// A fresh operation budget. The functions under test take a deadline rather than a duration —
     /// the budget is for the whole operation, not for each git command inside it.
     fn deadline() -> std::time::Instant {
