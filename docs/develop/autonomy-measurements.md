@@ -132,54 +132,26 @@ The module map and file-size checks have a fallback that needs no compile: `scri
 
 ## Dev anomalies calibration
 
-`python scripts/dev_anomalies.py replay --since 30d` on the real heavy log (2026-12-14), alerts per signal. Before: 124. After: 23.
+### Current rules (2026-12-16)
 
-| Signal | Before | After |
-| --- | --- | --- |
-| build_drift | 56 | 3 |
-| test_slow | 20 | 16 |
-| flaky | 45 | 0 |
-| contention | 2 | 3 |
-| stall | 1 | 1 |
-| **Total** | **124** | **23** |
+**The alert volume of these rules has not been measured.** `python scripts/dev_anomalies.py replay --since 30d` was not run after the last changes (the hook refused the command), so whether they meet the target of about 1 alert/day, each recognisable as real, is unknown. Run it before building anything that pushes alerts.
 
-Changes, cumulative and in the order measured (build_drift / test_slow / flaky / contention / stall):
+- **Baseline:** the last 30 valid samples of the series that are at most 30 days old. Samples that judge Firing join it like any other, so a permanent regression speaks and then becomes the normal level.
+- **Calibration thresholds** (on top of the spec's engine):
+  - a drift must also clear 1.5x the series p90. The p90 is the lower percentile over n-1, so from 12 samples on the two earlier samples of a streak cannot set it. Series are heavy-tailed (p10 to p90 spans 10x) and the 10% dispersion floor does not see the tail.
+  - build_drift and test_slow are Undecidable when the baseline median is below 30 s: `warm:` series with a median of 1 s gave ratios in the thousands.
+- **Populations:** script runners (the gate) stay out of build_drift and test_slow; those two split `compiled` from `warm` and build_drift judges only runs that compiled; a test or file filter marks the series `filtered`.
+- **Flaky:** a test name that passed only on retry twice in 7 d, or one command that went red and green on the same src_state. src_state is the tree id of the worktree content on disk, uncommitted edits included (`heavy_cache.source_state`), so both runs had the same sources. Red means at least one test failed (the row's failed-test count is above zero), green means tests ran and passed. A compile error, exit 75 or 76, a preemption, a broker error and a cached result are neither. One alert per command, under the 24 h silence and `ack`.
+- **Contention:** hourly p50 of `wait_slot_s + wait_lock_s`, a row without them counting 0, plus a burst of exit 75 (at least 5 runs and 25% of the hour, and above twice the earlier rate). Consequence: waits in the token queue do not move the p50; they are seen only when they end in exit 75.
+- **Stall:** any exit 76. A second one of the same command within 7 d is high priority and is said once even inside the 24 h silence, unless acked.
+- Stall and flaky signals stop showing as Firing once their 7 d window holds no event.
 
-| Step | Total | bd / ts / fl / co / st |
-| --- | --- | --- |
-| Baseline | 124 | 56 / 20 / 45 / 2 / 1 |
-| Script runners (the gate) leave the build-drift and slow-test signals; their baselines split compiled vs warm; firing samples held out of the baseline; contention reads wait_token_s | 245 | 152 / 43 / 45 / 4 / 1 |
-| Entry must also clear 1.25 x the series p90 | 150 | 63 / 38 / 45 / 3 / 1 |
-| A test/file filter marks the series `filtered`; hold applies only to a firing streak | 72 | 10 / 13 / 45 / 3 / 1 |
-| The flaky red-then-green pair is informational only | 27 | 10 / 13 / 0 / 3 / 1 |
-| Run-up samples of a streak held too (pending list), flushed when it ends | 40 | 18 / 18 / 0 / 3 / 1 |
-| p90 factor 1.25 to 1.5 | 31 | 11 / 16 / 0 / 3 / 1 |
-| Build drift only on runs that compiled | 23 | 3 / 16 / 0 / 3 / 1 |
+### Earlier measurements (older rules, not current)
 
-The first step grew the count: splitting and holding made series smaller and stricter before the p90 floor and the filter marker removed the mixed populations.
+These replays of the real heavy log ran with rules that have since changed: they held firing samples out of the baseline, read the token-queue wait for contention and never alerted on the red/green pair. None of the figures describes the current detector.
 
-Why each change:
+- 2026-12-14: 124 alerts in 30 d before calibration, 23 after (16 test_slow, 3 build_drift, 3 contention, 1 stall). Adding the gate red-share, failed-node and free-disk signals left it at 23.
+- 2026-12-15: 24 alerts in 30 d on 14 days (18 test_slow, 3 build_drift, 3 contention, 1 stall), before the 30 s median floor.
+- The red/green pair gave 45 of the 124, counting any non-zero exit as red. The narrower definition of red above has not been replayed, so this is the signal most likely to push the volume over the target.
 
-- **Gate runner out of the build-drift and slow-test signals:** one long mixed series (median 12 s to 500 s, p90 4300 s). The gate red-share signal covers the gate.
-- **Compiled vs warm, build drift only when compiled:** a run that compiled nothing has no build to drift; its cpu_s is test time. The 7 warm alerts had a median of 1 s against 5000 s runs.
-- **p90 floor (1.5x):** series are heavy-tailed (p10 to p90 spans 10x). Without it the replay gives 57 alerts (29 build, 23 test). The MAD floor of 10% does not see the tail; the series' own p90 does. 2.0 would give 21 but is closer to hiding real regressions.
-- **`filtered` marker:** `npx vitest run <file>` takes seconds, the whole suite minutes, and both were one series.
-- **Hold out of the baseline:** without it a permanent regression is the new normal after ~15 runs. Samples that judge Firing wait in a pending list: if the signal goes Quiet they join the baseline (an excursion that ended), and past 30 held samples the level is accepted as normal. On this log it adds 8 alerts (15 without it), all test_slow/build excursions that last several runs. No permanent regression occurs in these 30 days, so its benefit is not shown here, only its cost.
-- **Flaky pair informational:** src_state is the commit, so red then green on one commit is the ordinary fail-first loop. Asking for 3, 6, 10 or 20 different commits a week still gave 12, 7, 3 and 0 alerts. The pair is kept for `report`/`explain`; the flaky-name rule (runner retries, tests_flaky_names) speaks. The log has no names yet (slice 1 is recent), so flaky is 0 until they accrue.
-- **Contention:** the wait was read from `wait_slot_s + wait_lock_s`, but the exit-75 runs wait in the token queue (wait_token_s, 540 s each). With the right field the p50 is real. The exit-75 burst rule stays: the 2 hours it fires in (60 of 138 and 14 of 49 runs timed out after 540 s) are real contention even when the p50 is 0. The message now says how many runs timed out.
-
-Not justified: the test_slow alerts on the full nextest series (11 of 16) still have medians that move 3x between weeks (the suite grew); a per-test duration would separate that, and the spec leaves it out of v1.
-
-### Replay re-measured (2026-12-15)
-
-`python scripts/dev_anomalies.py replay --since 30d` over the real log, run by the conductor (exit 0), before the fix below: 24 alerts in 30 d, on 14 days. By detector: test_slow 18, build_drift 3, contention 3, stall 1; the gate red share, failed nodes and free disk signals did not fire. Overall at most 1 alert/day, but 2 on 2026-11-24, 12-04, 12-10 and 3 on 11-25 and 12-06 (bursts of one hour or one incident, not a steady load).
-
-Thresholds: kept as they are (below ~1 alert/day on average; the spec'd engine parameters are unchanged).
-
-One real finding: several test_slow alerts compared against a median of 1 s for `warm:` series (x2620, x1740, x3134). The warm baseline includes runs that did no testing (cache hit / no-op), so any real test run looks like a huge regression. Fix (small, inside `dev_anomalies.py`): the drift judge treats a baseline whose median is below 30 s as Undecidable (it does not fire and does not reset a streak; the sample still joins the baseline). It applies to build_drift and test_slow; the entry rule already needs median + 30 s, so a baseline under 30 s is where the ratio carries no meaning. A test in the anomaly detector's suite covers it. The post-fix replay was not re-run in this node (the hook refuses it); the expected effect is only fewer test_slow alerts (the 3 warm ones at least), so the total stays below the measured 24.
-
-Also checked: the field names the heavy runner writes for the sccache hit, miss and non-cacheable counts match the ones the build-drift and cold-cache signals read.
-
-### Gate red share, failed nodes and free disk (slice 5)
-
-`replay --since 30d` on the real log, before and after adding the gate red-share, failed-node and free-disk signals: 23 alerts both times (3 build_drift, 3 contention, 1 stall, 16 test_slow); the three new signals added none, so no calibration was needed. Their windows are evaluated once at replay time (7 d vs the previous 7 d), so replay shows only the current state: gate red share quiet (57% vs 48%), failed nodes quiet (8% vs 28%), free disk quiet (393 GiB free). Not justified: the gate red-share signal counts every gate outside the main checkout, including the post-gate integration trees, and a history of its alerts and of the failed-node alerts cannot be replayed until `tick` has run for a few weeks.
+Open: test_slow on the full nextest series had medians that move 3x between weeks (the suite grew); per-test durations would separate that, and the spec leaves them out of v1. The gate red-share signal counts every gate outside the main checkout, including post-gate integration trees.

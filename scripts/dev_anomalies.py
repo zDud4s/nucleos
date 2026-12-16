@@ -48,7 +48,6 @@ DRIFT_MIN_MEDIAN_S = 30.0       # build_drift/test_slow: a baseline median below
 DRIFT_MADS = 5.0
 DRIFT_RATIO = 1.5
 DRIFT_ABS = 30.0
-HOLD_MAX = 30                   # firing samples kept out of the baseline before they become normal
 STREAK = 3                      # consecutive runs of the series before a drift speaks
 P90_FACTOR = 1.5               # entry must also clear the series' own p90 (heavy-tailed workloads)
 DEAD_BAND = 0.15
@@ -200,7 +199,8 @@ def thresholds(samples: list[float]) -> dict:
     med = median(samples)
     disp = max(mad(samples), MIN_DISPERSION_PCT * med, MIN_DISPERSION_ABS)
     xs = sorted(samples)
-    p90 = xs[min(len(xs) - 1, int(0.9 * len(xs)))] if xs else 0.0
+    # lower percentile over n-1: from 12 samples on, the two earlier samples of a streak cannot set it
+    p90 = xs[int(0.9 * (len(xs) - 1))] if xs else 0.0
     entry = max(med + DRIFT_MADS * disp, DRIFT_RATIO * med, med + DRIFT_ABS, P90_FACTOR * p90)
     return {"median": med, "mad": mad(samples), "dispersion": disp, "entry": entry, "n": len(samples),
             "p90": p90}
@@ -297,24 +297,6 @@ def _fmt_rate(rate) -> str:
 
 # ----------------------------------------------------------------------------- detectors
 
-def _settle(sig: dict, entries: list, ts: float, value: float, verdict: Verdict) -> None:
-    """Feed one sample to its baseline. A sample that judged `Firing` is held out, so neither the
-    run-up to a streak nor a permanent regression (a firing streak) drags the baseline up and
-    makes itself the new normal after ~15 runs. When the signal goes `Quiet` the held samples
-    were an excursion that ended and join the baseline. The hold is capped at `HOLD_MAX`: past it
-    the held level is accepted as the new baseline."""
-    pend = sig.setdefault("pend", [])
-    if verdict is Verdict.Firing:
-        pend.append([ts, value])
-        if len(pend) <= HOLD_MAX:
-            return
-    for t, v in pend:
-        _push(entries, t, v)
-    pend.clear()
-    if verdict is not Verdict.Firing:
-        _push(entries, ts, value)
-
-
 def _drift(state, out, signal, label, metric, row, key, ts, entries):
     value = row.get(metric)
     samples = _baseline(entries, ts)
@@ -332,7 +314,7 @@ def _drift(state, out, signal, label, metric, row, key, ts, entries):
                           f"(x{value / max(th['median'], 1e-9):.1f}); sccache hit rate "
                           f"{_fmt_rate(_rate(row))}; first fired at src_state {str(first)[:10]}"))
     if isinstance(value, (int, float)):
-        _settle(sig, entries, ts, value, verdict)
+        _push(entries, ts, value)
 
 
 def _d2(state, out, row, key, ts, entries):
@@ -379,32 +361,44 @@ def _d4(state, out, row, key, ts):
         evs = [t for t in fl["names"].get(name, []) if t >= cutoff] + [ts]
         fl["names"][name] = evs
         verdict = Verdict.Firing if len(evs) >= 2 else Verdict.Quiet
-        _, speaks = _step(state, "flaky", f"name:{name}", verdict,
-                          f"{len(evs)} flaky occurrence(s) in 7 d", ts, need=1,
-                          info={"count": len(evs)})
+        sig, speaks = _step(state, "flaky", f"name:{name}", verdict,
+                            f"{len(evs)} flaky occurrence(s) in 7 d", ts, need=1,
+                            info={"count": len(evs)})
+        sig["last_event"] = ts
         if speaks:
             out.append(_alert(ts, "flaky", f"name:{name}",
                               f"test `{name}` passed only on a retry {len(evs)}x in 7 d (series {key})"))
-    src, code = row.get("src_state"), row.get("exit")
-    if src and row.get("tests_total") and code not in (EXIT_QUEUE_TIMEOUT, EXIT_STALLED, None):
-        akey = _argv_text(row.get("argv")) + "@" + str(src)
-        c = fl["colors"].setdefault(akey, {"red": 0.0, "green": 0.0})
-        c["green" if code == 0 else "red"] = ts
-        both = c["red"] >= cutoff and c["green"] >= cutoff and c["red"] > 0 and c["green"] > 0
-        if both and not c.get("paired"):
-            # `src_state` is the commit, so a red then a green on one commit is the ordinary
-            # edit-and-retest loop of a RED/GREEN cycle: measured on the real log it gave 45
-            # alerts in 30 d, and still 7-10 when asking for 5-6 different commits in a week. The
-            # pair is kept as evidence (`report`, `explain`) but never speaks; the flaky-name rule,
-            # fed by the runner's own retries, is the signal that does.
-            c["paired"] = True
-            cmd = _argv_text(row.get("argv"))
-            pairs = [p for p in fl.setdefault("pairs", {}).get(cmd, []) if p[0] >= cutoff] + [[ts, str(src)]]
-            fl["pairs"][cmd] = pairs
-            n = len({p[1] for p in pairs})
-            _step(state, "flaky", f"argv:{cmd}", Verdict.Quiet,
-                  f"red then green on {n} commit(s) in 7 d (informational)", ts, need=1,
-                  info={"commits": n})
+    # `src_state` is the tree id of the worktree content on disk, uncommitted edits included
+    # (heavy_cache.source_state), so a red and a green on it ran the very same sources.
+    src, color = row.get("src_state"), _test_color(row)
+    if not src or color is None:
+        return
+    cmd = _argv_text(row.get("argv"))
+    c = fl["colors"].setdefault(f"{cmd}@{src}", {"red": 0.0, "green": 0.0})
+    c[color] = ts
+    if c["red"] > 0 and c["green"] > 0 and c["red"] >= cutoff and c["green"] >= cutoff and not c.get("paired"):
+        c["paired"] = True
+        sig, speaks = _step(state, "flaky", f"argv:{cmd}", Verdict.Firing,
+                            "red and green on the same sources", ts, need=1,
+                            info={"src_state": str(src)})
+        sig["last_event"] = ts
+        if speaks:
+            out.append(_alert(ts, "flaky", f"argv:{cmd}",
+                              f"`{cmd}` went both red and green on the same sources "
+                              f"(src_state {str(src)[:10]})"))
+
+
+def _test_color(row: dict) -> str | None:
+    """`red` when tests actually failed, `green` when tests ran and passed, else None: a compile
+    error, a queue timeout, a stall, a preemption, a broker error or a cached result says nothing
+    about the tests."""
+    code = row.get("exit")
+    if code in (EXIT_QUEUE_TIMEOUT, EXIT_STALLED, None) or row.get("preempted") or row.get("broker_error") \
+            or row.get("cache_hit") or row.get("cache") == "hit" or row.get("fp_hit"):
+        return None
+    if code != 0:
+        return "red" if (row.get("tests_failed") or 0) > 0 else None
+    return "green" if row.get("tests_total") else None
 
 
 def _d6(state, out, row, key, ts):
@@ -414,8 +408,19 @@ def _d6(state, out, row, key, ts):
     evs = [t for t in state["stalls"].get(akey, []) if t >= ts - WEEK_S] + [ts]
     state["stalls"][akey] = evs
     prio = "high" if len(evs) >= 2 else "normal"
-    _, speaks = _step(state, "stall", key, Verdict.Firing, f"exit 76 ({len(evs)}x in 7 d)", ts, need=1,
-                      info={"count": len(evs), "priority": prio})
+    sig, speaks = _step(state, "stall", key, Verdict.Firing, f"exit 76 ({len(evs)}x in 7 d)", ts, need=1,
+                        info={"count": len(evs), "priority": prio})
+    sig["last_event"] = ts
+    # the escalation to high is said once, even inside the 24 h silence of the first; an ack holds
+    escalated = state.setdefault("stall_high", {})
+    if len(evs) < 2:
+        escalated.pop(akey, None)
+    elif akey not in escalated:
+        acked = ts < max(sig.get("ack_until", 0.0), state["acks"].get("stall", 0.0))
+        if speaks or not acked:
+            escalated[akey] = ts
+            speaks = True
+            sig["last_alert"] = ts
     if speaks:
         out.append(_alert(ts, "stall", key, f"run stalled (exit 76), {len(evs)}x for this command in 7 d",
                           prio))
@@ -425,8 +430,8 @@ def _d5_collect(state, row, ts):
     hours = state["contention"]["hours"]
     h = str(int(ts // 3600))
     b = hours.setdefault(h, {"waits": [], "n75": 0})
-    # `wait_token_s` is the whole token+slot queue wait; the lock wait is separate.
-    wait = (row.get("wait_token_s") or 0) + (row.get("wait_lock_s") or 0)
+    # spec D5: slot wait + lock wait; the token queue is covered by the exit-75 rate
+    wait = (row.get("wait_slot_s") or 0) + (row.get("wait_lock_s") or 0)
     b["waits"].append(round(float(wait), 2))
     if row.get("exit") == EXIT_QUEUE_TIMEOUT:
         b["n75"] += 1
@@ -589,6 +594,19 @@ def _process_row(state, out, row):
     _d2(state, out, row, key, ts, ser["hit"])
 
 
+def _expire_events(state: dict, now: float) -> None:
+    """Stall and flaky signals are raised by events, so nothing later judges them `Quiet`: they
+    stop firing once their 7 d window holds no event."""
+    for sig in state["signals"].values():
+        if sig["signal"] in ("stall", "flaky") and sig["firing"]:
+            last = sig.get("last_event") or (sig.get("since") or {}).get("ts") or 0.0
+            if last < now - WEEK_S:
+                sig.update(firing=False, streak=0, verdict=Verdict.Quiet.value, reason="no event in 7 d")
+    colors = state["flaky"]["colors"]
+    for k in [k for k, c in colors.items() if max(c["red"], c["green"]) < now - WEEK_S]:
+        del colors[k]
+
+
 def evaluate(rows: list[dict], state: dict | None, now: float | None = None,
              emit_after: float = 0.0, extras: dict | None = None) -> tuple[dict, list[dict]]:
     """Pure: fold `rows` into a copy of `state`; returns `(new_state, alerts)`. An alert older than
@@ -616,6 +634,7 @@ def evaluate(rows: list[dict], state: dict | None, now: float | None = None,
             det()
         except Exception:
             st["errors"] = st.get("errors", 0) + 1
+    _expire_events(st, now_t)
     cutoff = now_t - BASELINE_MAX_AGE_S
     for k in [k for k, s in st["series"].items() if s.get("last", 0) < cutoff]:
         del st["series"][k]
@@ -830,6 +849,7 @@ def cmd_report(base: Path, since_s: float, out=print) -> None:
     adir = anomalies_dir(base)
     state = load_state(adir)
     now = time.time()
+    _expire_events(state, now)  # no tick may have run since the last event aged out
     out(f"signals ({len(state['signals'])}):")
     order = {"firing": 0, "quiet": 1, "undecidable": 2}
     for s in sorted(state["signals"].values(), key=lambda s: (order[s["verdict"]], s["signal"], s["series"])):
