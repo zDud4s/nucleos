@@ -32,9 +32,23 @@
 //! `limits.retry_cap(kind)` (plus one for an attempt count) where they read a const (w5-driver: FIX,
 //! CONFLICT, the final fix; w5-gate-retry: `retry.rs` GATE / LAND; w5-conductor: `watchdog`,
 //! `merge_recovery`, `stalled`). Only then may the const fallbacks be dropped.
+//!
+//! ## The timed facts of a branch
+//!
+//! A branch keeps in its manifest each gate fix with its `k/N` (`fix_attempts`, `fix_cap`) and the
+//! rescue run (`rescue`). A caller that already holds the job's lock stamps its own copy of the job
+//! ([`stamp_fix`], [`stamp_rescue`]) and writes it with `store::update`. `wrap` holds neither, so it
+//! goes through [`record_rescue`], which takes the lock and loads the job itself.
 
 use std::path::Path;
 use std::time::Duration;
+
+use chrono::{SecondsFormat, Utc};
+
+use super::http::job_lock;
+use super::model::{FixAttempt, Rescue};
+use super::store::{self, TreeJob};
+use crate::state::AppState;
 
 /// Which limit is being spent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,9 +321,134 @@ pub(super) fn next_step(kind: Kind, spent: Spent) -> Step {
     rung(kind, spent, retry_cap(kind), backoff(kind, spent.retries))
 }
 
+fn now() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, false)
+}
+
+/// Stamps fix `k` of `cap` on branch `name`. Stamping the same `k` again (a replayed launch) keeps
+/// the first time.
+pub(super) fn stamp_fix(job: &mut TreeJob, name: &str, k: i64, cap: i64) {
+    let Some(branch) = job.manifest.branches.get_mut(name) else {
+        return;
+    };
+    branch.fix_cap = Some(cap);
+    // `k` starts over after an owner answer, so only the latest entry can be a replay.
+    if branch.fix_attempts.last().is_some_and(|last| last.k == k) {
+        return;
+    }
+    branch.fix_attempts.push(FixAttempt { at: now(), k, cap });
+}
+
+/// Stamps the rescue run started after `dead_run` on the branch whose node is `node_id`. The root
+/// and a node no branch owns have nowhere to keep it: `false`.
+pub(super) fn stamp_rescue(job: &mut TreeJob, node_id: &str, dead_run: &str) -> bool {
+    let Some(branch) = job
+        .manifest
+        .branches
+        .values_mut()
+        .find(|branch| branch.node_id.as_deref() == Some(node_id))
+    else {
+        return false;
+    };
+    if branch
+        .rescue
+        .as_ref()
+        .is_none_or(|rescue| rescue.after_run != dead_run)
+    {
+        branch.rescue = Some(Rescue {
+            at: now(),
+            after_run: dead_run.to_owned(),
+        });
+    }
+    true
+}
+
+/// [`stamp_rescue`] for a caller outside the job's lock. A failure is logged, not returned: the
+/// rescue has already started, and the launch ledger still has it.
+pub(super) async fn record_rescue(state: &AppState, node_id: &str, dead_run: &str) {
+    if let Err(error) = try_record_rescue(state, node_id, dead_run).await {
+        tracing::warn!(node = node_id, %error, "could not record the rescue run on its branch");
+    }
+}
+
+async fn try_record_rescue(state: &AppState, node_id: &str, dead_run: &str) -> Result<(), String> {
+    let found: Option<String> = sqlx::query_scalar(
+        "SELECT t.id FROM tree_jobs t JOIN work_nodes n ON n.root_id = t.root_node_id \
+         WHERE n.id = ?",
+    )
+    .bind(node_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(job_id) = found else {
+        return Ok(());
+    };
+    let lock = job_lock(&job_id);
+    let _held = lock.lock().await;
+    let Some(mut job) = store::load(&state.pool, &job_id)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(());
+    };
+    if !stamp_rescue(&mut job, node_id, dead_run) {
+        return Ok(());
+    }
+    job.updated_at = now();
+    store::update(&state.pool, &job)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tree_job::model::{Branch, Manifest};
+
+    fn job() -> TreeJob {
+        let mut manifest = Manifest::new("j", "feat/tree", "Ship it", "C:/nowhere", &[]);
+        let mut branch = Branch::new("api", &[], "rust", None);
+        branch.node_id = Some("n-api".to_owned());
+        manifest.branches.insert("api".to_owned(), branch);
+        TreeJob {
+            id: "j".to_owned(),
+            root_node_id: "n-root".to_owned(),
+            project_id: None,
+            feature_branch: None,
+            goal: "Ship it".to_owned(),
+            state: "running".to_owned(),
+            manifest,
+            contract: None,
+            created_at: now(),
+            updated_at: now(),
+        }
+    }
+
+    #[test]
+    fn a_fix_is_stamped_once_per_k_and_a_fresh_count_appends() {
+        let mut job = job();
+        stamp_fix(&mut job, "api", 1, 4);
+        stamp_fix(&mut job, "api", 1, 4);
+        stamp_fix(&mut job, "api", 2, 4);
+        // The owner answered: the count starts over.
+        stamp_fix(&mut job, "api", 1, 2);
+        stamp_fix(&mut job, "gone", 1, 2);
+        let branch = &job.manifest.branches["api"];
+        let kept: Vec<(i64, i64)> = branch.fix_attempts.iter().map(|a| (a.k, a.cap)).collect();
+        assert_eq!(kept, [(1, 4), (2, 4), (1, 2)]);
+        assert_eq!(branch.fix_cap, Some(2));
+    }
+
+    #[test]
+    fn a_rescue_is_stamped_on_the_nodes_branch_only() {
+        let mut job = job();
+        assert!(!stamp_rescue(&mut job, "n-root", "r0"));
+        assert!(stamp_rescue(&mut job, "n-api", "r1"));
+        let first = job.manifest.branches["api"].rescue.clone().unwrap();
+        assert_eq!(first.after_run, "r1");
+        assert!(stamp_rescue(&mut job, "n-api", "r1"));
+        assert_eq!(job.manifest.branches["api"].rescue, Some(first));
+    }
 
     const ALL: [Kind; 12] = [
         Kind::Wrapped,

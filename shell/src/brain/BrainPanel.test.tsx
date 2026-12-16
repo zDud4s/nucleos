@@ -203,7 +203,7 @@ describe("BrainPanel", () => {
     const list = await screen.findByRole("list", { name: "Links out" });
     const link = list.querySelector("a");
     expect(link?.textContent).toBe("job #42 — Nightly run");
-    expect(link?.getAttribute("href")).toContain("/fleet");
+    expect(link?.getAttribute("href")).toBe("/operation?job=42");
   });
 
   it("teaching a note posts the chosen kind and points to the Brain", async () => {

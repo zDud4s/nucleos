@@ -138,6 +138,8 @@ describe("octilinear links", () => {
     [0, 0, 30, 50],
     [10, 90, 14, 10],
     [0, 0, 0, 20],
+    [100, 0, 0, 40],
+    [30, 0, 0, 50],
   ];
 
   it("only uses horizontal, vertical and 45° segments", () => {

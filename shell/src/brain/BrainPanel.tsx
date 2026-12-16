@@ -381,7 +381,9 @@ function TargetName({ link, graph }: { link: NoteLink; graph: NotesGraph }) {
     // The label arrives resolved ("job #N — <first line>"); a job that is gone falls back to its number.
     return (
       <span>
-        <Link to="/fleet">{target?.label ?? `job #${link.target_ref}`}</Link>
+        <Link to="/operation" search={{ job: Number(link.target_ref) }}>
+          {target?.label ?? `job #${link.target_ref}`}
+        </Link>
         {target?.missing === true && <span className="brain-node-tag">gone</span>}
       </span>
     );

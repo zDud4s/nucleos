@@ -23,7 +23,7 @@ const HEARTBEAT: Duration = Duration::from_secs(15);
 #[derive(Default)]
 struct Shared {
     hub: OnceLock<Arc<OpsHub>>,
-    heavy: HeavyCache,
+    heavy: Arc<HeavyCache>,
 }
 
 pub fn routes() -> Router<AppState> {
@@ -44,7 +44,9 @@ async fn get_live(
     Extension(shared): Extension<Arc<Shared>>,
     Query(query): Query<LiveQuery>,
 ) -> Response {
-    let hub = shared.hub.get_or_init(|| OpsHub::new(state.pool.clone()));
+    let hub = shared
+        .hub
+        .get_or_init(|| OpsHub::with_heavy(state.pool.clone(), shared.heavy.clone()));
     let subscription = match hub.subscribe(query.since).await {
         Ok(subscription) => subscription,
         Err(error) => return failed(error),
@@ -80,9 +82,13 @@ async fn pump(mut subscription: Subscription, mut writer: impl AsyncWrite + Unpi
     }
 }
 
-async fn get_snapshot(State(state): State<AppState>) -> Response {
+async fn get_snapshot(
+    State(state): State<AppState>,
+    Extension(shared): Extension<Arc<Shared>>,
+) -> Response {
+    let heavy = heavy::for_snapshot(&shared.heavy).await;
     match snapshot::collect(&state.pool).await {
-        Ok(snapshot) => Json(snapshot).into_response(),
+        Ok(snapshot) => Json(snapshot.with_machine(heavy.as_ref())).into_response(),
         Err(error) => failed(error),
     }
 }

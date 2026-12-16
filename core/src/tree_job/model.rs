@@ -68,9 +68,33 @@ pub struct Branch {
     pub gates: Vec<Value>,
     pub reviews: Vec<Value>,
     pub park: Option<Value>,
+    /// Each gate fix started on the branch, oldest first ([`super::ladder`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fix_attempts: Vec<FixAttempt>,
+    /// The fix cap (`N` of `k/N`) in force at the latest fix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_cap: Option<i64>,
+    /// The latest rescue run started for the branch's node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rescue: Option<Rescue>,
     /// Keys `tree.py` adds later, such as `merged_at`, `merge_sha`, `drop_reason`, `dropped_at`.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+/// Gate fix `k` of `cap`, started at `at`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FixAttempt {
+    pub at: String,
+    pub k: i64,
+    pub cap: i64,
+}
+
+/// A rescue run started at `at`, after `after_run` ended.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Rescue {
+    pub at: String,
+    pub after_run: String,
 }
 
 impl Branch {
@@ -89,6 +113,9 @@ impl Branch {
             gates: Vec::new(),
             reviews: Vec::new(),
             park: None,
+            fix_attempts: Vec::new(),
+            fix_cap: None,
+            rescue: None,
             extra: BTreeMap::new(),
         }
     }
@@ -297,6 +324,24 @@ mod tests {
         let reread: Branch =
             serde_json::from_str(&serde_json::to_string(&branch).unwrap()).unwrap();
         assert_eq!(reread, branch);
+    }
+
+    #[test]
+    fn an_old_branch_loads_without_the_ladder_facts_and_stored_ones_round_trip() {
+        let mut old = serde_json::to_value(Branch::new("api", &[], "backend", None)).unwrap();
+        for key in ["fix_attempts", "fix_cap", "rescue"] {
+            assert!(old.get(key).is_none(), "{key} is left out while empty");
+        }
+        let branch: Branch = serde_json::from_value(old.clone()).unwrap();
+        assert!(branch.fix_attempts.is_empty());
+        assert_eq!(branch.fix_cap, None);
+        assert_eq!(branch.rescue, None);
+
+        old["fix_attempts"] = json!([{"at": "2026-12-16T10:00:00+00:00", "k": 1, "cap": 4}]);
+        old["fix_cap"] = json!(4);
+        old["rescue"] = json!({"at": "2026-12-16T11:00:00+00:00", "after_run": "run-9"});
+        let branch: Branch = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&branch).unwrap(), old);
     }
 
     /// `tree.py` adds `finish`, `root_closed` and `integration_reviews` to a manifest after

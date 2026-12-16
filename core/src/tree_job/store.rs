@@ -101,6 +101,7 @@ macro_rules! select_jobs {
 /// Inserts a new job. A second job on the same id or root node is an error, not an overwrite.
 pub async fn save(pool: &SqlitePool, job: &TreeJob) -> Result<(), StoreError> {
     let manifest = serde_json::to_string(&job.manifest)?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     sqlx::query(
         "INSERT INTO tree_jobs (id, root_node_id, project_id, feature_branch, goal, state, \
          manifest, contract, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -115,10 +116,27 @@ pub async fn save(pool: &SqlitePool, job: &TreeJob) -> Result<(), StoreError> {
     .bind(&job.contract)
     .bind(&job.created_at)
     .bind(&job.updated_at)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    for (name, branch) in &job.manifest.branches {
+        let id = format!("{}/{name}", job.id);
+        crate::transition::record(
+            &mut *tx,
+            "tree_branch",
+            id,
+            None,
+            &branch.state,
+            "tree_save",
+            None,
+        )
+        .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
+
+/// The `to_state` of a branch dropped from the manifest.
+const REMOVED_STATE: &str = "removed";
 
 /// Loads a job. The parsed copy is cached per job and revalidated on every call by the revision
 /// the database keeps (see [`super::manifest_cache`]), so a write by any path shows at the next load.
@@ -211,8 +229,8 @@ pub async fn update(pool: &SqlitePool, job: &TreeJob) -> Result<(), StoreError> 
     Ok(())
 }
 
-/// One `state_transitions` row per branch whose state `after` changes. Call it before the write, on
-/// the same transaction. A stored manifest that is missing or unreadable records nothing.
+/// One `state_transitions` row per branch whose state `after` changes, or that `after`
+/// drops. Call it before the write, on the same transaction. A stored manifest that is missing or unreadable records nothing.
 pub(super) async fn record_branches(
     conn: &mut sqlx::SqliteConnection,
     tree_id: &str,
@@ -237,6 +255,21 @@ pub(super) async fn record_branches(
                 id,
                 from,
                 &branch.state,
+                cause,
+                None,
+            )
+            .await?;
+        }
+    }
+    for (name, old) in &before.branches {
+        if !after.branches.contains_key(name) {
+            let id = format!("{tree_id}/{name}");
+            crate::transition::record(
+                &mut *conn,
+                "tree_branch",
+                id,
+                Some(&old.state),
+                REMOVED_STATE,
                 cause,
                 None,
             )
@@ -748,11 +781,43 @@ mod tests {
             .collect();
         assert_eq!(
             moves,
-            [(
-                "job-room/work".to_owned(),
-                Some("queued".to_owned()),
-                "open".to_owned()
-            )]
+            [
+                ("job-room/work".to_owned(), None, "queued".to_owned()),
+                (
+                    "job-room/work".to_owned(),
+                    Some("queued".to_owned()),
+                    "open".to_owned()
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn update_records_a_branch_that_left_the_manifest() {
+        let pool = crate::testdb::fresh_pool().await;
+        let mut job = with_branch("open");
+        save(&pool, &job).await.unwrap();
+        job.manifest.branches.remove("work");
+        update(&pool, &job).await.unwrap();
+        update(&pool, &job).await.unwrap(); // already gone
+
+        let rows = crate::transition::list_since(&pool, 0, 10).await.unwrap();
+        let moves: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.from_state.as_deref(),
+                    row.to_state.as_str(),
+                    row.cause.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            moves,
+            [
+                (None, "open", "tree_save"),
+                (Some("open"), "removed", "tree_update"),
+            ]
         );
     }
 

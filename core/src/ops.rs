@@ -17,6 +17,9 @@
 //! `state` carries the same word for a reader that only looks there. `count` covers every item,
 //! `items` at most [`snapshot::MAX_ITEMS`] of them.
 //!
+//! The snapshot also has the stages `waiting`, `gate` and `machine` ([`snapshot`]'s header), and
+//! an item may carry `priority`.
+//!
 //! **`GET /ops/heavy`** — the JSON of `heavy.py status --json` as it is, cached for
 //! [`heavy::TTL`]; 503 when `heavy.py` cannot answer.
 
@@ -24,5 +27,6 @@ pub mod heavy;
 pub mod hub;
 mod route;
 pub mod snapshot;
+pub mod waiting;
 
 pub use route::routes;

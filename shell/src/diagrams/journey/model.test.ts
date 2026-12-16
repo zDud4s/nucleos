@@ -33,13 +33,42 @@ describe("journey model", () => {
     expect(view(journey, "work").oldestAgeS).toBe(7200);
     expect(view(journey, "work").tokens.find((t) => t.id === "r2")).toMatchObject({ state: "neutral", cause: "slot" });
     expect(view(journey, "work").tokens.find((t) => t.id === "r1")?.cause).toBeNull();
-    expect(view(journey, "spec")).toMatchObject({ observed: false, count: 0, oldestAgeS: null });
+    expect(view(journey, "request")).toMatchObject({ observed: false, count: 0, oldestAgeS: null });
+  });
+
+  it("draws the daemon's stages always, and any other only once the data names it", () => {
+    const ids = (j: Journey) => j.stages.map((s) => s.def.id);
+    expect(ids(buildJourney(null))).toEqual(["request", "work", "merge", "postgate", "held", "incident"]);
+    const named = buildJourney({
+      seq: 1,
+      stages: [
+        { stage: "machine", count: 0, items: [] },
+        { stage: "waiting", count: 1, items: [{ id: "w1", kind: "run", state: "queued" }] },
+      ],
+    });
+    expect(view(named, "machine")).toMatchObject({ observed: true, count: 0 });
+    expect(view(named, "waiting").count).toBe(1);
+    // Whole ids, not substrings: the daemon's own "postgate" contains "gate".
+    const ends = stageLinks(named).flatMap((link) => link.key.split(">"));
+    for (const id of ["machine", "waiting", "spec", "gate", "master", "fix"]) expect(ends).not.toContain(id);
   });
 
   it("counts a parked merge once though it is reported twice", () => {
     const journey = buildJourney(snapshot);
     expect(view(journey, "gate").count).toBe(1);
     expect(journey.awaiting.map((t) => t.id)).toEqual(["v1"]);
+  });
+
+  it("lists a run awaiting approval once though two stages hold it", () => {
+    const item = { id: "r9", kind: "run", state: "awaiting_approval", age_s: 60 };
+    const journey = buildJourney({
+      seq: 1,
+      stages: [
+        { stage: "runs", count: 1, items: [item] },
+        { stage: "waiting", count: 1, items: [item] },
+      ],
+    });
+    expect(journey.awaiting.map((t) => t.id)).toEqual(["r9"]);
   });
 
   it("shows a stage it does not know instead of dropping it", () => {
@@ -154,7 +183,7 @@ describe("journey layout", () => {
     const links = [...stageLinks(journey), ...pullLinks(journey)];
     for (const link of links) expect(isOctilinear(link.points), link.key).toBe(true);
     expect(pullLinks(journey).map((l) => l.key)).toEqual(["merge>awaiting"]);
-    expect(links.filter((l) => l.blocked).map((l) => l.key)).toEqual(["merge>master"]);
+    expect(links.filter((l) => l.blocked).map((l) => l.key)).toEqual(["merge>postgate"]);
   });
 
   it("sends a comet only along a drawn link", () => {

@@ -1,6 +1,6 @@
 /* §spec fleet-arvore-viva */
 /**
- * The fleet page: the live agent tree. `fleet-` throughout; nothing here styles a design-system
+ * The live agent sessions. `fleet-` throughout; nothing here styles a design-system
  * primitive (those live in `ui.css` behind `ui-`).
  *
  * The rule that keeps this honest: no class appears in a component that is not defined below, and
@@ -14,7 +14,7 @@
  * grey is finished, off grey is lost, info blue is a tool call, danger is an error. Selected is
  * neutral (`--text`), never the cyan accent, which is reserved for links.
  *
- * Imported from `Fleet.tsx`. xyflow's own sheet is imported by `fleet/Surface.tsx`.
+ * Imported from `OperationAgents.tsx` and `OperationNodeDrawer.tsx`.
  */
 
 /* --------------------------------------------------------------- top bar -- */

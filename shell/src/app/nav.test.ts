@@ -16,7 +16,7 @@ describe("the nav table", () => {
   });
 
   /**
-   * Projects is one plain row in Operate, right after Fleet, and nothing more.
+   * Projects is one plain row in Operate, right after Home, and nothing more.
    *
    * The rail is a fixed list of destinations; the switcher is the one list of
    * projects. A project row creeping back into this table is the regression.
@@ -25,7 +25,7 @@ describe("the nav table", () => {
     const projects = navItemForPath("/projects");
     expect(projects?.label).toBe("Projects");
     expect(NAV.find((group) => group.items.includes(projects!))?.label).toBe("Operate");
-    expect(NAV[0].items.map((item) => item.id).slice(0, 3)).toEqual(["home", "fleet", "projects"]);
+    expect(NAV[0].items.map((item) => item.id).slice(0, 3)).toEqual(["home", "projects", "operation"]);
   });
 
   /**
@@ -39,12 +39,10 @@ describe("the nav table", () => {
   it("lists Operate exactly as the design draws it", () => {
     expect(NAV[0].items.map((item) => item.label)).toEqual([
       "Home",
-      "Fleet",
       // One row; the switcher owns the project list.
       "Projects",
-      "Operation",
+      "Operação",
       "Autopilot",
-      "Trees",
       "Waiting",
       "Runs",
       // Trends over the runs above it, after the list it summarises.

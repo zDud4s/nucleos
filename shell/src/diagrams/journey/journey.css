@@ -14,21 +14,31 @@
 .journey-canvas {
   width: 100%;
   height: 620px;
+  overflow: auto;
 }
 
 .journey-links {
-  display: block;
+  position: absolute;
+  top: 0;
+  left: 0;
   overflow: visible;
   pointer-events: none;
 }
 
-/* xyflow turns pointer events off on nodes it cannot drag or select. */
+.journey-stage,
+.journey-awaiting-at {
+  position: absolute;
+}
+
+.journey-awaiting-at {
+  top: 0;
+}
+
 .journey-stage,
 .journey-awaiting {
   display: flex;
   flex-direction: column;
   align-items: center;
-  pointer-events: all;
   cursor: pointer;
   color: var(--text);
   font-size: 12px;
