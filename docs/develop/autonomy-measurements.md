@@ -170,6 +170,16 @@ Why each change:
 
 Not justified: the test_slow alerts on the full nextest series (11 of 16) still have medians that move 3x between weeks (the suite grew); a per-test duration would separate that, and the spec leaves it out of v1.
 
+### Replay re-measured (2026-12-15)
+
+`python scripts/dev_anomalies.py replay --since 30d` over the real log, run by the conductor (exit 0), before the fix below: 24 alerts in 30 d, on 14 days. By detector: test_slow 18, build_drift 3, contention 3, stall 1; the gate red share, failed nodes and free disk signals did not fire. Overall at most 1 alert/day, but 2 on 2026-11-24, 12-04, 12-10 and 3 on 11-25 and 12-06 (bursts of one hour or one incident, not a steady load).
+
+Thresholds: kept as they are (below ~1 alert/day on average; the spec'd engine parameters are unchanged).
+
+One real finding: several test_slow alerts compared against a median of 1 s for `warm:` series (x2620, x1740, x3134). The warm baseline includes runs that did no testing (cache hit / no-op), so any real test run looks like a huge regression. Fix (small, inside `dev_anomalies.py`): the drift judge treats a baseline whose median is below 30 s as Undecidable (it does not fire and does not reset a streak; the sample still joins the baseline). It applies to build_drift and test_slow; the entry rule already needs median + 30 s, so a baseline under 30 s is where the ratio carries no meaning. A test in the anomaly detector's suite covers it. The post-fix replay was not re-run in this node (the hook refuses it); the expected effect is only fewer test_slow alerts (the 3 warm ones at least), so the total stays below the measured 24.
+
+Also checked: the field names the heavy runner writes for the sccache hit, miss and non-cacheable counts match the ones the build-drift and cold-cache signals read.
+
 ### Gate red share, failed nodes and free disk (slice 5)
 
 `replay --since 30d` on the real log, before and after adding the gate red-share, failed-node and free-disk signals: 23 alerts both times (3 build_drift, 3 contention, 1 stall, 16 test_slow); the three new signals added none, so no calibration was needed. Their windows are evaluated once at replay time (7 d vs the previous 7 d), so replay shows only the current state: gate red share quiet (57% vs 48%), failed nodes quiet (8% vs 28%), free disk quiet (393 GiB free). Not justified: the gate red-share signal counts every gate outside the main checkout, including the post-gate integration trees, and a history of its alerts and of the failed-node alerts cannot be replayed until `tick` has run for a few weeks.

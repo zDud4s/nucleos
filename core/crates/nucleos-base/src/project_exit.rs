@@ -87,6 +87,8 @@ const PROJECT_SCOPED: &[&str] = &[
     "project_slots",
     "proposals",
     "repo_trigger_state",
+    // The resource manager's audit of reclaim decisions taken for the project: its history.
+    "resource_actions",
     "run_presets",
     "runs",
     "scheduler_state",
@@ -133,6 +135,9 @@ const PROJECT_SCOPED: &[&str] = &[
     "workflow_records",
     "worktree_touched_paths",
     "worktrees",
+    // Ledger rows of the project's write sites. Only the rows go, never the directories; a re-added
+    // folder registers its sites again. Rows with no project (`project_id` NULL) never match.
+    "write_sites",
 ];
 
 /// The tables that belong to a project through a parent rather than by carrying its name.

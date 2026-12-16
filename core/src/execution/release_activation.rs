@@ -140,6 +140,14 @@ pub async fn activate_release(
     // A release branch the lote has not absorbed is merged into the lote by the queue first (spec
     // section 6, step 1); every other precondition is still measured before that request is made.
     let needs_merge = release_exists && !integration_exists && !release_is_ancestor;
+    // A squash landing absorbs the work without making `release` an ancestor, and promotion
+    // fast-forwards `release`: merging it again would change nothing.
+    if needs_merge && git_exec::is_landed(root, release, LOTE_BRANCH, deadline).await? {
+        return Err(format!(
+            "`{release}` already landed on `{LOTE_BRANCH}` as a squash commit, so it is not an \
+             ancestor and could never be fast-forwarded; join the two histories by hand first"
+        ));
+    }
     // The integration branch is about to be born from the lote, so it counts as existing here.
     crate::config::release_activation_preconditions(
         &rules,
@@ -473,6 +481,30 @@ mod tests {
             &repo,
             &["merge-base", "--is-ancestor", "master", "integration"]
         ));
+    }
+
+    #[tokio::test]
+    async fn activation_refuses_a_squash_landed_release_without_queueing_a_merge() {
+        let pool = test_pool().await;
+        let (_keep, repo) = repo_with_lote("rb-p5-squash-", true);
+        seed_project(&pool, "alpha", &repo).await;
+        let _home = publish_release_rules("alpha");
+        let tip = sha_of(&repo, "master");
+        let message = git_exec::landing_message("land", &[], "master", &tip);
+        assert!(git_in(&repo, &["checkout", "-q", LOTE]));
+        assert!(git_in(&repo, &["merge", "-q", "--squash", "master"]));
+        assert!(git_in(&repo, &["commit", "-q", "-m", &message]));
+
+        let refusal = activate_release(&pool, "alpha", &repo, "master", "integration")
+            .await
+            .expect_err("a squashed release cannot be fast-forwarded");
+
+        assert!(refusal.contains("squash commit"), "{refusal}");
+        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vcs_requests")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(queued, 0);
     }
 
     #[tokio::test]

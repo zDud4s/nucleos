@@ -107,9 +107,9 @@ pub(super) fn lands_on_the_integration_branch(
 /// Computes the revert of `merge_sha` on top of `target`, on a detached HEAD in the integration
 /// worktree.
 ///
-/// `-m 1`: the queue's merges are `--no-ff`, so the first parent is the line it landed on; a
-/// non-merge commit is refused by git. A commit not on `target` is refused before anything is
-/// touched, and a conflicting revert is aborted and reported as `Failed`, never escalated (the
+/// A landing is a single-parent commit and reverts as it is; an older `--no-ff` merge commit needs
+/// `-m 1`, its first parent being the line it landed on. A commit not on `target` is refused before
+/// anything is touched, and a conflicting revert is aborted and reported as `Failed`, never escalated (the
 /// resolver only resolves merges).
 pub async fn compute_revert(
     project_root: &Path,
@@ -142,19 +142,22 @@ pub async fn compute_revert(
         ));
     }
 
-    let revert = git(
+    let listed = git(
         &integration,
-        &[
-            "revert",
-            "-m",
-            "1",
-            "--no-edit",
-            "--end-of-options",
-            merge_sha,
-        ],
+        &["rev-list", "--parents", "-1", "--end-of-options", merge_sha],
         deadline,
     )
     .await?;
+    // The commit itself, then one sha per parent.
+    let mainline: &[&str] = if listed.stdout.split_whitespace().count() > 2 {
+        &["-m", "1"]
+    } else {
+        &[]
+    };
+    let mut words = vec!["revert"];
+    words.extend_from_slice(mainline);
+    words.extend(["--no-edit", "--end-of-options", merge_sha]);
+    let revert = git(&integration, &words, deadline).await?;
     if !revert.succeeded() {
         // Best-effort: the next operation resets this worktree anyway, and the abort must not
         // replace git's own refusal, which is what the row records.
@@ -175,9 +178,10 @@ pub async fn compute_revert(
 
 /// Computes `source` into `target` on a detached HEAD in the daemon's integration worktree.
 ///
-/// `Err` is the outcome to record: a conflict is the answer to the question asked. Always `--no-ff`,
-/// so the merge commit's first parent is the old target and every publish is a fast-forward (even
-/// merging `master` into an agent's own branch).
+/// `Err` is the outcome to record: a conflict is the answer to the question asked. `--no-ff` (but
+/// for a child merge), so the merge commit's first parent is the old target and every publish is a
+/// fast-forward (even merging `master` into an agent's own branch). A landing's merge commit is then
+/// replaced by its squash (`squash.rs`).
 pub async fn compute_merge(
     project_root: &Path,
     source: &str,
@@ -239,7 +243,7 @@ pub(super) fn merge_args_with(
 
 /// Whether this merge brings a child into its parent, where a fast-forward may replace the merge
 /// commit: a tree leaf (`tree/<tree>/<leaf>`, a ticket leaf included) into a non-leaf branch that
-/// is not the trunk. The final land into `master`/`main` always keeps its `--no-ff` commit.
+/// is not the trunk. Either way the queue publishes it as one squash commit (`squash.rs`).
 pub(super) fn child_merge_applies(source: &str, target: &str) -> bool {
     super::squash::is_leaf_branch(source)
         && !super::squash::is_leaf_branch(target)
@@ -247,8 +251,7 @@ pub(super) fn child_merge_applies(source: &str, target: &str) -> bool {
 }
 
 /// `compute_merge` of `merge_ref` (a branch or a sha) under the name `source`, which is the one the
-/// merge message and the errors use. Squashed checkpoints (`squash.rs`) merge a rebuilt tip that
-/// has no branch of its own while still reading as the leaf's branch.
+/// merge message and the errors use.
 pub async fn compute_merge_of(
     project_root: &Path,
     source: &str,

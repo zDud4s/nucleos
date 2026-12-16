@@ -30,6 +30,7 @@ use super::engine::apply_transition;
 use super::http::{self, admission_book, branch_admission, live_sizes_gb, refuse, tree_limits};
 use super::model::{Branch, JOB_TERMINAL_STATE};
 use super::store::{self, StoreError, TreeJob};
+use crate::resources::sites;
 use crate::state::AppState;
 
 pub use super::machine_dirs::dev_home;
@@ -756,7 +757,39 @@ pub async fn open_branch(
         .await;
         return Err(error);
     }
+    let target = target_dir(&config.dev_home, tree_id, branch_name);
+    register_branch_sites(&job, tree_id, branch_name, &worktree, &target);
     Ok(opened)
+}
+
+/// Queues the ledger registration of what an opened branch owns: its worktree (git made it) and
+/// its cargo target dir (cargo makes it later). Both belong to the branch by its dir leaf.
+fn register_branch_sites(
+    job: &TreeJob,
+    tree_id: &str,
+    branch_name: &str,
+    worktree: &Path,
+    target: &Path,
+) {
+    use crate::resources::kinds::{Creator, Owner, OwnerKind, SiteKind, SiteSpec};
+    let owner = Owner {
+        kind: OwnerKind::Branch,
+        id: Some(dir_leaf(tree_id, branch_name)),
+    };
+    for (kind, path) in [
+        (SiteKind::WorktreeBranch, worktree),
+        (SiteKind::CargoTargetBranch, target),
+    ] {
+        sites::register_path(SiteSpec {
+            kind,
+            path: path.to_path_buf(),
+            project_id: job.project_id.clone(),
+            owner: owner.clone(),
+            created_by: Creator::Nucleos,
+            cap_bytes: kind.default_cap_bytes(),
+            retention: kind.default_retention(),
+        });
+    }
 }
 
 // ----- bind -----
@@ -1781,6 +1814,31 @@ mod tests {
     }
 
     // ----- open_branch -----
+
+    #[tokio::test]
+    async fn opening_a_branch_queues_its_worktree_and_target_sites() {
+        use crate::resources::kinds::SiteKind;
+        let pool = crate::testdb::fresh_pool().await;
+        let checkout = Checkout::new();
+        checkout.feature_past_master();
+        seed_on(&pool, &checkout, vec![code(BRANCH, "queued")]).await;
+        open_branch(&pool, TREE, BRANCH, &checkout.config())
+            .await
+            .unwrap();
+
+        let queued: Vec<_> = sites::drain_pending()
+            .into_iter()
+            .filter(|spec| spec.path.starts_with(checkout._container.path()))
+            .collect();
+        let leaf = dir_leaf(TREE, BRANCH);
+        for kind in [SiteKind::WorktreeBranch, SiteKind::CargoTargetBranch] {
+            let spec = queued
+                .iter()
+                .find(|spec| spec.kind == kind)
+                .unwrap_or_else(|| panic!("no {kind:?} spec queued"));
+            assert_eq!(spec.owner.id.as_deref(), Some(leaf.as_str()));
+        }
+    }
 
     #[tokio::test]
     async fn open_makes_a_worktree_on_its_own_branch_from_the_feature_tip() {

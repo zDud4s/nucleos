@@ -3,7 +3,7 @@
 //! acting on them. The loop in `resolver.rs` only
 //! calls it.
 
-use crate::execution::git_exec::{branch_exists, is_ancestor};
+use crate::execution::git_exec::{branch_exists, is_ancestor, is_landed};
 use crate::execution::land::{self, IntegrationBranch};
 use crate::execution::vcs;
 use std::path::Path;
@@ -14,13 +14,13 @@ use std::time::{Duration, Instant};
 /// Two arms, cheapest first. The table's own record (`vcs::settle_by_record`: a later identical
 /// success, a hand-off to a resolution) needs no git. The git arm then asks the repository about
 /// each open merge or rebase: a source branch that is gone settles as `source-gone`, a target
-/// branch that is gone as `target-gone`, a source already contained in its target as `merged`.
+/// branch that is gone as `target-gone`, a source already landed on its target as `merged`.
 ///
 /// For a **merge** whose source is not in its target, three more rules follow, in this order; none
 /// applies to a rebase. The target is `nucleos/run-<n>` of a run that is over (`target-dead`: the
 /// branch of a dead run is never deleted and the integration branch never becomes its ancestor, so
-/// nothing else would ever settle it — request 784, issue #14). The source is an ancestor of the
-/// integration branch (`source-landed`). The target is an ancestor of the integration branch
+/// nothing else would ever settle it — request 784, issue #14). The source has landed on the
+/// integration branch (`source-landed`). The target has landed on the integration branch
 /// (`target-landed`). The integration branch is never its own evidence: a merge *from* it cannot be
 /// `source-landed`, a merge *into* it not `target-landed`.
 ///
@@ -50,7 +50,7 @@ pub(super) async fn settle_moot(pool: &sqlx::SqlitePool) {
         let Ok(op) = vcs::Op::from_stored(&op, &args) else {
             continue;
         };
-        // `ancestor` must be contained in `descendant` for the work to be in.
+        // `ancestor` must be in `descendant`: landed there for a merge, contained for a rebase.
         let (source, target, ancestor, descendant, is_merge) = match &op {
             vcs::Op::Merge { source, target } => (
                 source.as_str(),
@@ -81,7 +81,11 @@ pub(super) async fn settle_moot(pool: &sqlx::SqlitePool) {
                 // A target that is gone settles too: the resolver would otherwise mint a run every
                 // tick whose worktree cannot be based on it, failing before the attempt is claimed.
                 match branch_exists(root, target, deadline).await {
-                    Ok(true) => match is_ancestor(root, ancestor, descendant, deadline).await {
+                    Ok(true) => match if is_merge {
+                        is_landed(root, ancestor, descendant, deadline).await
+                    } else {
+                        is_ancestor(root, ancestor, descendant, deadline).await
+                    } {
                         Ok(true) => "merged",
                         Ok(false) if is_merge => {
                             match merge_verdict(pool, root, source, target, deadline).await {
@@ -120,7 +124,7 @@ async fn merge_verdict(
     let integration = integration_branch_of(pool, root, deadline).await?;
     if source != integration
         && matches!(
-            is_ancestor(root, source, &integration, deadline).await,
+            is_landed(root, source, &integration, deadline).await,
             Ok(true)
         )
     {
@@ -128,7 +132,7 @@ async fn merge_verdict(
     }
     if target != integration
         && matches!(
-            is_ancestor(root, target, &integration, deadline).await,
+            is_landed(root, target, &integration, deadline).await,
             Ok(true)
         )
     {

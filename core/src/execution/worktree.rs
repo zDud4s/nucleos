@@ -237,10 +237,10 @@ pub async fn adopt_or_create_at(
             }
             // The branch may carry commits nothing else holds: a checkpoint, or the commit the
             // orphan sweep made to preserve a tree before collecting it. Deleting it is only safe
-            // when every one of its commits is already reachable from where the new tree starts;
-            // otherwise the branch IS the work, and the tree is re-attached to it instead.
+            // when its work has already landed on where the new tree starts; otherwise the branch
+            // IS the work, and the tree is re-attached to it instead.
             let start = base.unwrap_or("HEAD");
-            if is_ancestor(project_root, &branch, start).await {
+            if has_landed(project_root, &format!("refs/heads/{branch}"), start).await {
                 // Only try this once. `git branch -D` also refuses a branch some worktree is using,
                 // which is the one case where deleting would take somebody else's checkout.
                 let deleted = git()
@@ -313,6 +313,41 @@ async fn is_ancestor(project_root: &Path, ancestor: &str, descendant: &str) -> b
         .is_ok_and(|output| output.status.success())
 }
 
+/// Whether `branch`'s work is in `target`, by ancestry or by a squash landing. A failure to answer
+/// is `false`, which is the answer that keeps the branch.
+async fn has_landed(project_root: &Path, branch: &str, target: &str) -> bool {
+    use crate::execution::git_exec::{OPERATION_TIMEOUT, is_landed};
+    let deadline = std::time::Instant::now() + OPERATION_TIMEOUT;
+    is_landed(project_root, branch, target, deadline)
+        .await
+        .unwrap_or(false)
+}
+
+/// Queues the freshly added tree with the resource ledger. A wave slot is never a worktree owner,
+/// so it registers nothing.
+fn register_run_site(path: &Path, owner: Owner) {
+    use crate::resources::kinds::{Creator, Owner as SiteOwner, OwnerKind, SiteKind, SiteSpec};
+    let kind = match owner {
+        Owner::Run(_) => OwnerKind::Run,
+        Owner::Job(_) => OwnerKind::Job,
+        Owner::Item(_) => OwnerKind::Item,
+        Owner::Wave(_) => return,
+    };
+    let site = SiteKind::WorktreeRun;
+    crate::resources::sites::register_path(SiteSpec {
+        kind: site,
+        path: path.to_path_buf(),
+        project_id: None,
+        owner: SiteOwner {
+            kind,
+            id: Some(owner.id().to_string()),
+        },
+        created_by: Creator::Nucleos,
+        cap_bytes: site.default_cap_bytes(),
+        retention: site.default_retention(),
+    });
+}
+
 /// `create`, on a named starting point instead of wherever the project's checkout happens to stand.
 ///
 /// A conflict resolver's tree must be born on the merge's TARGET so it sees the queue's conflict.
@@ -357,6 +392,7 @@ pub async fn create_at(
         )));
     }
 
+    register_run_site(&path, owner);
     links::link_shell_node_modules(project_root, &path).await;
 
     // Asked here rather than passed in from outside: this is the only place that knows where the
@@ -1126,10 +1162,9 @@ pub async fn merge_branch(worktree_path: &Path, branch: &str) -> io::Result<bool
     Ok(false)
 }
 
-/// Whether `branch` is already reachable from the checkout's HEAD, i.e. a merge of it has landed.
-/// A failure to answer is `false`.
+/// Whether `branch` has already landed on the checkout's HEAD. A failure to answer is `false`.
 pub async fn branch_is_merged(worktree_path: &Path, branch: &str) -> bool {
-    is_ancestor(worktree_path, branch, "HEAD").await
+    has_landed(worktree_path, branch, "HEAD").await
 }
 
 /// Puts the tree back where `sha` left it, and takes the untracked files with it.
@@ -1527,6 +1562,25 @@ mod tests {
             std::fs::read_to_string(marker).expect("marker readable"),
             "m"
         );
+    }
+
+    #[tokio::test]
+    async fn create_at_queues_the_tree_as_a_worktree_run_site() {
+        let repo = repo_with_shell(false);
+        let roots = space_free_tempdir();
+        let _env = WorktreeRootOverride::set(repo.path(), roots.path());
+
+        let info = create_at(repo.path(), Owner::Run(64), None)
+            .await
+            .expect("create the worktree");
+
+        let queued = crate::resources::sites::drain_pending();
+        let site = queued
+            .iter()
+            .find(|spec| spec.path == info.path)
+            .expect("the tree is queued");
+        assert_eq!(site.kind, crate::resources::kinds::SiteKind::WorktreeRun);
+        assert_eq!(site.owner.id.as_deref(), Some("64"));
     }
 
     #[tokio::test]

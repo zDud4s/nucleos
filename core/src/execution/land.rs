@@ -856,9 +856,9 @@ mod tests {
             "succeeded"
         );
         assert_eq!(
-            sha_of(&repo, "master^2"),
+            landed_tip_of(&repo, "master"),
             feat_sha,
-            "master's merge commit has to carry feat/x, not whatever `parked` pointed at"
+            "master's landing commit has to carry feat/x, not whatever `parked` pointed at"
         );
         let checked_out = Command::new("git")
             .arg("-C")
@@ -1002,7 +1002,23 @@ mod tests {
         );
 
         assert_eq!(status_and_blobs(&pool, id).await.0, "succeeded");
-        assert_eq!(sha_of(&repo, "master^2"), sha_of(&repo, "feat/x"));
+        assert_eq!(landed_tip_of(&repo, "master"), sha_of(&repo, "feat/x"));
+    }
+
+    /// The `Landed-Tip` trailer of `rev`: a landing is squashed, so the tip is not its parent.
+    fn landed_tip_of(repo: &Path, rev: &str) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args([
+                "log",
+                "-1",
+                "--format=%(trailers:key=Landed-Tip,valueonly)",
+                rev,
+            ])
+            .output()
+            .expect("git should start");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
     #[tokio::test]
