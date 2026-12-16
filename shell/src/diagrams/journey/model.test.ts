@@ -126,8 +126,8 @@ describe("journey model", () => {
     expect(kinds(journey.awaiting)).toEqual(["run 5", "vcs_request 5", "proposal 7"]);
     expect(view(journey, "work")).toMatchObject({ count: 1, tokens: [{ state: "waiting", cause: "approval" }] });
     expect(view(journey, "merge")).toMatchObject({ count: 1, tokens: [{ state: "waiting", cause: "decision" }] });
-    expect(view(journey, "other").count).toBe(1);
-    expect(kinds(view(journey, "other").tokens)).toEqual(["proposal 7"]);
+    expect(view(journey, "waiting").count).toBe(1);
+    expect(kinds(view(journey, "waiting").tokens)).toEqual(["proposal 7"]);
   });
 
   it("prefers the known stage whatever the order, and keeps the wait only one copy carries", () => {
@@ -139,7 +139,7 @@ describe("journey model", () => {
       ],
     });
     expect(view(journey, "work")).toMatchObject({ count: 1, tokens: [{ state: "waiting", cause: "approval" }] });
-    expect(journey.stages.some((s) => s.def.id === "other")).toBe(false);
+    expect(view(journey, "waiting").count).toBe(0);
   });
 
   it("moves or ends the only copy on a later transition", () => {
@@ -163,7 +163,7 @@ describe("journey model", () => {
     expect(journey.awaiting.map((t) => t.id)).toEqual(["v1"]);
     expect(view(journey, "merge").count).toBe(1);
     expect(view(journey, "gate").count).toBe(1);
-    expect(journey.stages.some((s) => s.def.id === "other")).toBe(false);
+    expect(view(journey, "waiting").count).toBe(0);
   });
 
   it("reads states by whole words", () => {

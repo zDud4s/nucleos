@@ -4,8 +4,6 @@
 
 /** A parent with MORE done children than this (counting `done_omitted`) folds them into one group node. */
 export const GROUP_THRESHOLD = 6;
-/** Below this zoom a node is drawn as a card: header, current line, footer. */
-export const CARD_ZOOM = 0.6;
 /** No byte for this long counts as a dead connection (the hub heartbeats every 15 s). */
 export const SILENCE_MS = 30_000;
 /** Rows of the terminal body, and how many lines the store keeps per node. */

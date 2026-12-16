@@ -1,11 +1,10 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
-import { backoffFor, CARD_ZOOM, GROUP_THRESHOLD, RING_ROWS, SILENCE_MS, UNREACHABLE_AFTER } from "./limits";
+import { backoffFor,GROUP_THRESHOLD, RING_ROWS, SILENCE_MS, UNREACHABLE_AFTER } from "./limits";
 
 describe("fleet limits", () => {
   it("names the constants the spec fixes", () => {
     expect(GROUP_THRESHOLD).toBe(6);
-    expect(CARD_ZOOM).toBe(0.6);
     expect(SILENCE_MS).toBe(30_000);
     expect(RING_ROWS).toBe(12);
     expect(UNREACHABLE_AFTER).toBe(3);

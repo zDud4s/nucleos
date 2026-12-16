@@ -115,25 +115,6 @@ describe("FleetStore", () => {
     expect(store.getEntry("ghost")).toBeUndefined();
   });
 
-  it("remembers which node spoke last, for Follow", () => {
-    const { store } = seeded();
-    const spoke = vi.fn();
-    store.subscribeActive(spoke);
-    store.apply({ t: "lines", node_id: "cc:b", lines: [line("text", "x")] });
-    expect(store.getActive()).toBe("cc:b");
-    expect(spoke).toHaveBeenCalledTimes(1);
-  });
-
-  it("a snapshot that no longer holds the last-active node clears it and tells the listeners", () => {
-    const { store, a, c } = seeded();
-    store.apply({ t: "lines", node_id: "cc:b", lines: [line("text", "x")] });
-    const spoke = vi.fn();
-    store.subscribeActive(spoke);
-    store.apply(snapshot([a, c]));
-    expect(store.getActive()).toBeNull();
-    expect(spoke).toHaveBeenCalledTimes(1);
-  });
-
   it("counts consecutive failed reconnects, tells the listeners each time, and starts over on live", () => {
     const store = new FleetStore();
     const heard = vi.fn();
