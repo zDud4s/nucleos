@@ -103,3 +103,25 @@ f272e43ba9358fcc12e79ebba6672f23d9b224a5:core/src/distill.rs:github-pat:1509
 4887bc656e1fd955b40c9da1c8d72d09c5423a70:core/src/governance/redact.rs:private-key:1305
 4887bc656e1fd955b40c9da1c8d72d09c5423a70:core/src/governance/redact.rs:private-key:1419
 4887bc656e1fd955b40c9da1c8d72d09c5423a70:sidecars/browser/fence/proxy_test.go:generic-api-key:180
+
+# Remapped after the 2026-12-16 history rewrite (same fixtures, new commit SHAs).
+2651845c37cd06c354bf4741d45c46453851fc4c:.gitleaksignore:stripe-access-token:39
+594e2b924a7482cb1bb01ab6d9f6986c5a4aeae7:core/src/redact.rs:private-key:802
+594e2b924a7482cb1bb01ab6d9f6986c5a4aeae7:core/src/redact.rs:stripe-access-token:822
+594e2b924a7482cb1bb01ab6d9f6986c5a4aeae7:core/src/redact.rs:stripe-access-token:825
+72e76854164bc5a15ebc9606571369f0562ff26c:core/src/channels/contract/decode/event.rs:generic-api-key:724
+75504d4aeaa416ba0337849236a84c2e5bbb8e36:core/src/judge.rs:curl-auth-header:657
+ad6ff365a41e261a2aad48e2c4c492860dd86d94:core/src/capture/digest.rs:stripe-access-token:520
+ae7fda39f6ca42608407dc3c2c3c227ed38548be:core/src/mcp_tools.rs:private-key:627
+f8b07347065962cc634ea7959ac356ad9a63b3fc:sidecars/lib/channelkit/contract/fixtures/events/action-bad-token.json:generic-api-key:1
+6f2eb045282871321ccd21f5d3c1cba61b43dd67:core/src/distill.rs:github-pat:1644
+6f2eb045282871321ccd21f5d3c1cba61b43dd67:core/src/distill.rs:github-pat:1832
+d86b05341dbde345c47b92dcc2e931b5fd0ac567:core/src/governance/redact.rs:gitlab-pat:944
+061ba99eba3b0107172403d94ed3b8eebdc7627f:core/src/capture.rs:stripe-access-token:807
+e0ca84c4bcdbda569808d0548ba3c50af3673f01:core/src/distill.rs:github-pat:2012
+376a49fc020d8a73010cfeba78e794415e540e56:sidecars/browser/fence/proxy_test.go:generic-api-key:127
+ae7fda39f6ca42608407dc3c2c3c227ed38548be:core/src/redact.rs:jwt:693
+ae7fda39f6ca42608407dc3c2c3c227ed38548be:core/src/redact.rs:jwt:764
+ae7fda39f6ca42608407dc3c2c3c227ed38548be:core/src/redact.rs:private-key:789
+ae7fda39f6ca42608407dc3c2c3c227ed38548be:core/src/redact.rs:private-key:882
+ae7fda39f6ca42608407dc3c2c3c227ed38548be:core/src/redact.rs:private-key:907
