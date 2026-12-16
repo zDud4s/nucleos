@@ -77,6 +77,66 @@ describe("journey model", () => {
     expect(view(journey, "master").tokens.map((t) => t.kind)).toEqual(["vcs_request"]);
   });
 
+  // The daemon's "waiting" stage repeats what the run and merge stages already hold.
+  const twice: OpsSnapshot = {
+    seq: 1,
+    stages: [
+      { stage: "run", count: 1, items: [{ id: "5", kind: "run", state: "awaiting_approval", age_s: 90 }] },
+      { stage: "merge", count: 1, items: [{ id: "5", kind: "vcs_request", state: "awaiting_owner", age_s: 60 }] },
+      { stage: "waiting", count: 3, oldest_age_s: 90, items: [
+        { id: "5", kind: "run", state: "awaiting_approval", age_s: 90 },
+        { id: "5", kind: "vcs_request", state: "awaiting_owner", age_s: 60 },
+        { id: "7", kind: "proposal", state: "awaiting_approval", age_s: 10 },
+      ] },
+    ],
+  };
+  const kinds = (tokens: Journey["awaiting"]) => tokens.map((t) => `${t.kind} ${t.id}`);
+
+  it("lists one thing once when the waiting stage repeats it, keeping it in its own stage", () => {
+    const journey = buildJourney(twice);
+    expect(kinds(journey.awaiting)).toEqual(["run 5", "vcs_request 5", "proposal 7"]);
+    expect(view(journey, "work")).toMatchObject({ count: 1, tokens: [{ state: "waiting", cause: "approval" }] });
+    expect(view(journey, "merge")).toMatchObject({ count: 1, tokens: [{ state: "waiting", cause: "decision" }] });
+    expect(view(journey, "other").count).toBe(1);
+    expect(kinds(view(journey, "other").tokens)).toEqual(["proposal 7"]);
+  });
+
+  it("prefers the known stage whatever the order, and keeps the wait only one copy carries", () => {
+    const journey = buildJourney({
+      seq: 1,
+      stages: [
+        { stage: "waiting", count: 1, items: [{ id: "5", kind: "run", state: "awaiting_approval" }] },
+        { stage: "run", count: 1, items: [{ id: "5", kind: "run", state: "running" }] },
+      ],
+    });
+    expect(view(journey, "work")).toMatchObject({ count: 1, tokens: [{ state: "waiting", cause: "approval" }] });
+    expect(journey.stages.some((s) => s.def.id === "other")).toBe(false);
+  });
+
+  it("moves or ends the only copy on a later transition", () => {
+    const ended = buildJourney(twice, [row({ id: "5", to: "done" })]);
+    expect(kinds(ended.awaiting)).toEqual(["vcs_request 5", "proposal 7"]);
+    expect(view(ended, "work").count).toBe(0);
+
+    const resumed = buildJourney(twice, [row({ id: "5", from: "awaiting_approval", to: "running" })]);
+    expect(kinds(resumed.awaiting)).toEqual(["vcs_request 5", "proposal 7"]);
+    expect(view(resumed, "work").tokens).toMatchObject([{ id: "5", state: "running" }]);
+  });
+
+  it("counts a parked merge once when the waiting stage and its decision both repeat it", () => {
+    const journey = buildJourney({
+      seq: 1,
+      stages: [
+        ...snapshot.stages,
+        { stage: "waiting", count: 1, items: [{ id: "v1", kind: "vcs", state: "awaiting_owner", age_s: 600 }] },
+      ],
+    });
+    expect(journey.awaiting.map((t) => t.id)).toEqual(["v1"]);
+    expect(view(journey, "merge").count).toBe(1);
+    expect(view(journey, "gate").count).toBe(1);
+    expect(journey.stages.some((s) => s.def.id === "other")).toBe(false);
+  });
+
   it("reads states by whole words", () => {
     expect(stateKey("covered")).toBe("neutral");
     expect(stateKey("master_red")).toBe("red");
