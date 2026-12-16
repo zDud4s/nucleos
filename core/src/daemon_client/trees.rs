@@ -84,6 +84,18 @@ impl DaemonClient {
         json_or_refusal(response, "listing tree decisions").await
     }
 
+    /// `POST /trees/{id}/pending-rebase`: body is `{branch, base, reason}`.
+    pub async fn tree_pending_rebase(&self, id: &str, body: &Value) -> Result<Value, String> {
+        let path = format!("/trees/{}/pending-rebase", super::nodes::encode_segment(id));
+        let response = self
+            .request(reqwest::Method::POST, &path)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        json_or_refusal(response, &format!("re-pointing a start of tree job {id}")).await
+    }
+
     /// `POST /trees/{id}/abandon`: body is `{reason, force?}`.
     pub async fn tree_abandon(&self, id: &str, body: &Value) -> Result<Value, String> {
         let path = format!("/trees/{}/abandon", super::nodes::encode_segment(id));
