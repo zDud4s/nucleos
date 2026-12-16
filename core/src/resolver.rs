@@ -101,6 +101,12 @@ pub async fn run_resolution_loop(state: AppState) {
 
 /// One full pass of the resolution loop.
 async fn full_tick(state: &AppState, refused: &mut Refusals) {
+    // First, so a conflict tree's delivery that failed is settled before anything resolves it.
+    step_with_timeout(
+        "deliver_conflicts",
+        crate::task_claims::launch::delivery::sweep(&state.pool),
+    )
+    .await;
     // Steps that only read and then write one self-contained row are bounded, so a wedged one
     // costs its own tick and not the loop. `cancel_settled` (aborts a run, then writes the
     // feed), `launch_once` (mints a run row and spawns an agent) and `land_finished` (enqueues
