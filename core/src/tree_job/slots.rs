@@ -37,6 +37,8 @@ const ACTIVE_STATES: [&str; 3] = ["building", "gating", "fixing"];
 /// How long an opened branch with no node bound yet holds a slot. The binding follows the open at
 /// once; the limit keeps a start that died between the two from holding the slot for ever.
 const RESERVATION_MINUTES: i64 = 10;
+/// `Branch::extra` key of a branch an answer is putting back to work (`resume_queue`).
+pub(super) const RESUME_RESERVED_KEY: &str = "resume_reserved_at";
 /// `Branch::extra` key of the moment `open_branch` took a code branch's slot.
 pub(super) const SLOT_RESERVED_KEY: &str = "slot_reserved_at";
 /// Held, process-wide, over a project-cap check and the write that makes the winner count, so two
@@ -304,7 +306,7 @@ fn pending_records(manifest: &Manifest) -> impl Iterator<Item = &Value> {
 
 /// The parents of any non-terminal branch (queued children included) or of a pending start: they
 /// are orchestrators waiting on children, whatever their own state.
-fn waiting_parents(manifest: &Manifest) -> BTreeSet<&str> {
+pub(super) fn waiting_parents(manifest: &Manifest) -> BTreeSet<&str> {
     manifest
         .branches
         .values()
@@ -322,7 +324,9 @@ fn waiting_parents(manifest: &Manifest) -> BTreeSet<&str> {
 pub(crate) fn slot_candidates(manifest: &Manifest) -> Vec<&Branch> {
     let parents = waiting_parents(manifest);
     live_code_branches(manifest)
-        .filter(|branch| ACTIVE_STATES.contains(&branch.state.as_str()) || reserved(branch))
+        .filter(|branch| {
+            ACTIVE_STATES.contains(&branch.state.as_str()) || reserved(branch) || resuming(branch)
+        })
         .filter(|branch| branch.name != ROOT_BRANCH)
         .filter(|branch| !parents.contains(branch.name.as_str()))
         .filter(|branch| !super::retry::gate_waiting_on_load(&branch.extra))
@@ -361,6 +365,9 @@ pub(crate) fn consuming_leaves<'a>(
 /// counts, unless its slot reservation is older than [`RESERVATION_MINUTES`] (a start that died
 /// before binding its node); a storage error counts as nothing, as the cap is a throttle.
 async fn consumes_capacity(pool: &sqlx::SqlitePool, branch: &Branch) -> bool {
+    if resuming(branch) {
+        return true;
+    }
     let Some(node_id) = branch.node_id.as_deref() else {
         return !reservation_expired(branch);
     };
@@ -448,17 +455,26 @@ async fn gate_in_flight(pool: &sqlx::SqlitePool, branch: &Branch) -> bool {
 
 /// Whether `branch` was just opened and still waits for its node: its slot is already taken.
 fn reserved(branch: &Branch) -> bool {
-    branch.state == "open"
-        && branch.node_id.is_none()
-        && branch
-            .extra
-            .get(SLOT_RESERVED_KEY)
-            .and_then(Value::as_str)
-            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-            .is_some_and(|at| {
-                chrono::Utc::now().signed_duration_since(at)
-                    < chrono::Duration::minutes(RESERVATION_MINUTES)
-            })
+    branch.state == "open" && branch.node_id.is_none() && fresh(branch, SLOT_RESERVED_KEY)
+}
+
+/// Whether an answer just put `branch` back to work and its node is about to start: the slot is
+/// already taken, in whatever live state the park left it.
+fn resuming(branch: &Branch) -> bool {
+    fresh(branch, RESUME_RESERVED_KEY)
+}
+
+/// Whether `branch` carries a reservation under `key` younger than [`RESERVATION_MINUTES`].
+fn fresh(branch: &Branch, key: &str) -> bool {
+    branch
+        .extra
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .is_some_and(|at| {
+            chrono::Utc::now().signed_duration_since(at)
+                < chrono::Duration::minutes(RESERVATION_MINUTES)
+        })
 }
 
 /// A project root for comparison: forward slashes, no trailing slash, ASCII-lowercase on Windows.

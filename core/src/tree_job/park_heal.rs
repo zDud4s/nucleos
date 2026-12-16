@@ -33,7 +33,8 @@ pub(super) const STALE_PARK_SECS: i64 = 24 * 60 * 60;
 
 /// The decision `branch` is parked on when it was parked from `green`, else `None`.
 fn green_park_decision(branch: &Branch) -> Option<String> {
-    if branch.state != "parked" {
+    // A queued resume's decision is closed because it was answered, not orphaned.
+    if branch.state != "parked" || super::resume_queue::is_queued(branch) {
         return None;
     }
     let park = branch.park.as_ref()?;
@@ -52,7 +53,9 @@ fn only_parked_for_long(job: &TreeJob, now: DateTime<Utc>) -> bool {
     let finished = |branch: &Branch| matches!(branch.state.as_str(), "merged" | "dropped" | "done");
     let branches = job.manifest.branches.values();
     let any_parked = branches.clone().any(|b| b.state == "parked");
+    // A queued resume waits for a slot, not for the owner.
     if !any_parked
+        || branches.clone().any(super::resume_queue::is_queued)
         || !branches
             .filter(|b| !finished(b))
             .all(|b| b.state == "parked")

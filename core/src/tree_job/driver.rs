@@ -226,7 +226,11 @@ async fn advance(state: &AppState, job_id: &str, gate: Option<GateFn>) {
             }
         }
     }
-    // Outside the job's lock: the start goes through the routes that take it.
+    // Outside the job's lock: the start goes through the routes that take it. An answered branch
+    // waiting for a slot goes first, as it already has work to finish.
+    if let Err(error) = super::resume_queue::admit_queued(state, job_id).await {
+        tracing::warn!(job = job_id, %error, "tree driver could not admit a queued resume");
+    }
     if let Err(error) = super::pending_start::retry_pending_starts(state, job_id).await {
         tracing::warn!(job = job_id, %error, "tree driver could not retry the pending starts");
     }

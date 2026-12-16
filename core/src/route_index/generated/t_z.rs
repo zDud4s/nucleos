@@ -396,6 +396,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "post_transition",
     },
     RouteEntry {
+        method: "POST",
+        path: "/trees/{id}/pending-rebase",
+        purpose: "Post pending rebase.",
+        body: Body::Shapeless("RebaseBody"),
+        handler: "post_pending_rebase",
+    },
+    RouteEntry {
         method: "GET",
         path: "/vcs/declarable-ops",
         purpose: "The catalogue `POST /projects/{id}/git-ops` validates against.",

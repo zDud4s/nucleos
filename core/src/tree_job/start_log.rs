@@ -211,6 +211,39 @@ pub fn push_refusal(extra: &mut BTreeMap<String, Value>, entry: Value) -> bool {
     true
 }
 
+/// `manifest.extra` key holding the re-pointed bases of pending starts, oldest first.
+pub const REBASES_KEY: &str = "start_rebases";
+
+/// PURE: appends one re-pointed base of a pending start, keeping the newest [`MAX_REFUSALS`].
+/// `from` and `to` are branch names, null for the tree's feature branch.
+pub fn push_rebase(
+    extra: &mut BTreeMap<String, Value>,
+    branch: &str,
+    from: Option<&str>,
+    to: Option<&str>,
+    reason: &str,
+) {
+    let reason: String = reason.chars().take(MAX_REASON_CHARS).collect();
+    let entry = json!({
+        "at": super::driver::now(),
+        "branch": branch,
+        "from": from,
+        "to": to,
+        "reason": reason,
+    });
+    let slot = extra
+        .entry(REBASES_KEY.to_owned())
+        .or_insert_with(|| json!([]));
+    if !slot.is_array() {
+        *slot = json!([]);
+    }
+    if let Some(list) = slot.as_array_mut() {
+        list.push(entry);
+        let excess = list.len().saturating_sub(MAX_REFUSALS);
+        list.drain(..excess);
+    }
+}
+
 /// Records one refusal of `tree_branch_start`: job, requested branch, status and reason. A failure
 /// is logged, never the request's.
 pub async fn record_refusal(
