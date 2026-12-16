@@ -16,8 +16,10 @@ No fixed target: the criterion asks for the fractions and the evidence behind th
 
 - Window: cards with `computed_at` in [2026-11-13, 2026-11-20), the 7 days from delivery.
 - Sample size: unknown.
-- Why it is missing: the agent writing this page was not allowed to execute Python, so the script
-  never ran. Whether the database holds cards in the window is unknown.
+- Why it is missing: on 2026-12-16 the command below was refused twice by the permission hook of the
+  unattended run that was asked to publish the result ("unrecognized shell commands and code
+  execution require approval"), first chained with `date` and then on its own. The script never ran,
+  so whether the database holds cards in the window is unknown.
 
 To produce it, on the machine that runs the daemon:
 
@@ -38,20 +40,23 @@ versions before trusting the fractions.
 
 The limit is 20%, measured before and after tree runs are ingested.
 
-- Before and after timings: none.
-- Sample size: none.
-- Why it is missing: `scripts/devtime_tick_bench.py` compares samples or commands that the caller
-  supplies, and the repository has no command that runs one devtime tick with tree ingestion off and
-  on. It was not run.
+- Live timing: **not taken**. No devtime tick of the running daemon has been timed before and after
+  tree runs were ingested.
+- Synthetic timing: none published; the sample output described below has not been run yet.
 
-Given one file of tick timings for each side:
+The Rust test `ingesting_tree_node_runs_costs_at_most_a_fifth_more` in `core/src/devtime.rs` guards
+the limit. It times one ingestion cycle over 12 synthetic sessions, first as plain sessions with no
+tree runs, then as sessions bound to tree nodes, and fails when the best bound time exceeds the best
+plain time by more than 20% plus 100 ms. Two limits of that guard: on cycles shorter than 500 ms the
+100 ms slack allows more than 20%, and it times the ingestion cycle, not the whole tick.
+
+To get the timings behind it, point `DEVTIME_TICK_SAMPLES` at an existing directory, run the test and
+compare the two files it writes there (eight samples each, no slack):
 
 ```bash
-python scripts/devtime_tick_bench.py --samples-without <file> --samples-with <file>
+DEVTIME_TICK_SAMPLES=<dir> cargo test -p nucleos-app ingesting_tree_node_runs_costs_at_most_a_fifth_more
+python scripts/devtime_tick_bench.py --samples-without <dir>/without.txt --samples-with <dir>/with.txt
 ```
 
 The script compares the medians and exits 0 within the limit, 1 over it and 2 when it cannot measure.
-
-The Rust test `ingesting_tree_node_runs_costs_at_most_a_fifth_more` in `core/src/devtime.rs` guards
-the limit on synthetic sessions, with 100 ms of slack. It prints no timings, so it is not the
-before-and-after measurement the criterion asks for.
+These are real timings of synthetic sessions, so they do not replace the live measurement.

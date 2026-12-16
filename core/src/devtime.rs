@@ -2358,6 +2358,8 @@ mod tests {
     /// of the project for the plain arm, a daemon worktree bound to a node for the other); best of
     /// at least three and at most eight ticks each, with a 100 ms absolute slack, so a loaded
     /// machine cannot fail it.
+    /// With `DEVTIME_TICK_SAMPLES=<dir>` set it runs all eight rounds and writes every tick, in ms,
+    /// to `<dir>/without.txt` and `<dir>/with.txt` for `scripts/devtime_tick_bench.py`.
     #[tokio::test]
     async fn ingesting_tree_node_runs_costs_at_most_a_fifth_more() {
         async fn tick(bound: bool) -> std::time::Duration {
@@ -2411,12 +2413,21 @@ mod tests {
         }
         let (mut plain, mut bound) = (std::time::Duration::MAX, std::time::Duration::MAX);
         let slack = std::time::Duration::from_millis(100);
+        let samples_dir = std::env::var_os("DEVTIME_TICK_SAMPLES").map(std::path::PathBuf::from);
+        let (mut without, mut with) = (String::new(), String::new());
         for round in 1..=8 {
-            plain = plain.min(tick(false).await);
-            bound = bound.min(tick(true).await);
-            if round >= 3 && bound <= plain.mul_f64(1.2) + slack {
+            let (before, after) = (tick(false).await, tick(true).await);
+            without += &format!("{}\n", before.as_secs_f64() * 1000.0);
+            with += &format!("{}\n", after.as_secs_f64() * 1000.0);
+            plain = plain.min(before);
+            bound = bound.min(after);
+            if samples_dir.is_none() && round >= 3 && bound <= plain.mul_f64(1.2) + slack {
                 break;
             }
+        }
+        if let Some(dir) = samples_dir {
+            std::fs::write(dir.join("without.txt"), without).unwrap();
+            std::fs::write(dir.join("with.txt"), with).unwrap();
         }
         assert!(
             bound <= plain.mul_f64(1.2) + slack,
