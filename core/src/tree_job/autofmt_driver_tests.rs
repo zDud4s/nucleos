@@ -125,9 +125,104 @@ async fn handoff_is(fx: &Fixture, text: &str) {
 
 // ---- format_worktree ---------------------------------------------------------------------------
 
+/// A repo on `tree/leaf`, cut from `master`, whose one own commit holds the crate unformatted.
+fn leaf_repo(prefix: &str) -> (tempfile::TempDir, PathBuf) {
+    let (container, repo) = init_contained_repo(prefix);
+    assert!(git_in(&repo, &["branch", "-M", "master"]));
+    assert!(git_in(&repo, &["checkout", "-q", "-b", "tree/leaf"]));
+    write_crate(&repo, UNFORMATTED);
+    (container, repo)
+}
+
+fn assert_formatted_and_clean(repo: &Path) {
+    assert_eq!(
+        std::fs::read_to_string(repo.join("src/lib.rs")).unwrap(),
+        FORMATTED
+    );
+    assert_eq!(git_out(repo, &["status", "--porcelain"]), "");
+}
+
+#[tokio::test]
+async fn format_worktree_folds_the_format_into_the_leafs_own_commit() {
+    let (_container, repo) = leaf_repo("nucleos-autofmt-fold-");
+    let before = commit_count(&repo);
+    let identity = ["log", "-1", "--format=%an <%ae> %ad%n%B"];
+    let kept = git_out(&repo, &identity);
+    let sha = git_out(&repo, &["rev-parse", "HEAD"]);
+
+    let changed = format_worktree(&repo, &root_step(), &ckpt_ctx()).await;
+
+    assert_eq!(changed, Ok(true));
+    assert_eq!(commit_count(&repo), before, "no commit was added");
+    assert_eq!(git_out(&repo, &identity), kept, "author and message stay");
+    assert_ne!(git_out(&repo, &["rev-parse", "HEAD"]), sha);
+    assert_eq!(autofmt_commits(&repo), 0);
+    assert_formatted_and_clean(&repo);
+}
+
+#[tokio::test]
+async fn format_worktree_folds_into_the_checkpoint_of_the_nodes_uncommitted_work() {
+    let (_container, repo) = leaf_repo("nucleos-autofmt-fold-ckpt-");
+    // The crate commit is now the parent branch's too, so only the checkpoint is the node's own.
+    assert!(git_in(&repo, &["branch", "feat/tree"]));
+    std::fs::write(repo.join("node-work.txt"), "left uncommitted\n").expect("write");
+    let before = commit_count(&repo);
+
+    let changed = format_worktree(&repo, &root_step(), &ckpt_ctx()).await;
+
+    assert_eq!(changed, Ok(true));
+    assert_eq!(commit_count(&repo), before + 1, "the checkpoint only");
+    let message = git_out(&repo, &["log", "-1", "--format=%B"]);
+    assert!(message.starts_with("nucleos(node-7): api: fix the thing"));
+    assert!(message.contains("Nucleos-Checkpoint: ungated"), "{message}");
+    assert_eq!(autofmt_commits(&repo), 0);
+    assert_formatted_and_clean(&repo);
+}
+
+#[tokio::test]
+async fn format_worktree_commits_separately_when_another_branch_holds_head() {
+    let (_container, repo) = leaf_repo("nucleos-autofmt-shared-");
+    assert!(git_in(&repo, &["branch", "feat/tree"]));
+    let before = commit_count(&repo);
+    let shared = git_out(&repo, &["rev-parse", "HEAD"]);
+
+    let changed = format_worktree(&repo, &root_step(), &ckpt_ctx()).await;
+
+    assert_eq!(changed, Ok(true));
+    assert_eq!(commit_count(&repo), before + 1);
+    assert_eq!(git_out(&repo, &["log", "-1", "--format=%s"]), SUBJECT);
+    assert_eq!(git_out(&repo, &["rev-parse", "HEAD~1"]), shared);
+    assert_formatted_and_clean(&repo);
+}
+
+#[tokio::test]
+async fn format_worktree_commits_separately_on_top_of_a_merge() {
+    let (_container, repo) = leaf_repo("nucleos-autofmt-merge-");
+    assert!(git_in(
+        &repo,
+        &["checkout", "-q", "-b", "side", "tree/leaf~1"]
+    ));
+    commit_file(&repo, "side.txt", "side\n", "side");
+    assert!(git_in(&repo, &["checkout", "-q", "tree/leaf"]));
+    assert!(git_in(
+        &repo,
+        &["merge", "-q", "--no-ff", "--no-edit", "side"]
+    ));
+    let merge = git_out(&repo, &["rev-parse", "HEAD"]);
+
+    let changed = format_worktree(&repo, &root_step(), &ckpt_ctx()).await;
+
+    assert_eq!(changed, Ok(true));
+    assert_eq!(git_out(&repo, &["log", "-1", "--format=%s"]), SUBJECT);
+    assert_eq!(git_out(&repo, &["rev-parse", "HEAD~1"]), merge);
+    assert_formatted_and_clean(&repo);
+}
+
 #[tokio::test]
 async fn format_worktree_commits_a_format_once_and_then_changes_nothing() {
     let (_container, repo) = init_contained_repo("nucleos-autofmt-repo-");
+    // On `master` the formatter never amends.
+    assert!(git_in(&repo, &["branch", "-M", "master"]));
     write_crate(&repo, UNFORMATTED);
     let before = commit_count(&repo);
 
@@ -161,6 +256,7 @@ fn ckpt_ctx() -> crate::execution::worktree::CheckpointContext {
 #[tokio::test]
 async fn format_worktree_checkpoints_the_nodes_work_under_the_nodes_name() {
     let (_container, repo) = init_contained_repo("nucleos-autofmt-ckpt-");
+    assert!(git_in(&repo, &["branch", "-M", "master"]));
     write_crate(&repo, UNFORMATTED);
     std::fs::write(repo.join("node-work.txt"), "left uncommitted by the node\n")
         .expect("write the node's uncommitted work");
@@ -190,6 +286,7 @@ async fn a_fmt_only_red_is_formatted_by_the_daemon_without_spending_a_fix() {
     seed(&fx, &tree, "red", &[], red_gate(FMT_RED)).await;
     let run = fx.run_ended(NODE, Some("done")).await;
     let gate = FakeGate::answering(vec![]);
+    let before = commit_count(&tree);
 
     fx.tick_within(JOB, &gate, FMT_TICK).await;
 
@@ -199,7 +296,8 @@ async fn a_fmt_only_red_is_formatted_by_the_daemon_without_spending_a_fix() {
     assert_eq!(fx.launches(NODE, "rescue-").await, 0);
     assert_eq!(fx.current_run(NODE).await, run, "no leaf run was started");
     assert_eq!(autofmt_runs(&api), Some(1));
-    assert_eq!(autofmt_commits(&tree), 1);
+    assert_eq!(commit_count(&tree), before, "folded into the leaf's commit");
+    assert_eq!(autofmt_commits(&tree), 0);
     assert_eq!(
         std::fs::read_to_string(tree.join("src/lib.rs")).unwrap(),
         FORMATTED
@@ -264,6 +362,7 @@ async fn a_leaf_blocked_only_on_cargo_fmt_is_formatted_and_goes_on_to_its_gate()
     fx.run_ended(NODE, Some("blocked")).await;
     handoff_is(&fx, FMT_BLOCKED).await;
     let gate = FakeGate::answering(vec![GateVerdict::Green]);
+    let before = commit_count(&tree);
 
     fx.tick_within(JOB, &gate, FMT_TICK).await;
 
@@ -281,7 +380,8 @@ async fn a_leaf_blocked_only_on_cargo_fmt_is_formatted_and_goes_on_to_its_gate()
     );
     let api = fx.branch(JOB, "api").await;
     assert_eq!(autofmt_runs(&api), Some(1));
-    assert_eq!(autofmt_commits(&tree), 1);
+    assert_eq!(commit_count(&tree), before, "folded into the leaf's commit");
+    assert_eq!(autofmt_commits(&tree), 0);
     assert_eq!(
         std::fs::read_to_string(tree.join("src/lib.rs")).unwrap(),
         FORMATTED

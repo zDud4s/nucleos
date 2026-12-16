@@ -342,8 +342,9 @@ pub(super) async fn fetch(
 /// Deletes `branch`, in the spelling that refuses to lose unmerged work.
 ///
 /// The sha is read before the delete and recorded, so the row holds what undoes it. It uses
-/// `--delete`, never `-D`: git itself refuses unmerged or worktree-held branches. A branch with no
-/// upstream is judged against `judged_against` (the integration branch), not the main checkout's HEAD.
+/// `--delete`: git itself refuses unmerged or worktree-held branches. A branch with no upstream is
+/// judged against `judged_against` (the integration branch), not the main checkout's HEAD. The one
+/// `-D` is a tip the trailers there say was squash-landed, which ancestry cannot see.
 pub(super) async fn branch_delete(
     project_root: &Path,
     branch: &str,
@@ -356,8 +357,19 @@ pub(super) async fn branch_delete(
         Err(outcome) => return outcome,
     };
 
+    // Unanswerable reads as "not landed": `--delete` then judges it by ancestry.
+    let squash_landed = judged_against != Some(branch)
+        && landing_of(
+            project_root,
+            &sha,
+            judged_against.unwrap_or("HEAD"),
+            deadline,
+        )
+        .await
+        .is_ok_and(|landing| landing.is_some());
+
     let borrowed_upstream = match judged_against {
-        Some(target) if target != branch => {
+        Some(target) if target != branch && !squash_landed => {
             let tracked = match git(
                 project_root,
                 &["for-each-ref", "--format=%(upstream)", &reference],
@@ -409,9 +421,11 @@ pub(super) async fn branch_delete(
         _ => false,
     };
 
+    // `-D` still refuses a branch a worktree holds.
+    let spelling = if squash_landed { "-D" } else { "--delete" };
     let deleted = match git(
         project_root,
-        &["branch", "--delete", "--end-of-options", branch],
+        &["branch", spelling, "--end-of-options", branch],
         deadline,
     )
     .await

@@ -7,7 +7,9 @@
 //! is chosen by the step label the gate already prints (`core: fmt`, `shell/src-tauri: fmt`,
 //! `sidecars/x: gofmt`). `cargo fmt` and `gofmt -w` compile nothing and take no target dir, so no
 //! broker slot is needed. Runs are counted on the branch (`extra["autofmt_runs"]`, cap
-//! [`AUTOFMT_CAP`]) so a formatter that never settles falls back to the leaf hint.
+//! [`AUTOFMT_CAP`]) so a formatter that never settles falls back to the leaf hint. The formatting is
+//! amended into the node's own HEAD commit; only when that is not safe is it a
+//! `nucleos: autoformat` commit of its own.
 
 use std::path::Path;
 use std::time::Duration;
@@ -365,8 +367,79 @@ pub(super) async fn format_worktree(
     format_scoped(worktree, steps, ctx, &[]).await
 }
 
+/// Whether HEAD may be rewritten: a checked-out branch other than master/main, a HEAD with exactly
+/// one parent, and no other branch, remote ref or tag holding it (so it was not inherited from the
+/// branch the node was cut from, and nothing was cut from it). Any git failure answers no.
+async fn head_is_own(root: &str) -> bool {
+    let Ok(current) = git(root, &["symbolic-ref", "-q", "HEAD"]).await else {
+        return false;
+    };
+    if matches!(current.as_str(), "refs/heads/master" | "refs/heads/main") {
+        return false;
+    }
+    let single_parent = git(root, &["rev-list", "--parents", "-n", "1", "HEAD"])
+        .await
+        .is_ok_and(|line| line.split_whitespace().count() == 2);
+    single_parent
+        && git(
+            root,
+            &[
+                "for-each-ref",
+                "--contains",
+                "HEAD",
+                "--format=%(refname)",
+                "refs/heads",
+                "refs/remotes",
+                "refs/tags",
+            ],
+        )
+        .await
+        .is_ok_and(|holders| holders == current)
+}
+
+/// Amends the formatter's changes into HEAD, keeping its message and author. False when HEAD is not
+/// the node's own, a file is gone (the checkpoint path guards deletions) or git refuses, as it does
+/// for an amend that would leave the commit empty: the caller then commits separately.
+/// The caller has already checkpointed, which refuses a path that is not a worktree root.
+async fn fold_into_head(worktree: &Path) -> bool {
+    let root = worktree.to_string_lossy().into_owned();
+    if !head_is_own(&root).await {
+        return false;
+    }
+    let deleted = git(&root, &["diff", "--name-only", "--diff-filter=D", "HEAD"]).await;
+    if !deleted.is_ok_and(|files| files.is_empty()) {
+        return false;
+    }
+    let amend: &[&str] = &[
+        "-c",
+        "user.name=nucleos",
+        "-c",
+        "user.email=nucleos@localhost",
+        "commit",
+        "--amend",
+        "--no-edit",
+        "--no-verify",
+    ];
+    for args in [&["add", "-A"][..], amend] {
+        let done = crate::execution::worktree::git()
+            .arg("-C")
+            .arg(worktree)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await;
+        if !done.is_ok_and(|output| output.status.success()) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Formats the worktree with `steps` and commits what changed. Answers whether anything changed.
-/// Work the node left uncommitted is checkpointed first, so the formatter's diff is its own commit.
+/// Work the node left uncommitted is checkpointed first. The formatter's diff is folded into HEAD
+/// when that commit is the node's own (see `head_is_own`), else it is a commit of its own. Either
+/// way HEAD gets a new sha.
 /// `paths` are the branch's declared paths: formatter rewrites outside them are reverted (see
 /// `files_to_revert`); empty `paths` revert nothing.
 pub(super) async fn format_scoped(
@@ -387,9 +460,11 @@ pub(super) async fn format_scoped(
     if !dirty(worktree).await? {
         return Ok(false);
     }
-    crate::execution::worktree::checkpoint_with_message(worktree, COMMIT_MESSAGE)
-        .await
-        .map_err(|error| error.to_string())?;
+    if !fold_into_head(worktree).await {
+        crate::execution::worktree::checkpoint_with_message(worktree, COMMIT_MESSAGE)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
     Ok(true)
 }
 
@@ -402,7 +477,7 @@ pub(super) fn manifest_probe(worktree: &Path) -> impl Fn(&str) -> bool + '_ {
     move |dir| worktree.join(dir).join("Cargo.toml").is_file()
 }
 
-/// Formats a branch for the formatter steps a red gate named. True when that produced a commit
+/// Formats a branch for the formatter steps a red gate named. True when that produced a new commit
 /// (so a re-gate sees a new HEAD); false when nothing changed, the budget is spent or it failed:
 /// the caller then falls back to asking the leaf.
 pub(super) async fn heal_red(branch: &Branch, findings: &str, ctx: &CheckpointContext) -> bool {

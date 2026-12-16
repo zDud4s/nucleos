@@ -8,10 +8,14 @@
 //! caller parks naming the missing ref. It is idempotent (every sibling branch of the job may call it)
 //! and a finished job recreates nothing.
 
+use std::path::Path;
+use std::time::Instant;
+
 use super::driver::git;
 use super::model::JOB_TERMINAL_STATE;
 use super::open::project_tree_config;
 use super::store::TreeJob;
+use crate::execution::git_exec::{OPERATION_TIMEOUT, is_landed};
 
 async fn exists(root: &str, name: &str) -> bool {
     git(
@@ -60,18 +64,14 @@ pub(super) async fn ensure(job: &TreeJob) -> Result<(), String> {
         if !exists(root, git_branch).await {
             continue;
         }
-        let in_base = git(
-            root,
-            &[
-                "merge-base",
-                "--is-ancestor",
-                &format!("refs/heads/{git_branch}"),
-                &format!("refs/heads/{base}"),
-            ],
+        let in_base = is_landed(
+            Path::new(root),
+            &format!("refs/heads/{git_branch}"),
+            &format!("refs/heads/{base}"),
+            Instant::now() + OPERATION_TIMEOUT,
         )
-        .await
-        .is_ok();
-        if !in_base {
+        .await;
+        if in_base != Ok(true) {
             return Err(missing(&format!(
                 "merged branch {} is not in `{base}`, so recreating it from there would lose work",
                 branch.name
@@ -152,6 +152,34 @@ mod tests {
         ensure(&job).await.unwrap();
         assert!(!sh(
             dir.path(),
+            &["rev-parse", "--verify", "--quiet", "refs/heads/feat/tree"]
+        ));
+    }
+
+    #[tokio::test]
+    async fn work_landed_by_a_squash_lets_the_feature_branch_be_recreated() {
+        let dir = repo();
+        let p = dir.path();
+        assert!(sh(p, &["checkout", "-q", "-b", "tree/a"]));
+        std::fs::write(p.join("a.txt"), "work").unwrap();
+        assert!(sh(p, &["add", "a.txt"]));
+        assert!(sh(p, &["commit", "-q", "-m", "work"]));
+        let tip = git(&p.to_string_lossy(), &["rev-parse", "HEAD"])
+            .await
+            .unwrap();
+        assert!(sh(p, &["checkout", "-q", "master"]));
+        assert!(sh(p, &["merge", "-q", "--squash", "tree/a"]));
+        let message =
+            crate::execution::git_exec::landing_message("land", &[], "tree/a", tip.trim());
+        assert!(sh(p, &["commit", "-q", "-m", &message]));
+        let mut job = job(p, "running");
+        let mut branch = crate::tree_job::model::Branch::new("a", &[], "L1", None);
+        branch.state = "merged".to_owned();
+        branch.git_branch = Some("tree/a".to_owned());
+        job.manifest.branches.insert("a".to_owned(), branch);
+        ensure(&job).await.unwrap();
+        assert!(sh(
+            p,
             &["rev-parse", "--verify", "--quiet", "refs/heads/feat/tree"]
         ));
     }

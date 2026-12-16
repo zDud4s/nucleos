@@ -44,7 +44,7 @@ pub(super) async fn announce_once(pool: &sqlx::SqlitePool, summary: &str) {
 }
 
 /// Whether an escalated merge has nothing left to resolve: its source branch no longer exists, or is
-/// already an ancestor of its target. Any doubt answers `false`, so the request is announced.
+/// already landed on its target. Any doubt answers `false`, so the request is announced.
 pub(super) async fn request_is_moot(pool: &sqlx::SqlitePool, row: &Finished) -> bool {
     let Ok(crate::execution::vcs::Op::Merge { source, target }) =
         crate::execution::vcs::Op::from_stored(&row.op, &row.args)
@@ -70,7 +70,7 @@ pub(super) async fn request_is_moot(pool: &sqlx::SqlitePool, row: &Finished) -> 
         Ok(true) => {}
         _ => return false,
     }
-    crate::execution::git_exec::is_ancestor(&root, source.as_str(), target.as_str(), deadline)
+    crate::execution::git_exec::is_landed(&root, source.as_str(), target.as_str(), deadline)
         .await
         .unwrap_or(false)
 }

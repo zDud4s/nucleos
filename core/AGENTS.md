@@ -94,6 +94,12 @@ Three rules, each with a worked example in the tree:
   `reconcile_stranded_approvals` would write at the next startup — after the item's mark, because
   `job::reconcile_nodes` would read a still-`running` item whose run has left flight as `failed`.
 
+## Landings — the trailer invariant
+
+Every landing is one single-parent commit on its target carrying `Landed-Branch` / `Landed-Tip`
+trailers (`git_exec::landing_message`). "Already landed" is asked of `git_exec::is_landed`, never of
+bare ancestry: a squashed branch tip is not an ancestor of its target.
+
 ## Constraints
 
 - **This crate is the ONLY writer of SQLite.** Sidecars never open the DB file — they talk to the local HTTP API.
