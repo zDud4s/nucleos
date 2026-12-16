@@ -841,7 +841,7 @@ pub async fn answer_and_relaunch_widening(
     let fenced = is_fence_refusal(pool, decision_id).await;
     let without_after = super::after::wants_launch_without(state, decision_id, text).await;
     let (decision, widened) =
-        decisions::answer_widening(pool, decision_id, text, origin, widen).await?;
+        decisions::record_answer(pool, decision_id, text, origin, widen, true).await?;
     if widened.is_some() {
         return Ok(Answered {
             decision,
@@ -868,7 +868,16 @@ pub async fn answer_and_relaunch_widening(
             widened,
         });
     };
-    let relaunched = relaunch_after_answer(state, &decision, &node, text).await;
+    // With no slot free the branch stays parked and the sweep starts it (`resume_queue`).
+    let relaunched = if super::resume_queue::is_waiting(pool, &decision, &node).await {
+        None
+    } else {
+        let run = relaunch_after_answer(state, &decision, &node, text).await;
+        if let Some(job_id) = decision.tree_id.as_deref() {
+            super::resume_queue::release(pool, job_id, &node).await;
+        }
+        run
+    };
     Ok(Answered {
         decision,
         relaunched,
@@ -876,7 +885,22 @@ pub async fn answer_and_relaunch_widening(
     })
 }
 
-async fn relaunch_after_answer(
+/// Whether starting `node` again would start an agent: it has a stored launch and no live run.
+pub(super) async fn needs_agent(pool: &SqlitePool, node: &str) -> bool {
+    let run: Result<Option<Option<String>>, _> =
+        sqlx::query_scalar("SELECT run_id FROM work_nodes WHERE id = ?")
+            .bind(node)
+            .fetch_optional(pool)
+            .await;
+    if let Ok(Some(Some(run_id))) = run
+        && matches!(run_is_live(pool, &run_id).await, Ok(true))
+    {
+        return false;
+    }
+    !matches!(base_launch(pool, node).await, Ok(None))
+}
+
+pub(super) async fn relaunch_after_answer(
     state: &AppState,
     decision: &decisions::Decision,
     node: &str,

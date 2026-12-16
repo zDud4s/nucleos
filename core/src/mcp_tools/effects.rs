@@ -308,6 +308,8 @@ pub(super) const TOOL_EFFECTS: &[(&str, ToolEffect)] = &[
     // `Acts`: it adds a branch, makes its worktree and starts a paid run in it.
     ("tree_branch_start", ToolEffect::Acts),
     ("tree_launch", ToolEffect::Acts),
+    // `Acts`: it changes what a queued start waits for, so the sweep may open its paid run.
+    ("tree_pending_rebase", ToolEffect::Acts),
     ("tree_status", ToolEffect::ReadsOwn),
     ("triage_email", ToolEffect::Acts),
     // `Acts`: it deletes a branch and its worktree from the repository (a snapshot ref is kept).
