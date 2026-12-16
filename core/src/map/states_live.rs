@@ -28,7 +28,37 @@ pub const ENTITIES: &[(&str, &[&str])] = &[
     ("task_claim", &["task_claims"]),
     ("spec", &["specs"]),
     ("proposal", &["proposals"]),
+    // Not `PostgateState`: that enum spells its states unlike the log, so its live layer would read
+    // as never observed.
+    ("postgate", &["postgate_state"]),
+    ("chat_ask", &["chat_asks"]),
 ];
+
+/// What the skeleton of `kind` draws: its states, and its moves where they are declared
+/// (`transition::skeleton::SKELETONS`). A `status` table declares states only; its moves are the
+/// extractor's.
+fn skeleton_of(kind: &str, tables: &[String]) -> (Vec<String>, Vec<Move>) {
+    use crate::transition::skeleton::{KNOWN_STATES, SKELETONS};
+    let owned = |states: &[&str]| states.iter().map(|s| (*s).to_string()).collect();
+    if let Some(skeleton) = SKELETONS.iter().find(|s| s.entity == kind) {
+        let moves = skeleton
+            .transitions
+            .iter()
+            .map(|(from, to)| Move {
+                from: (*from).to_string(),
+                to: (*to).to_string(),
+            })
+            .collect();
+        return (owned(skeleton.states), moves);
+    }
+    let states = KNOWN_STATES
+        .iter()
+        .copied()
+        .chain(crate::map::states::KNOWN_STATES)
+        .find(|(table, _)| tables.iter().any(|t| t == table))
+        .map_or_else(Vec::new, |(_, states)| owned(states));
+    (states, Vec::new())
+}
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct Live {
@@ -44,9 +74,19 @@ pub struct Entity {
     /// Every state the log has ever shown for this kind; a state of the machine not in here is
     /// "never observed".
     pub observed: Vec<String>,
+    /// Every state of the entity's skeleton, observed or not.
+    pub states: Vec<String>,
+    /// Every declared move of the skeleton, walked or not.
+    pub transitions: Vec<Move>,
     pub counts: Vec<StateCount>,
     pub edges: Vec<EdgeWeight>,
     pub instances: Vec<Instance>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct Move {
+    pub from: String,
+    pub to: String,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -176,10 +216,13 @@ async fn entity(
         .bind(MAX_INSTANCES)
         .fetch_all(pool)
         .await?;
+    let (states, transitions) = skeleton_of(&kind, &tables);
     Ok(Entity {
         kind,
         tables,
         observed,
+        states,
+        transitions,
         counts: counts
             .into_iter()
             .map(|(state, count)| StateCount { state, count })
@@ -316,6 +359,26 @@ mod tests {
         assert!(claim.observed.is_empty() && claim.counts.is_empty());
         assert_eq!(claim.tables, ["task_claims"]);
         assert_eq!(of(&live, "run").observed, ["running"]);
+    }
+
+    #[tokio::test]
+    async fn every_entity_serves_its_whole_skeleton() {
+        let pool = pool().await;
+        let live = collect(&pool, 24).await.unwrap();
+        for (kind, _) in ENTITIES {
+            assert!(!of(&live, kind).states.is_empty(), "{kind} has no states");
+        }
+        for kind in ["tree_branch", "postgate", "chat_ask"] {
+            assert!(
+                !of(&live, kind).transitions.is_empty(),
+                "{kind} has no moves"
+            );
+        }
+        assert_eq!(
+            of(&live, "chat_ask").states,
+            ["pending", "answered", "expired"]
+        );
+        assert!(of(&live, "postgate").states.contains(&"bisect".to_string()));
     }
 
     #[tokio::test]

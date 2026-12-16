@@ -17,7 +17,7 @@ export function useBlocking() {
   const overview = useQuery({
     queryKey: ["waiting", "blocking", "trees"] as const,
     queryFn: () => apiFetch<{ trees: OverviewTree[] }>("/trees/overview"),
-    refetchInterval: POLL.trees,
+    refetchInterval: POLL.queue,
     enabled: touchesTrees,
     retry: false,
   });
@@ -29,7 +29,7 @@ export function useBlocking() {
       .map((t) => ({
         queryKey: ["waiting", "blocking", "job", t.id] as const,
         queryFn: () => apiFetch<TreeJob>(`/trees/${encodeURIComponent(t.id)}`),
-        refetchInterval: POLL.trees,
+        refetchInterval: POLL.queue,
         retry: false,
       })),
   });

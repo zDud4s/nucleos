@@ -13,6 +13,8 @@ export type StageId =
   | "fix"
   | "held"
   | "incident"
+  | "machine"
+  | "waiting"
   | "other";
 
 export interface StageDef {
@@ -25,19 +27,25 @@ export interface StageDef {
   aliases: readonly string[];
   /** The D6 entity a click on the stage opens. */
   entity: string;
+  /** The daemon's snapshot code sends it, so it is drawn even unnamed. Any other stage is drawn only once the data names it. */
+  daemon?: true;
 }
 
+/** How each stage name is placed; which of them are drawn comes from the data (`buildJourney`). */
 export const STAGES: readonly StageDef[] = [
-  { id: "request", label: "request", row: "main", col: 0, aliases: ["request", "intake", "pedido"], entity: "proposals" },
+  { id: "request", label: "request", row: "main", col: 0, aliases: ["request", "intake", "pedido"], entity: "proposals", daemon: true },
   { id: "spec", label: "spec", row: "main", col: 1, aliases: ["spec", "specs", "planning", "plan"], entity: "specs" },
-  { id: "work", label: "work", row: "main", col: 2, aliases: ["work", "run", "runs", "job", "jobs", "tree", "trees"], entity: "runs" },
+  { id: "work", label: "work", row: "main", col: 2, aliases: ["work", "run", "runs", "job", "jobs", "tree", "trees"], entity: "runs", daemon: true },
   { id: "gate", label: "gate", row: "main", col: 3, aliases: ["gate", "verify", "verification"], entity: "verify" },
-  { id: "merge", label: "merge", row: "main", col: 4, aliases: ["merge", "merge_queue", "vcs", "vcs_requests", "landing"], entity: "vcs_requests" },
+  { id: "merge", label: "merge", row: "main", col: 4, aliases: ["merge", "merge_queue", "vcs", "vcs_requests", "landing"], entity: "vcs_requests", daemon: true },
   { id: "master", label: "master", row: "main", col: 5, aliases: ["master"], entity: "branches" },
-  { id: "postgate", label: "postgate", row: "main", col: 6, aliases: ["postgate", "post_merge"], entity: "verify" },
+  { id: "postgate", label: "postgate", row: "main", col: 6, aliases: ["postgate", "post_merge"], entity: "verify", daemon: true },
   { id: "fix", label: "fix", row: "side", col: 3.5, aliases: ["fix", "correction"], entity: "runs" },
-  { id: "held", label: "held", row: "side", col: 4.5, aliases: ["held", "retained"], entity: "vcs_requests" },
-  { id: "incident", label: "incident", row: "side", col: 5.5, aliases: ["incident", "master_red"], entity: "task_claims" },
+  { id: "held", label: "held", row: "side", col: 4.5, aliases: ["held", "retained"], entity: "vcs_requests", daemon: true },
+  { id: "incident", label: "incident", row: "side", col: 5.5, aliases: ["incident", "master_red"], entity: "task_claims", daemon: true },
+  { id: "machine", label: "machine", row: "side", col: 1.5, aliases: ["machine"], entity: "runs" },
+  // "waiting" is a state word, so it is no alias: only a snapshot stage of that name fills it.
+  { id: "waiting", label: "waiting", row: "side", col: 2.5, aliases: [], entity: "proposals" },
 ];
 
 /** Stages the daemon names that the strip does not know: shown, never hidden. */
@@ -98,7 +106,7 @@ export interface Token {
 
 export interface StageView {
   def: StageDef;
-  /** False when no snapshot or transition ever named the stage: drawn grey, without a number. */
+  /** False when neither the snapshot nor a transition names the stage: drawn grey, without a number. */
   observed: boolean;
   count: number;
   oldestAgeS: number | null;
@@ -141,7 +149,10 @@ export function buildJourney(snapshot: OpsSnapshot | null, recent: readonly OpsT
     }
     return b;
   };
-  for (const stage of snapshot?.stages ?? []) addStage(bucket(stageForName(stage.stage) ?? "other"), stage);
+  for (const stage of snapshot?.stages ?? []) {
+    const id = stage.stage === "waiting" ? "waiting" : (stageForName(stage.stage) ?? "other");
+    addStage(bucket(id), stage);
+  }
 
   // Ids are only unique within a kind (run 5 and vcs_request 5 are different things).
   const find = (id: string, kind?: string): { stage: StageId; index: number } | null => {
@@ -222,11 +233,13 @@ export function buildJourney(snapshot: OpsSnapshot | null, recent: readonly OpsT
   }
 
   const awaiting: Token[] = [];
-  const defs = buckets.get("other")?.items.length ? [...STAGES, OTHER_STAGE] : STAGES;
+  const named = STAGES.filter((s) => s.daemon || buckets.get(s.id)?.observed);
+  const defs = buckets.get("other")?.items.length ? [...named, OTHER_STAGE] : named;
   const stages = defs.map((def): StageView => {
     const b = buckets.get(def.id);
     const tokens = (b?.items ?? []).map(toToken).sort(byUrgency);
-    awaiting.push(...tokens.filter((t) => t.state === "waiting"));
+    // A run awaiting approval sits in its own stage and in "waiting": one thing, listed once.
+    awaiting.push(...tokens.filter((t) => t.state === "waiting" && !awaiting.some((a) => a.kind === t.kind && a.id === t.id)));
     const oldest = Math.max(b?.oldest ?? -1, ...tokens.map((t) => t.ageS ?? -1));
     return {
       def,

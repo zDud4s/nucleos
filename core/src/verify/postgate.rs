@@ -21,6 +21,10 @@ use crate::verify::bisect::{Probe, Verdict};
 
 mod revert;
 
+pub use crate::transition::postgate_log::{Colour, Transition, history, record_transition};
+use crate::transition::postgate_log::{
+    REASON_COVERED, REASON_FLAKE, REASON_GATE, phase_of, read_before, record_phase,
+};
 pub use revert::{fail_revert, record_revert, restart_revert, set_fix_branch, set_revert_request};
 
 /// Directory-name prefix of the post-merge gate's worktree.
@@ -337,7 +341,11 @@ struct Row {
 }
 
 /// A JSON column that cannot be decoded reads as empty, with a warning, like `red_groups`.
-fn decode_list<T: serde::de::DeserializeOwned>(project: &str, column: &str, raw: &str) -> Vec<T> {
+pub(crate) fn decode_list<T: serde::de::DeserializeOwned>(
+    project: &str,
+    column: &str,
+    raw: &str,
+) -> Vec<T> {
     serde_json::from_str(raw).unwrap_or_else(|error| {
         tracing::warn!(
             project,
@@ -504,143 +512,6 @@ pub async fn set_running_targets(
     Ok(())
 }
 
-/// A project's post-merge gate colour, as `postgate_transitions.to_state` spells it.
-///
-/// Red means `red_groups` is not empty: the same reading `State::red_groups` gives, and the one
-/// thing every write below already sets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Colour {
-    Red,
-    Green,
-}
-
-impl Colour {
-    fn as_str(self) -> &'static str {
-        match self {
-            Colour::Red => "red",
-            Colour::Green => "green",
-        }
-    }
-}
-
-/// `postgate_transitions.reason` values.
-const REASON_GATE: &str = "gate";
-const REASON_FLAKE: &str = "flake";
-const REASON_COVERED: &str = "covered";
-
-/// What a colour-changing write reads inside its transaction, before its UPDATE.
-struct Before {
-    red: bool,
-    /// The red being closed ended with the daemon's revert of its culprit published: a revert
-    /// was started for exactly the culprit (`revert_merge_sha = culprit_sha`) and the queue
-    /// recorded its commit (`revert_sha`). Only read by the writes that turn a project green.
-    reverted: bool,
-}
-
-/// `postgate_state`: red_groups, culprit_sha, revert_merge_sha, revert_sha.
-type BeforeRow = (String, Option<String>, Option<String>, Option<String>);
-
-async fn read_before(conn: &mut sqlx::SqliteConnection, project_id: &str) -> sqlx::Result<Before> {
-    let row: Option<BeforeRow> = sqlx::query_as(
-        "SELECT red_groups, culprit_sha, revert_merge_sha, revert_sha \
-         FROM postgate_state WHERE project_id = ?",
-    )
-    .bind(project_id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    Ok(match row {
-        // No row yet: a project the gate never judged is green.
-        None => Before {
-            red: false,
-            reverted: false,
-        },
-        Some((groups, culprit, revert_merge, revert_sha)) => Before {
-            red: !decode_list::<String>(project_id, "red_groups", &groups).is_empty(),
-            reverted: revert_sha.is_some() && culprit.is_some() && culprit == revert_merge,
-        },
-    })
-}
-
-/// Appends the change to `postgate_transitions` when the colour moved, inside the caller's
-/// transaction. `Ok(false)`, nothing written, when it did not.
-///
-/// Called only after the caller's compare-and-set UPDATE affected a row, so a refused or
-/// repeated call never reaches it and cannot duplicate a row.
-// Eight plain columns of one row; a struct used once would only rename them.
-#[allow(clippy::too_many_arguments)]
-pub async fn record_transition(
-    conn: &mut sqlx::SqliteConnection,
-    project_id: &str,
-    was_red: bool,
-    to: Colour,
-    sha: Option<&str>,
-    groups: &[String],
-    reason: &str,
-    reverted: bool,
-) -> sqlx::Result<bool> {
-    if was_red == (to == Colour::Red) {
-        return Ok(false);
-    }
-    let encoded = serde_json::to_string(groups).unwrap_or_else(|_| "[]".to_owned());
-    sqlx::query(
-        "INSERT INTO postgate_transitions \
-             (project_id, at, to_state, sha, red_groups, reason, reverted) \
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(project_id)
-    .bind(chrono::Utc::now().to_rfc3339())
-    .bind(to.as_str())
-    .bind(sha)
-    .bind(encoded)
-    .bind(reason)
-    .bind(i64::from(reverted))
-    .execute(&mut *conn)
-    .await?;
-    Ok(true)
-}
-
-/// One `postgate_transitions` row, as `history` hands it to a reader.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct Transition {
-    pub at: String,
-    pub to_state: String,
-    pub sha: Option<String>,
-    pub red_groups: Vec<String>,
-    pub reason: Option<String>,
-    pub reverted: bool,
-}
-
-/// `at, to_state, sha, red_groups, reason, reverted`, as stored.
-type TransitionColumns = (String, String, Option<String>, String, Option<String>, bool);
-
-/// The newest `limit` colour changes of `project_id`, newest first.
-pub async fn history(
-    pool: &SqlitePool,
-    project_id: &str,
-    limit: i64,
-) -> sqlx::Result<Vec<Transition>> {
-    let rows: Vec<TransitionColumns> = sqlx::query_as(
-        "SELECT at, to_state, sha, red_groups, reason, reverted \
-         FROM postgate_transitions WHERE project_id = ? \
-         ORDER BY at DESC, id DESC LIMIT ?",
-    )
-    .bind(project_id)
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(at, to_state, sha, groups, reason, reverted)| Transition {
-            at,
-            to_state,
-            sha,
-            red_groups: decode_list(project_id, "red_groups", &groups),
-            reason,
-            reverted,
-        })
-        .collect())
-}
-
 /// The gate running for `sha` passed. A finish for a sha that is not the running one changes
 /// nothing and returns `false`, so a late finish cannot overwrite newer state. Writes the
 /// `→ green` transition in the same transaction when the project was red.
@@ -651,6 +522,7 @@ pub async fn history(
 pub async fn finish_green(pool: &SqlitePool, project_id: &str, sha: &str) -> sqlx::Result<bool> {
     let mut tx = crate::storage::begin_write(pool).await?;
     let before = read_before(&mut tx, project_id).await?;
+    let phase = phase_of(&mut tx, project_id).await?;
     let done = sqlx::query(
         "UPDATE postgate_state SET \
              last_green_sha = ?, \
@@ -672,6 +544,7 @@ pub async fn finish_green(pool: &SqlitePool, project_id: &str, sha: &str) -> sql
         // Dropping `tx` rolls back the (read-only) transaction.
         return Ok(false);
     }
+    record_phase(&mut tx, project_id, phase.as_deref(), "green", "gate_green").await?;
     record_transition(
         &mut tx,
         project_id,
@@ -702,6 +575,7 @@ pub async fn finish_red(
     let encoded = serde_json::to_string(groups).unwrap_or_else(|_| "[]".to_owned());
     let mut tx = crate::storage::begin_write(pool).await?;
     let before = read_before(&mut tx, project_id).await?;
+    let phase = phase_of(&mut tx, project_id).await?;
     let done = sqlx::query(
         "UPDATE postgate_state SET \
              running_sha = NULL, running_request_id = NULL, running_started_at = NULL, \
@@ -725,6 +599,14 @@ pub async fn finish_red(
     if done.rows_affected() == 0 {
         // Dropping `tx` rolls back the (read-only) transaction.
         return Ok(false);
+    }
+    // Which phase the CASE above chose. An empty group list leaves the project green: no phase.
+    if !groups.is_empty()
+        && let Some(next) = phase_of(&mut tx, project_id).await?
+        && phase.as_deref() != Some(next.as_str())
+    {
+        let from = phase.as_deref().or(Some("running"));
+        record_phase(&mut tx, project_id, from, &next, "gate_red").await?;
     }
     // An empty group list stores `red_groups = '[]'`: the colour stays green.
     let to = if groups.is_empty() {
@@ -835,6 +717,7 @@ pub async fn mark_covered(
 ) -> sqlx::Result<()> {
     let mut tx = crate::storage::begin_write(pool).await?;
     let before = read_before(&mut tx, project_id).await?;
+    let phase = phase_of(&mut tx, project_id).await?;
     sqlx::query(
         "INSERT INTO postgate_state (project_id, target, last_green_sha) VALUES (?, ?, ?) \
          ON CONFLICT(project_id) DO UPDATE SET \
@@ -852,6 +735,7 @@ pub async fn mark_covered(
     .bind(sha)
     .execute(&mut *tx)
     .await?;
+    record_phase(&mut tx, project_id, phase.as_deref(), "green", "covered").await?;
     // The upsert always affects one row; `record_transition` skips green to green itself.
     record_transition(
         &mut tx,
@@ -1074,6 +958,7 @@ pub async fn begin_bisect(
     project_id: &str,
     red_sha: &str,
 ) -> sqlx::Result<bool> {
+    let mut tx = crate::storage::begin_write(pool).await?;
     let done = sqlx::query(
         "UPDATE postgate_state SET \
              red_phase = 'bisect', probe_sha = NULL, probe_request_id = NULL, probes = '[]', \
@@ -1082,9 +967,21 @@ pub async fn begin_bisect(
     )
     .bind(project_id)
     .bind(red_sha)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(done.rows_affected() > 0)
+    if done.rows_affected() == 0 {
+        return Ok(false);
+    }
+    record_phase(
+        &mut tx,
+        project_id,
+        Some("flake_check"),
+        "bisect",
+        "recheck_red",
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Claims `sha` as the probe being run. One probe at a time: refused (`false`) while another is
@@ -1284,6 +1181,8 @@ async fn report_inner(
             None,
         )
         .await?;
+    } else {
+        record_phase(&mut tx, project_id, Some(&phase), "reported", "verdict").await?;
     }
     if revert
         && !repeats
@@ -2524,7 +2423,10 @@ mod tests {
         assert!(flake_green(&pool, "p", "r1").await.unwrap());
         assert!(!flake_green(&pool, "p", "r1").await.unwrap());
         assert_eq!(transitions(&pool).await.len(), 2);
-        assert_eq!(state_moves(&pool).await, ["flake_check>green:flake"]);
+        assert_eq!(
+            state_moves(&pool).await,
+            ["running>flake_check:gate_red", "flake_check>green:flake"]
+        );
     }
 
     async fn state_moves(pool: &SqlitePool) -> Vec<String> {
@@ -2555,7 +2457,27 @@ mod tests {
         assert!(report(&pool, "p", "r1", &verdict, "again").await.unwrap());
         assert_eq!(
             state_moves(&pool).await,
-            ["flake_check>red:repeated_culprit"]
+            [
+                "running>flake_check:gate_red",
+                "flake_check>red:repeated_culprit"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn every_red_phase_change_is_recorded() {
+        let pool = crate::testdb::fresh_pool().await;
+        red_project(&pool, "g0", "r1").await;
+        assert!(begin_bisect(&pool, "p", "r1").await.unwrap());
+        assert!(!flake_green(&pool, "p", "r1").await.unwrap());
+        mark_covered(&pool, "p", "master", "c9").await.unwrap();
+        assert_eq!(
+            state_moves(&pool).await,
+            [
+                "running>flake_check:gate_red",
+                "flake_check>bisect:recheck_red",
+                "bisect>green:covered"
+            ]
         );
     }
 

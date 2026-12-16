@@ -47,10 +47,8 @@ import {
  * **Adding a dependency that renders should mean adding a row here.** Nothing can enforce that, so
  * each row says what it stands in for rather than just naming a component.
  *
- * Two deliberate absences:
+ * One deliberate absence:
  *
- * - **The fleet canvas (`fleet/Surface.tsx`)**: it is xyflow, already covered by the workflow
- *   canvas.
  * - **Radix Tabs**: it rides the roving-focus machinery the dropdown already exercises and does not
  *   position with Popper, so it can emit nothing the `menu` surface has not proved.
  *

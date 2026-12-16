@@ -1,3 +1,4 @@
+import { leftToRight, travelPath } from "./Skeleton";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
@@ -182,5 +183,13 @@ describe("MasterDiagram", () => {
     await screen.findByText("No post-merge state machine in the code");
     await screen.findByRole("img", { name: "Commits from last green to tip" });
     expect(screen.queryByRole("img", { name: "Post-merge gate state machine" })).toBeNull();
+  });
+});
+
+describe("back links", () => {
+  it("draws a leftward segment octilinear and walks it in the direction of travel", () => {
+    const segment = { from: { x: 200, y: 40 }, to: { x: 100, y: 90 } };
+    expect(leftToRight(segment)).toEqual({ from: segment.to, to: segment.from });
+    expect(travelPath(segment).startsWith("M200 40")).toBe(true);
   });
 });

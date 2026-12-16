@@ -1,24 +1,9 @@
 // §spec diagramas-vivos D1: the strip as the owner reads and clicks it.
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import type { ReactNode } from "react";
-import type { NodeTypes, Node } from "@xyflow/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createOpsStore } from "../common/opsStore";
 import type { OpsSnapshot } from "../common/opsTypes";
 import { JourneyStrip, MAX_TOKENS } from "./JourneyStrip";
-
-// The canvas measures and pans; none of that exists in jsdom. Each node is drawn as it would be.
-vi.mock("@xyflow/react", () => ({
-  ReactFlowProvider: ({ children }: { children: ReactNode }) => <>{children}</>,
-  ReactFlow: ({ nodes, nodeTypes }: { nodes: Node[]; nodeTypes: NodeTypes }) => (
-    <div>
-      {nodes.map((node) => {
-        const Type = nodeTypes[node.type!] as unknown as (props: { id: string; data: unknown }) => ReactNode;
-        return <Type key={node.id} id={node.id} data={node.data} />;
-      })}
-    </div>
-  ),
-}));
 
 const navigate = vi.fn();
 vi.mock("@tanstack/react-router", () => ({ useRouter: () => ({ navigate }) }));
@@ -40,11 +25,26 @@ describe("JourneyStrip", () => {
   it("shows each stage's count, oldest age and tokens, folding the excess into +k", () => {
     const { container } = render(<JourneyStrip snapshot={snapshot} onOpenStage={noop} onOpenAwaiting={noop} />);
     const work = container.querySelector('[data-stage="work"]')!;
-    expect(screen.getByRole("button", { name: `work, ${items.length}` }).title).toContain("oldest 1h");
+    // The age is behind the tip; "never observed" is visible.
+    expect(container.textContent).not.toContain("oldest 1h");
+    fireEvent.focusIn(screen.getByRole("button", { name: `work, ${items.length}` }));
+    expect(container.textContent).toContain("oldest 1h");
+    expect(container.querySelector('[data-stage="request"]')!.textContent).toContain("nunca observado");
+    // Neither the daemon nor this data names it: not drawn.
+    expect(container.querySelector('[data-stage="spec"]')).toBeNull();
     expect(work.querySelectorAll("[data-token]")).toHaveLength(MAX_TOKENS);
     expect(work.textContent).toContain("+2");
-    expect(screen.getByRole("button", { name: "spec, never observed" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "request, never observed" })).toBeTruthy();
     expect(container.querySelector('[data-stage="merge"]')!.textContent).toContain("decision");
+  });
+
+  it("hands a selected stage to onSelectStage instead of opening it", () => {
+    const onOpenStage = vi.fn();
+    const onSelectStage = vi.fn();
+    render(<JourneyStrip snapshot={snapshot} onOpenStage={onOpenStage} onSelectStage={onSelectStage} onOpenAwaiting={noop} />);
+    fireEvent.click(screen.getByRole("button", { name: "merge, 1" }));
+    expect(onSelectStage).toHaveBeenCalledWith("merge");
+    expect(onOpenStage).not.toHaveBeenCalled();
   });
 
   it("makes each token its own target: a waiting one opens the queue, another its stage", () => {
@@ -86,7 +86,7 @@ describe("JourneyStrip", () => {
       act(() => {
         store.apply({
           t: "transition",
-          transition: { seq, entity_kind: "run", id: "r0", from: "work", to: "gate", cause: null, run_id: null, at: new Date().toISOString() },
+          transition: { seq, entity_kind: "run", id: "r0", from: "work", to: "merge", cause: null, run_id: null, at: new Date().toISOString() },
         });
       });
     fireEvent.click(screen.getByRole("button", { name: "pause" }));

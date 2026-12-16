@@ -8,11 +8,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use nucleos_base::wake::{self, Topic};
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use super::heavy::{self, HeavyCache};
 use crate::transition::{self, Transition};
 
 /// The wake fires on write, before the writer commits; one later look picks that row up.
@@ -28,6 +29,7 @@ pub type Line = Arc<str>;
 
 pub struct OpsHub {
     pool: SqlitePool,
+    heavy: Option<Arc<HeavyCache>>,
     /// Held while the log is read and published, and while a client is given its first lines, so
     /// each client sees every `seq` after those lines exactly once.
     gate: tokio::sync::Mutex<()>,
@@ -53,9 +55,20 @@ struct Client {
 }
 
 impl OpsHub {
+    /// A hub whose snapshots have an empty `machine` stage.
     pub fn new(pool: SqlitePool) -> Arc<Self> {
+        Self::build(pool, None)
+    }
+
+    /// A hub whose snapshots read the heavy queue through `cache`.
+    pub fn with_heavy(pool: SqlitePool, cache: Arc<HeavyCache>) -> Arc<Self> {
+        Self::build(pool, Some(cache))
+    }
+
+    fn build(pool: SqlitePool, heavy: Option<Arc<HeavyCache>>) -> Arc<Self> {
         Arc::new(Self {
             pool,
+            heavy,
             gate: tokio::sync::Mutex::new(()),
             state: std::sync::Mutex::new(State::default()),
         })
@@ -70,6 +83,8 @@ impl OpsHub {
     /// A new client. Its first lines are the rows after `since`, or a snapshot when there is no
     /// `since` to replay from.
     pub async fn subscribe(self: &Arc<Self>, since: Option<i64>) -> sqlx::Result<Subscription> {
+        // Read before the gate: a slow probe must not hold up the other clients.
+        let heavy = self.heavy_status().await;
         let _gate = self.gate.lock().await;
         let head: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM state_transitions")
             .fetch_one(&self.pool)
@@ -83,7 +98,7 @@ impl OpsHub {
                 (rows.iter().map(transition_line).collect(), after)
             }
             None => {
-                let (line, seq) = self.snapshot_line().await?;
+                let (line, seq) = self.snapshot_line(heavy.as_ref()).await?;
                 (VecDeque::from([line]), seq)
             }
         };
@@ -115,8 +130,14 @@ impl OpsHub {
         })
     }
 
-    async fn snapshot_line(&self) -> sqlx::Result<(Line, i64)> {
-        let snapshot = super::snapshot::collect(&self.pool).await?;
+    async fn heavy_status(&self) -> Option<Value> {
+        heavy::for_snapshot(self.heavy.as_ref()?).await
+    }
+
+    async fn snapshot_line(&self, heavy: Option<&Value>) -> sqlx::Result<(Line, i64)> {
+        let snapshot = super::snapshot::collect(&self.pool)
+            .await?
+            .with_machine(heavy);
         let line = json!({"t": "snapshot", "seq": snapshot.seq, "stages": snapshot.stages});
         Ok((line.to_string().into(), snapshot.seq))
     }
@@ -236,10 +257,11 @@ impl Subscription {
     }
 
     async fn fresh_snapshot(&mut self) -> Option<Line> {
+        let heavy = self.hub.heavy_status().await;
         let _gate = self.hub.gate.lock().await;
         while self.rx.try_recv().is_ok() {}
         self.lagged.store(false, Ordering::Release);
-        match self.hub.snapshot_line().await {
+        match self.hub.snapshot_line(heavy.as_ref()).await {
             Ok((line, seq)) => {
                 let mut state = self.hub.state();
                 if let Some(client) = state.clients.iter_mut().find(|c| c.id == self.id) {
@@ -329,6 +351,48 @@ mod tests {
         assert!(hub.is_running());
         drop(two);
         assert!(!hub.is_running());
+    }
+
+    #[tokio::test]
+    async fn chat_ask_and_postgate_changes_arrive_as_deltas() {
+        let pool = crate::testdb::fresh_pool().await;
+        let hub = OpsHub::new(pool.clone());
+        let mut subscription = hub.subscribe(None).await.unwrap();
+        assert_eq!(next(&mut subscription).await["t"], "snapshot");
+
+        let ask = crate::hooks::Ask {
+            id: "a1".to_owned(),
+            chat_id: "c1".to_owned(),
+            run_id: 1,
+            tool: "Bash".to_owned(),
+            detail: None,
+        };
+        crate::hooks::persist_ask(&pool, &ask).await.unwrap();
+        let line = next(&mut subscription).await;
+        assert_eq!(line["t"], "transition");
+        assert_eq!(line["entity_kind"], "chat_ask");
+        assert_eq!(line["id"], "a1");
+
+        transition::record(&pool, "postgate", "p", Some("green"), "red", "test", None)
+            .await
+            .unwrap();
+        let line = next(&mut subscription).await;
+        assert_eq!(line["entity_kind"], "postgate");
+        assert_eq!(line["to"], "red");
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_line_carries_the_cached_heavy_slots() {
+        let cache = Arc::new(HeavyCache::default());
+        let status = json!({"locks": [{"hash": "h1", "worktree": "w1", "alive": true}]});
+        cache.get(|| std::future::ready(Ok(status))).await.unwrap();
+        let hub = OpsHub::with_heavy(crate::testdb::fresh_pool().await, cache);
+
+        let line = next(&mut hub.subscribe(None).await.unwrap()).await;
+
+        let stages = line["stages"].as_array().unwrap();
+        let machine = stages.iter().find(|s| s["stage"] == "machine").unwrap();
+        assert_eq!(machine["items"][0]["id"], "h1");
     }
 
     #[tokio::test]

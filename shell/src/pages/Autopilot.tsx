@@ -1833,8 +1833,8 @@ function JobRetries() {
                 {jobId !== null && (
                   <>
                     {" "}
-                    <Link className="ap-link" to="/fleet">
-                      job {jobId} in Fleet
+                    <Link className="ap-link" to="/operation" search={{ job: Number(jobId) }}>
+                      job {jobId} in Operação
                     </Link>
                   </>
                 )}
@@ -1884,8 +1884,8 @@ function JobRow({ job }: { job: Job }) {
           disabled={cancel.isPending}
           onConfirm={() => cancel.mutate({ kind: "job", id: job.id })}
         />
-        <Link className="ap-link" to="/fleet">
-          See it in Fleet
+        <Link className="ap-link" to="/operation" search={{ job: job.id }}>
+          See it in Operação
         </Link>
       </div>
       {cancel.isError && (

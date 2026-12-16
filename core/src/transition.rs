@@ -8,6 +8,7 @@
 
 use nucleos_base::wake::{self, Topic};
 
+pub mod postgate_log;
 pub mod skeleton;
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]

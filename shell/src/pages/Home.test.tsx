@@ -66,12 +66,12 @@ describe("Home", () => {
     expect(screen.getAllByRole("article")).toHaveLength(4);
   });
 
-  it("leads to the Operation page", async () => {
+  it("leads to the Operação page", async () => {
     daemon.apiFetch.mockImplementation(daemonFetch(daemonState({})));
 
     await renderWithRouter(<Home />);
 
-    expect((await screen.findByRole("link", { name: "Operation" })).getAttribute("href")).toBe("/operation");
+    expect((await screen.findByRole("link", { name: "Operação" })).getAttribute("href")).toBe("/operation");
   });
 
   it("the headline counts the whole waiting queue", async () => {

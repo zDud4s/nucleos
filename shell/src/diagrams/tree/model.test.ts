@@ -4,7 +4,17 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { NodeTree, TreeJob } from "./data";
-import { BRANCH_HUE, branchMachine, buildTree, ladderLine, ladderTicks, layout, linkBlocked } from "./model";
+import { metroLayout, xAt } from "./metro";
+import {
+  BRANCH_HUE,
+  branchMachine,
+  buildTree,
+  deadlineOf,
+  ladderLine,
+  ladderTicks,
+  laneEvents,
+  linkBlocked,
+} from "./model";
 
 const moduleUrl = import.meta.url.startsWith("file:") ? import.meta.url : `file://${import.meta.url}`;
 const dir = fileURLToPath(new URL("./", moduleUrl));
@@ -64,8 +74,8 @@ describe("the living tree model", () => {
       ["a", "o"],
       ["branch:ui", "o"],
     ]);
-    const cols = Object.fromEntries(layout(built).map((p) => [p.node.key, p.col]));
-    expect(cols).toEqual({ r: 0, o: 1, a: 2, "branch:ui": 2 });
+    const lanes = Object.fromEntries(metroLayout(built, Date.now()).map((p) => [p.node.key, p.lane]));
+    expect(lanes).toEqual({ r: 0, o: 1, a: 2, "branch:ui": 3 });
   });
 
   it("names each wait on its own", () => {
@@ -104,10 +114,63 @@ describe("the living tree model", () => {
     expect(find(job({ ladder: { api: { fixes: 1, fix_cap: 4, rescued: false } } }), "a").ladder?.fixes).toBe(1);
   });
 
-  it("reads the ladder from the rescue question when the daemon sends none", () => {
+  it("reads the ladder and the lane events from the branch facts", () => {
+    const api = {
+      name: "api",
+      state: "fixing",
+      node_id: "a",
+      gates: [{ at: "2026-12-16T10:00:00Z", verdict: "red", failed_tests: ["x", "y", "z"] }],
+      fix_attempts: [{ at: "2026-12-16T10:05:00Z", k: 2, cap: 4 }],
+      fix_cap: 4,
+      rescue: null,
+    };
+    const node = find(job({ manifest: { branches: { api } } }), "a");
+    expect(node.ladder).toEqual({ fixes: 2, fix_cap: 4, rescued: false });
+    expect(laneEvents(api).map((e) => e.label)).toEqual(["gate ✕ 3 tests", "fix 2/4"]);
+    const rescued = { ...api, rescue: { at: "2026-12-16T10:09:00Z" } };
+    expect(find(job({ manifest: { branches: { api: rescued } } }), "a").ladder?.rescued).toBe(true);
+  });
+
+  it("never reads the ladder out of the question text", () => {
     const park = { question: "Still red after 4 automatic fixes and a rescue run." };
     const manifest = { branches: { api: { name: "api", state: "parked", node_id: "a", park } } };
-    expect(find(job({ manifest }), "a").ladder).toEqual({ fixes: 4, fix_cap: 4, rescued: true });
+    expect(find(job({ manifest }), "a").ladder).toBeNull();
+  });
+
+  it("calls a working branch stuck after an hour without recorded progress", () => {
+    const now = Date.parse("2026-12-16T12:00:00Z");
+    const at = (updated_at: string) => ({
+      ...nodes,
+      nodes: nodes.nodes.map((n) => (n.id === "a" ? { ...n, updated_at } : n)),
+    });
+    const state = (updated: string) => buildTree(job(), at(updated), now).find((n) => n.key === "a")!.state;
+    expect(state("2026-12-16T10:00:00Z")).toBe("stuck");
+    expect(state("2026-12-16T11:50:00Z")).toBe("running");
+  });
+
+  it("takes the question deadline from the daemon's times, else draws none", () => {
+    const question = { id: "d1", branch: "api", node_id: "a", question: "?" };
+    const created_at = "2026-12-16T10:00:00Z";
+    expect(deadlineOf(question)).toBeNull();
+    expect(deadlineOf({ ...question, created_at })).toBe(Date.parse("2026-12-16T12:00:00Z"));
+    expect(deadlineOf({ ...question, created_at, deadline_at: "2026-12-16T11:00:00Z" })).toBe(
+      Date.parse("2026-12-16T11:00:00Z"),
+    );
+  });
+
+  it("places forks at their real time on one shared map", () => {
+    const now = Date.parse("2026-12-16T12:00:00Z");
+    const created: Record<string, string> = {
+      r: "2026-12-15T12:00:00Z",
+      o: "2026-12-16T11:00:00Z",
+      a: "2026-12-16T11:00:00Z",
+    };
+    const timed = { ...nodes, nodes: nodes.nodes.map((n) => ({ ...n, created_at: created[n.id] })) };
+    const placed = metroLayout(buildTree(job(), timed, now), now);
+    const forks = Object.fromEntries(placed.map((p) => [p.node.key, p.forkX]));
+    expect(forks.o).toBe(xAt(Date.parse(created.o), now));
+    expect(forks.a).toBe(forks.o);
+    expect(forks.r).toBeLessThan(forks.o);
   });
 
   it("reads the merge queue, the final fix and a conflict from the manifest", () => {
