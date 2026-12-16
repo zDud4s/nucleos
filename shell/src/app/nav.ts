@@ -33,6 +33,7 @@ import {
   Scale,
   Settings,
   Users,
+  Waypoints,
   type LucideIcon,
 } from "lucide-react";
 
@@ -94,6 +95,7 @@ export const NAV: NavGroup[] = [
         own — the price of a rail whose length does not depend on the fleet.
       */
       { id: "projects", label: "Projects", path: "/projects", icon: FolderKanban },
+      { id: "operation", label: "Operation", path: "/operation", icon: Waypoints },
       { id: "autopilot", label: "Autopilot", path: "/autopilot", icon: Gauge },
       { id: "trees", label: "Trees", path: "/trees", icon: GitBranch },
       { id: "waiting", label: "Waiting", path: "/waiting", icon: Hourglass, badge: "proposals" },
