@@ -120,6 +120,19 @@ pub(super) struct TreeAbandonParams {
     pub(super) force: Option<bool>,
 }
 
+/// The body of `POST /trees/{id}/pending-rebase`, with the job id lifted out into the path.
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct TreePendingRebaseParams {
+    /// The tree job that holds the pending start.
+    pub(super) id: String,
+    /// The branch whose start is pending.
+    pub(super) branch: String,
+    /// The new base: another branch of the tree, or null (or absent) for the tree's feature branch.
+    pub(super) base: Option<String>,
+    /// Why the base changes: a short sentence, kept in the start log.
+    pub(super) reason: String,
+}
+
 /// The body of `POST /tree-decisions/{id}/answer`, with the decision id lifted out into the path.
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct DecisionAnswerParams {

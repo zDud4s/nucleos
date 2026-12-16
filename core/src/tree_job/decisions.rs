@@ -712,6 +712,19 @@ pub async fn answer_widening(
     origin: &str,
     widen: Option<&[String]>,
 ) -> Result<(Decision, Option<Vec<String>>), DecisionError> {
+    record_answer(pool, decision_id, text, origin, widen, false).await
+}
+
+/// [`answer_widening`]; with `queue_if_full`, for a caller that will start the node again, a branch
+/// no slot is free for stays parked with the answer queued on it (`resume_queue`).
+pub(super) async fn record_answer(
+    pool: &SqlitePool,
+    decision_id: &str,
+    text: &str,
+    origin: &str,
+    widen: Option<&[String]>,
+    queue_if_full: bool,
+) -> Result<(Decision, Option<Vec<String>>), DecisionError> {
     let found: Option<Decision> = sqlx::query_as(select_decisions!("WHERE id = ?"))
         .bind(decision_id)
         .fetch_optional(pool)
@@ -732,7 +745,20 @@ pub async fn answer_widening(
     // A paused landing's question: only the owner's `approve` or `reject` is written.
     let land = super::land_owner::check_answer(pool, &decision, text, origin, widen).await?;
     let at = now();
-    let (resumed, widened) = resumed_manifest(pool, &decision, text, origin, widen, &at).await?;
+    let (mut resumed, widened) =
+        resumed_manifest(pool, &decision, text, origin, widen, &at).await?;
+    // A widening goes back to the merge and starts no agent. `admission` is held to the commit.
+    let (mut held, mut admission) = (false, None);
+    if queue_if_full
+        && widened.is_none()
+        && let Some(tree_id) = decision.tree_id.as_deref()
+        && let Some(node_id) = decision.node_id.as_deref()
+        && let Some(manifest) = resumed.take()
+    {
+        let settled =
+            super::resume_queue::settle(pool, tree_id, node_id, manifest, text, origin).await?;
+        (resumed, held, admission) = (Some(settled.manifest), settled.held, settled.admission);
+    }
 
     // Nothing below may ask the pool for a connection while `tx` holds one.
     let mut tx = pool.begin().await?;
@@ -757,9 +783,11 @@ pub async fn answer_widening(
         write_manifest(&mut tx, tree_id, manifest, &at).await?;
     }
     tx.commit().await?;
+    drop(admission);
     crate::decision_events::kick::notify();
     journal_answered(pool, &decision, origin, text).await;
     if resumed.is_some()
+        && !held
         && let Some(node_id) = decision.node_id.as_deref()
     {
         super::journal_facts::unpark(pool, node_id, &decision.id, origin, text).await;
