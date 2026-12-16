@@ -673,24 +673,83 @@ fn docs_clean_path(path: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
-/// How much of each string of a refused call's input the fence keeps in `shadow_decisions`.
-const FENCE_INPUT_CHARS: usize = 2048;
+/// The most bytes the whole stored `tool_input` of a refused call may take in `shadow_decisions`.
+const FENCE_INPUT_BYTES: usize = 2048;
+
+/// The most bytes one value takes, JSON-escaped, once the input has to be cut.
+const FENCE_VALUE_BYTES: usize = 512;
+
+/// The keys that say which call it was: they go in first when the input has to be cut.
+const FENCE_IDENTITY_KEYS: [&str; 6] = [
+    "file_path",
+    "notebook_path",
+    "path",
+    "command",
+    "pattern",
+    "url",
+];
 
 /// The `reason` a fence refusal is stored under: the marker, not the sentence the run was told.
 pub(super) const NODE_SCOPE_REASON: &str = "node_scope";
 
-fn capped_for_fence(value: &Value) -> Value {
-    match value {
-        Value::String(text) => {
-            Value::String(crate::judge::trim_two_thirds(text, FENCE_INPUT_CHARS))
+/// `stored` (the row's redacted JSON) within `FENCE_INPUT_BYTES`, still JSON. One that already fits
+/// is kept as it is. A cut one is marked `_truncated` and holds as many entries as fit, the identity
+/// keys first; an input that is not an object keeps the two ends of its text under `_input`.
+fn capped_for_fence(stored: String) -> String {
+    if stored.len() <= FENCE_INPUT_BYTES {
+        return stored;
+    }
+    let mut kept = serde_json::Map::new();
+    kept.insert("_truncated".to_owned(), Value::Bool(true));
+    match serde_json::from_str::<Value>(&stored) {
+        Ok(Value::Object(input)) => {
+            let identity = FENCE_IDENTITY_KEYS
+                .iter()
+                .filter_map(|key| input.get_key_value(*key));
+            let others = input.iter().filter(|(key, _)| {
+                key.as_str() != "_truncated" && !FENCE_IDENTITY_KEYS.contains(&key.as_str())
+            });
+            // The size of `kept` serialized, counted entry by entry.
+            let mut size = r#"{"_truncated":true}"#.len();
+            for (key, value) in identity.chain(others) {
+                let value = match value {
+                    Value::String(text) => Value::String(cut_for_fence(text)),
+                    nested @ (Value::Array(_) | Value::Object(_)) => {
+                        let text = nested.to_string();
+                        if text.len() <= FENCE_VALUE_BYTES {
+                            nested.clone()
+                        } else {
+                            Value::String(cut_for_fence(&text))
+                        }
+                    }
+                    scalar => scalar.clone(),
+                };
+                // `,"key":value`
+                let entry =
+                    Value::from(key.as_str()).to_string().len() + value.to_string().len() + 2;
+                if size + entry <= FENCE_INPUT_BYTES {
+                    size += entry;
+                    kept.insert(key.clone(), value);
+                }
+            }
         }
-        Value::Array(items) => Value::Array(items.iter().map(capped_for_fence).collect()),
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(key, value)| (key.clone(), capped_for_fence(value)))
-                .collect(),
-        ),
-        other => other.clone(),
+        _ => {
+            kept.insert("_input".to_owned(), Value::String(cut_for_fence(&stored)));
+        }
+    }
+    Value::Object(kept).to_string()
+}
+
+/// `text` cut until it takes at most `FENCE_VALUE_BYTES` as a JSON string: escapes and multi-byte
+/// characters count for what they weigh.
+fn cut_for_fence(text: &str) -> String {
+    let mut chars = FENCE_VALUE_BYTES;
+    loop {
+        let cut = crate::judge::trim_two_thirds(text, chars);
+        if Value::from(cut.as_str()).to_string().len() <= FENCE_VALUE_BYTES {
+            return cut;
+        }
+        chars = chars * 3 / 4;
     }
 }
 
@@ -712,13 +771,15 @@ pub(super) async fn record_fence_refusal(
         culprit: None,
         segments: Vec::new(),
     };
-    let row = crate::governance::shadow::DecisionRow::new(
+    let mut row = crate::governance::shadow::DecisionRow::new(
         run_id,
         &payload.tool_name,
-        &capped_for_fence(&payload.tool_input),
+        &payload.tool_input,
         &classification,
         state.github.policy.digest(),
     );
+    // Cut after `new`, whose redaction can lengthen a string.
+    row.tool_input = capped_for_fence(row.tool_input);
     // Queued for the telemetry writer: the refusal does not wait for the database.
     crate::telemetry_writer::writer_for(&state.pool)
         .decision(row, false)
