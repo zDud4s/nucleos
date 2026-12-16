@@ -452,6 +452,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "move_occurrence",
     },
     RouteEntry {
+        method: "POST",
+        path: "/calendar/events/{id}/split",
+        purpose: "Split event.",
+        body: Body::Shapeless("SplitRequest"),
+        handler: "split_event",
+    },
+    RouteEntry {
         method: "GET",
         path: "/capture-digests",
         purpose: "Get capture digests.",
