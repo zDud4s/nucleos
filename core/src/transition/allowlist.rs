@@ -27,7 +27,6 @@ pub const BASELINE: &[(&str, usize)] = &[
     ("execution/job/spawn.rs", 2),
     ("execution/job/store.rs", 5),
     ("execution/worktree/registry.rs", 1),
-    ("hooks/asks.rs", 2),
     ("hooks/skip.rs", 2),
     ("knowledge/cover.rs", 3),
     ("knowledge/decide.rs", 10),

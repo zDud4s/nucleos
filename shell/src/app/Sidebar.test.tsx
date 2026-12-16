@@ -44,14 +44,14 @@ describe("Sidebar", () => {
     }
   });
 
-  it("draws Projects as a plain row in Operate, right after Fleet", async () => {
+  it("draws Projects as a plain row in Operate, right after Home", async () => {
     const { container } = await renderWithRouter(<Sidebar />);
 
     const operate = screen.getByRole("list", { name: "Operate" });
     const labels = Array.from(operate.querySelectorAll<HTMLElement>("[data-nav-path]")).map(
       (link) => link.textContent,
     );
-    expect(labels.slice(0, 3)).toEqual(["Home", "Fleet", "Projects"]);
+    expect(labels.slice(0, 3)).toEqual(["Home", "Projects", "Operação"]);
     expect(screen.getByRole("link", { name: "Projects" }).getAttribute("href")).toBe("/projects");
     // No group of its own, and no disclosure beside it.
     expect(container.querySelector("#nav-group-projects")).toBeNull();
@@ -75,9 +75,9 @@ describe("Sidebar", () => {
   });
 
   it("marks the page you are on, and only that one", async () => {
-    await renderWithRouter(<Sidebar />, { initialPath: "/fleet" });
+    await renderWithRouter(<Sidebar />, { initialPath: "/operation" });
 
-    expect(screen.getByRole("link", { name: "Fleet" }).getAttribute("aria-current")).toBe("page");
+    expect(screen.getByRole("link", { name: "Operação" }).getAttribute("aria-current")).toBe("page");
     expect(screen.getByRole("link", { name: "Runs" }).getAttribute("aria-current")).toBeNull();
     // `/` is exempt from the prefix rule: every path starts with it, and Home
     // lighting up on every page would say "you are nowhere in particular".
@@ -102,7 +102,7 @@ describe("Sidebar", () => {
     const home = screen.getByRole("link", { name: "Home" });
     home.focus();
     fireEvent.keyDown(home, { key: "ArrowDown" });
-    expect(document.activeElement).toBe(screen.getByRole("link", { name: "Fleet" }));
+    expect(document.activeElement).toBe(screen.getByRole("link", { name: "Projects" }));
 
     // Up from the first item lands on the last one — System, at the bottom of
     // the footer — rather than dropping focus out of the rail entirely.

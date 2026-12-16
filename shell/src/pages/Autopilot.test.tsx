@@ -874,7 +874,7 @@ describe("Autopilot - the trigger brakes say which of them the núcleo reads", (
     const list = await screen.findByRole("list", { name: "Job item retries" });
     expect(within(list).getByText(/summary 1/)).toBeDefined();
     expect(within(list).queryByText(/summary 2/)).toBeNull();
-    expect(within(list).getByRole("link", { name: "job 41 in Fleet" }).getAttribute("href")).toBe("/fleet");
+    expect(within(list).getByRole("link", { name: "job 41 in Operação" }).getAttribute("href")).toBe("/operation?job=41");
     expect(daemon.apiFetch).toHaveBeenCalledWith("/feed?scope=all&kind=job_item_retry&limit=10");
     first.unmount();
 

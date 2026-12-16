@@ -14,7 +14,6 @@
 import {
   Activity,
   Bot,
-  Boxes,
   Brain,
   Calendar,
   ChartColumnStacked,
@@ -22,7 +21,6 @@ import {
   Files,
   FolderKanban,
   Gauge,
-  GitBranch,
   Globe,
   Hourglass,
   LayoutDashboard,
@@ -88,16 +86,14 @@ export const NAV: NavGroup[] = [
     label: "Operate",
     items: [
       { id: "home", label: "Home", path: "/", icon: LayoutDashboard },
-      { id: "fleet", label: "Fleet", path: "/fleet", icon: Boxes },
       /*
         One row, the roster page, and never the projects themselves: those are the
         switcher's. A project reached from here is one more click than a row of its
         own — the price of a rail whose length does not depend on the fleet.
       */
       { id: "projects", label: "Projects", path: "/projects", icon: FolderKanban },
-      { id: "operation", label: "Operation", path: "/operation", icon: Waypoints },
+      { id: "operation", label: "Operação", path: "/operation", icon: Waypoints },
       { id: "autopilot", label: "Autopilot", path: "/autopilot", icon: Gauge },
-      { id: "trees", label: "Trees", path: "/trees", icon: GitBranch },
       { id: "waiting", label: "Waiting", path: "/waiting", icon: Hourglass, badge: "proposals" },
       { id: "runs", label: "Runs", path: "/runs", icon: Activity },
       /** Trends over the runs above: cost, tokens, gate, deliveries, quota — by UTC day. */

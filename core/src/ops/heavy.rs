@@ -2,6 +2,7 @@
 //! number of pollers costs one Python process per [`TTL`].
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -66,6 +67,21 @@ pub async fn status() -> Result<Value, String> {
     }
     serde_json::from_slice(&output.stdout)
         .map_err(|error| format!("heavy.py status is not JSON: {error}"))
+}
+
+/// How long a snapshot waits for the queue before going out without it.
+const SNAPSHOT_WAIT: Duration = Duration::from_secs(2);
+
+/// The cached status for the `machine` stage. `None` when `heavy.py` fails or takes longer than
+/// [`SNAPSHOT_WAIT`]; a slow probe goes on and fills the cache for the next reader.
+pub async fn for_snapshot(cache: &Arc<HeavyCache>) -> Option<Value> {
+    let cache = cache.clone();
+    let probe = tokio::spawn(async move { cache.get(status).await });
+    tokio::time::timeout(SNAPSHOT_WAIT, probe)
+        .await
+        .ok()?
+        .ok()?
+        .ok()
 }
 
 #[cfg(test)]

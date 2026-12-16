@@ -1,9 +1,19 @@
 //! The one-request aggregate behind the journey diagram (§4.3): what is live in each stage, how
 //! long the oldest has been there and why the stopped ones wait. Read only; `seq` is read before
 //! the counts, so a count is never older than its `seq`.
+//!
+//! Beyond the journey stages, additive to the contract in [`crate::ops`]:
+//! - `waiting` (D3): what waits on a person, one item per thing of the five families. `kind` is
+//!   `chat_ask`, `proposal`, `run`, `decision` or `vcs_request`; `label` is what is asked.
+//! - `gate` (D5): queued and running verify units (`kind` `verify_run`), with their `priority`.
+//! - `machine` (D5): the heavy slots held on this machine (`kind` `heavy_slot`), from the cached
+//!   `heavy.py status`. No transition announces it; empty when `heavy.py` does not answer.
 
 use serde::Serialize;
+use serde_json::Value;
 use sqlx::{SqliteConnection, SqlitePool};
+
+use super::waiting;
 
 /// Items listed per stage; `count` still counts all of them.
 pub const MAX_ITEMS: usize = 200;
@@ -34,6 +44,43 @@ pub struct Item {
     pub label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cause: Option<&'static str>,
+    /// Queue priority of a verify unit; smaller is more urgent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i64>,
+}
+
+impl Snapshot {
+    /// Adds the `machine` stage. Apart from [`collect`] because it comes from a process, not from
+    /// the database, and must be fetched before any lock is taken.
+    pub fn with_machine(mut self, heavy: Option<&Value>) -> Self {
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |now| now.as_secs() as i64);
+        self.stages.push(stage("machine", machine(heavy, now_s)));
+        self
+    }
+}
+
+fn machine(heavy: Option<&Value>, now_s: i64) -> Vec<Item> {
+    let locks = heavy.and_then(|heavy| heavy["locks"].as_array());
+    locks
+        .into_iter()
+        .flatten()
+        .filter_map(|lock| {
+            let state = if lock["alive"].as_bool() == Some(false) {
+                "stuck"
+            } else {
+                "running"
+            };
+            let row = (
+                lock["hash"].as_str()?.to_owned(),
+                state.to_owned(),
+                lock["worktree"].as_str().map(str::to_owned),
+                lock["acquired"].as_f64().map(|at| now_s - at as i64),
+            );
+            Some(item("heavy_slot", row))
+        })
+        .collect()
 }
 
 /// `id, state, label, age in seconds`.
@@ -48,13 +95,14 @@ fn item(kind: &'static str, (id, state, label, age_s): Row) -> Item {
         age_s: age_s.map(|age| age.max(0)),
         label,
         cause,
+        priority: None,
     }
 }
 
 fn cause_of(state: &str) -> Option<&'static str> {
     match state {
         "awaiting_approval" => Some("approval"),
-        "awaiting_owner" => Some("decision"),
+        "awaiting_owner" | "awaiting_decision" => Some("decision"),
         "queued" => Some("queue"),
         "waiting_slot" => Some("slot"),
         "waiting_held" | "held" => Some("held"),
@@ -97,7 +145,9 @@ pub async fn collect(pool: &SqlitePool) -> sqlx::Result<Snapshot> {
     let merge = merge_queue(&mut tx).await?;
     let mut postgate = Vec::new();
     post_merge(&mut tx, &mut postgate, &mut incident, &mut held).await?;
+    let gate = verify_units(&mut tx).await?;
     drop(tx);
+    let waiting = waiting_on_a_person(pool).await?;
 
     Ok(Snapshot {
         seq,
@@ -110,8 +160,61 @@ pub async fn collect(pool: &SqlitePool) -> sqlx::Result<Snapshot> {
             stage("postgate", postgate),
             stage("held", held),
             stage("incident", incident),
+            stage("waiting", waiting),
+            stage("gate", gate),
         ],
     })
+}
+
+/// The `/waiting` listing as stage items.
+async fn waiting_on_a_person(pool: &SqlitePool) -> sqlx::Result<Vec<Item>> {
+    let listed = waiting::list_waiting_items(pool).await?;
+    let since: Vec<&str> = listed.iter().map(|wait| wait.since.as_str()).collect();
+    // One query for every age, so the timestamps are read the way SQLite wrote them.
+    let ages: Vec<Option<i64>> = sqlx::query_scalar(
+        "SELECT CAST((julianday('now') - julianday(value)) * 86400 AS INTEGER)
+           FROM json_each(?) ORDER BY key",
+    )
+    .bind(serde_json::Value::from(since).to_string())
+    .fetch_all(pool)
+    .await?;
+    Ok(listed
+        .into_iter()
+        .zip(ages)
+        .map(|(wait, age_s)| {
+            let (kind, state) = match wait.family {
+                "asks" => ("chat_ask", "awaiting_approval"),
+                "proposals" => ("proposal", "awaiting_approval"),
+                "runs_awaiting_approval" => ("run", "awaiting_approval"),
+                "tree_decisions" => ("decision", "awaiting_decision"),
+                _ => ("vcs_request", "awaiting_owner"),
+            };
+            item(kind, (wait.id, state.to_owned(), Some(wait.title), age_s))
+        })
+        .collect())
+}
+
+/// Queued and running apart, so each uses its partial index.
+async fn verify_units(conn: &mut SqliteConnection) -> sqlx::Result<Vec<Item>> {
+    type UnitRow = (String, String, Option<String>, Option<i64>, Option<i64>);
+    let rows: Vec<UnitRow> = sqlx::query_as(
+        "SELECT CAST(id AS TEXT), status, COALESCE(group_name, kind),
+                CAST(unixepoch('now') - enqueued_ms / 1000 AS INTEGER), priority
+           FROM verify_runs WHERE status = 'queued'
+         UNION ALL
+         SELECT CAST(id AS TEXT), status, COALESCE(group_name, kind),
+                CAST((julianday('now') - julianday(started_at)) * 86400 AS INTEGER), priority
+           FROM verify_runs WHERE status = 'running'",
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, state, label, age_s, priority)| Item {
+            priority,
+            ..item("verify_run", (id, state, label, age_s))
+        })
+        .collect())
 }
 
 async fn runs(conn: &mut SqliteConnection) -> sqlx::Result<Vec<Item>> {
@@ -331,6 +434,77 @@ mod tests {
         assert_eq!(of(&snapshot, "incident").items[0].state, "red");
         assert_eq!(of(&snapshot, "merge").count, 0);
         assert_eq!(of(&snapshot, "merge").oldest_age_s, None);
+    }
+
+    #[tokio::test]
+    async fn the_snapshot_lists_what_waits_on_a_person() {
+        let pool = crate::testdb::fresh_pool().await;
+        exec(
+            &pool,
+            "INSERT INTO runs (id, project_id, prompt, status, created_at)
+             VALUES (1, 'p', 'x', 'awaiting_approval', datetime('now', '-1 hour'))",
+        )
+        .await;
+        exec(
+            &pool,
+            "INSERT INTO chat_asks (id, chat_id, run_id, tool, status, created_at)
+             VALUES ('a1', 'c1', 1, 'Bash', 'pending', datetime('now', '-60 seconds'))",
+        )
+        .await;
+
+        let snapshot = collect(&pool).await.unwrap();
+
+        let waiting = of(&snapshot, "waiting");
+        assert_eq!(waiting.count, 2);
+        assert_eq!(waiting.items[0].kind, "run");
+        assert!(waiting.items[0].age_s.unwrap() >= 3_590);
+        assert_eq!(waiting.items[1].kind, "chat_ask");
+        assert_eq!(waiting.items[1].id, "a1");
+        assert_eq!(waiting.items[1].label.as_deref(), Some("Bash"));
+        assert_eq!(waiting.items[1].cause, Some("approval"));
+    }
+
+    #[tokio::test]
+    async fn the_gate_stage_lists_queued_and_running_verify_units() {
+        let pool = crate::testdb::fresh_pool().await;
+        for (id, status) in [(1, "queued"), (2, "running"), (3, "passed")] {
+            exec(
+                &pool,
+                &format!(
+                    "INSERT INTO verify_runs (id, worktree, scope, origin, requested_by, group_name,
+                                              argv, status, priority, enqueued_ms, started_at,
+                                              finished_at, duration_ms)
+                     VALUES ({id}, 'w', 'full', 'run', 'r', 'core', '[]', '{status}', 2,
+                             unixepoch('now') * 1000, datetime('now'), datetime('now'), 0)"
+                ),
+            )
+            .await;
+        }
+
+        let snapshot = collect(&pool).await.unwrap();
+
+        let gate = of(&snapshot, "gate");
+        assert_eq!(gate.count, 2);
+        let queued = gate.items.iter().find(|item| item.id == "1").unwrap();
+        assert_eq!(queued.cause, Some("queue"));
+        assert_eq!(queued.priority, Some(2));
+        assert_eq!(queued.label.as_deref(), Some("core"));
+    }
+
+    #[test]
+    fn the_machine_stage_lists_heavy_slots_and_is_empty_without_an_answer() {
+        let heavy = serde_json::json!({"locks": [
+            {"hash": "h1", "worktree": "w1", "alive": true, "acquired": 100.0},
+            {"hash": "h2", "worktree": "w2", "alive": false},
+        ]});
+
+        let items = machine(Some(&heavy), 160);
+
+        assert_eq!(items[0].state, "running");
+        assert_eq!(items[0].age_s, Some(60));
+        assert_eq!(items[1].state, "stuck");
+        assert_eq!(items[1].age_s, None);
+        assert!(machine(None, 160).is_empty());
     }
 
     #[test]

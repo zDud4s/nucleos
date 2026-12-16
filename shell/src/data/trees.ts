@@ -1,10 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch, apiText } from "./client";
 import { keys } from "./keys";
-import { POLL } from "./poll";
 
 /**
- * The trees screen and the briefing: the daemon's journal, read as structured data.
+ * The trees and the briefing: the daemon's journal, read as structured data.
  *
  * The daemon sends facts (counts, durations, titles); the sentences the owner reads are composed
  * here, in English, by the `compose*` functions below.
@@ -74,14 +73,6 @@ export interface Tree {
   branches: TreeBranch[];
 }
 
-export function useTrees() {
-  return useQuery({
-    queryKey: keys.trees.all,
-    queryFn: async () => (await apiFetch<{ trees: Tree[] }>("/journal/trees")).trees,
-    refetchInterval: POLL.trees,
-  });
-}
-
 /* ------------------------------------------------------------ briefing -- */
 
 export interface BriefingTreeLine {
@@ -148,12 +139,11 @@ export interface BriefingSnapshot {
   briefing: Briefing;
 }
 
-/** Opening the briefing stores a snapshot, so it is read once per visit and then refreshed on the poll. */
-export function useBriefing(enabled = true, poll = true) {
+/** Opening the briefing stores a snapshot, so it is read once per visit. */
+export function useBriefing(enabled = true) {
   return useQuery({
     queryKey: keys.trees.briefing,
     queryFn: () => apiFetch<BriefingSnapshot>("/journal/briefing"),
-    refetchInterval: poll ? POLL.trees : false,
     enabled,
   });
 }
@@ -164,6 +154,23 @@ export function useBriefingSnapshot(id: number | null) {
     queryKey: keys.trees.snapshot(id ?? -1),
     queryFn: () => apiFetch<BriefingSnapshot>(`/journal/briefing/${id}`),
     enabled: id !== null,
+  });
+}
+
+/** Ends a tree. The daemon refuses with 409 while branches are live, unless `force`. */
+export function useAbandonTree() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, reason, force }: { id: string; reason: string; force: boolean }) =>
+      apiFetch<{ id: string; state: string }>(`/trees/${encodeURIComponent(id)}/abandon`, {
+        method: "POST",
+        body: JSON.stringify({ reason, force }),
+      }),
+    retry: false,
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: keys.trees.all });
+      void queryClient.invalidateQueries({ queryKey: ["tree-diagram"] });
+    },
   });
 }
 

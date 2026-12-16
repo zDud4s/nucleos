@@ -54,15 +54,26 @@ function branch(from: Pt, to: Pt): Pt[] {
   return [from, { x: to.x - side * 10, y: from.y }, { x: to.x, y: from.y + 10 }, to];
 }
 
+const viewOf = (journey: Journey, id: StageId) => journey.stages.find((s) => s.def.id === id);
+
+/** The main-row stages this journey draws, left to right. */
+const drawnMain = (journey: Journey): StageId[] => MAIN.filter((id) => viewOf(journey, id) !== undefined);
+
+/** Links only ever join two drawn stages; a red incident blocks the one out of merge. */
 export function stageLinks(journey: Journey): Link[] {
-  const at = (id: StageId) => circleCentre(journey.stages.find((s) => s.def.id === id)!);
+  const at = (id: StageId) => circleCentre(viewOf(journey, id)!);
   const red = journey.stages.some((s) => s.def.id === "incident" && s.count > 0);
-  const main = MAIN.slice(1).map((to, i) => ({
-    key: `${MAIN[i]}>${to}`,
-    points: [at(MAIN[i]), at(to)],
-    blocked: red && to === "master",
+  const ids = drawnMain(journey);
+  const main = ids.slice(1).map((to, i) => ({
+    key: `${ids[i]}>${to}`,
+    points: [at(ids[i]), at(to)],
+    blocked: red && ids[i] === "merge",
   }));
-  const side = BRANCHES.map(([from, to]) => ({ key: `${from}>${to}`, points: branch(at(from), at(to)), blocked: false }));
+  const side = BRANCHES.filter((pair) => pair.every((id) => viewOf(journey, id) !== undefined)).map(([from, to]) => ({
+    key: `${from}>${to}`,
+    points: branch(at(from), at(to)),
+    blocked: false,
+  }));
   return [...main, ...side];
 }
 
@@ -95,9 +106,9 @@ export function cometPoints(journey: Journey, row: OpsTransition): Pt[] | null {
   if (forward !== undefined) return forward.points;
   const back = links.find((l) => l.key === `${to}>${from}`);
   if (back !== undefined) return [...back.points].reverse();
-  if (MAIN.includes(from) && MAIN.includes(to)) {
-    const end = (id: StageId) => circleCentre(journey.stages.find((s) => s.def.id === id)!);
-    return [end(from), end(to)];
+  const ids = drawnMain(journey);
+  if (ids.includes(from) && ids.includes(to)) {
+    return [circleCentre(viewOf(journey, from)!), circleCentre(viewOf(journey, to)!)];
   }
   return null;
 }

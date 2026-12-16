@@ -67,7 +67,13 @@ export function KnownRow({ row, decisions }: KnownRowProps) {
           ) : (
             <>
               distilled from{" "}
-              {origin.job === null ? "a job" : <Link to="/fleet">job #{origin.job}</Link>}
+              {origin.job === null ? (
+                "a job"
+              ) : (
+                <Link to="/operation" search={{ job: origin.job }}>
+                  job #{origin.job}
+                </Link>
+              )}
             </>
           )}
           {origin.chat === null && origin.causeLabel !== null && <> · {origin.causeLabel}</>}
@@ -97,7 +103,9 @@ export function KnownRow({ row, decisions }: KnownRowProps) {
                   run {ref.id}
                 </Link>
               ) : ref.t === "job" ? (
-                <Link to="/fleet">job #{ref.id}</Link>
+                <Link to="/operation" search={{ job: Number(ref.id) }}>
+                  job #{ref.id}
+                </Link>
               ) : ref.t === "knowledge" && knowledgeId(ref.id) !== null ? (
                 <Button
                   variant="quiet"

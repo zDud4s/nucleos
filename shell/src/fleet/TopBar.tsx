@@ -11,9 +11,10 @@ export interface TopBarProps {
   onProject(project: string | null): void;
   onlyActive: boolean;
   onOnlyActive(value: boolean): void;
-  follow: boolean;
-  onFollow(value: boolean): void;
-  onFit(): void;
+  /** Follow and Fit move a canvas; a view without one leaves these three out. */
+  follow?: boolean;
+  onFollow?(value: boolean): void;
+  onFit?(): void;
 }
 
 const CONNECTION_TEXT: Record<ConnectionState, string> = {
@@ -55,20 +56,24 @@ export function TopBar({ project, onProject, onlyActive, onOnlyActive, follow, o
       </Field>
       <Switch label="Active only" checked={onlyActive} onChange={onOnlyActive} />
       <span className="fleet-grow" />
-      <Tip tip="Keep the newest activity in view" shortcut="L">
-        {({ tipId }) => (
-          <Button aria-pressed={follow} aria-describedby={tipId} onClick={() => onFollow(!follow)}>
-            Follow
-          </Button>
-        )}
-      </Tip>
-      <Tip tip="Fit every node on screen" shortcut="F">
-        {({ tipId }) => (
-          <Button aria-describedby={tipId} onClick={onFit}>
-            Fit
-          </Button>
-        )}
-      </Tip>
+      {onFollow !== undefined && (
+        <Tip tip="Keep the newest activity in view" shortcut="L">
+          {({ tipId }) => (
+            <Button aria-pressed={follow} aria-describedby={tipId} onClick={() => onFollow(!follow)}>
+              Follow
+            </Button>
+          )}
+        </Tip>
+      )}
+      {onFit !== undefined && (
+        <Tip tip="Fit every node on screen" shortcut="F">
+          {({ tipId }) => (
+            <Button aria-describedby={tipId} onClick={onFit}>
+              Fit
+            </Button>
+          )}
+        </Tip>
+      )}
       {house !== undefined && (
         <span className="fleet-slots">
           slots

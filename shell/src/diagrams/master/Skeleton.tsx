@@ -11,7 +11,8 @@ import {
   LinkPath,
   OuterArc,
   hueFor,
-  octilinearPath,
+  octilinearVertices,
+  roundedPath,
   type OpsStore,
   type StateKey,
 } from "../common";
@@ -85,6 +86,18 @@ export function placeMachine(machine: StateMachine): Placed {
   return { nodes, links, width, height: bottom + 48 + lanes * 10 };
 }
 
+/** A segment ordered left to right, the only direction the shared octilinear geometry handles. */
+export function leftToRight({ from, to }: { from: Point; to: Point }) {
+  return from.x <= to.x ? { from, to } : { from: to, to: from };
+}
+
+/** The drawn geometry of a segment, walked in the direction of travel. */
+export function travelPath(segment: { from: Point; to: Point }): string {
+  const { from, to } = leftToRight(segment);
+  const points = octilinearVertices(from, to);
+  return roundedPath(from === segment.from ? points : points.reverse());
+}
+
 export function MachineSkeleton({
   placed,
   current,
@@ -105,10 +118,9 @@ export function MachineSkeleton({
       viewBox={`0 0 ${placed.width} ${placed.height}`}
     >
       {[...placed.links].map(([key, segments]) => (
-        <g key={key}>
-          <title>{key.replace(">", " to ")}</title>
+        <g key={key} aria-label={key.replace(">", " to ")}>
           {segments.map((segment, i) => (
-            <LinkPath key={i} from={segment.from} to={segment.to} linkKey={key} />
+            <LinkPath key={i} {...leftToRight(segment)} linkKey={key} />
           ))}
         </g>
       ))}
@@ -121,9 +133,9 @@ export function MachineSkeleton({
             data-node={stateLabel(node.id)}
             data-current={on}
             aria-current={on ? "step" : undefined}
+            aria-label={on ? `${stateLabel(node.id)}: current` : stateLabel(node.id)}
           >
-            <title>{on ? `${stateLabel(node.id)}: current` : stateLabel(node.id)}</title>
-            <circle cx={node.x} cy={node.y} r={R} fill={on ? hue : "none"} fillOpacity={0.3} stroke={hue} strokeWidth={on ? 3 : 1.5} />
+            <circle cx={node.x} cy={node.y} r={R} fill={on ? hue : "none"} stroke={hue} strokeWidth={on ? 3 : 1.5} />
             {/* `held` waits inside a second ring, so it never reads as `idle` (trap 7). */}
             {key === "held" ? <circle cx={node.x} cy={node.y} r={R - 6} fill="none" stroke={hue} strokeWidth={1.5} data-held="true" /> : null}
             {/* `covered` is a tip nobody tested, never a tick (trap 6). */}
@@ -144,7 +156,7 @@ export function MachineSkeleton({
           if (row.entity_kind !== "postgate" || row.from === null) return null;
           const segments = placed.links.get(`${stateKey(row.from)}>${stateKey(row.to)}`);
           if (!segments) return null;
-          return segments.map((s) => octilinearPath(s.from, s.to)).join(" ");
+          return segments.map(travelPath).join(" ");
         }}
       />
     </svg>

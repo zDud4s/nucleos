@@ -67,16 +67,16 @@ export function TeamRunDetail() {
 
   // The way out of a team run, by key. Cancelling and deleting stay hold-to-confirm buttons.
   const toTeams = () => void navigate({ to: "/teams" });
-  const toFleet = () => void navigate({ to: "/fleet" });
+  const toSessions = () => void navigate({ to: "/operation", search: { layer: "agents" } });
   usePaletteGroup({
     id: "team-run-actions",
     heading: "This team run",
     items: [
       { id: "team-run-all", label: "All teams", match: "all teams back list", shortcut: "B", run: toTeams },
-      { id: "team-run-fleet", label: "Open fleet", match: "open fleet", shortcut: "F", run: toFleet },
+      { id: "team-run-fleet", label: "Open agent sessions", match: "open agent sessions fleet", shortcut: "F", run: toSessions },
     ],
   });
-  usePageKeys({ b: toTeams, f: toFleet });
+  usePageKeys({ b: toTeams, f: toSessions });
 
   if (detail === undefined) {
     return (

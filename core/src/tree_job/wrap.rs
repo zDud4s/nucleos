@@ -684,6 +684,7 @@ async fn relaunch_or_stop(
         let outcome = format!("{cap} times in a row without finishing");
         let suffix = rescue::stopped_suffix(&outcome, handoff.as_deref());
         if rescue::attempt_within(state, limits, node_id, dead_run, &suffix).await? {
+            super::ladder::record_rescue(state, node_id, dead_run).await;
             return Ok(true);
         }
     }

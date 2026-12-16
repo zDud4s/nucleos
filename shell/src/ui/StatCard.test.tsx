@@ -15,10 +15,10 @@ describe("StatCard", () => {
   });
 
   it("a card with `to` is a link named by its label and figure", async () => {
-    const { container } = await renderWithRouter(<StatCard label="Waiting" value={3} to="/fleet" />);
+    const { container } = await renderWithRouter(<StatCard label="Waiting" value={3} to="/waiting" />);
 
     const link = screen.getByRole("link", { name: "Waiting 3" });
-    expect(link.getAttribute("href")).toBe("/fleet");
+    expect(link.getAttribute("href")).toBe("/waiting");
     expect(link.classList).toContain("ui-stat-link");
     expect(container.querySelector("article.ui-stat")).not.toBeNull();
   });

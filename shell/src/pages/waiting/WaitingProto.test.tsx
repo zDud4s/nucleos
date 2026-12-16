@@ -13,20 +13,6 @@ vi.mock("../../data/client", async (original) => ({
   ...daemon,
 }));
 
-const flow = vi.hoisted(() => ({
-  fitView: vi.fn(),
-  setCenter: vi.fn(),
-  zoom: 1,
-  initialized: true,
-  viewportInitialized: true,
-  flowNodes: [],
-  props: {} as { edges?: { source: string; target: string; data: { blocked: boolean } }[] },
-  renders: [],
-}));
-vi.mock("@xyflow/react", async (original) =>
-  (await import("../../fleet/xyflow-stand-in")).standIn(await original<typeof import("@xyflow/react")>(), flow),
-);
-
 const item = (over: Partial<WaitingItem> & Pick<WaitingItem, "family" | "id" | "title">): WaitingItem => ({
   blocks: "nothing",
   since: "2026-12-14T10:00:00Z",
@@ -80,15 +66,15 @@ describe("WaitingProto", () => {
 
   it("draws what each item blocks, queued trees included", async () => {
     await openPanel();
-    const graph = await screen.findByTestId("flow");
+    const graph = await screen.findByTestId("blocking-graph");
     await waitFor(() => expect(within(graph).getByText("second")).toBeTruthy());
     expect(within(graph).getByText("run #41 · slot held")).toBeTruthy();
     expect(within(graph).getByText("merge waiting")).toBeTruthy();
     // The queued tree is a neutral dependency; what the item holds is blocked.
-    expect(flow.props.edges?.map((e) => [e.target, e.data.blocked])).toEqual([
-      ["vcs_owner_merges:7>direct", true],
-      ["vcs_owner_merges:7>after:t2", false],
-      ["proposals:5>direct", true],
+    expect([...graph.querySelectorAll("[data-link]")].map((e) => [e.getAttribute("data-link"), e.getAttribute("data-blocked")])).toEqual([
+      ["vcs_owner_merges:7>direct", "true"],
+      ["vcs_owner_merges:7>after:t2", "false"],
+      ["proposals:5>direct", "true"],
     ]);
   });
 

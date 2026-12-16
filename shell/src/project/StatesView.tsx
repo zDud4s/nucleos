@@ -1,12 +1,18 @@
 import { DAEMON_NAME } from "../copy";
-import { useId, useState } from "react";
+import { useState } from "react";
 import {
   ANY_STATE,
   COMPUTED_STATE,
   useProjectStates,
   type StateMachine,
 } from "../data/project-states";
-import { LINK_NEUTRAL, SELECTION_CYAN } from "../diagrams/common/encoding";
+import {
+  LINK_NEUTRAL,
+  SELECTION_CYAN,
+  octilinearVertices,
+  roundedPath,
+  type Pt,
+} from "../diagrams/common/encoding";
 import {
   edgeWidth,
   entityForTable,
@@ -18,18 +24,21 @@ import {
 import { absolutePath } from "../data/project-code";
 import { editorRemoteNote, openInVscode } from "../lib/vscode";
 import { layoutMachine, type MachineLayout } from "./states-model";
-import { Button, ErrorNote, Skeleton } from "../ui";
+import { Button, ErrorNote, Skeleton, Tip } from "../ui";
 
 /**
  * The lifecycles the code draws: one graph per (table, column), every edge labelled with the
  * functions that make it and every transition anchored to the line that does it.
  */
 
-const NODE_W = 124;
-const NODE_H = 30;
-const GAP_X = 70;
-const GAP_Y = 22;
+const COL = 180;
+const ROW = 64;
+const R = 10;
 const PAD = 16;
+/** Height of one routed edge's lane, above (skips a column) or below (goes back) the nodes. */
+const LANE = 18;
+/** How far from a node's centre a routed edge turns, clear of the labels under the nodes. */
+const STUB = 82;
 
 export function StatesView({ projectId, entity }: { projectId: string; entity?: string }) {
   const states = useProjectStates(projectId);
@@ -54,11 +63,10 @@ export function StatesView({ projectId, entity }: { projectId: string; entity?: 
   const { root, machines } = states.data;
   if (machines.length === 0) {
     return (
-      <p
-        className="ws-map-quiet"
-        title="Nothing in this project's source sets a status with a guard."
-      >
-        No state machines
+      <p className="ws-map-quiet">
+        <Tip tip="Nothing in this project's source sets a status with a guard.">
+          <span>No state machines</span>
+        </Tip>
       </p>
     );
   }
@@ -189,9 +197,7 @@ function Machine({
             <li key={i.id} className="ws-li">
               <Button
                 variant="link"
-                aria-pressed={selected?.kind === entity.kind && selected.id === i.id}
-                title={`${i.cause} · ${formatAge(i.age_s)} in ${i.state}`}
-                onClick={() => onSelect(entity.kind, i.id)}
+                aria-pressed={selected?.kind === entity.kind && selected.id === i.id}                onClick={() => onSelect(entity.kind, i.id)}
               >
                 {`${entity.kind} ${i.id}`}
               </Button>
@@ -230,6 +236,36 @@ function Machine({
   );
 }
 
+/** A routed edge: out of `a`, along the lane at `y`, into `b` from the left. All octilinear. */
+function viaLane(a: Pt, b: Pt, y: number): Pt[] {
+  return [
+    { x: a.x + R, y: a.y },
+    { x: a.x + STUB, y: a.y },
+    { x: a.x + STUB, y },
+    { x: b.x - STUB, y },
+    { x: b.x - STUB, y: b.y },
+    { x: b.x - R, y: b.y },
+  ];
+}
+
+/** A state that re-enters itself: a small octilinear loop on top of its circle. */
+function selfLoop(c: Pt): Pt[] {
+  const top = c.y - R;
+  return [
+    { x: c.x - 4, y: top },
+    { x: c.x - 14, y: top - 10 },
+    { x: c.x - 14, y: top - 14 },
+    { x: c.x + 14, y: top - 14 },
+    { x: c.x + 14, y: top - 10 },
+    { x: c.x + 4, y: top },
+  ];
+}
+
+/**
+ * The machine as circles and octilinear links, read left to right, without arrow heads: a link
+ * to the next column is direct, one that skips columns runs above, and one that goes back (or
+ * stays in its column) runs below.
+ */
 function Graph({
   title,
   layout,
@@ -239,18 +275,18 @@ function Graph({
   layout: MachineLayout;
   overlay: Overlay;
 }) {
-  const marker = `arrow-${useId().replace(/[^a-zA-Z0-9]/g, "")}`;
-  const centre = new Map(
-    layout.nodes.map((n) => [
-      n.id,
-      {
-        x: PAD + n.column * (NODE_W + GAP_X) + NODE_W / 2,
-        y: PAD + n.row * (NODE_H + GAP_Y) + NODE_H / 2,
-      },
-    ]),
+  const column = new Map(layout.nodes.map((n) => [n.id, n.column]));
+  const span = (e: { from: string; to: string }) =>
+    (column.get(e.to) ?? 0) - (column.get(e.from) ?? 0);
+  const skipping = layout.edges.filter((e) => span(e) > 1);
+  const back = layout.edges.filter((e) => e.from !== e.to && span(e) <= 0);
+  const top = PAD + skipping.length * LANE + 36;
+  const centre = new Map<string, Pt>(
+    layout.nodes.map((n) => [n.id, { x: PAD + n.column * COL + COL / 2, y: top + n.row * ROW }]),
   );
-  const width = PAD * 2 + layout.columns * NODE_W + Math.max(layout.columns - 1, 0) * GAP_X;
-  const height = PAD * 2 + layout.rows * NODE_H + Math.max(layout.rows - 1, 0) * GAP_Y;
+  const floor = top + Math.max(layout.rows - 1, 0) * ROW + R + 34;
+  const width = PAD * 2 + layout.columns * COL;
+  const height = floor + back.length * LANE + PAD;
 
   return (
     <svg
@@ -261,81 +297,54 @@ function Graph({
       height={height}
       style={{ maxWidth: "100%", height: "auto" }}
     >
-      <defs>
-        <marker
-          id={marker}
-          viewBox="0 0 10 10"
-          refX="9"
-          refY="5"
-          markerWidth="7"
-          markerHeight="7"
-          orient="auto-start-reverse"
-        >
-          <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--text-muted)" />
-        </marker>
-      </defs>
       {layout.edges.map((edge) => {
         const a = centre.get(edge.from);
         const b = centre.get(edge.to);
         if (a === undefined || b === undefined) return null;
-        const label = edge.functions.join(", ");
         const key = `${edge.from}->${edge.to}`;
         const weight = overlay.weights.get(key) ?? 0;
         const onPath = overlay.pathEdges.has(key);
-        const stroke = onPath ? SELECTION_CYAN : "var(--text-muted)";
+        const stroke = onPath ? SELECTION_CYAN : LINK_NEUTRAL;
         const strokeWidth = onPath ? Math.max(edgeWidth(weight), 2) : edgeWidth(weight);
-        const hint = `${weight} in the last 24 h`;
+        let points: Pt[];
+        let label: Pt;
         if (edge.from === edge.to) {
-          const top = a.y - NODE_H / 2;
-          const [l, r] = [a.x - 12, a.x + 12];
-          return (
-            <g key={key} data-edge={key} data-weight={weight}>
-              <title>{hint}</title>
-              <path
-                d={`M ${l} ${top} C ${l} ${top - 22}, ${r} ${top - 22}, ${r} ${top}`}
-                fill="none"
-                stroke={stroke}
-                strokeWidth={strokeWidth}
-                markerEnd={`url(#${marker})`}
-              />
-              <text x={a.x} y={top - 14} textAnchor="middle" fontSize="10" fill="var(--text-muted)">
-                {label}
-              </text>
-            </g>
-          );
+          points = selfLoop(a);
+          label = { x: a.x, y: a.y - R - 22 };
+        } else if (span(edge) === 1) {
+          points = octilinearVertices({ x: a.x + R, y: a.y }, { x: b.x - R, y: b.y });
+          label = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 - 8 };
+        } else {
+          const y =
+            span(edge) > 1
+              ? PAD + skipping.indexOf(edge) * LANE + 8
+              : floor + back.indexOf(edge) * LANE;
+          points = viaLane(a, b, y);
+          label = { x: (a.x + b.x) / 2, y: y - 7 };
         }
-        // Clip both ends at the node boxes so the arrow head stays visible.
-        const dx = b.x - a.x;
-        const dy = b.y - a.y;
-        const reach = Math.min(
-          dx === 0 ? Infinity : NODE_W / 2 / Math.abs(dx),
-          dy === 0 ? Infinity : NODE_H / 2 / Math.abs(dy),
-        );
-        const x1 = a.x + dx * reach;
-        const y1 = a.y + dy * reach;
-        const x2 = b.x - dx * reach;
-        const y2 = b.y - dy * reach;
         return (
           <g key={key} data-edge={key} data-weight={weight}>
-            <title>{hint}</title>
-            <line
-              x1={x1}
-              y1={y1}
-              x2={x2}
-              y2={y2}
-              stroke={stroke}
-              strokeWidth={strokeWidth}
-              markerEnd={`url(#${marker})`}
-            />
-            <text
-              x={(x1 + x2) / 2}
-              y={(y1 + y2) / 2 - 4}
-              textAnchor="middle"
-              fontSize="10"
-              fill="var(--text-muted)"
+            <path d={roundedPath(points)} fill="none" stroke={stroke} strokeWidth={strokeWidth} />
+            <foreignObject
+              x={label.x - 80}
+              y={label.y - 8}
+              width={160}
+              height={16}
+              style={{ overflow: "visible" }}
             >
-              {label}
-            </text>
+              <div
+                style={{
+                  textAlign: "center",
+                  fontSize: 10,
+                  lineHeight: "16px",
+                  color: "var(--text-muted)",
+                }}
+              >
+                <Tip tip={`${edge.from} → ${edge.to} · ${weight} in the last 24 h`}>
+                  <span>{edge.functions.join(", ")}</span>
+                </Tip>
+              </div>
+            </foreignObject>
           </g>
         );
       })}
@@ -347,20 +356,17 @@ function Graph({
         const onPath = overlay.pathStates.has(n.id);
         return (
           <g key={n.id} data-state={n.id} data-never={never ? "true" : undefined}>
-            {never ? <title>nunca observado</title> : null}
-            <rect
-              x={c.x - NODE_W / 2}
-              y={c.y - NODE_H / 2}
-              width={NODE_W}
-              height={NODE_H}
-              rx={never ? 3 : 8}
+            <circle
+              cx={c.x}
+              cy={c.y}
+              r={R}
               fill="none"
               stroke={onPath ? SELECTION_CYAN : never ? LINK_NEUTRAL : "var(--text-muted)"}
               strokeWidth={onPath ? 2 : 1}
             />
             <text
               x={c.x}
-              y={c.y + (never ? 0 : 4)}
+              y={c.y + R + 13}
               textAnchor="middle"
               fontSize="12"
               fill={never ? LINK_NEUTRAL : "var(--text)"}
@@ -368,7 +374,7 @@ function Graph({
               {count === undefined || never ? n.label : `${n.label} · ${count}`}
             </text>
             {never ? (
-              <text x={c.x} y={c.y + 11} textAnchor="middle" fontSize="9" fill={LINK_NEUTRAL}>
+              <text x={c.x} y={c.y + R + 24} textAnchor="middle" fontSize="9" fill={LINK_NEUTRAL}>
                 nunca observado
               </text>
             ) : null}

@@ -36,14 +36,28 @@
   font-size: 13px;
 }
 
+/* HTML inside a foreignObject, so it can carry a tip. */
 .capacity-occupancy {
-  fill: var(--text);
+  color: var(--text);
   font-size: 13px;
   font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.capacity-hit {
+  display: block;
+  border-radius: 50%;
+  cursor: help;
 }
 
 .capacity-label,
 .capacity-reason {
   fill: var(--text-muted);
   font-size: 11px;
+}
+
+/* The return reason is HTML inside a foreignObject, where `fill` does nothing. */
+.capacity-reason {
+  color: var(--text-muted);
+  cursor: help;
 }

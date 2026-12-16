@@ -39,6 +39,13 @@ describe("Capacity", () => {
     expect(container.querySelector('[data-queued="2"]')).not.toBeNull();
   });
 
+  it("explains through tips, never a native title", () => {
+    const { container } = render(<Capacity snapshot={snapshot} fetcher={broken} />);
+    expect(container.querySelector("title, [title]")).toBeNull();
+    expect(container.querySelector('[data-unit="7"] [role="img"]')?.getAttribute("aria-label")).toBe("merge a");
+    expect(container.querySelector('[data-occupancy="merge"]')?.textContent).toBe("1 running");
+  });
+
   it("shows the way back and why, without an arrowhead", () => {
     const { container } = render(<Capacity snapshot={snapshot} recent={[returned]} fetcher={fetcher} />);
     expect(container.querySelector('[data-return="7"]')?.textContent).toContain("target moved");

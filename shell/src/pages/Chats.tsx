@@ -331,15 +331,16 @@ export function Chats() {
     setPickingUp(null);
     void navigate({ to: "/chats" });
   };
+  const openSessions = () => void navigate({ to: "/operation", search: { layer: "agents" } });
   usePaletteGroup({
     id: "chats-actions",
     heading: "Quick actions",
     items: [
       { id: "chats-new", label: "New chat", match: "new chat conversation", shortcut: "N", run: newChat },
-      { id: "chats-fleet", label: "Open fleet", match: "open fleet", shortcut: "F", run: () => void navigate({ to: "/fleet" }) },
+      { id: "chats-fleet", label: "Open agent sessions", match: "open agent sessions fleet", shortcut: "F", run: openSessions },
     ],
   });
-  usePageKeys({ n: newChat, f: () => void navigate({ to: "/fleet" }) });
+  usePageKeys({ n: newChat, f: openSessions });
   usePaletteGroup(
     hits.length === 0 && silent.length === 0
       ? null

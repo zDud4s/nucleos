@@ -3601,6 +3601,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_tree_returns_the_ladder_facts_of_a_branch() {
+        let state = test_state().await;
+        seed_one_branch(&state.pool, "queued").await;
+        let attempts = json!([{"at": CREATED, "k": 1, "cap": 4}]);
+        let rescue = json!({"at": CREATED, "after_run": "run-9"});
+        let mut job = loaded(&state.pool, JOB).await;
+        let branch = job.manifest.branches.get_mut(BRANCH).unwrap();
+        let mut value = serde_json::to_value(&*branch).unwrap();
+        value["fix_attempts"] = attempts.clone();
+        value["fix_cap"] = json!(4);
+        value["rescue"] = rescue.clone();
+        *branch = serde_json::from_value(value).unwrap();
+        store::update(&state.pool, &job).await.unwrap();
+
+        let (status, body) = get(&app(&state), &format!("/trees/{JOB}")).await;
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let branch = &body["manifest"]["branches"][BRANCH];
+        assert_eq!(branch["fix_attempts"], attempts);
+        assert_eq!(branch["fix_cap"], json!(4));
+        assert_eq!(branch["rescue"], rescue);
+    }
+
+    #[tokio::test]
     async fn get_tree_keeps_every_existing_key_and_adds_nodes() {
         let state = test_state().await;
         seed_one_branch(&state.pool, "queued").await;
