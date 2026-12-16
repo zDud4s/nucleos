@@ -700,7 +700,16 @@ async fn has_own_commits(root: &str, branch: &str) -> bool {
 
 /// Whether the work of `branch` is in `target`: it has commits of its own and `target` holds them.
 async fn is_landed(root: &str, branch: &str, target: &str) -> bool {
-    is_ancestor(root, branch, target).await && has_own_commits(root, branch).await
+    let deadline = std::time::Instant::now() + crate::execution::git_exec::OPERATION_TIMEOUT;
+    crate::execution::git_exec::is_landed(
+        std::path::Path::new(root),
+        &format!("refs/heads/{branch}"),
+        &format!("refs/heads/{target}"),
+        deadline,
+    )
+    .await
+        == Ok(true)
+        && has_own_commits(root, branch).await
 }
 
 async fn is_ancestor(root: &str, branch: &str, target: &str) -> bool {
@@ -1365,6 +1374,31 @@ waits-for: tree/web
             "{prompt:?}"
         );
         assert_eq!(decisions_count(&fx).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_git_waits_for_node_resumes_once_the_branch_is_squash_landed_on_master() {
+        const JOB: &str = "wf-git-squash";
+        let fx = Fixture::new().await;
+        blocked_on_git(&fx, JOB).await;
+        let gate = FakeGate::answering(vec![]);
+        fx.tick(JOB, &gate).await;
+        assert_eq!(fx.branch(JOB, "api").await.state, "parked");
+
+        let tip = git(&fx.repo.to_string_lossy(), &["rev-parse", "tree/web"])
+            .await
+            .unwrap();
+        assert!(git_in(&fx.repo, &["checkout", "-q", "master"]));
+        assert!(git_in(&fx.repo, &["merge", "-q", "--squash", "tree/web"]));
+        let message =
+            crate::execution::git_exec::landing_message("land web", &[], "tree/web", tip.trim());
+        assert!(git_in(&fx.repo, &["commit", "-q", "-m", &message]));
+        assert!(git_in(&fx.repo, &["checkout", "-q", "feat/tree"]));
+        fx.tick(JOB, &gate).await;
+
+        assert_eq!(fx.branch(JOB, "api").await.state, "building");
+        let prompt = fx.prompt_of(fx.current_run("api-node").await).await;
+        assert!(prompt.contains("`tree/web` landed at"), "{prompt:?}");
     }
 
     #[tokio::test]
