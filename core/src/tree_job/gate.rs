@@ -465,26 +465,32 @@ impl VerifyIo<'_> {
     }
 }
 
-/// The base a leaf's gate diffs from, given `git merge-base HEAD <feature branch>` and the leaf's
-/// `HEAD`: the merge base when it is a commit id and differs from `HEAD`. A merge base equal to
+/// The base a leaf's gate diffs from, given the fork point of `HEAD` on the feature branch and the
+/// leaf's `HEAD`: the fork point when it is a commit id and differs from `HEAD`. One equal to
 /// `HEAD` means the leaf has no work of its own over the feature branch (or stands on it), and an
 /// empty diff would run nothing, so that case keeps the default resolution.
 pub(super) fn leaf_base(merge_base: &str, head: &str) -> Option<String> {
     well_formed_base(merge_base).filter(|base| base != head.trim())
 }
 
+/// The commit `worktree`'s `HEAD` diffs from against `feature`: the newest commit of its history a
+/// squash landing already covers, otherwise the merge base. `None` on any doubt.
+async fn fork_point(worktree: &str, feature: &str) -> Option<String> {
+    // The name reaches git's argv: never let it read as an option.
+    if feature.starts_with('-') {
+        return None;
+    }
+    let deadline = std::time::Instant::now() + crate::execution::git_exec::OPERATION_TIMEOUT;
+    crate::execution::git_exec::landed_base(Path::new(worktree), "HEAD", feature, deadline)
+        .await
+        .ok()
+}
+
 impl VerifyIo<'_> {
     /// The fork point of this leaf from its tree's feature branch, for `base`; `None` on any doubt.
     async fn parent_base(&self) -> Option<String> {
         let job = store::load(self.pool, self.job_id).await.ok()??;
-        let feature = job.manifest.feature_branch;
-        // The name reaches git's argv: never let it read as an option.
-        if feature.starts_with('-') {
-            return None;
-        }
-        let found = super::driver::git(self.worktree, &["merge-base", "HEAD", &feature])
-            .await
-            .ok()?;
+        let found = fork_point(self.worktree, &job.manifest.feature_branch).await?;
         leaf_base(&found, self.head)
     }
 
@@ -492,8 +498,8 @@ impl VerifyIo<'_> {
     /// `None` when git cannot say, so the red stays the branch's own.
     async fn branch_diff(&self) -> Option<std::collections::BTreeSet<String>> {
         let job = store::load(self.pool, self.job_id).await.ok()??;
-        let range = format!("{}...HEAD", job.manifest.feature_branch);
-        let names = super::driver::git(self.worktree, &["diff", "--name-only", &range])
+        let base = fork_point(self.worktree, &job.manifest.feature_branch).await?;
+        let names = super::driver::git(self.worktree, &["diff", "--name-only", &base, "HEAD"])
             .await
             .ok()?;
         Some(
@@ -1324,7 +1330,33 @@ mod stale_tests {
 
 #[cfg(test)]
 mod leaf_base_tests {
-    use super::leaf_base;
+    use super::{fork_point, leaf_base};
+    use crate::execution::git_exec::landing_message;
+    use crate::tree_job::driver::git;
+    use crate::tree_job::driver::tests::{commit_file, git_in};
+
+    #[tokio::test]
+    async fn after_a_squash_landing_the_diff_starts_at_the_landed_tip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        let root = repo.to_str().expect("utf8");
+        assert!(git_in(repo, &["init", "-q", "-b", "feature"]));
+        assert!(git_in(repo, &["config", "user.email", "t@t"]));
+        assert!(git_in(repo, &["config", "user.name", "t"]));
+        commit_file(repo, "base.txt", "base\n", "base");
+        assert!(git_in(repo, &["checkout", "-q", "-b", "leaf"]));
+        commit_file(repo, "landed.txt", "x\n", "landed work");
+        let tip = git(root, &["rev-parse", "HEAD"]).await.expect("tip");
+        assert!(git_in(repo, &["checkout", "-q", "feature"]));
+        assert!(git_in(repo, &["merge", "-q", "--squash", "leaf"]));
+        let message = landing_message("land", &[], "leaf", tip.trim());
+        assert!(git_in(repo, &["commit", "-q", "-m", &message]));
+        assert!(git_in(repo, &["checkout", "-q", "leaf"]));
+        commit_file(repo, "next.txt", "y\n", "later work");
+
+        let base = fork_point(root, "feature").await.expect("base");
+        assert_eq!(base, tip.trim());
+    }
 
     const FORK: &str = "0123456789abcdef0123456789abcdef01234567";
     const HEAD: &str = "89abcdef0123456789abcdef0123456789abcdef";

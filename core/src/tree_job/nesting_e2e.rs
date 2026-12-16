@@ -26,14 +26,53 @@ use crate::execution::git_exec::GitExecutor;
 use crate::execution::git_exec::tests::sha_of;
 use crate::execution::vcs::drain_once;
 
-/// Whether a recorded merge sha landed `tip`: the second parent of a `--no-ff` merge commit, or the
-/// sha itself when the parent was fast-forwarded onto the child (the tip may itself be a merge).
-fn landed_tip(repo: &Path, sha: &str, tip: &str) -> bool {
+/// Whether a child's recorded merge sha brought `tip` into its parent branch: the second parent
+/// of a `--no-ff` merge commit, or the sha itself when the parent was fast-forwarded onto the child
+/// (the tip may itself be a merge). A merge into a leaf-shaped parent is not a landing.
+fn merged_tip(repo: &Path, sha: &str, tip: &str) -> bool {
     sha == tip
         || (git_in(
             repo,
             &["rev-parse", "--verify", "--quiet", &format!("{sha}^2")],
         ) && sha_of(repo, &format!("{sha}^2")) == tip)
+}
+
+fn git_out(repo: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .expect("git should start");
+    assert!(output.status.success(), "git {args:?}");
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// `target` moved from `before` by exactly one commit per `(sha, tip)` landing: each `sha` has a
+/// single parent and names `tip` in its `Landed-Tip` trailer.
+fn assert_one_commit_per_landing(
+    repo: &Path,
+    before: &str,
+    target: &str,
+    landings: &[(&str, &str)],
+) {
+    let range = format!("{before}..{target}");
+    let moved = git_out(repo, &["rev-list", "--first-parent", &range]);
+    let mut moved: Vec<&str> = moved.lines().collect();
+    moved.sort_unstable();
+    let mut expected: Vec<&str> = landings.iter().map(|(sha, _)| *sha).collect();
+    expected.sort_unstable();
+    assert_eq!(moved, expected, "{target} moves once per landing");
+    for (sha, tip) in landings {
+        let parents = git_out(repo, &["rev-list", "--parents", "-n", "1", sha]);
+        assert_eq!(
+            parents.split_whitespace().count(),
+            2,
+            "{sha} has one parent"
+        );
+        let trailer = "--format=%(trailers:key=Landed-Tip,valueonly)";
+        assert_eq!(git_out(repo, &["log", "-1", trailer, sha]), *tip);
+    }
 }
 
 /// `speed.yaml` of the test repository: `master` as the integration branch (the main checkout
@@ -286,6 +325,7 @@ async fn a_small_task_is_a_two_level_tree_identical_to_today() {
     tree.leaf_works(&b, "b/one.txt").await;
     let (tip_a, tip_b) = (tree.tip("a"), tree.tip("b"));
     let master = sha_of(&tree.fx.repo, "master");
+    let feature = sha_of(&tree.fx.repo, "feat/tree");
     tree.fx.root_done(tree.job).await;
     let gate = green_gate();
 
@@ -300,12 +340,14 @@ async fn a_small_task_is_a_two_level_tree_identical_to_today() {
         assert!(!branch.extra.contains_key("degraded"), "{name}");
         assert!(nesting::children(&job.manifest, name).is_empty());
     }
-    // Both merged straight into the feature branch, which is the only ref that moved.
-    for (name, tip) in [("a", tip_a), ("b", tip_b)] {
-        let sha = tree.merge_sha(name).await;
-        assert!(landed_tip(&tree.fx.repo, &sha, &tip), "{name}");
-        assert!(tree.reachable(&sha, "feat/tree"), "{name}");
-    }
+    // Both landed straight on the feature branch, which is the only ref that moved.
+    let (sha_a, sha_b) = (tree.merge_sha("a").await, tree.merge_sha("b").await);
+    assert_one_commit_per_landing(
+        &tree.fx.repo,
+        &feature,
+        "feat/tree",
+        &[(&sha_a, &tip_a), (&sha_b, &tip_b)],
+    );
     assert!(tree.feature_has("a/one.txt") && tree.feature_has("b/one.txt"));
     assert_eq!(sha_of(&tree.fx.repo, "master"), master);
     assert_eq!(tree.descents().await, 0, "a leaf start records no descent");
@@ -355,6 +397,8 @@ async fn one_oversized_piece_becomes_an_orchestrator_whose_leaves_merge_into_it(
     tree.leaf_works(&b1, "b/one/x.txt").await;
     tree.leaf_works(&b2, "b/two/x.txt").await;
     tree.reports(&b, "done").await;
+    let tip_a = tree.tip("a");
+    let feature = sha_of(&tree.fx.repo, "feat/tree");
     tree.fx.root_done(tree.job).await;
     let gate = green_gate();
 
@@ -371,17 +415,20 @@ async fn one_oversized_piece_becomes_an_orchestrator_whose_leaves_merge_into_it(
         "orchestrator"
     );
     assert_eq!(nesting::children(&job.manifest, "b").len(), 2);
-    // The leaves merged into b's git branch, and b merged into the feature branch.
+    // The leaves merged into b's git branch, and a and b landed on the feature branch.
     let b_ref = tree.git_branch("b");
     for name in ["b-1", "b-2"] {
         let sha = tree.merge_sha(name).await;
-        assert!(landed_tip(&tree.fx.repo, &sha, &tree.tip(name)));
+        assert!(merged_tip(&tree.fx.repo, &sha, &tree.tip(name)));
         assert!(tree.reachable(&sha, &b_ref), "{name} merged into b");
     }
-    let b_sha = tree.merge_sha("b").await;
-    assert!(landed_tip(&tree.fx.repo, &b_sha, &tree.tip("b")));
-    assert!(tree.reachable(&b_sha, "feat/tree"));
-    let a_sha = tree.merge_sha("a").await;
+    let (a_sha, b_sha) = (tree.merge_sha("a").await, tree.merge_sha("b").await);
+    assert_one_commit_per_landing(
+        &tree.fx.repo,
+        &feature,
+        "feat/tree",
+        &[(&a_sha, &tip_a), (&b_sha, &tree.tip("b"))],
+    );
     // b's own history may hold a's merge as the feature branch merged into it just before b was
     // submitted (the refresh), but never on its first-parent line, which is where a merge into b
     // would sit.

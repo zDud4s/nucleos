@@ -3,7 +3,7 @@
 //!
 //! A branch is deleted only when **nothing live holds it** — no tree job that is not `finished`
 //! names it, no run that is not terminal owns it, no worktree has it checked out — and it is either
-//! already contained in the integration branch (its tip is an ancestor, so nothing is lost) or has
+//! already landed on the integration branch (`git_exec::is_landed`, so nothing is lost) or has
 //! not moved for [`BRANCH_GRACE_DAYS`]. Anything else is left alone, whatever its name.
 //!
 //! The first pass of a project never deletes: it writes the list it *would* delete to the feed as a
@@ -108,7 +108,7 @@ pub async fn gc_project(
         }
         // The cheap test first: an old tip needs no git question.
         let collectable = branch.committed < cutoff
-            || git_exec::is_ancestor(root, &branch.tip, &target, deadline)
+            || git_exec::is_landed(root, &branch.tip, &target, deadline)
                 .await
                 .unwrap_or(false);
         if collectable {
@@ -427,6 +427,23 @@ mod tests {
         assert!(!left.contains(&"tree/merged".to_owned()), "{left:?}");
         assert!(left.contains(&"tree/young".to_owned()), "{left:?}");
         assert!(feed_lines(&pool).await[1].starts_with("removed 1 branch: tree/merged"));
+    }
+
+    #[tokio::test]
+    async fn a_young_branch_is_collectable_only_once_it_is_squash_landed() {
+        let (pool, _c, repo) = setup().await;
+        unmerged(&repo, "tree/squashed");
+        past_the_dry_run(&pool, &repo).await;
+        assert_eq!(pass(&pool, &repo, Utc::now()).await, Pass::Deleted(vec![]));
+
+        let tip = git(&repo, &["rev-parse", "tree/squashed"]);
+        let message = git_exec::landing_message("land", &[], "tree/squashed", &tip);
+        git(&repo, &["merge", "-q", "--squash", "tree/squashed"]);
+        git(&repo, &["commit", "-q", "-m", &message]);
+        assert_eq!(
+            pass(&pool, &repo, Utc::now()).await,
+            Pass::Deleted(vec!["tree/squashed".to_owned()])
+        );
     }
 
     #[tokio::test]

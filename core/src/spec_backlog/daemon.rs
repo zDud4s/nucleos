@@ -220,7 +220,7 @@ struct AuditCheckout {
     diff_base: String,
 }
 
-/// The merge commit a finished tree landed, from its manifest (`settle_land` writes `land_sha`).
+/// The landing commit of a finished tree, from its manifest (`settle_land` writes `land_sha`).
 fn landed_merge_of(manifest: &crate::tree_job::model::Manifest) -> Option<String> {
     manifest
         .extra
@@ -231,7 +231,7 @@ fn landed_merge_of(manifest: &crate::tree_job::model::Manifest) -> Option<String
         .map(str::to_owned)
 }
 
-/// The merge the spec's current tree landed, if it landed. A tree that cannot be read counts as
+/// The landing of the spec's current tree, if it landed. A tree that cannot be read counts as
 /// not landed: the audit then reads the spec branch or the integration branch.
 async fn landed_merge(pool: &SqlitePool, spec: &Spec) -> Option<String> {
     let tree_id = spec.tree_id.as_deref()?;
@@ -253,9 +253,9 @@ async fn branch_exists(project_root: &Path, branch: &str) -> bool {
 /// Picks what the audit reads. Before a tree (`before_tree`, also the re-audit of a stuck one) it
 /// is always the integration branch, with itself as the diff base: Done means the work is there,
 /// and a `spec/<stem>` left over from an earlier run may be far behind it. After a tree: a spec
-/// tree lands into the integration branch with a `--no-ff` merge, and the queue deletes
-/// `spec/<stem>` afterwards: landed work is read on the integration branch, its change list taken
-/// from the merge's first parent. Work not landed is read on its spec branch against the
+/// tree lands into the integration branch with one commit (a squash, or a `--no-ff` merge in older
+/// history), and the queue deletes `spec/<stem>` afterwards: landed work is read on the integration
+/// branch, its change list taken from that commit's first parent. Work not landed is read on its spec branch against the
 /// integration branch; with neither, the integration branch is what is already done. Only a
 /// checkout that cannot be made falls back to the project root.
 async fn audit_checkout(
@@ -268,8 +268,8 @@ async fn audit_checkout(
     let branch = derived_branch(&spec.path);
     let (target, diff_base) = if before_tree {
         (integration_branch.to_owned(), integration_branch.to_owned())
-    } else if let Some(merge) = landed {
-        (integration_branch.to_owned(), format!("{merge}^1"))
+    } else if let Some(landing) = landed {
+        (integration_branch.to_owned(), format!("{landing}^1"))
     } else if branch_exists(project_root, &branch).await {
         (branch, integration_branch.to_owned())
     } else {
@@ -1440,6 +1440,33 @@ mod tests {
         assert_eq!(
             changed_paths(&checkout).await,
             vec!["landed.txt".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn after_a_squash_landing_the_audit_lists_what_the_squash_brought() {
+        let pool = crate::testdb::fresh_pool().await;
+        let spec = audit_spec(&pool, "squashed").await;
+        let repo = AuditRepo::new();
+        let branch = derived_branch(&spec.path);
+        repo.git(&["checkout", "-q", "-b", &branch]);
+        repo.commit("squashed.txt", "the spec's work\n");
+        let tip = repo.git(&["rev-parse", "HEAD"]);
+        let message = crate::execution::git_exec::landing_message("land", &[], &branch, &tip);
+        repo.git(&["checkout", "-q", "master"]);
+        repo.git(&["merge", "-q", "--squash", &branch]);
+        repo.git(&["commit", "-q", "-m", &message]);
+        let squash = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["branch", "-q", "-D", &branch]);
+        repo.park_elsewhere();
+
+        let checkout =
+            audit_checkout(&repo.path, &spec, "master", Some(squash.as_str()), false).await;
+
+        assert_eq!(head_of(&checkout.path), squash);
+        assert_eq!(
+            changed_paths(&checkout).await,
+            vec!["squashed.txt".to_owned()]
         );
     }
 
