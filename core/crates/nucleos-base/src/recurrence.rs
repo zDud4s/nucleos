@@ -311,6 +311,18 @@ fn block_occurrences(rule: &Rule, block: i64) -> Vec<NaiveDateTime> {
         .collect()
 }
 
+/// The ORIGINAL local starts of the series in order, bounded by `until_local` and `count`.
+///
+/// Exceptions play no part: a cancelled or moved occurrence keeps its place and spends its count,
+/// exactly as in [`expand`].
+pub fn original_starts(rule: &Rule) -> impl Iterator<Item = NaiveDateTime> + '_ {
+    let blocks = if rule.freq.is_none() { 1 } else { MAX_BLOCKS };
+    (0..blocks)
+        .flat_map(move |block| block_occurrences(rule, block))
+        .take_while(move |start| !rule.until_local.is_some_and(|until| *start > until))
+        .take(rule.count.map_or(usize::MAX, |count| count as usize))
+}
+
 /// The instants an occurrence starting at `local_start` occupies, or `None` when they cannot be
 /// represented.
 fn span(
