@@ -104,11 +104,14 @@ export function octilinearVertices(a: Pt, b: Pt): Pt[] {
   const dy = b.y - a.y;
   const rise = Math.abs(dy);
   if (rise === 0 || dx === 0) return [a, b];
-  if (dx >= rise) {
-    const run = (dx - rise) / 2;
-    return dedupe([a, { x: a.x + run, y: a.y }, { x: a.x + run + rise, y: b.y }, b]);
+  // A back edge (dx < 0) is the same shape mirrored.
+  const sx = Math.sign(dx);
+  const width = Math.abs(dx);
+  if (width >= rise) {
+    const run = (width - rise) / 2;
+    return dedupe([a, { x: a.x + sx * run, y: a.y }, { x: a.x + sx * (run + rise), y: b.y }, b]);
   }
-  return dedupe([a, { x: b.x, y: a.y + Math.sign(dy) * dx }, b]);
+  return dedupe([a, { x: b.x, y: a.y + Math.sign(dy) * width }, b]);
 }
 
 function dedupe(points: Pt[]): Pt[] {

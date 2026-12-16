@@ -54,7 +54,7 @@ pub struct Machine {
 /// The states each lifecycle diagram draws, per table with a `status` column. A state the núcleo's
 /// code gains marks its machine `stale` and fails the test in `ratchet_tests.rs` until it is added
 /// here, together with its place in the diagram.
-pub(crate) const KNOWN_STATES: [(&str, &[&str]); 5] = [
+pub const KNOWN_STATES: [(&str, &[&str]); 5] = [
     (
         "job_nodes",
         &[
@@ -671,6 +671,8 @@ pub fn machines(root: &Path) -> std::io::Result<States> {
             }
         }
     }
+    // The skeletons are this repository's: a mapped project that carries none is never outdated.
+    let has_skeleton = root.join(SKELETON).is_file();
     let machines: Vec<Machine> = grouped
         .into_iter()
         .map(|((table, column), mut transitions)| {
@@ -692,21 +694,25 @@ pub fn machines(root: &Path) -> std::io::Result<States> {
                 .filter(|t| t.path.starts_with("core/src/"))
                 .flat_map(|t| [&t.from, &t.to])
                 .any(|state| !drawn(&table, &column, state));
-            Machine {
+            let mut machine = Machine {
                 table,
                 column,
                 states: states.into_iter().collect(),
                 transitions,
                 stale,
-            }
+            };
+            machine.stale |= has_skeleton && !undrawn(&machine).is_empty();
+            machine
         })
         .collect();
-    // The skeletons are this repository's: a mapped project that carries none is never outdated.
-    let outdated = if root.join(SKELETON).is_file() {
+    let outdated = if has_skeleton {
         machines
             .iter()
-            .filter(|m| m.column == "status")
-            .filter(|m| !crate::transition::skeleton::unknown(&m.table, &m.states).is_empty())
+            .filter(|m| {
+                !undrawn(m).is_empty()
+                    || (m.column == "status"
+                        && !crate::transition::skeleton::unknown(&m.table, &m.states).is_empty())
+            })
             .map(|m| m.table.clone())
             .collect()
     } else {
@@ -720,6 +726,32 @@ pub fn machines(root: &Path) -> std::io::Result<States> {
 }
 
 const SKELETON: &str = "core/src/transition/skeleton.rs";
+
+/// The states and moves of `machine` that its declared skeleton (`transition/skeleton.rs`) does not
+/// draw. A machine with no skeleton there has none; a move is checked only where the núcleo's own
+/// code makes it, and never when one end is a sentinel.
+fn undrawn(machine: &Machine) -> Vec<String> {
+    let Some(skeleton) = crate::transition::skeleton::of_machine(&machine.table, &machine.column)
+    else {
+        return Vec::new();
+    };
+    let mut missing: Vec<String> = machine
+        .states
+        .iter()
+        .filter(|state| !skeleton.draws_state(state))
+        .cloned()
+        .collect();
+    missing.extend(
+        machine
+            .transitions
+            .iter()
+            .filter(|t| t.path.starts_with("core/src/"))
+            .filter(|t| ![&t.from, &t.to].iter().any(|s| *s == ANY || *s == COMPUTED))
+            .filter(|t| !skeleton.draws_transition(&t.from, &t.to))
+            .map(|t| format!("{} -> {}", t.from, t.to)),
+    );
+    missing
+}
 
 /// The string literals of `BRANCH_STATES`.
 fn branch_states(source: &str) -> Vec<String> {
@@ -1005,7 +1037,68 @@ mod tests {
                 machine.table
             );
         }
+        for machine in &found.machines {
+            assert_eq!(
+                undrawn(machine),
+                Vec::<String>::new(),
+                "add these of {} to transition/skeleton.rs",
+                machine.table
+            );
+        }
         assert!(found.outdated.is_empty());
+        // The check above is not vacuous: each declared skeleton has a machine in the code.
+        for skeleton in crate::transition::skeleton::SKELETONS {
+            assert!(
+                skeleton.machines.iter().all(|(table, column)| found
+                    .machines
+                    .iter()
+                    .any(|m| m.table == *table && m.column == *column)),
+                "no machine for the skeleton of {}",
+                skeleton.entity
+            );
+        }
+    }
+
+    #[test]
+    fn a_state_or_move_a_declared_skeleton_does_not_draw_marks_the_diagram_stale() {
+        for source in [
+            // A new state.
+            "pub enum PostgateState {\n    /// Leaves for `Levitating`.\n    Idle,\n    Levitating,\n}\n",
+            // Known states, a new move.
+            "pub enum PostgateState {\n    /// Leaves for `Idle`.\n    Green,\n    Idle,\n}\n",
+        ] {
+            let root = scratch("declared-stale");
+            write(&root, "core/src/gate.rs", source);
+            write(&root, SKELETON, "");
+
+            let found = machines(&root).expect("walk");
+
+            assert_eq!(found.outdated, ["PostgateState"], "{source}");
+            assert!(found.machines[0].stale);
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    /// The tree branch skeleton is exactly what the engine allows, in either layer.
+    #[test]
+    fn the_tree_branch_skeleton_matches_the_engine() {
+        use crate::tree_job::engine::can_transition;
+        use crate::tree_job::model::BRANCH_STATES;
+        let skeleton = crate::transition::skeleton::of_machine("BRANCH_STATES", "const")
+            .expect("the tree branch skeleton");
+        let states: Vec<&str> = BRANCH_STATES.iter().copied().chain(["done"]).collect();
+        for state in &states {
+            assert!(skeleton.draws_state(state), "missing {state}");
+        }
+        let allowed: BTreeSet<(&str, &str)> = states
+            .iter()
+            .flat_map(|&from| states.iter().map(move |&to| (from, to)))
+            .filter(|(from, to)| {
+                can_transition("code", from, to) || can_transition("docs", from, to)
+            })
+            .collect();
+        let drawn: BTreeSet<(&str, &str)> = skeleton.transitions.iter().copied().collect();
+        assert_eq!(drawn, allowed);
     }
 
     #[test]

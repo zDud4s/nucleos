@@ -50,17 +50,18 @@ registerPrefetcher("/", (qc) =>
 export function Home() {
   // The three places the machine is driven from, one key each. Home itself mutates nothing.
   const navigate = useNavigate();
-  const go = (to: "/chats" | "/runs" | "/fleet") => () => void navigate({ to });
+  const go = (to: "/chats" | "/runs") => () => void navigate({ to });
+  const openSessions = () => void navigate({ to: "/operation", search: { layer: "agents" } });
   usePaletteGroup({
     id: "home-actions",
     heading: "Quick actions",
     items: [
       { id: "home-chat", label: "New chat", match: "new chat conversation", shortcut: "N", run: go("/chats") },
       { id: "home-run", label: "New run", match: "new run start", shortcut: "R", run: go("/runs") },
-      { id: "home-fleet", label: "Open fleet", match: "open fleet", shortcut: "F", run: go("/fleet") },
+      { id: "home-fleet", label: "Open agent sessions", match: "open agent sessions fleet", shortcut: "F", run: openSessions },
     ],
   });
-  usePageKeys({ n: go("/chats"), r: go("/runs"), f: go("/fleet") });
+  usePageKeys({ n: go("/chats"), r: go("/runs"), f: openSessions });
   const projects = useProjects();
   const waiting = useWaitingCount();
   const budget = useBudget();
@@ -136,7 +137,7 @@ export function Home() {
         headline={headline(roster, waiting, spend, health.data)}
         actions={
           <Link className="ap-link" to="/operation">
-            Operation
+            Operação
           </Link>
         }
       />

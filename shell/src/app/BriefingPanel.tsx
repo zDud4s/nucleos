@@ -47,7 +47,7 @@ export function BriefingPanel({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
-  const current = useBriefing(open, true);
+  const current = useBriefing(open);
   const markSeen = useMarkSeen();
   const [past, setPast] = useState<number[]>(() => readHistory());
   const [reopened, setReopened] = useState<number | null>(null);
@@ -166,7 +166,7 @@ function BriefingBody({ briefing }: { briefing: Briefing }) {
  * produce one never opens an empty dialog over the page.
  */
 export function ShellBriefing() {
-  const first = useBriefing(true, false);
+  const first = useBriefing(true);
   const [dismissed, setDismissed] = useState(false);
   return (
     <BriefingPanel

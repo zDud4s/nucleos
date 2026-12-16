@@ -196,7 +196,7 @@ describe("KnownRow", () => {
 
     expect(await screen.findByText(/distilled from/)).toBeDefined();
     const jobLink = await screen.findAllByRole("link", { name: "job #7" });
-    expect(jobLink[0].getAttribute("href")).toContain("/fleet");
+    expect(jobLink[0].getAttribute("href")).toBe("/operation?job=7");
     expect(await screen.findByText(/the job failed/)).toBeDefined();
     const runLink = await screen.findByRole("link", { name: "run 3" });
     expect(runLink.getAttribute("href")).toContain("/runs/3");

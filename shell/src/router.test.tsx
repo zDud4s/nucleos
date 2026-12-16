@@ -21,7 +21,7 @@ vi.mock("./data/client", async (original) => ({
 // import; under full-suite load that cold import outran `findByRole`'s timeout. Import them once
 // here with their own budget so `lazy()` resolves from the module cache.
 beforeAll(async () => {
-  await Promise.all([import("./pages/Brain"), import("./pages/Fleet")]);
+  await Promise.all([import("./pages/Brain"), import("./pages/Operation")]);
 }, 120_000);
 
 beforeEach(() => {
@@ -60,11 +60,26 @@ describe("the app router", () => {
     expect(await screen.findByRole("heading", { level: 1, name: "Brain" }, { timeout: 10_000 })).toBeDefined();
   });
 
-  it("navigates between two pages with the shell intact", async () => {
+  it("redirects the retired /trees page to Operação's tree layer", async () => {
+    daemon.apiFetch.mockImplementation(daemonFetch(daemonState()));
+    const { router } = await renderApp({ initialPath: "/trees" });
+
+    await waitFor(() => expect(router.state.location.pathname).toBe("/operation"));
+    expect(router.state.location.search).toEqual({ layer: "trees" });
+  });
+
+  it("redirects the retired /fleet page to Operação's agent sessions", async () => {
     const { router } = await renderApp({ initialPath: "/fleet" });
 
+    await waitFor(() => expect(router.state.location.pathname).toBe("/operation"));
+    expect(router.state.location.search).toEqual({ layer: "agents" });
+  });
+
+  it("navigates between two pages with the shell intact", async () => {
+    const { router } = await renderApp({ initialPath: "/operation" });
+
     // A cold lazy page import is slow under full-suite load.
-    expect(await screen.findByRole("heading", { level: 1, name: "Fleet" }, { timeout: 10_000 })).toBeDefined();
+    expect(await screen.findByRole("heading", { level: 1, name: "Operação" }, { timeout: 10_000 })).toBeDefined();
     expect(screen.getByRole("navigation", { name: "Sections" })).toBeDefined();
 
     fireEvent.click(screen.getByRole("link", { name: "Runs" }));
@@ -75,7 +90,7 @@ describe("the app router", () => {
     // and the kill switch are the same DOM they were before the click.
     expect(screen.getByRole("navigation", { name: "Sections" })).toBeDefined();
     expect(screen.getByRole("button", { name: /kill switch/i })).toBeDefined();
-    expect(screen.queryByRole("heading", { level: 1, name: "Fleet" })).toBeNull();
+    expect(screen.queryByRole("heading", { level: 1, name: "Operação" })).toBeNull();
   });
 
   /**
@@ -261,7 +276,7 @@ describe("the app router", () => {
     it("lands on the capture box, with no rail or kill switch, when loaded as ?window=quick-capture", async () => {
       window.history.replaceState({}, "", "/?window=quick-capture");
       // Handed another place, as `main-window.tsx` hands it the remembered one.
-      const { router } = await renderApp({ initialPath: "/fleet" });
+      const { router } = await renderApp({ initialPath: "/runs" });
 
       expect(await screen.findByRole("textbox", { name: "Capture a note" })).toBeDefined();
       expect(router.state.location.pathname).toBe("/quick-capture");

@@ -22,6 +22,7 @@ import {
 } from "./layout";
 import { buildLanes, kindOfEntity, type HeavyStatus, type Lane, type QueueKind, type Unit } from "./model";
 import { useCapacitySources, type Fetcher } from "./useCapacitySources";
+import { Tip } from "../../ui";
 import "./capacity.css";
 
 export interface CapacityProps {
@@ -46,25 +47,35 @@ export function Capacity(props: CapacityProps) {
 const short = (text: string): string => (text.length > 16 ? `${text.slice(0, 15)}…` : text);
 const basename = (path: string): string => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 
+/** The hover and focus target over a drawn circle: what is not a label or a value opens from it. */
+function Hit({ x, y, name, tip }: { x: number; y: number; name: string; tip: string }) {
+  return (
+    <foreignObject x={x - NODE_R} y={y - NODE_R} width={NODE_R * 2} height={NODE_R * 2} style={{ overflow: "visible" }}>
+      <Tip tip={tip}>
+        <span className="capacity-hit" role="img" aria-label={name} style={{ width: NODE_R * 2, height: NODE_R * 2 }} />
+      </Tip>
+    </foreignObject>
+  );
+}
+
 function Node({ x, row, unit }: { x: number; row: number; unit: Unit }) {
   const y = rowY(row);
   const age = unit.ageS === null ? null : formatAge(unit.ageS);
-  const details = [unit.label, age, unit.priority === null ? null : `priority ${unit.priority}`, unit.returned];
+  // The return reason has its own tip, on the way back.
+  const details = [unit.label, age, unit.priority === null ? null : `priority ${unit.priority}`];
   return (
-    <g
-      data-unit={unit.id}
-      data-state={unit.state}
-      opacity={unit.ageS === null ? 1 : opacityForAge(unit.ageS * 1000, { state: unit.state })}
-    >
-      <title>{details.filter(Boolean).join(", ")}</title>
-      {unit.state === "waiting" ? <Waves cx={x} cy={y} r={NODE_R} /> : null}
-      <circle className="capacity-node" cx={x} cy={y} r={NODE_R} stroke={hueFor(unit.state)} />
-      {unit.state === "running" || unit.state === "stuck" ? (
-        <OuterArc cx={x} cy={y} r={NODE_R + 4} state={unit.state} kind="track" working="segment" strokeWidth={2} />
-      ) : null}
-      <text className="capacity-label" x={x} y={y + NODE_R + 14} textAnchor="middle">
-        {short(unit.priority === null ? unit.label : `p${unit.priority} ${unit.label}`)}
-      </text>
+    <g data-unit={unit.id} data-state={unit.state}>
+      <g opacity={unit.ageS === null ? 1 : opacityForAge(unit.ageS * 1000, { state: unit.state })}>
+        {unit.state === "waiting" ? <Waves cx={x} cy={y} r={NODE_R} /> : null}
+        <circle className="capacity-node" cx={x} cy={y} r={NODE_R} stroke={hueFor(unit.state)} />
+        {unit.state === "running" || unit.state === "stuck" ? (
+          <OuterArc cx={x} cy={y} r={NODE_R + 4} state={unit.state} kind="track" working="segment" strokeWidth={2} />
+        ) : null}
+        <text className="capacity-label" x={x} y={y + NODE_R + 14} textAnchor="middle">
+          {short(unit.priority === null ? unit.label : `p${unit.priority} ${unit.label}`)}
+        </text>
+      </g>
+      <Hit x={x} y={y} name={unit.label} tip={details.filter(Boolean).join(", ")} />
     </g>
   );
 }
@@ -86,16 +97,24 @@ function Head({ column, name, occupancy, hint }: { column: number; name: string;
       <text className="capacity-name" x={x + QUEUE_X - NODE_R} y={16}>
         {name}
       </text>
-      <text className="capacity-occupancy" x={x + SLOT_X + NODE_R} y={16} textAnchor="end" data-occupancy={name}>
-        <title>{hint}</title>
-        {occupancy}
-      </text>
-      <text className="capacity-label" x={x + QUEUE_X} y={36} textAnchor="middle">
-        queue
-      </text>
-      <text className="capacity-label" x={x + SLOT_X} y={36} textAnchor="middle">
-        running
-      </text>
+      <foreignObject x={x + SLOT_X + NODE_R - 100} y={2} width={100} height={20} style={{ overflow: "visible" }}>
+        <div className="capacity-occupancy">
+          <Tip tip={hint}>
+            <span data-occupancy={name}>{occupancy}</span>
+          </Tip>
+        </div>
+      </foreignObject>
+      {/* The two sides are named once, over the first unit column. */}
+      {column === Math.min(...Object.values(COLUMNS)) ? (
+        <>
+          <text className="capacity-label" x={x + QUEUE_X} y={36} textAnchor="middle">
+            queue
+          </text>
+          <text className="capacity-label" x={x + SLOT_X} y={36} textAnchor="middle">
+            running
+          </text>
+        </>
+      ) : null}
     </g>
   );
 }
@@ -125,9 +144,11 @@ function UnitColumn({ kind, lane, name, occupancy, hint }: { kind: QueueKind; la
         unit.returned === null ? null : (
           <g key={unit.id} data-return={unit.id}>
             <path d={returnPath(column, row)} fill="none" stroke={linkColor(false)} strokeWidth={1.5} />
-            <text className="capacity-reason" x={x + (QUEUE_X + SLOT_X) / 2} y={rowY(row) + 11} textAnchor="middle">
-              ↩ {unit.returned}
-            </text>
+            <foreignObject x={x + (QUEUE_X + SLOT_X) / 2 - 10} y={rowY(row) - 1} width={20} height={18} style={{ overflow: "visible" }}>
+              <Tip persist tip={unit.returned}>
+                <span className="capacity-reason">↩</span>
+              </Tip>
+            </foreignObject>
           </g>
         ),
       )}
@@ -158,8 +179,8 @@ function HeavyColumn({ heavy }: { heavy: HeavyStatus | null }) {
       <LaneLink column={0} />
       {heavy.queued > 0 ? (
         <g data-queued={heavy.queued}>
-          <title>{`${heavy.queued} waiting for a slot`}</title>
           <More x={QUEUE_X} row={0} k={heavy.queued} />
+          <Hit x={QUEUE_X} y={rowY(0)} name={`${heavy.queued} queued`} tip={`${heavy.queued} waiting for a slot`} />
         </g>
       ) : null}
       {Array.from({ length: drawn }, (_, row) => {
@@ -229,7 +250,7 @@ function Queues({ snapshot, recent, store, fetcher }: CapacityProps) {
           kind="merge"
           lane={lanes.merge}
           name="merge"
-          occupancy={`${lanes.merge.running.length} running, 1 per repo`}
+          occupancy={`${lanes.merge.running.length} running`}
           hint="one operation at a time per repository"
         />
         {store === undefined ? null : <CometLayer store={store} resolve={resolve} />}

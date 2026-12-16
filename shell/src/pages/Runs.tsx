@@ -200,15 +200,16 @@ export function Runs() {
 
   // The palette offers the page's two verbs, and the keys it prints are bound here.
   const openComposer = () => setComposing(true);
+  const openSessions = () => void navigate({ to: "/operation", search: { layer: "agents" } });
   usePaletteGroup({
     id: "runs-actions",
     heading: "Quick actions",
     items: [
       { id: "runs-new", label: "New run", match: "new run start", shortcut: "N", run: openComposer },
-      { id: "runs-fleet", label: "Open fleet", match: "open fleet", shortcut: "F", run: () => void navigate({ to: "/fleet" }) },
+      { id: "runs-fleet", label: "Open agent sessions", match: "open agent sessions fleet", shortcut: "F", run: openSessions },
     ],
   });
-  usePageKeys({ n: openComposer, f: () => void navigate({ to: "/fleet" }) }, !composing);
+  usePageKeys({ n: openComposer, f: openSessions }, !composing);
 
   const started = (id: number) => void navigate({ to: `/runs/${id}` });
 

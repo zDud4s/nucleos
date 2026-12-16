@@ -489,6 +489,14 @@ pub(super) async fn check(
             )
         };
         let mut question = None;
+        let rescued = if matches!(step, Step::Diagnose) && !hold_ask {
+            rescue_started(state, &job.id, &node, minutes, decides_itself).await?
+        } else {
+            None
+        };
+        if let Some(dead_run) = &rescued {
+            super::ladder::stamp_rescue(&mut job, &node, dead_run);
+        }
         match step {
             Step::Diagnose | Step::Park if hold_ask => {
                 // Same blockers, back-off not over: no question, and the ladder stays where it is.
@@ -501,9 +509,7 @@ pub(super) async fn check(
                 }
                 record(&mut job, spent + 1, now);
             }
-            Step::Diagnose
-                if rescue_started(state, &job.id, &node, minutes, decides_itself).await? =>
-            {
+            Step::Diagnose if rescued.is_some() => {
                 record(&mut job, spent + 1, now);
             }
             Step::Diagnose | Step::Park => {
@@ -617,8 +623,9 @@ fn record(job: &mut TreeJob, nudges: i64, now: DateTime<Utc>) {
         .insert(RECORD_KEY.to_owned(), json!({ "nudges": nudges, "at": at }));
 }
 
-/// The rescue run of the node the job waits for. `false` when the node has no run to follow, the
-/// allowance is spent, or the run cannot be started: the owner is asked instead.
+/// The rescue run of the node the job waits for, returned as the run it follows. `None` when the
+/// node has no run to follow, the allowance is spent, or the run cannot be started: the owner is
+/// asked instead.
 ///
 /// With `autonomy.tree_decides_itself` on it is the tree's own decision run
 /// ([`DECISION_RUN_SUFFIX`]), only while the caps allow one more. Off, it is a plain diagnose run.
@@ -628,9 +635,9 @@ async fn rescue_started(
     node: &str,
     minutes: i64,
     decides_itself: bool,
-) -> Result<bool, String> {
+) -> Result<Option<String>, String> {
     if decides_itself && !decision_run_allowed(state, job_id, node).await? {
-        return Ok(false);
+        return Ok(None);
     }
     let dead_run: Option<Option<String>> =
         sqlx::query_scalar("SELECT run_id FROM work_nodes WHERE id = ?")
@@ -639,7 +646,7 @@ async fn rescue_started(
             .await
             .map_err(|e| e.to_string())?;
     let Some(dead_run) = dead_run.flatten() else {
-        return Ok(false);
+        return Ok(None);
     };
     let mut suffix = format!(
         "\n\nThe tree this node belongs to has not moved for {minutes} minutes: nothing runs and nobody is asked. This is a diagnose run: find out what the tree is waiting for (a branch, a merge, a gate, a landing), fix it if you can, and finish the node, or say in your handoff what blocks it."
@@ -648,10 +655,10 @@ async fn rescue_started(
         suffix.push_str(DECISION_RUN_SUFFIX);
     }
     match rescue::attempt(state, node, &dead_run, &suffix).await {
-        Ok(started) => Ok(started),
+        Ok(started) => Ok(started.then_some(dead_run)),
         Err(error) => {
             tracing::warn!(node, %error, "could not start the stalled tree's diagnose run");
-            Ok(false)
+            Ok(None)
         }
     }
 }

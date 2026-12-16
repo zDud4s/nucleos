@@ -543,7 +543,10 @@ async fn at_work(
                     // A rescue that cannot start is a rescue spent: an error here would end the
                     // pass for the branch every tick and never reach the owner question.
                     match super::spawn_death::rescue(state, &node, run, &suffix).await {
-                        Ok(true) => return Ok(()),
+                        Ok(true) => {
+                            super::ladder::stamp_rescue(job, &node, run);
+                            return persist(pool, job).await;
+                        }
                         Ok(false) => {}
                         // The exec cap refused the run: nothing started and no rescue was spent
                         // (the launch key is given back), so the node waits for a later sweep.
@@ -744,6 +747,7 @@ async fn red(
 
     if report.live {
         // The fix was started and the daemon went down before it wrote `fixing`.
+        stamp_lost_launch(pool, job, name, &node).await?;
         let held = job
             .manifest
             .branches
@@ -809,7 +813,8 @@ async fn red(
     // The key being replayed is not a prior link. Only fixes after the owner's last answer
     // (a `decision-<id>` launch of an owner answer) count: an answer is a fresh allowance.
     let prior = decisions::links_since_owner_answer(pool, &node, FIX_PREFIX, &key).await?;
-    let step = AutonomyLimits::load(&job.manifest.project_root).next_step(
+    let limits = AutonomyLimits::load(&job.manifest.project_root);
+    let step = limits.next_step(
         Kind::Fix,
         Spent {
             retries: prior,
@@ -820,6 +825,7 @@ async fn red(
         // The ladder's diagnose rung: a rescue run, and only if that fails too the owner is asked.
         let suffix = rescue::red_suffix(&fix_suffix(&findings));
         if rescue::attempt(state, &node, &run, &suffix).await? {
+            super::ladder::stamp_rescue(job, &node, &run);
             let held = job
                 .manifest
                 .branches
@@ -849,6 +855,7 @@ async fn red(
     }
     let suffix = fix_suffix(&findings);
     relaunch_node(state, &node, &run, &key, Some(&suffix)).await?;
+    super::ladder::stamp_fix(job, name, prior + 1, limits.fix_cap);
     let held = job
         .manifest
         .branches
@@ -856,6 +863,35 @@ async fn red(
         .ok_or("branch vanished")?;
     apply_transition(held, "fixing").map_err(|e| e.to_string())?;
     persist(pool, job).await
+}
+
+/// Stamps the ladder fact of the node's latest launch, when that launch is a gate fix or a rescue
+/// whose branch write never happened.
+async fn stamp_lost_launch(
+    pool: &sqlx::SqlitePool,
+    job: &mut TreeJob,
+    name: &str,
+    node: &str,
+) -> Result<(), String> {
+    let key: Option<String> = sqlx::query_scalar(
+        "SELECT key FROM tree_launches WHERE node_id = ? ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(node)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(key) = key else {
+        return Ok(());
+    };
+    if key.starts_with(FIX_PREFIX) {
+        // No key excluded: the launch just read is itself the k-th fix.
+        let k = decisions::links_since_owner_answer(pool, node, FIX_PREFIX, "").await?;
+        let cap = AutonomyLimits::load(&job.manifest.project_root).fix_cap;
+        super::ladder::stamp_fix(job, name, k, cap);
+    } else if let Some(dead_run) = key.strip_prefix(super::relaunch::RESCUE_PREFIX) {
+        super::ladder::stamp_rescue(job, node, dead_run);
+    }
+    Ok(())
 }
 
 // ---- green: merge ------------------------------------------------------------------------------
@@ -2441,6 +2477,16 @@ pub(crate) mod tests {
             "the cap is the ladder's fix retries"
         );
         assert_eq!(fx.launches(NODE, "rescue-").await, 1, "one rescue only");
+        let branch = fx.branch(JOB, "api").await;
+        let ks: Vec<i64> = branch.fix_attempts.iter().map(|f| f.k).collect();
+        assert_eq!(
+            ks,
+            (1..=FIX_CAP).collect::<Vec<_>>(),
+            "each fix is stored once"
+        );
+        assert!(branch.fix_attempts.iter().all(|f| f.cap == FIX_CAP));
+        assert_eq!(branch.fix_cap, Some(FIX_CAP));
+        assert!(branch.rescue.is_some(), "the rescue is a stored fact");
         assert_eq!(gate.calls().len(), cap + 2);
         let open: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM decisions WHERE tree_id = ? AND node_id = ? AND status = ?",
@@ -4064,6 +4110,7 @@ pub(crate) mod tests {
         assert_eq!(fx.launches("api-node", "rescue-").await, 1);
         assert!(fx.open_questions(JOB, "api-node").await.is_empty());
         assert_eq!(fx.branch(JOB, "api").await.state, "building");
+        assert!(fx.branch(JOB, "api").await.rescue.is_some());
         let prompt = fx.prompt_of(fx.current_run("api-node").await).await;
         assert!(prompt.contains("ended blocked"), "{prompt:?}");
         assert!(prompt.contains("# handoff"), "the last handoff: {prompt:?}");

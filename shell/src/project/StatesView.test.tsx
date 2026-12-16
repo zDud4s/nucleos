@@ -59,6 +59,14 @@ describe("the States view", () => {
     expect(screen.getAllByText(/claim_next/).length).toBeGreaterThan(0);
   });
 
+  it("draws circles and octilinear links, with no arrow heads", async () => {
+    daemon.apiFetch.mockResolvedValue(ANSWER);
+    const { container } = withClient(<StatesView projectId="alpha" />);
+    await screen.findByRole("img");
+    expect(container.querySelector("marker, rect, line, title, [marker-end]")).toBeNull();
+    expect(container.querySelectorAll("[data-state] circle").length).toBe(2);
+  });
+
   it("opens VS Code at the transition's file and line", async () => {
     daemon.apiFetch.mockResolvedValue(ANSWER);
     withClient(<StatesView projectId="alpha" />);
@@ -116,7 +124,7 @@ describe("the States view", () => {
       expect(await screen.findByText("queued · 3")).toBeTruthy();
       const edge = container.querySelector('[data-edge="queued->running"]');
       expect(edge?.getAttribute("data-weight")).toBe("7");
-      const line = edge?.querySelector("line");
+      const line = edge?.querySelector("path");
       expect(Number(line?.getAttribute("stroke-width"))).toBeGreaterThan(1);
     });
 
@@ -139,8 +147,8 @@ describe("the States view", () => {
       expect(daemon.apiFetch).toHaveBeenCalledWith(
         "/projects/alpha/map/states/path?kind=vcs_request&id=10",
       );
-      const rect = container.querySelector('[data-state="queued"] rect');
-      expect(rect?.getAttribute("stroke")).toBe("#4fd1e0");
+      const circle = container.querySelector('[data-state="queued"] circle');
+      expect(circle?.getAttribute("stroke")).toBe("#4fd1e0");
     });
   });
 

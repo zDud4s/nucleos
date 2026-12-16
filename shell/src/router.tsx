@@ -37,9 +37,9 @@ import { Voice, validateVoiceSearch } from "./pages/Voice";
 import { validateBrainSearch } from "./brain/search";
 import { Waiting, validateWaitingSearch } from "./pages/Waiting";
 import { WaitingQueue, validateWaitingQueueSearch } from "./pages/WaitingQueue";
-import { Trees } from "./pages/Trees";
 import { BrowserRedirect, WebTabs } from "./pages/WebTabs";
 import { validateSystemSearch } from "./pages/systemSearch";
+import { validateOperationSearch } from "./pages/operationSearch";
 
 /**
  * Pages that are not the landing route load on first visit rather than at startup. `Chats` alone is
@@ -65,7 +65,6 @@ const Brain = lazyPage("/brain", () => import("./pages/Brain").then((m) => ({ de
 const Chats = lazyPage("/chats", () => import("./pages/Chats").then((m) => ({ default: m.Chats })));
 const Council = lazyPage("/council", () => import("./pages/Council").then((m) => ({ default: m.Council })));
 const Files = lazyPage("/files", () => import("./pages/Files").then((m) => ({ default: m.Files })));
-const Fleet = lazyPage("/fleet", () => import("./pages/Fleet").then((m) => ({ default: m.Fleet })));
 const Operation = lazyPage("/operation", () => import("./pages/Operation").then((m) => ({ default: m.Operation })));
 const System = lazyPage("/system", () => import("./pages/System").then((m) => ({ default: m.System })));
 const Teams = lazyPage("/teams", () => import("./pages/Teams").then((m) => ({ default: m.Teams })));
@@ -94,9 +93,7 @@ const Teams = lazyPage("/teams", () => import("./pages/Teams").then((m) => ({ de
  */
 export const PAGES: Record<string, () => ReactNode> = {
   "/": Home,
-  "/fleet": Fleet,
   "/autopilot": Autopilot,
-  "/trees": Trees,
   "/waiting": Waiting,
   "/runs": Runs,
   "/analytics": Analytics,
@@ -128,6 +125,7 @@ export const PAGES: Record<string, () => ReactNode> = {
  * params mean, and the router only needs to know that it has some.
  */
 const SEARCH_VALIDATORS: Record<string, (search: Record<string, unknown>) => object> = {
+  "/operation": validateOperationSearch,
   "/runs": validateRunSearch,
   "/analytics": validateAnalyticsSearch,
   "/feed": validateFeedSearch,
@@ -372,6 +370,24 @@ export function createAppRouter(initialPath = "/") {
     },
   });
 
+  // The Trees page is now Operação's tree layer.
+  const trees = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/trees",
+    beforeLoad: () => {
+      throw redirect({ to: "/operation", search: { layer: "trees" } as never });
+    },
+  });
+
+  // The Fleet page is now Operação's agent sessions; a remembered place may still say /fleet.
+  const fleet = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/fleet",
+    beforeLoad: () => {
+      throw redirect({ to: "/operation", search: { layer: "agents" } as never });
+    },
+  });
+
   const quickCapture = createRoute({
     getParentRoute: () => rootRoute,
     path: QUICK_CAPTURE_PATH,
@@ -380,7 +396,7 @@ export function createAppRouter(initialPath = "/") {
   });
 
   return createRouter({
-    routeTree: rootRoute.addChildren([...routes, ...details, learned, quickCapture]),
+    routeTree: rootRoute.addChildren([...routes, ...details, learned, trees, fleet, quickCapture]),
     history: createMemoryHistory({ initialEntries: [startPath(initialPath)] }),
     /**
      * Nothing here has a loader, so there is nothing to keep warm and nothing

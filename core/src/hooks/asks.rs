@@ -93,9 +93,11 @@ enum Op {
 
 async fn apply(pool: &sqlx::SqlitePool, op: &Op) -> sqlx::Result<()> {
     let now = chrono::Utc::now().to_rfc3339();
+    // Each write and its transition land together.
+    let mut tx = crate::storage::begin_write(pool).await?;
     match op {
         Op::Insert(ask) => {
-            sqlx::query(
+            let written = sqlx::query(
                 "INSERT OR IGNORE INTO chat_asks (id, chat_id, run_id, tool, detail, status, created_at)
                  VALUES (?, ?, ?, ?, ?, 'pending', ?)",
             )
@@ -105,11 +107,23 @@ async fn apply(pool: &sqlx::SqlitePool, op: &Op) -> sqlx::Result<()> {
             .bind(&ask.tool)
             .bind(&ask.detail)
             .bind(&now)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
+            if written.rows_affected() == 1 {
+                crate::transition::record(
+                    &mut *tx,
+                    "chat_ask",
+                    &ask.id,
+                    None,
+                    "pending",
+                    "asked",
+                    Some(ask.run_id),
+                )
+                .await?;
+            }
         }
         Op::Answer { id, allow, by } => {
-            sqlx::query(
+            let written = sqlx::query(
                 "UPDATE chat_asks SET status = 'answered', allowed = ?, answered_by = ?,
                         resolved_at = ?
                   WHERE id = ? AND status = 'pending'",
@@ -118,23 +132,31 @@ async fn apply(pool: &sqlx::SqlitePool, op: &Op) -> sqlx::Result<()> {
             .bind(*by)
             .bind(&now)
             .bind(id)
-            .execute(pool)
+            .execute(&mut *tx)
+            .await?;
+            crate::transition::record_on(
+                &mut *tx, &written, "chat_ask", id, "pending", "answered", "answered", None,
+            )
             .await?;
         }
         Op::Expire(ids) => {
             for id in ids {
-                sqlx::query(
+                let written = sqlx::query(
                     "UPDATE chat_asks SET status = 'expired', resolved_at = ?
                       WHERE id = ? AND status = 'pending'",
                 )
                 .bind(&now)
                 .bind(id)
-                .execute(pool)
+                .execute(&mut *tx)
+                .await?;
+                crate::transition::record_on(
+                    &mut *tx, &written, "chat_ask", id, "pending", "expired", "expired", None,
+                )
                 .await?;
             }
         }
     }
-    Ok(())
+    tx.commit().await
 }
 
 static STORE: std::sync::LazyLock<
@@ -581,6 +603,22 @@ mod persistence_tests {
         .await
         .unwrap();
         assert_eq!(status_of(&pool, &id).await.0, "expired");
+        // Asked, then expired; the answer that changed nothing records nothing.
+        let log: Vec<(Option<String>, String)> = sqlx::query_as(
+            "SELECT from_state, to_state FROM state_transitions
+              WHERE entity_kind = 'chat_ask' AND entity_id = ? ORDER BY seq",
+        )
+        .bind(&id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            log,
+            [
+                (None, "pending".to_owned()),
+                (Some("pending".to_owned()), "expired".to_owned()),
+            ]
+        );
         forget_asks_for_chat(chat);
         assert_eq!(reload_pending_asks(&pool).await.unwrap(), 0);
         assert_eq!(count_pending_asks(&pool).await.unwrap(), 0);

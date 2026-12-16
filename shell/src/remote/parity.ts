@@ -34,12 +34,10 @@ export const PARITY: ParityEntry[] = [
 
   // Nav pages.
   { where: "page:home", status: "same", why: "reads allowed and admin segments; imports no LiveView, AgentPanel or AgentControlBar, so no browser pixels" },
-  { where: "page:fleet", status: "same", why: "reads an allowed segment" },
   { where: "page:projects", status: "same", why: "reads an allowed segment" },
-  { where: "page:operation", status: "same", why: "its live feed and aggregates are `ops`, an admin segment; imports no LiveView, AgentPanel or AgentControlBar, so no browser pixels" },
+  { where: "page:operation", status: "same", why: "its live feed and aggregates are `ops`, an admin segment; its tree layer's Authorize answers through the same decision route as the waiting inbox and the branch diff is plain text; imports no LiveView, AgentPanel or AgentControlBar, so no browser pixels" },
   { where: "page:autopilot", status: "same", why: "reads an allowed segment" },
   { where: "page:waiting", status: "same", why: "an admin device reaches it; a wheel approval only hands over a seat, the live pixels it opens stay host-only on page:web (phase 5)" },
-  { where: "page:trees", status: "same", why: "reads an allowed segment; Authorize answers through the same decision route as the waiting inbox, and the branch diff is plain text with no browser pixels" },
   { where: "page:runs", status: "same", why: "reads an allowed segment; the run list is this machine's own, a run started on another machine is not listed or followed here" },
   { where: "page:analytics", status: "same", why: "reads an allowed segment" },
   { where: "page:feed", status: "same", why: "reads an allowed segment" },

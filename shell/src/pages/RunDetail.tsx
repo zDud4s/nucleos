@@ -101,16 +101,16 @@ function KnownRun({ id }: { id: number }) {
   // hold-to-confirm button in the header, and a palette row or a bare key must not stop a run.
   const navigate = useNavigate();
   const toRuns = () => void navigate({ to: "/runs" });
-  const toFleet = () => void navigate({ to: "/fleet" });
+  const toSessions = () => void navigate({ to: "/operation", search: { layer: "agents" } });
   usePaletteGroup({
     id: "run-detail-actions",
     heading: "This run",
     items: [
       { id: "run-detail-all", label: "All runs", match: "all runs back list", shortcut: "B", run: toRuns },
-      { id: "run-detail-fleet", label: "Open fleet", match: "open fleet", shortcut: "F", run: toFleet },
+      { id: "run-detail-fleet", label: "Open agent sessions", match: "open agent sessions fleet", shortcut: "F", run: toSessions },
     ],
   });
-  usePageKeys({ b: toRuns, f: toFleet });
+  usePageKeys({ b: toRuns, f: toSessions });
 
   if (detail === undefined) {
     return (
