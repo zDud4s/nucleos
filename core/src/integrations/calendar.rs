@@ -239,56 +239,55 @@ async fn load_events(pool: &sqlx::SqlitePool) -> sqlx::Result<Vec<StoredEvent>> 
     .fetch_all(pool)
     .await?;
 
-    Ok(rows
-        .into_iter()
-        .filter_map(
-            |EventRow {
-                 id,
-                 title,
-                 source,
-                 starts_at_local,
-                 tz,
-                 duration_minutes,
-                 freq,
-                 interval_n,
-                 byday,
-                 until_local,
-                 count_n,
-             }| {
-                // An unparseable row (e.g. a zone dropped by a tzdata update) is skipped, not fatal.
-                let Some(starts_at_local) = parse_local(&starts_at_local) else {
-                    tracing::warn!(event_id = id, "calendar: unparseable local start, skipping");
-                    return None;
-                };
-                let Ok(tz) = tz.parse::<Tz>() else {
-                    tracing::warn!(event_id = id, tz, "calendar: unknown time zone, skipping");
-                    return None;
-                };
-                Some(StoredEvent {
-                    id,
-                    title,
-                    source,
-                    rule: Rule {
-                        starts_at_local,
-                        duration_minutes,
-                        tz,
-                        freq: freq.as_deref().and_then(Freq::parse),
-                        interval: u32::try_from(interval_n.unwrap_or(1)).unwrap_or(1),
-                        byday: byday
-                            .as_deref()
-                            .map(recurrence::parse_byday)
-                            .unwrap_or_default(),
-                        until_local: until_local.as_deref().and_then(parse_local),
-                        count: count_n.and_then(|count| u32::try_from(count).ok()),
-                    },
-                })
-            },
-        )
-        .collect())
+    Ok(rows.into_iter().filter_map(stored_event).collect())
 }
 
-async fn load_exceptions(
-    pool: &sqlx::SqlitePool,
+/// Trusts one row, or drops it with a warning.
+fn stored_event(row: EventRow) -> Option<StoredEvent> {
+    let EventRow {
+        id,
+        title,
+        source,
+        starts_at_local,
+        tz,
+        duration_minutes,
+        freq,
+        interval_n,
+        byday,
+        until_local,
+        count_n,
+    } = row;
+    // An unparseable row (e.g. a zone dropped by a tzdata update) is skipped, not fatal.
+    let Some(starts_at_local) = parse_local(&starts_at_local) else {
+        tracing::warn!(event_id = id, "calendar: unparseable local start, skipping");
+        return None;
+    };
+    let Ok(tz) = tz.parse::<Tz>() else {
+        tracing::warn!(event_id = id, tz, "calendar: unknown time zone, skipping");
+        return None;
+    };
+    Some(StoredEvent {
+        id,
+        title,
+        source,
+        rule: Rule {
+            starts_at_local,
+            duration_minutes,
+            tz,
+            freq: freq.as_deref().and_then(Freq::parse),
+            interval: u32::try_from(interval_n.unwrap_or(1)).unwrap_or(1),
+            byday: byday
+                .as_deref()
+                .map(recurrence::parse_byday)
+                .unwrap_or_default(),
+            until_local: until_local.as_deref().and_then(parse_local),
+            count: count_n.and_then(|count| u32::try_from(count).ok()),
+        },
+    })
+}
+
+async fn load_exceptions<'e>(
+    executor: impl sqlx::SqliteExecutor<'e>,
     event_id: i64,
 ) -> sqlx::Result<BTreeMap<NaiveDateTime, Exception>> {
     let rows: Vec<(String, String, Option<String>, Option<i64>)> = sqlx::query_as(
@@ -296,7 +295,7 @@ async fn load_exceptions(
            FROM calendar_exceptions WHERE event_id = ?",
     )
     .bind(event_id)
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await?;
 
     Ok(rows
@@ -439,8 +438,8 @@ pub async fn next_free_slot(
 /// Inserts an event. `source` is `human` for something you created and `proposal` for something an
 /// approved proposal did.
 #[allow(clippy::too_many_arguments)]
-pub async fn insert_event(
-    pool: &sqlx::SqlitePool,
+pub async fn insert_event<'e>(
+    executor: impl sqlx::SqliteExecutor<'e>,
     title: &str,
     starts_at_local: NaiveDateTime,
     duration_minutes: i64,
@@ -480,7 +479,7 @@ pub async fn insert_event(
     .bind(until)
     .bind(count)
     .bind(Utc::now().to_rfc3339())
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await
 }
 
@@ -708,76 +707,58 @@ pub struct CreateEventRequest {
     count: Option<u32>,
 }
 
-/// `POST /calendar/events`
-pub async fn create_event(
-    State(state): State<AppState>,
-    axum::Json(request): axum::Json<CreateEventRequest>,
-) -> impl IntoResponse {
+/// A [`CreateEventRequest`] that passed every check, in the shape [`insert_event`] takes.
+struct ValidEvent<'a> {
+    title: &'a str,
+    starts_at_local: NaiveDateTime,
+    duration_minutes: i64,
+    tz: Tz,
+    recurrence: Option<RecurrenceSpec<'a>>,
+}
+
+/// The one set of rules for what may be stored, shared by creating and splitting. The error is the
+/// body of the 400.
+fn validate_event(
+    request: &CreateEventRequest,
+    default_tz: Tz,
+) -> Result<ValidEvent<'_>, &'static str> {
     if request.title.trim().is_empty() {
-        return (StatusCode::BAD_REQUEST, "title must not be empty").into_response();
+        return Err("title must not be empty");
     }
     if request.duration_minutes <= 0 {
-        return (StatusCode::BAD_REQUEST, "duration_minutes must be positive").into_response();
+        return Err("duration_minutes must be positive");
     }
     if !duration_in_bounds(request.duration_minutes) {
-        return (
-            StatusCode::BAD_REQUEST,
-            "duration_minutes must be at most 31 days",
-        )
-            .into_response();
+        return Err("duration_minutes must be at most 31 days");
     }
     if request
         .interval
         .is_some_and(|interval| interval > MAX_INTERVAL)
     {
-        return (StatusCode::BAD_REQUEST, "interval must be at most 1000").into_response();
+        return Err("interval must be at most 1000");
     }
     let Some(starts_at_local) = parse_local(&request.starts_at_local) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            "starts_at_local must look like 2026-08-03T09:00:00",
-        )
-            .into_response();
+        return Err("starts_at_local must look like 2026-08-03T09:00:00");
     };
     let tz = match request.tz.as_deref() {
-        None => state.calendar.default_tz,
-        Some(raw) => match raw.parse::<Tz>() {
-            Ok(tz) => tz,
-            Err(_) => return (StatusCode::BAD_REQUEST, "unknown time zone").into_response(),
-        },
+        None => default_tz,
+        Some(raw) => raw.parse::<Tz>().map_err(|_| "unknown time zone")?,
     };
 
     // Both COUNT and UNTIL are refused rather than silently picking one.
     if request.count.is_some() && request.until_local.is_some() {
-        return (
-            StatusCode::BAD_REQUEST,
-            "a rule may carry count or until_local, not both",
-        )
-            .into_response();
+        return Err("a rule may carry count or until_local, not both");
     }
 
     let recurrence = match request.freq.as_deref() {
         None => None,
         Some(raw) => {
             if Freq::parse(raw).is_none() {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    "freq must be daily, weekly or monthly",
-                )
-                    .into_response();
+                return Err("freq must be daily, weekly or monthly");
             }
             let until = match request.until_local.as_deref() {
                 None => None,
-                Some(raw) => match parse_local(raw) {
-                    Some(until) => Some(until),
-                    None => {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            "until_local is not a local timestamp",
-                        )
-                            .into_response();
-                    }
-                },
+                Some(raw) => Some(parse_local(raw).ok_or("until_local is not a local timestamp")?),
             };
             Some(RecurrenceSpec {
                 freq: raw,
@@ -789,15 +770,34 @@ pub async fn create_event(
         }
     };
 
+    Ok(ValidEvent {
+        title: request.title.trim(),
+        starts_at_local,
+        duration_minutes: request.duration_minutes,
+        tz,
+        recurrence,
+    })
+}
+
+/// `POST /calendar/events`
+pub async fn create_event(
+    State(state): State<AppState>,
+    axum::Json(request): axum::Json<CreateEventRequest>,
+) -> impl IntoResponse {
+    let event = match validate_event(&request, state.calendar.default_tz) {
+        Ok(event) => event,
+        Err(reason) => return (StatusCode::BAD_REQUEST, reason).into_response(),
+    };
+
     match insert_event(
         &state.pool,
-        request.title.trim(),
-        starts_at_local,
-        request.duration_minutes,
-        tz,
+        event.title,
+        event.starts_at_local,
+        event.duration_minutes,
+        event.tz,
         "human",
         None,
-        recurrence,
+        event.recurrence,
     )
     .await
     {
@@ -935,6 +935,207 @@ async fn upsert_exception(
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => db_error(error),
     }
+}
+
+#[derive(Deserialize)]
+pub struct SplitRequest {
+    occurrence_local: String,
+    title: Option<String>,
+    starts_at_local: Option<String>,
+    duration_minutes: Option<i64>,
+    tz: Option<String>,
+    freq: Option<String>,
+    interval: Option<u32>,
+    byday: Option<String>,
+    until_local: Option<String>,
+    count: Option<u32>,
+}
+
+/// Why a split was refused.
+enum SplitError {
+    NoSuchEvent,
+    Invalid(&'static str),
+    Database(sqlx::Error),
+}
+
+impl From<sqlx::Error> for SplitError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+/// `POST /calendar/events/{id}/split` — changes one occurrence of a series and all that follow.
+pub async fn split_event(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    axum::Json(request): axum::Json<SplitRequest>,
+) -> impl IntoResponse {
+    match split_series(&state.pool, id, request, state.calendar.default_tz).await {
+        Ok(new_id) => (
+            StatusCode::CREATED,
+            axum::Json(serde_json::json!({ "id": new_id })),
+        )
+            .into_response(),
+        Err(SplitError::NoSuchEvent) => (StatusCode::NOT_FOUND, "no such event").into_response(),
+        Err(SplitError::Invalid(reason)) => (StatusCode::BAD_REQUEST, reason).into_response(),
+        Err(SplitError::Database(error)) => db_error(error),
+    }
+}
+
+/// Whether `at` is the original local start of an occurrence of `rule`.
+fn is_occurrence(rule: &Rule, at: NaiveDateTime) -> bool {
+    recurrence::original_starts(rule)
+        .take_while(|start| *start <= at)
+        .any(|start| start == at)
+}
+
+/// Ends the old series before `occurrence_local` and starts a new event there, in one transaction.
+/// Returns the new event's id. Dropping the transaction on any early return rolls it back.
+async fn split_series(
+    pool: &sqlx::SqlitePool,
+    id: i64,
+    request: SplitRequest,
+    default_tz: Tz,
+) -> Result<i64, SplitError> {
+    let Some(at) = parse_local(&request.occurrence_local) else {
+        return Err(SplitError::Invalid(
+            "occurrence_local is not a local timestamp",
+        ));
+    };
+    // The write lock is taken up front, so what is checked here is still true when it is written.
+    let mut tx = crate::storage::begin_write(pool).await?;
+
+    let row: Option<EventRow> = sqlx::query_as(
+        "SELECT id, title, source, starts_at_local, tz, duration_minutes,
+                freq, interval_n, byday, until_local, count_n
+           FROM calendar_events WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let row = row.ok_or(SplitError::NoSuchEvent)?;
+    // The new event inherits the stored spelling of these, not a re-rendering of the parsed rule.
+    let (freq, byday) = (row.freq.clone(), row.byday.clone());
+    let Some(old) = stored_event(row) else {
+        return Err(SplitError::Invalid("the stored event is unreadable"));
+    };
+    if old.rule.freq.is_none() {
+        return Err(SplitError::Invalid("the event does not repeat"));
+    }
+    if !is_occurrence(&old.rule, at) {
+        return Err(SplitError::Invalid(
+            "occurrence_local is not an occurrence of this event",
+        ));
+    }
+    let before = recurrence::original_starts(&old.rule)
+        .take_while(|start| *start < at)
+        .count();
+    let source_ref: Option<i64> =
+        sqlx::query_scalar("SELECT source_ref FROM calendar_events WHERE id = ?")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    // An end the request names replaces the inherited one, whichever kind each is.
+    let (until_local, count) = if request.until_local.is_some() || request.count.is_some() {
+        (request.until_local, request.count)
+    } else {
+        (
+            old.rule
+                .until_local
+                .map(|until| until.format(LOCAL_FORMAT).to_string()),
+            old.rule
+                .count
+                .map(|count| count.saturating_sub(u32::try_from(before).unwrap_or(u32::MAX))),
+        )
+    };
+    let merged = CreateEventRequest {
+        title: request.title.unwrap_or(old.title),
+        starts_at_local: request.starts_at_local.unwrap_or(request.occurrence_local),
+        duration_minutes: request
+            .duration_minutes
+            .unwrap_or(old.rule.duration_minutes),
+        tz: Some(request.tz.unwrap_or_else(|| old.rule.tz.name().to_string())),
+        freq: request.freq.or(freq),
+        interval: request.interval.or(Some(old.rule.interval)),
+        byday: request.byday.or(byday),
+        until_local,
+        count,
+    };
+    let event = validate_event(&merged, default_tz).map_err(SplitError::Invalid)?;
+    // Decides which later exceptions still name an occurrence once the change is applied.
+    let new_rule = event.recurrence.as_ref().and_then(|spec| {
+        Some(Rule {
+            starts_at_local: event.starts_at_local,
+            duration_minutes: event.duration_minutes,
+            tz: event.tz,
+            freq: Some(Freq::parse(spec.freq)?),
+            interval: spec.interval,
+            byday: spec.byday.map(recurrence::parse_byday).unwrap_or_default(),
+            until_local: spec.until_local,
+            count: spec.count,
+        })
+    });
+
+    let new_id = insert_event(
+        &mut *tx,
+        event.title,
+        event.starts_at_local,
+        event.duration_minutes,
+        event.tz,
+        &old.source,
+        source_ref,
+        event.recurrence,
+    )
+    .await?;
+
+    for occurrence in load_exceptions(&mut *tx, id).await?.into_keys() {
+        if occurrence < at {
+            continue;
+        }
+        let key = occurrence.format(LOCAL_FORMAT).to_string();
+        if new_rule
+            .as_ref()
+            .is_some_and(|rule| is_occurrence(rule, occurrence))
+        {
+            sqlx::query(
+                "UPDATE calendar_exceptions SET event_id = ?
+                  WHERE event_id = ? AND occurrence_local = ?",
+            )
+            .bind(new_id)
+            .bind(id)
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query(
+                "DELETE FROM calendar_exceptions WHERE event_id = ? AND occurrence_local = ?",
+            )
+            .bind(id)
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    if before == 0 {
+        // Nothing of the old series is left; an empty event would only be clutter.
+        sqlx::query("DELETE FROM calendar_events WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        // `until_local` is inclusive, hence the second; and a rule never carries both ends.
+        let until = at - Duration::seconds(1);
+        sqlx::query("UPDATE calendar_events SET until_local = ?, count_n = NULL WHERE id = ?")
+            .bind(until.format(LOCAL_FORMAT).to_string())
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    tx.commit().await?;
+    Ok(new_id)
 }
 
 #[derive(Serialize)]
@@ -1881,5 +2082,224 @@ mod tests {
             .await
             .expect("occurrences to be readable");
         assert!(found.iter().all(|occurrence| occurrence.title != "huge"));
+    }
+
+    async fn series(pool: &sqlx::SqlitePool, count: Option<u32>) -> i64 {
+        insert_event(
+            pool,
+            "standup",
+            local("2026-08-03T09:00:00"),
+            60,
+            LISBON,
+            "proposal",
+            Some(7),
+            Some(RecurrenceSpec {
+                freq: "daily",
+                interval: 1,
+                byday: None,
+                until_local: None,
+                count,
+            }),
+        )
+        .await
+        .expect("the series to insert")
+    }
+
+    /// Splits `id` at `at`, changing only the start when `starts` names one.
+    async fn split_at(
+        pool: &sqlx::SqlitePool,
+        id: i64,
+        at: &str,
+        starts: Option<&str>,
+    ) -> (StatusCode, Option<i64>) {
+        let state = state_with(pool.clone(), false).await;
+        let request = SplitRequest {
+            occurrence_local: at.to_owned(),
+            title: None,
+            starts_at_local: starts.map(str::to_owned),
+            duration_minutes: None,
+            tz: None,
+            freq: None,
+            interval: None,
+            byday: None,
+            until_local: None,
+            count: None,
+        };
+        let response = split_event(State(state), Path(id), axum::Json(request))
+            .await
+            .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("a readable body");
+        let new_id = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|body| body["id"].as_i64());
+        (status, new_id)
+    }
+
+    /// `(event_id, occurrence_local)` of everything in the first fortnight of August.
+    async fn august(pool: &sqlx::SqlitePool) -> Vec<(i64, String)> {
+        occurrences(
+            pool,
+            utc("2026-08-01T00:00:00Z"),
+            utc("2026-08-15T00:00:00Z"),
+        )
+        .await
+        .expect("occurrences to be readable")
+        .into_iter()
+        .map(|found| (found.event_id, found.occurrence_local))
+        .collect()
+    }
+
+    fn day(id: i64, day: u32, hour: u32) -> (i64, String) {
+        (id, format!("2026-08-{day:02}T{hour:02}:00:00"))
+    }
+
+    #[tokio::test]
+    async fn splitting_mid_series_hands_over_with_no_overlap_or_gap() {
+        let pool = test_pool().await;
+        let old = series(&pool, Some(5)).await;
+
+        let (status, new) = split_at(
+            &pool,
+            old,
+            "2026-08-05T09:00:00",
+            Some("2026-08-05T10:00:00"),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::CREATED);
+        let new = new.expect("the new event's id");
+        assert_eq!(
+            august(&pool).await,
+            vec![
+                day(old, 3, 9),
+                day(old, 4, 9),
+                day(new, 5, 10),
+                day(new, 6, 10),
+                day(new, 7, 10),
+            ]
+        );
+        let kept: (String, Option<i64>) =
+            sqlx::query_as("SELECT source, source_ref FROM calendar_events WHERE id = ?")
+                .bind(new)
+                .fetch_one(&pool)
+                .await
+                .expect("the new event");
+        assert_eq!(kept, ("proposal".to_owned(), Some(7)));
+    }
+
+    #[tokio::test]
+    async fn a_split_series_inherits_only_the_remaining_count() {
+        let pool = test_pool().await;
+        let old = series(&pool, Some(5)).await;
+        // A cancelled occurrence before the split still used up one of the five.
+        upsert_exception(
+            &pool,
+            old,
+            local("2026-08-04T09:00:00"),
+            "cancelled",
+            None,
+            None,
+        )
+        .await;
+
+        let (_, new) = split_at(&pool, old, "2026-08-05T09:00:00", None).await;
+
+        let ends: Vec<(i64, Option<String>, Option<i64>)> =
+            sqlx::query_as("SELECT id, until_local, count_n FROM calendar_events ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .expect("both events");
+        assert_eq!(
+            ends,
+            vec![
+                (old, Some("2026-08-05T08:59:59".to_owned()), None),
+                (new.expect("the new event's id"), None, Some(3)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn exceptions_follow_the_series_they_still_belong_to() {
+        let pool = test_pool().await;
+        let old = series(&pool, None).await;
+        for at in [
+            "2026-08-04T09:00:00",
+            "2026-08-05T09:00:00",
+            "2026-08-07T09:00:00",
+        ] {
+            upsert_exception(&pool, old, local(at), "cancelled", None, None).await;
+        }
+
+        let (_, new) = split_at(&pool, old, "2026-08-05T09:00:00", None).await;
+        let new = new.expect("the new event's id");
+
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT event_id, occurrence_local FROM calendar_exceptions
+              ORDER BY occurrence_local",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("the exceptions");
+        assert_eq!(
+            rows,
+            vec![
+                (old, "2026-08-04T09:00:00".to_owned()),
+                (new, "2026-08-05T09:00:00".to_owned()),
+                (new, "2026-08-07T09:00:00".to_owned()),
+            ]
+        );
+
+        // At a new hour the 7th is not an occurrence, so its cancellation is dropped.
+        let (_, later) = split_at(
+            &pool,
+            new,
+            "2026-08-06T09:00:00",
+            Some("2026-08-06T11:00:00"),
+        )
+        .await;
+        assert!(later.is_some());
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM calendar_exceptions")
+            .fetch_one(&pool)
+            .await
+            .expect("a count");
+        assert_eq!(left, 2, "the 4th and the 5th stay where they were");
+    }
+
+    #[tokio::test]
+    async fn splitting_at_the_first_occurrence_leaves_no_empty_event() {
+        let pool = test_pool().await;
+        let old = series(&pool, Some(3)).await;
+
+        let (status, new) = split_at(&pool, old, "2026-08-03T09:00:00", None).await;
+
+        assert_eq!(status, StatusCode::CREATED);
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM calendar_events")
+            .fetch_all(&pool)
+            .await
+            .expect("the events");
+        assert_eq!(ids, vec![new.expect("the new event's id")]);
+    }
+
+    #[tokio::test]
+    async fn a_split_at_something_that_is_not_an_occurrence_is_refused() {
+        let pool = test_pool().await;
+        let old = series(&pool, Some(3)).await;
+        let single = one_off(&pool, "2026-08-10T09:00:00", 60).await;
+
+        // Off the rule's hour, past its count, and an event that does not repeat.
+        for (id, at) in [
+            (old, "2026-08-04T10:00:00"),
+            (old, "2026-08-06T09:00:00"),
+            (single, "2026-08-10T09:00:00"),
+        ] {
+            let (status, _) = split_at(&pool, id, at, None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{at}");
+        }
+        let (status, _) = split_at(&pool, single + 100, "2026-08-04T09:00:00", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(august(&pool).await.len(), 4, "nothing was changed");
     }
 }

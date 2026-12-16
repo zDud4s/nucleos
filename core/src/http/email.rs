@@ -61,6 +61,10 @@ pub(super) fn routes() -> Router<AppState> {
             post(crate::integrations::calendar::move_occurrence),
         )
         .route(
+            "/calendar/events/{id}/split",
+            post(crate::integrations::calendar::split_event),
+        )
+        .route(
             "/calendar/busy",
             get(crate::integrations::calendar::get_busy),
         )
