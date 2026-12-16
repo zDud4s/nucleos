@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 import tempfile
 import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -135,11 +138,11 @@ class DetectorTests(unittest.TestCase):
         rows = steady() + [row(15 + i, 400.0) for i in range(3)]
         st, alerts = da.evaluate(rows, None, end(rows))
         self.assertEqual(len(alerts), 1)
-        later = [row(18 + i, 400.0) for i in range(3)]  # same day: silenced
+        later = [row(18 + i, 1000.0) for i in range(3)]  # same day, a further step: silenced
         st, alerts = da.evaluate(later, st, end(later))
         self.assertEqual(alerts, [])
         # 25 h later the signal may speak again
-        far = [dict(r, ts=iso(T0 + 3 * 86400 + i * 600)) for i, r in enumerate(later)]
+        far = [row(21 + i, 2500.0, ts=iso(T0 + 3 * 86400 + i * 600)) for i in range(3)]
         _, alerts = da.evaluate(far, st, end(far))
         self.assertEqual(len([a for a in alerts if a["signal"] == "build_drift"]), 1)
         # an ack silences it instead
@@ -179,41 +182,78 @@ class DetectorTests(unittest.TestCase):
         _, alerts = da.evaluate(one, None, end(one))
         self.assertEqual(alerts, [])
 
-    def test_red_then_green_on_one_commit_never_speaks(self):
-        # src_state is the commit: red-then-green is the ordinary RED/GREEN retest loop
+    def test_red_and_green_on_the_same_sources_speaks_once_per_command(self):
         rows = []
         for i in range(12):
-            sha = f"{i:040d}"
-            rows += [row(2 * i, exit=1, tests_total=5, src_state=sha),
-                     row(2 * i + 1, exit=0, tests_total=5, src_state=sha)]
+            tree = f"{i:040d}"
+            rows += [row(2 * i, exit=1, tests_total=5, tests_failed=1, src_state=tree),
+                     row(2 * i + 1, tests_total=5, tests_failed=0, src_state=tree)]
         st, alerts = da.evaluate(rows, None, end(rows))
-        self.assertEqual(alerts, [])
-        pair = next(v for k, v in st["signals"].items() if k.startswith("flaky|argv:"))
-        self.assertEqual(pair["info"]["commits"], 12)   # still kept as evidence
+        self.assertEqual([(a["signal"], a["series"]) for a in alerts], [("flaky", "argv:cargo build -p core")])
+        self.assertTrue(st["signals"]["flaky|argv:cargo build -p core"]["firing"])
 
-    def test_stall_immediate_and_high_on_repeat(self):
-        s1 = row(0, exit=76, run_s=0.0)
-        _, alerts = da.evaluate([s1], None, end([s1]))
-        self.assertEqual((alerts[0]["signal"], alerts[0]["priority"]), ("stall", "normal"))
-        s2 = row(1, exit=76, run_s=0.0)
-        st, _ = da.evaluate([s1], None, end([s1]))
-        st["signals"][next(iter(st["signals"]))]["last_alert"] = 0.0  # let the repeat speak
-        _, alerts = da.evaluate([s2], st, end([s2]))
-        self.assertEqual(alerts[0]["priority"], "high")
+    def test_red_and_green_on_different_sources_is_quiet(self):
+        rows = [row(0, exit=1, tests_total=5, tests_failed=1), row(1, tests_total=5)]
+        _, alerts = da.evaluate(rows, None, end(rows))
+        self.assertEqual(alerts, [])
+
+    def test_runs_that_say_nothing_about_the_tests_are_not_a_colour(self):
+        tree = "a" * 40
+        green = dict(tests_total=5, tests_failed=0, src_state=tree)
+        for bad in ({"exit": 101, "tests_failed": 0},  # compile error
+                    {"exit": 75}, {"exit": 76}, {"preempted": True}, {"broker_error": "x"},
+                    {"cache_hit": True}, {"fp_hit": True}):
+            red = {"exit": 1, "tests_total": 5, "tests_failed": 1, "src_state": tree, **bad}
+            rows = [row(0, **red), row(1, **green)]
+            _, alerts = da.evaluate(rows, None, end(rows))
+            self.assertEqual([a for a in alerts if a["signal"] == "flaky"], [], bad)
+        rows = [row(0, exit=1, tests_total=5, tests_failed=1, src_state=tree),
+                row(1, cache_hit=True, run_s=0.0, src_state=tree)]
+        _, alerts = da.evaluate(rows, None, end(rows))
+        self.assertEqual(alerts, [])
+
+    def test_stall_immediate_and_escalates_once_inside_the_silence(self):
+        rows = [row(i, exit=76, run_s=0.0) for i in range(3)]
+        _, alerts = da.evaluate(rows[:1], None, end(rows[:1]))
+        self.assertEqual([(a["signal"], a["priority"]) for a in alerts], [("stall", "normal")])
+        _, alerts = da.evaluate(rows, None, end(rows))
+        self.assertEqual([a["priority"] for a in alerts], ["normal", "high"])
+
+    def test_an_ack_holds_the_stall_escalation(self):
+        first, second = row(0, exit=76, run_s=0.0), row(1, exit=76, run_s=0.0)
+        st, _ = da.evaluate([first], None, end([first]))
+        st["acks"]["stall"] = T0 + 7 * 86400
+        _, alerts = da.evaluate([second], st, end([second]))
+        self.assertEqual(alerts, [])
+
+    def test_stall_and_flaky_stop_firing_when_their_week_is_empty(self):
+        tree = "a" * 40
+        rows = [row(0, exit=76, run_s=0.0),
+                row(1, tests_flaky_names=["a::t"]), row(2, tests_flaky_names=["a::t"]),
+                row(3, exit=1, tests_total=5, tests_failed=1, src_state=tree),
+                row(4, tests_total=5, src_state=tree)]
+        st, _ = da.evaluate(rows, None, end(rows))
+        raised = [k for k, v in st["signals"].items() if v["firing"]]
+        self.assertEqual(len(raised), 3, raised)
+        st, _ = da.evaluate([], st, end(rows) + 6 * 86400)
+        self.assertEqual(len([v for v in st["signals"].values() if v["firing"]]), 3)
+        st, _ = da.evaluate([], st, end(rows) + 8 * 86400)
+        self.assertEqual([k for k, v in st["signals"].items() if v["firing"]], [])
 
     def test_contention_hourly(self):
         rows = []
         for h in range(24 * 3):
             for k in range(4):
-                rows.append(row(0, ts=iso(T0 + h * 3600 + k * 600), wait_token_s=1.0, wait_lock_s=0.0,
+                rows.append(row(0, ts=iso(T0 + h * 3600 + k * 600), wait_slot_s=1.0, wait_lock_s=0.0,
                                 argv=["cargo", "check"]))
         for h in range(24 * 3, 24 * 3 + 4):
             for k in range(4):
-                rows.append(row(0, ts=iso(T0 + h * 3600 + k * 600), wait_token_s=200.0, wait_lock_s=50.0,
+                rows.append(row(0, ts=iso(T0 + h * 3600 + k * 600), wait_slot_s=200.0, wait_lock_s=50.0,
                                 argv=["cargo", "check"]))
         now = T0 + (24 * 3 + 6) * 3600
         _, alerts = da.evaluate(rows, None, now)
         self.assertEqual([a["signal"] for a in alerts], ["contention"])
+        self.assertIn("p50 queue wait 250s", alerts[0]["message"])
 
     def test_replay_of_a_step_alerts_exactly_once(self):
         rows = steady(20) + [row(20 + i, 500.0) for i in range(30)]
@@ -255,7 +295,7 @@ class CalibrationTests(unittest.TestCase):
 
     def test_entry_must_clear_the_series_own_p90(self):
         # bimodal series: 20 runs near 100 s and 5 near 600 s. 700 s x3 is above median + 5 dispersions
-        # (150) but inside 1.25 x p90 (750): the series' normal tail, not a regression.
+        # (150) but inside 1.5 x p90 (900): the series' normal tail, not a regression.
         rows = [row(i, 600.0 if i % 5 == 4 else 100.0 + i % 3) for i in range(25)]
         rows += [row(25 + i, 700.0) for i in range(3)]
         _, alerts = da.evaluate(rows, None, end(rows))
@@ -274,16 +314,19 @@ class CalibrationTests(unittest.TestCase):
         cl = da.series_key({"kind": "cargo", "argv": ["cargo", "clippy", "-p", "x", "--", "-D", "warnings"]})
         self.assertNotIn("filtered", cl)
 
-    def test_permanent_regression_stays_out_of_the_baseline_until_the_cap(self):
+    def test_permanent_regression_speaks_once_then_becomes_the_baseline(self):
         rows = steady() + [row(15 + i, 400.0) for i in range(25)]
         st, alerts = da.evaluate(rows, None, end(rows))
         sig = st["signals"][f"build_drift|{da.series_key(rows[0])}|compiled"]
-        self.assertTrue(sig["firing"])                       # without the hold it re-baselined by now
         self.assertEqual(len(alerts), 1)
-        rows = steady() + [row(15 + i, 400.0) for i in range(da.HOLD_MAX + 40)]
-        st, _ = da.evaluate(rows, None, end(rows))
-        sig = st["signals"][f"build_drift|{da.series_key(rows[0])}|compiled"]
-        self.assertFalse(sig["firing"])                      # past the cap the level is the new normal
+        self.assertFalse(sig["firing"])
+        ser = st["series"][f"{da.series_key(rows[0])}|compiled"]
+        self.assertEqual([v for _, v in ser["cpu_s"]].count(400.0), 25)
+
+    def test_a_step_still_speaks_on_the_smallest_baseline(self):
+        rows = steady(da.MIN_SAMPLES) + [row(da.MIN_SAMPLES + i, 400.0) for i in range(3)]
+        _, alerts = da.evaluate(rows, None, end(rows))
+        self.assertEqual([a["signal"] for a in alerts], ["build_drift"])
 
     def test_a_single_outlier_still_enters_the_baseline(self):
         rows = steady() + [row(15, 400.0)] + steady(5)
@@ -291,19 +334,16 @@ class CalibrationTests(unittest.TestCase):
         ser = st["series"][f"{da.series_key(rows[0])}|compiled"]
         self.assertIn(400.0, [v for _, v in ser["cpu_s"]])
 
-    def test_contention_counts_the_token_queue_wait(self):
-        # the exit-75 runs wait in the token queue (wait_token_s); slot and lock stay near zero
+    def test_contention_reads_slot_and_lock_wait_not_the_token_queue(self):
         rows = []
         for h in range(24 * 3):
             for k in range(4):
-                rows.append(row(0, ts=iso(T0 + h * 3600 + k * 600), wait_token_s=1.0, argv=["cargo", "check"]))
+                rows.append(row(0, ts=iso(T0 + h * 3600 + k * 600), wait_slot_s=1.0, argv=["cargo", "check"]))
         for h in range(24 * 3, 24 * 3 + 4):
             for k in range(4):
-                rows.append(row(0, ts=iso(T0 + h * 3600 + k * 600), wait_token_s=540.0, wait_slot_s=0.0,
-                                wait_lock_s=0.005, argv=["cargo", "check"]))
+                rows.append(row(0, ts=iso(T0 + h * 3600 + k * 600), wait_token_s=540.0, argv=["cargo", "check"]))
         _, alerts = da.evaluate(rows, None, T0 + (24 * 3 + 6) * 3600)
-        self.assertEqual([a["signal"] for a in alerts], ["contention"])
-        self.assertIn("p50 queue wait 540s", alerts[0]["message"])
+        self.assertEqual(alerts, [])  # the token queue is covered by the exit-75 rate
 
 
 class IoTests(unittest.TestCase):
@@ -311,6 +351,14 @@ class IoTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.base = Path(self.tmp.name)
         self.log = self.base / "log.jsonl"
+        # tick and replay also read the machine's nucleos.db and dev volume: keep both out of the test
+        env = mock.patch.dict(os.environ, {"NUCLEOS_DB": str(self.base / "no.db"),
+                                           "NUCLEOS_DEV_HOME": str(self.base)})
+        disk = mock.patch.object(da.shutil, "disk_usage", return_value=SimpleNamespace(
+            total=1000 * da.GIB, used=500 * da.GIB, free=500 * da.GIB))
+        for p in (env, disk):
+            p.start()
+            self.addCleanup(p.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -357,7 +405,7 @@ class IoTests(unittest.TestCase):
         rows = []
         for i in range(15):
             rows.append(row(0, ts=iso(now - 40000 + i * 600), cpu_s=100.0 + i % 3))
-        for i in range(4):
+        for i in range(3):
             rows.append(row(0, ts=iso(now - 30000 + i * 600), cpu_s=400.0))
         self.log.write_text("".join(json.dumps(r) + "\n" for r in rows))
         da.tick(self.base, now)
