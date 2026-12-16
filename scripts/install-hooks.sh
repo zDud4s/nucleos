@@ -111,7 +111,8 @@ HOOK_EOF
 
 cat > "$target/commit-msg" <<'HOOK_EOF'
 #!/bin/sh
-# Reject commits whose message carries a Co-Authored-By trailer.
+# Reject commit messages that carry a Co-Authored-By trailer, name a local path, contain Portuguese
+# prose, or have a subject that does not say what changed. Covered by scripts/test-commit-msg.py.
 # This repo's convention is no co-authors on commits, from any agent or tool.
 msg_file="$1"
 
@@ -128,6 +129,32 @@ leak="$(grep -v '^#' "$msg_file" | grep -oiE \
   | head -n 1)"
 if [ -n "$leak" ]; then
   echo "commit blocked: message names a local path ($leak); drop it or write <path> instead." >&2
+  exit 1
+fi
+
+# The two checks below read the message as git will keep it: no comment lines, nothing below the
+# `commit -v` scissors line (the diff there is not part of the message), no trailing space or CR.
+body="$(LC_ALL=C sed '/^# -* >8 -*$/,$d' "$msg_file" | LC_ALL=C grep -av '^#' | LC_ALL=C sed 's/[[:space:]]*$//')"
+
+# English only: refuse Portuguese letters outside '>' quotation lines and backticks. LC_ALL=C plus an
+# alternation of whole letters is byte-exact whatever the locale; a bracket expression would match
+# single bytes and so hit em dashes and curly quotes too. The letters are spelled as UTF-8 octal:
+# a, o with tilde; c cedilla; a, e, i, o, u acute; a, e, o circumflex; a grave (lower, then upper).
+pt="$(printf '\303\243|\303\265|\303\247|\303\241|\303\251|\303\255|\303\263|\303\272|\303\242|\303\252|\303\264|\303\240')"
+pt="$pt|$(printf '\303\203|\303\225|\303\207|\303\201|\303\211|\303\215|\303\223|\303\232|\303\202|\303\212|\303\224|\303\200')"
+word="$(printf '%s\n' "$body" | LC_ALL=C grep -av '^>' | LC_ALL=C sed 's/`[^`]*`/ /g' \
+  | LC_ALL=C grep -aoE "([A-Za-z]|$pt)*($pt)([A-Za-z]|$pt)*" | head -n 1)"
+if [ -n "$word" ]; then
+  echo "commit blocked: commit messages are English only (found '$word'); quote Portuguese with > or backticks" >&2
+  exit 1
+fi
+
+# The subject has to say what changed: not just a branch name, not "merge X into master". Merging
+# master into a branch stays allowed (feature branches sync from master).
+subject="$(printf '%s\n' "$body" | LC_ALL=C grep -av '^$' | head -n 1)"
+if printf '%s\n' "$subject" | LC_ALL=C grep -aqE \
+  '^[a-z0-9._-]+/[A-Za-z0-9._/-]+$|^merge .+ into master$|^Merge branch .* into master'; then
+  echo "commit blocked: the subject has to say what changed, not only name a branch or a merge ($subject)." >&2
   exit 1
 fi
 HOOK_EOF
