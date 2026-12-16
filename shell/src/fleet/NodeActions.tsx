@@ -9,15 +9,12 @@ import type { FleetNode as WireNode } from "./types";
 
 /**
  * The footer's actions, from `capabilities` and nothing else.
- *
- * `nodrag nopan` so a press does not start a pan; the wrapper stops the click so pressing an
- * action does not also select the node (which would move the highlighted path).
  */
 export function NodeActions({ node }: { node: WireNode }) {
   const ui = useFleetUi();
   const caps = node.capabilities;
   return (
-    <span className="fleet-acts nodrag nopan" onClick={(event) => event.stopPropagation()}>
+    <span className="fleet-acts">
       {caps.full_transcript && (
         <button
           type="button"
@@ -67,10 +64,10 @@ function PinButton({ node }: { node: WireNode }) {
 }
 
 /**
- * Stop with the confirmation drawn in the node: "Stop this run? Yes / No".
+ * Stop with the confirmation drawn inline: "Stop this run? Yes / No".
  *
  * The cancel is `useCancelRun`, the same one `RunDetail` uses, so the two cannot disagree about
- * what stopping means. (`RunDetail` confirms with the press-and-hold `ConfirmButton`; the node needs an inline
+ * what stopping means. (`RunDetail` confirms with the press-and-hold `ConfirmButton`; these actions need an inline
  * "Yes / No", so the widget differs.) Focus moves to No when armed (the safe answer) and back to the stop button
  * when it is dismissed; Escape dismisses and does not reach the panel's Escape.
  */

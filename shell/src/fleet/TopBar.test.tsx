@@ -16,7 +16,7 @@ import { ApiRefusal } from "../data/client";
 import { renderWithRouter } from "../test/harness";
 
 const base = (): TopBarProps => ({
-  project: null, onProject: vi.fn(), onlyActive: false, onOnlyActive: vi.fn(), follow: false, onFollow: vi.fn(), onFit: vi.fn(),
+  project: null, onProject: vi.fn(), onlyActive: false, onOnlyActive: vi.fn(),
 });
 
 async function show(store: FleetStore, over: Partial<TopBarProps> = {}) {
@@ -46,18 +46,12 @@ describe("TopBar", () => {
     expect(onProject).toHaveBeenLastCalledWith(null);
   });
 
-  it("has Active only, Follow (a toggle) and Fit", async () => {
+  it("has Active only", async () => {
     const store = new FleetStore();
-    const onOnlyActive = vi.fn(), onFollow = vi.fn(), onFit = vi.fn();
-    await show(store, { onOnlyActive, onFollow, onFit, follow: true });
+    const onOnlyActive = vi.fn();
+    await show(store, { onOnlyActive });
     fireEvent.click(screen.getByRole("switch", { name: "Active only" }));
     expect(onOnlyActive).toHaveBeenCalledWith(true);
-    const follow = screen.getByRole("button", { name: "Follow" });
-    expect(follow.getAttribute("aria-pressed")).toBe("true");
-    fireEvent.click(follow);
-    expect(onFollow).toHaveBeenCalledWith(false);
-    fireEvent.click(screen.getByRole("button", { name: "Fit" }));
-    expect(onFit).toHaveBeenCalledTimes(1);
   });
 
   it("shows slots n/limit from the house capacity, and nothing when it cannot be read", async () => {

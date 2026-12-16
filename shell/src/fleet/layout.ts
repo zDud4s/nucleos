@@ -66,7 +66,7 @@ const byAge = (a: FleetNode, b: FleetNode): number =>
   time(a.started_at) - time(b.started_at) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
 /**
- * The forest as positions. Pure: nothing here knows React, xyflow or the DOM.
+ * The forest as positions. Pure: nothing here knows React or the DOM.
  *
  * Each tree grows downward; a subtree is as wide as its children side by side plus the gaps, the
  * parent is centered over them, and a leaf is one fixed-size node. Trees of a project sit side by
@@ -177,15 +177,4 @@ export function layoutForest(all: readonly FleetNode[], options: LayoutOptions):
       cx += kid.width + GAP_X;
     }
   }
-}
-
-/** The node and every ancestor up to its root (a group node counts as its parent's child). */
-export function pathToRoot(parentOf: (id: string) => string | null | undefined, id: string): Set<string> {
-  const path = new Set<string>();
-  let current: string | null | undefined = id;
-  while (current !== null && current !== undefined && !path.has(current)) {
-    path.add(current);
-    current = current.startsWith(GROUP_PREFIX) ? current.slice(GROUP_PREFIX.length) : parentOf(current);
-  }
-  return path;
 }
