@@ -3022,7 +3022,7 @@ mod tests {
         let stored = stored.as_deref().unwrap();
         assert!(stored.contains("shell"), "{stored}");
         assert!(
-            stored.len() < 3_000,
+            stored.len() <= 2048,
             "the input must be capped: {}",
             stored.len()
         );
@@ -3038,13 +3038,15 @@ mod tests {
         run_id
     }
 
-    /// The stored input is the call, each string capped to 2 KB, and still valid JSON.
-    #[tokio::test]
-    async fn a_fence_refusal_stores_the_input_capped_to_two_kilobytes() {
+    /// The `tool_input` the fence stores for a `Write` outside the scope carrying `extra`: never
+    /// past 2 KB as a whole, still JSON, and still naming the file.
+    async fn fence_stored_input(extra: Vec<(String, Value)>) -> Value {
         let state = test_state().await;
         let run_id = fenced_run(&state).await;
         let mut input = write_input(Path::new(r"C:\work\repo\shell\x.ts"));
-        input["content"] = json!("y".repeat(50_000));
+        for (key, value) in extra {
+            input[key.as_str()] = value;
+        }
 
         decide(&state, run_id, "Write", input).await;
 
@@ -3054,15 +3056,51 @@ mod tests {
                 .fetch_one(&state.pool)
                 .await
                 .unwrap();
+        assert!(stored.len() <= 2048, "stored {} bytes", stored.len());
         let stored: Value = serde_json::from_str(&stored).expect("the stored input is JSON");
-        let content = stored["content"].as_str().unwrap();
-        assert!(
-            content.len() <= 2048,
-            "content kept {} bytes",
-            content.len()
-        );
-        assert!(content.starts_with('y'));
         assert!(stored["file_path"].as_str().unwrap().contains("shell"));
+        stored
+    }
+
+    #[tokio::test]
+    async fn a_fence_refusal_stores_the_input_capped_to_two_kilobytes() {
+        let extra = vec![("content".to_owned(), json!("y".repeat(50_000)))];
+
+        let stored = fence_stored_input(extra).await;
+
+        assert!(stored["content"].as_str().unwrap().starts_with('y'));
+        assert_eq!(stored["_truncated"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn a_fence_refusal_caps_many_large_strings_as_a_whole() {
+        let mut extra: Vec<(String, Value)> = (0..20)
+            .map(|at| (format!("field{at}"), json!("z".repeat(3_000))))
+            .collect();
+        extra.push(("edits".to_owned(), json!(vec!["w".repeat(3_000); 20])));
+
+        fence_stored_input(extra).await;
+    }
+
+    #[tokio::test]
+    async fn a_fence_refusal_caps_a_huge_key_count_and_a_huge_key() {
+        let mut extra: Vec<(String, Value)> = (0..5_000)
+            .map(|at| (format!("key{at}"), json!(at)))
+            .collect();
+        extra.push(("k".repeat(5_000), json!(1)));
+
+        fence_stored_input(extra).await;
+    }
+
+    #[tokio::test]
+    async fn a_fence_refusal_caps_multi_byte_and_escaped_text_by_bytes() {
+        let extra = ["é", "€", "🦀", "\u{1}", "\"", "\n"]
+            .iter()
+            .enumerate()
+            .map(|(at, unit)| (format!("field{at}"), json!(unit.repeat(2_000))))
+            .collect();
+
+        fence_stored_input(extra).await;
     }
 
     /// A write error on the record changes nothing the run sees: same deny, same reason.
@@ -3072,15 +3110,27 @@ mod tests {
         let run_id = fenced_run(&state).await;
         let input = write_input(Path::new(r"C:\work\repo\shell\x.ts"));
 
+        let count = "SELECT COUNT(*) FROM shadow_decisions WHERE run_id = ?";
+
         let recorded = decide(&state, run_id, "Write", input.clone()).await;
         assert_eq!(recorded.decision, "deny");
 
-        sqlx::query("ALTER TABLE shadow_decisions RENAME TO shadow_decisions_gone")
-            .execute(&state.pool)
-            .await
-            .unwrap();
+        // Only the INSERT fails: reads of the table go on working.
+        sqlx::query(
+            "CREATE TRIGGER fence_write_fails BEFORE INSERT ON shadow_decisions
+             BEGIN SELECT RAISE(ABORT, 'write refused'); END",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
         let unrecorded = decide(&state, run_id, "Write", input).await;
 
+        let rows: i64 = sqlx::query_scalar(count)
+            .bind(run_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1, "the first record lands and the second fails");
         assert_eq!(unrecorded.decision, recorded.decision);
         assert_eq!(unrecorded.reason, recorded.reason);
     }
