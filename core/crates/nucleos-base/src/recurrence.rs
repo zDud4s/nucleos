@@ -311,6 +311,20 @@ fn block_occurrences(rule: &Rule, block: i64) -> Vec<NaiveDateTime> {
         .collect()
 }
 
+/// The instants an occurrence starting at `local_start` occupies, or `None` when they cannot be
+/// represented.
+fn span(
+    local_start: NaiveDateTime,
+    duration_minutes: i64,
+    tz: Tz,
+) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    let start = resolve(local_start, tz)?;
+    // An absurd stored duration is a row to skip, not a panic: `Duration::minutes` and `+` both
+    // abort on overflow.
+    let length = Duration::try_minutes(duration_minutes.max(0))?;
+    Some((start, start.checked_add_signed(length)?))
+}
+
 /// Expands `rule` into the occurrences overlapping `[from, to)`.
 ///
 /// Overlap, not containment: a meeting that started before the window and is still running is the
@@ -324,6 +338,20 @@ pub fn expand(
 ) -> Vec<Occurrence> {
     let mut found = Vec::new();
     let mut emitted: u32 = 0;
+    // An exception can move a later occurrence EARLIER, into the window, so the walk has to reach
+    // the last original date whose move overlaps it before it may stop. Whether that date belongs
+    // to the series (and is within COUNT/UNTIL) is left to the walk itself.
+    let last_moved_in = exceptions.iter().rev().find_map(|(original, exception)| {
+        let Exception::Moved {
+            to_local,
+            duration_minutes,
+        } = exception
+        else {
+            return None;
+        };
+        let (start, end) = span(*to_local, *duration_minutes, rule.tz)?;
+        (start < to && end > from).then_some(*original)
+    });
 
     for block in 0..MAX_BLOCKS {
         let candidates = block_occurrences(rule, block);
@@ -355,21 +383,17 @@ pub fn expand(
                 None => (original_local, rule.duration_minutes),
             };
 
-            let Some(start) = resolve(local_start, rule.tz) else {
-                continue;
-            };
-            // An absurd stored duration is a row to skip, not a panic: `Duration::minutes` and `+`
-            // both abort on overflow.
-            let Some(end) = Duration::try_minutes(duration.max(0))
-                .and_then(|length| start.checked_add_signed(length))
-            else {
+            let Some((start, end)) = span(local_start, duration, rule.tz) else {
                 continue;
             };
 
             if start >= to {
                 // A moved occurrence can land anywhere, so one candidate past the window does not
-                // prove the series is. Only an unmoved one does.
-                if local_start == original_local {
+                // prove the series is. Only an unmoved one does, and only once no later original
+                // was moved back into the window.
+                if local_start == original_local
+                    && last_moved_in.is_none_or(|last| original_local >= last)
+                {
                     past_window = true;
                 }
                 continue;
@@ -948,5 +972,111 @@ mod tests {
             utc("2026-08-31T00:00:00Z"),
         );
         assert!(found.is_empty());
+    }
+
+    #[test]
+    fn this_and_following_splits_a_series_without_overlap_or_gap() {
+        let old = Rule {
+            until_local: Some(local("2026-08-10T09:00:00")),
+            ..rule("2026-08-03T09:00:00", Some(Freq::Weekly))
+        };
+        let new = rule("2026-08-17T10:00:00", Some(Freq::Weekly));
+        let window = |rule: &Rule| {
+            starts(&expand(
+                rule,
+                &BTreeMap::new(),
+                utc("2026-08-01T00:00:00Z"),
+                utc("2026-08-31T00:00:00Z"),
+            ))
+        };
+
+        assert_eq!(
+            window(&old),
+            vec!["2026-08-03 09:00:00", "2026-08-10 09:00:00"]
+        );
+        assert_eq!(
+            window(&new),
+            vec!["2026-08-17 10:00:00", "2026-08-24 10:00:00"]
+        );
+    }
+
+    fn moved_to(to_local: &str) -> Exception {
+        Exception::Moved {
+            to_local: local(to_local),
+            duration_minutes: 30,
+        }
+    }
+
+    #[test]
+    fn an_occurrence_moved_earlier_is_found_in_the_window_it_landed_in() {
+        let cases: [&[&str]; 3] = [
+            &["2026-08-17T09:00:00"],
+            &["2026-09-14T09:00:00"],
+            &["2026-08-17T09:00:00", "2026-08-31T09:00:00"],
+        ];
+
+        for originals in cases {
+            let exceptions: BTreeMap<_, _> = originals
+                .iter()
+                .enumerate()
+                .map(|(i, original)| {
+                    let to = format!("2026-08-{:02}T15:00:00", 4 + i);
+                    (local(original), moved_to(&to))
+                })
+                .collect();
+
+            let found = expand(
+                &rule("2026-08-03T09:00:00", Some(Freq::Weekly)),
+                &exceptions,
+                utc("2026-08-03T00:00:00Z"),
+                utc("2026-08-08T00:00:00Z"),
+            );
+
+            let mut expected = vec!["2026-08-03 09:00:00".to_string()];
+            expected.extend(originals.iter().map(|original| original.replace('T', " ")));
+            assert_eq!(starts(&found), expected, "{originals:?}");
+        }
+    }
+
+    #[test]
+    fn a_move_from_outside_the_series_produces_nothing() {
+        let weekly = rule("2026-08-03T09:00:00", Some(Freq::Weekly));
+        let cases = [
+            (
+                "beyond COUNT",
+                Rule {
+                    count: Some(2),
+                    ..weekly.clone()
+                },
+                "2026-08-17T09:00:00",
+            ),
+            (
+                "beyond UNTIL",
+                Rule {
+                    until_local: Some(local("2026-08-10T09:00:00")),
+                    ..weekly.clone()
+                },
+                "2026-08-17T09:00:00",
+            ),
+            (
+                "not a date of the series",
+                weekly.clone(),
+                "2026-08-18T09:00:00",
+            ),
+            ("absurdly far", weekly.clone(), "9999-12-31T09:00:00"),
+        ];
+
+        for (name, rule, original) in cases {
+            let exceptions = BTreeMap::from([(local(original), moved_to("2026-08-04T15:00:00"))]);
+
+            let found = expand(
+                &rule,
+                &exceptions,
+                utc("2026-08-03T00:00:00Z"),
+                utc("2026-08-08T00:00:00Z"),
+            );
+
+            assert_eq!(starts(&found), vec!["2026-08-03 09:00:00"], "{name}");
+        }
     }
 }

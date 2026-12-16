@@ -1151,6 +1151,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_configured_work_window_is_the_one_used() {
+        let runtime = CalendarRuntime::from_config(&crate::config::CalendarConfig {
+            working_hours_start: "10:00".to_string(),
+            working_hours_end: "16:30".to_string(),
+            working_weekdays: vec!["sat".to_string()],
+            ..Default::default()
+        });
+
+        let hours = runtime.working_hours;
+        assert_eq!(hours.start, NaiveTime::from_hms_opt(10, 0, 0).unwrap());
+        assert_eq!(hours.end, NaiveTime::from_hms_opt(16, 30, 0).unwrap());
+        assert_eq!(hours.weekdays, vec![Weekday::Sat]);
+    }
+
+    #[tokio::test]
+    async fn a_later_occurrence_moved_earlier_makes_you_busy() {
+        let pool = test_pool().await;
+        let id = insert_event(
+            &pool,
+            "standup",
+            local("2026-08-03T09:00:00"),
+            60,
+            LISBON,
+            "human",
+            None,
+            Some(RecurrenceSpec {
+                freq: "weekly",
+                interval: 1,
+                byday: None,
+                until_local: None,
+                count: None,
+            }),
+        )
+        .await
+        .expect("the event to insert");
+
+        upsert_exception(
+            &pool,
+            id,
+            local("2026-08-17T09:00:00"),
+            "moved",
+            Some(local("2026-08-04T15:00:00")),
+            Some(60),
+        )
+        .await;
+
+        assert!(busy_at(&pool, utc("2026-08-04T14:30:00Z")).await);
+    }
+
     #[tokio::test]
     async fn moving_an_occurrence_twice_relocates_it_rather_than_duplicating_it() {
         let pool = test_pool().await;
