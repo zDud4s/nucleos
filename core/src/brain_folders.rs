@@ -259,6 +259,8 @@ pub enum FolderErrorCode {
     InvalidPath,
     /// A name over [`MAX_NAME_CHARS`] or a text over [`MAX_TEXT_CHARS`].
     TooLong,
+    /// The pending-proposals queue is full.
+    QueueFull,
     /// The database failed.
     Internal,
 }
@@ -276,6 +278,7 @@ impl FolderErrorCode {
             FolderErrorCode::InvalidName => "invalid_name",
             FolderErrorCode::InvalidPath => "invalid_path",
             FolderErrorCode::TooLong => "too_long",
+            FolderErrorCode::QueueFull => "queue_full",
             FolderErrorCode::Internal => "internal",
         }
     }
