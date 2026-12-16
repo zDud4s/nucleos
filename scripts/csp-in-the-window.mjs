@@ -453,43 +453,95 @@ if (bootViolations.length === 0) {
 }
 
 /*
-  A few routes past the first, driven through the router's own history rather than by loading URLs:
-  the asset protocol serves files, and a deep path is not one. What this buys is the pages that
-  mount the heavy libraries under the real policy — `/fleet` is here because it is `fleet/Surface.tsx`,
-  the xyflow surface the gate deliberately leaves out on the grounds that the workflow canvas
-  already covers that library. That reasoning is about libraries; this is about the app.
+  A few routes past the first, reached by clicking the app's own links. The router keeps its history
+  in memory (`createMemoryHistory` in `src/router.tsx`), so `history.pushState`, `popstate` and
+  `window.location` say nothing about where the app is, and loading a deep path is no better: the
+  asset protocol serves files, and a route is not one. The rail draws a link for every path below.
 
-  How many of them actually arrived is printed rather than assumed: a route that never mounted
-  cannot refuse anything, and a silent zero would read exactly like a clean sweep.
+  What this buys is the pages under the real policy, in the app rather than in the gate's harness.
+  The first stop is what `/fleet` became: the agents layer of `/operation`, one press of its "Agents"
+  button past the rail link. It draws its sessions as a plain SVG, and only when the daemon has some
+  to show. No route mounts `fleet/Surface.tsx` any more, so no xyflow canvas is covered here.
+
+  Arrival is read from what was rendered: the rail marks the link as current, the page slot holds
+  elements that were not there before the click (a lazy page's Suspense fallback is empty), and the
+  element named by `shows`, if any, is present. A route page that threw does not count. Any stop
+  that does not arrive fails the run by name: a page that never mounted cannot refuse anything.
 */
-const ROUTES = ["/fleet", "/projects", "/runs", "/chats", "/waiting", "/"];
-const walked = await evaluate(`
-  (async () => {
-    const visited = [];
-    for (const path of ${JSON.stringify(ROUTES)}) {
-      window.history.pushState({}, "", path);
-      window.dispatchEvent(new PopStateEvent("popstate"));
-      await new Promise((ok) => setTimeout(ok, 1500));
-      visited.push({ path, at: window.location.pathname });
-    }
-    return JSON.stringify({ visited, violations: window.__cspWindow.violations });
-  })()
-`).then(JSON.parse);
+const ROUTES = [
+  { name: "/operation (agents)", link: "/operation", press: "Agents", shows: 'section[aria-label="Agents"]' },
+  { name: "/projects", link: "/projects" },
+  { name: "/runs", link: "/runs" },
+  { name: "/chats", link: "/chats" },
+  { name: "/waiting", link: "/waiting" },
+  { name: "/", link: "/" },
+];
+const missed = [];
+for (const route of ROUTES) {
+  const why = await evaluate(`
+    (async () => {
+      const { link, press, shows } = ${JSON.stringify(route)};
+      const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
+      const rail = () => document.querySelector('a[data-nav-path="' + link + '"]');
+      const slot = () => [...(document.querySelector(".app-page .ui-page-transition")?.children ?? [])];
+      const threw = () => document.querySelector(".app-page .app-route-error") !== null;
+      const deadline = Date.now() + ${MOUNT_TIMEOUT};
+      let clicked = false;
+      let pressed = false;
+      let why = "the rail never drew a link to it";
+      while (Date.now() < deadline) {
+        if (!clicked && rail() !== null) {
+          // Marks what is on screen now, so the page being left cannot pass for the one asked for.
+          if (rail().getAttribute("aria-current") !== "page") {
+            for (const element of slot()) element.__walkLeft = true;
+          }
+          rail().click();
+          clicked = true;
+        } else if (clicked) {
+          const current = rail()?.getAttribute("aria-current") === "page";
+          const fresh = slot().some((element) => !element.__walkLeft);
+          if (current && fresh && (!shows || document.querySelector(shows) !== null)) {
+            // Long enough for the page's own queries to land and draw, or to be refused.
+            await pause(1500);
+            return threw() ? "the page threw and drew the route error instead" : null;
+          }
+          if (current && fresh && press && !pressed) {
+            const button = [...document.querySelectorAll(".app-page button")].find(
+              (candidate) => candidate.textContent.trim() === press,
+            );
+            button?.click();
+            pressed = button !== undefined;
+          }
+          why = !current
+            ? "the rail never marked it as current"
+            : !fresh
+              ? "its page never mounted"
+              : "it mounted, but " + shows + " never appeared";
+        }
+        await pause(100);
+      }
+      return threw() ? "the page threw and drew the route error instead" : why;
+    })()
+  `);
+  if (why !== null) missed.push(route.name + ": " + why);
+}
 
-const arrived = walked.visited.filter((step) => step.at === step.path);
-const routeViolations = walked.violations.slice(bootViolations.length);
-if (routeViolations.length === 0) {
-  report(
-    true,
-    "routes",
-    arrived.length + " of " + ROUTES.length + " routes mounted, with no refusal on any of them",
-  );
-} else {
+const walkedViolations = await evaluate("JSON.stringify(window.__cspWindow.violations)").then(
+  JSON.parse,
+);
+const routeViolations = walkedViolations.slice(bootViolations.length);
+if (missed.length > 0) {
+  report(false, "routes", missed.length + " of " + ROUTES.length + " routes did not arrive:");
+  for (const line of missed) console.log("       " + line);
+}
+if (routeViolations.length > 0) {
   report(false, "routes", routeViolations.length + " refusal(s) while navigating:");
   for (const refusal of routeViolations) {
     console.log(`       ${refusal.directive} refused ${refusal.blocked} at ${refusal.where}`);
     if (refusal.sample !== "") console.log(`         sample: ${refusal.sample}`);
   }
+} else if (missed.length === 0) {
+  report(true, "routes", "all " + ROUTES.length + " routes mounted, with no refusal on any of them");
 }
 
 /* ------------------------------------------------------------------ the end */
