@@ -266,8 +266,6 @@ const DETAIL_ROUTES: {
   // Old bookmarks and feed rows still point at /browser; it now only forwards to the tab.
   { path: "/browser", component: BrowserRedirect },
   { path: "/system/$view", component: System, validateSearch: validateSystemSearch },
-  // The living picture of what is running now (diagramas-vivos D1 and D5).
-  { path: "/operation", component: Operation },
   // One Waiting queue in full (`$queue` is a `QUEUES` key); `/waiting` shows each queue capped.
   // The filters (tree/project, kind, age) and `?project=` live in the search.
   { path: "/waiting/$queue", component: WaitingQueue, validateSearch: validateWaitingQueueSearch },
