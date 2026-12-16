@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { useConcurrency } from "../data/fleet";
-import { Button, Field, Select, SlotPips, Switch, Tip } from "../ui";
+import { Field, Select, SlotPips, Switch } from "../ui";
 import { useConnection, useFleetStore, useLayoutVersion } from "./hooks";
 import { NO_PROJECT } from "./layout";
 import type { ConnectionState } from "./types";
@@ -11,10 +11,6 @@ export interface TopBarProps {
   onProject(project: string | null): void;
   onlyActive: boolean;
   onOnlyActive(value: boolean): void;
-  /** Follow and Fit move a canvas; a view without one leaves these three out. */
-  follow?: boolean;
-  onFollow?(value: boolean): void;
-  onFit?(): void;
 }
 
 const CONNECTION_TEXT: Record<ConnectionState, string> = {
@@ -23,9 +19,9 @@ const CONNECTION_TEXT: Record<ConnectionState, string> = {
   reconnecting: "◌ reconnecting…",
 };
 
-/** Project filter, Active only, Follow, Fit, the house's slots, and whether the stream is up. */
-export function TopBar({ project, onProject, onlyActive, onOnlyActive, follow, onFollow, onFit }: TopBarProps) {
-  "use no memo"; // same reason as `FleetScreen`: `version` is only a dependency of the roots memo
+/** Project filter, Active only, the house's slots, and whether the stream is up. */
+export function TopBar({ project, onProject, onlyActive, onOnlyActive }: TopBarProps) {
+  "use no memo"; // `version` is only a dependency of the roots memo, which reads the mutable store
   const store = useFleetStore();
   const version = useLayoutVersion();
   const connection = useConnection();
@@ -56,24 +52,6 @@ export function TopBar({ project, onProject, onlyActive, onOnlyActive, follow, o
       </Field>
       <Switch label="Active only" checked={onlyActive} onChange={onOnlyActive} />
       <span className="fleet-grow" />
-      {onFollow !== undefined && (
-        <Tip tip="Keep the newest activity in view" shortcut="L">
-          {({ tipId }) => (
-            <Button aria-pressed={follow} aria-describedby={tipId} onClick={() => onFollow(!follow)}>
-              Follow
-            </Button>
-          )}
-        </Tip>
-      )}
-      {onFit !== undefined && (
-        <Tip tip="Fit every node on screen" shortcut="F">
-          {({ tipId }) => (
-            <Button aria-describedby={tipId} onClick={onFit}>
-              Fit
-            </Button>
-          )}
-        </Tip>
-      )}
       {house !== undefined && (
         <span className="fleet-slots">
           slots

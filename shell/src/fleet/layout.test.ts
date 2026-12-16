@@ -2,7 +2,7 @@
 import { describe, expect, it } from "vitest";
 import {
   BAND_GAP, BAND_HEAD, CARD_H, GAP_X, GAP_Y, GROUP_H, NODE_H, NODE_W, TREE_GAP,
-  layoutForest, pathToRoot, type LayoutOptions,
+  layoutForest, type LayoutOptions,
 } from "./layout";
 import { at, child, node } from "./test-fixtures";
 
@@ -141,18 +141,5 @@ describe("layoutForest", () => {
   it("treats a node whose parent is unknown as a root", () => {
     const out = layoutForest([node("orphan", { parent_id: "ghost" })], base);
     expect(out.nodes.map((n) => n.id)).toEqual(["orphan"]);
-  });
-});
-
-describe("pathToRoot", () => {
-  it("collects the node and its ancestors, through a group node too", () => {
-    const parents: Record<string, string | null> = { c: "b", b: "a", a: null };
-    const parentOf = (id: string) => parents[id] ?? null;
-    expect([...pathToRoot(parentOf, "c")].sort()).toEqual(["a", "b", "c"]);
-    expect([...pathToRoot(parentOf, "group:b")].sort()).toEqual(["a", "b", "group:b"]);
-  });
-  it("survives a cycle", () => {
-    const parentOf = (id: string) => (id === "a" ? "b" : "a");
-    expect(pathToRoot(parentOf, "a").size).toBe(2);
   });
 });

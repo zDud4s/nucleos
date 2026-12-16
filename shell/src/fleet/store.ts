@@ -30,7 +30,7 @@ const sameJson = (a: unknown, b: unknown): boolean => a === b || JSON.stringify(
  *
  * Three subscription channels, deliberately separate: `subscribeNode(id)` (lines, metrics, any
  * change to that node), `subscribeLayout` (a version that moves only when structure moves) and the
- * small ones (connection, last-active, transitions, line batches). Entries are replaced, never
+ * small ones (connection, transitions, line batches). Entries are replaced, never
  * mutated, so a `useSyncExternalStore` snapshot is a stable reference until its node changes.
  */
 export class FleetStore {
@@ -40,12 +40,10 @@ export class FleetStore {
   private received = false;
   private connection: ConnectionState = "connecting";
   private failedReconnects = 0;
-  private active: string | null = null;
 
   private nodeListeners = new Map<string, Set<Listener>>();
   private layoutListeners = new Set<Listener>();
   private connectionListeners = new Set<Listener>();
-  private activeListeners = new Set<Listener>();
   private transitionListeners = new Set<(t: Transition) => void>();
   private lineListeners = new Map<string, Set<(lines: readonly TermLine[]) => void>>();
 
@@ -56,7 +54,6 @@ export class FleetStore {
   getConnection = (): ConnectionState => this.connection;
   /** Reconnects in a row that have not reached a snapshot yet (0 while live). */
   getFailedReconnects = (): number => this.failedReconnects;
-  getActive = (): string | null => this.active;
   hasSnapshot = (): boolean => this.received;
   nodes = (): FleetNode[] => [...this.entries.values()].map((entry) => entry.node);
 
@@ -65,7 +62,6 @@ export class FleetStore {
   subscribeNode = (id: string, cb: Listener): (() => void) => this.add(this.nodeListeners, id, cb);
   subscribeLayout = (cb: Listener): (() => void) => this.addTo(this.layoutListeners, cb);
   subscribeConnection = (cb: Listener): (() => void) => this.addTo(this.connectionListeners, cb);
-  subscribeActive = (cb: Listener): (() => void) => this.addTo(this.activeListeners, cb);
   subscribeTransitions = (cb: (t: Transition) => void): (() => void) => this.addTo(this.transitionListeners, cb);
   /** New lines of one node as they arrive (the transcript panel's live tail). */
   onLines = (id: string, cb: (lines: readonly TermLine[]) => void): (() => void) => this.add(this.lineListeners, id, cb);
@@ -143,10 +139,6 @@ export class FleetStore {
     this.keys = keys;
     this.received = true;
     for (const id of touched) if (before.get(id) !== next.get(id)) this.notifyNode(id);
-    if (this.active !== null && !next.has(this.active)) {
-      this.active = null;
-      this.activeListeners.forEach((cb) => cb());
-    }
     if (structural) this.bumpLayout();
   }
 
@@ -176,12 +168,7 @@ export class FleetStore {
     if (old === undefined || lines.length === 0) return;
     this.entries.set(id, { ...old, lines: [...old.lines, ...lines].slice(-RING_ROWS) });
     this.notifyNode(id);
-    this.lineListeners.get(id)?.forEach((cb) => cb(lines));
-    if (this.active !== id) {
-      this.active = id;
-      this.activeListeners.forEach((cb) => cb());
-    }
-  }
+    this.lineListeners.get(id)?.forEach((cb) => cb(lines));  }
 
   private drop(rootId: string): void {
     const gone = [...this.entries.values()]
@@ -191,10 +178,6 @@ export class FleetStore {
     for (const id of gone) {
       this.entries.delete(id);
       this.keys.delete(id);
-    }
-    if (this.active !== null && gone.includes(this.active)) {
-      this.active = null;
-      this.activeListeners.forEach((cb) => cb());
     }
     gone.forEach((id) => this.notifyNode(id));
     this.bumpLayout();

@@ -21,16 +21,6 @@ export function useNodeEntry(id: string | null): NodeEntry | undefined {
   return useSyncExternalStore(subscribe, () => (id === null ? undefined : store.getEntry(id)));
 }
 
-/** A node's label and nothing else: a primitive snapshot, so only a rename wakes the caller. */
-export function useNodeLabel(id: string | null): string | undefined {
-  const store = useFleetStore();
-  const subscribe = useCallback(
-    (cb: () => void) => (id === null ? () => undefined : store.subscribeNode(id, cb)),
-    [store, id],
-  );
-  return useSyncExternalStore(subscribe, () => (id === null ? undefined : store.getEntry(id)?.node.label));
-}
-
 /** Moves only when the forest's structure moves: the one thing that pays for a layout. */
 export function useLayoutVersion(): number {
   const store = useFleetStore();
@@ -46,12 +36,6 @@ export function useConnection(): ConnectionState {
 export function useFailedReconnects(): number {
   const store = useFleetStore();
   return useSyncExternalStore(store.subscribeConnection, store.getFailedReconnects);
-}
-
-/** The node that spoke last (Follow). */
-export function useActiveNode(): string | null {
-  const store = useFleetStore();
-  return useSyncExternalStore(store.subscribeActive, store.getActive);
 }
 
 export function useVisible(): boolean {
