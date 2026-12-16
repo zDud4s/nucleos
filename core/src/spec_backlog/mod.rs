@@ -15,6 +15,7 @@ pub mod finish;
 mod gate;
 pub mod http;
 pub mod model;
+mod open_tree;
 mod orphan_decision;
 pub mod prompts;
 mod rekey;

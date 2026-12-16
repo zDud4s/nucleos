@@ -36,7 +36,11 @@ pub(super) async fn reaudit_if_stuck(
     let Ok(lineage) = lineage_for(pool, &spec.id, &[]).await else {
         return Reaudit::Continue;
     };
-    match preparer.audit_before_tree(&spec.id, &lineage).await {
+    let audited = preparer.audit_before_tree(&spec.id, &lineage).await;
+    if audited.is_ok() {
+        super::gate::audited(pool, &spec.id).await;
+    }
+    match audited {
         Ok(report) if report.status == SpecStatus::Done && report.verdict == Verdict::Done => {}
         Ok(_) => return Reaudit::Continue,
         Err(reason) => {

@@ -858,6 +858,37 @@ impl NucleosTools {
     }
 
     #[tool(
+        description = "Re-point the base of a pending start of a tree job: `base` is another \
+                       branch of the tree, or null for the tree's feature branch. The change and \
+                       your reason go to the start log, and the next sweep admits the start \
+                       normally. Owner-level: refused from a run of a tree job. The daemon answers \
+                       409 when the branch has already opened, or the new base is the branch \
+                       itself, unknown, dropped or closes a dependency cycle. A `warning` in the \
+                       result says the branch now overlaps with a branch it no longer waits for."
+    )]
+    pub(super) async fn tree_pending_rebase(
+        &self,
+        Parameters(TreePendingRebaseParams {
+            id,
+            branch,
+            base,
+            reason,
+        }): Parameters<TreePendingRebaseParams>,
+    ) -> String {
+        if let Some(refusal) = tree_run_rebase_refusal(&self.served) {
+            return json_result::<serde_json::Value>(Err(refusal));
+        }
+        json_result(
+            self.client
+                .tree_pending_rebase(
+                    &id,
+                    &serde_json::json!({ "branch": branch, "base": base, "reason": reason }),
+                )
+                .await,
+        )
+    }
+
+    #[tool(
         description = "Answer an open tree decision (`d-…`), the same way the shell does: the \
                        parked branch resumes, or its node is relaunched with your answer. The \
                        answer is recorded with origin `conductor`. Owner-level: refused from a \
