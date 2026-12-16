@@ -62,10 +62,11 @@ Both statements are in agents-block.md.
 
 ## The leaf's initial context
 
-Measured with `scripts/leaf_initial_context.py` (first `assistant` usage of a leaf run: input + cache
-creation + cache read tokens). Before (2026-10-29 to 2026-11-10): n=489, median **35 050** tokens. After wave 4
-(since 2026-11-11T06:00Z): n=34, median **38 075** (+8.6%). The target is at most 24 535 (-30%): **not met**,
-and this page cannot claim it.
+The initial context is now read from `GET /analytics/context-fit?days=N`, field `criteria.initial_context`.
+The numbers below predate that reading: they were measured with the standalone `scripts/leaf_initial_context.py`
+(first `assistant` usage of a leaf run: input + cache creation + cache read tokens). Before (2026-10-29 to
+2026-11-10): n=489, median **35 050** tokens. After wave 4 (since 2026-11-11T06:00Z): n=34, median **38 075**
+(+8.6%). The target is at most 24 535 (-30%): **not met**, and this page cannot claim it.
 
 What a leaf is given, by size (bytes of text the leaf sees): agents-block.md about 5.6 KB (always loaded),
 wf-leaf.md 6.1 KB, the executor skill 7.9 KB, the node prompt, the packet, plus the harness's own system
@@ -81,9 +82,11 @@ even deleting all of it would give 14% of 35k. The 30% cut needs other levers, n
 
 This change adds about 0.4 KB to what a leaf reads (the reading rule in agents-block.md and
 the node packet), net zero tokens within noise. It does not move this number. **Only measurable after
-delivery:** re-run `python scripts/leaf_initial_context.py` seven days after the new bundle version is
-materialized and record both medians here. If that is still above -30%, the next step is the cockpit and
-skill-listing levers above, owned by the tree-engine sibling.
+delivery:** seven days after the new bundle version is materialized, call
+`GET /analytics/context-fit?days=7` and record `criteria.initial_context` here: `median` and `leaves`. It is
+the median over the leaf nodes whose context-fit card was computed (or recomputed) in those days, one value
+per node (its first run's), so its `leaves` is not the n above, which counts runs. If that median is still
+above 24 535, the next step is the cockpit and skill-listing levers above, owned by the tree-engine sibling.
 
 ## The headless rule at the top of CLAUDE.md and AGENTS.md
 
