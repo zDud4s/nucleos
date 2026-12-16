@@ -370,6 +370,9 @@ queue_guard() {
   echo "" >&2
   echo "  to deliver a branch:    nucleos-core --land" >&2
   echo "  the queueable spelling: $spelling" >&2
+  if [ "$what" = "merge" ]; then
+    echo "  a tree run may merge only its base, its tree's feature branch or an approved sibling." >&2
+  fi
   echo "" >&2
   echo "  to act as yourself, deliberately:  NUCLEOS_ALLOW_DIRECT_GIT=1 git ..." >&2
 

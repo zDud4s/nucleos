@@ -587,7 +587,6 @@ the contract, not a snapshot.
 | `execution/runs/api/phase_tests.rs` | Tests that `POST /runs` with `phase`, `engine` and `parent_run_id` resolves a hard engine pin, refuses an unknown phase, tags the run and gives it a fleet edge to its caller. |
 | `execution/runs/context_given.rs` | What a run was given, read off its stream when it ends: the tool list of the `init` event (`runs.tools_given`) and the input-side tokens of the first assistant turn (`runs.initial_context`), first value wins. |
 | `execution/runs/create.rs` | Creating a run row: the entry points for each kind of run, and `create_run_with`, which provisions it. |
-| `execution/runs/disk_floor.rs` | The free-space floor a project's volume must have before another checkout is opened on it. |
 | `execution/runs/disk_room.rs` | The free-disk floor a project's volume must clear before another checkout is opened (`no_room_on_disk`, `NUCLEOS_MIN_FREE_DISK_GB`). |
 | `execution/runs/handoff.rs` | Handing a run over to a successor when its context fills: the handoff prompt, the successor row and the gate before it. |
 | `execution/runs/launch_route.rs` | `NodeLaunchRoute`: what a node's launcher asked of the llm-router (runner restriction, engine pin, judged-later flag, effort, Codex profile) and `from_choice`, the route a resolved engine choice implies. |
@@ -711,7 +710,7 @@ the contract, not a snapshot.
 | `hooks/pretool/node_context/loop_warning.rs` | The live loop warning of a tree node's run: counts repeated reads and repeated shell commands per run and, once past the threshold, adds an advisory to the PreToolUse context. Shadow first: switched by `devtime_action_state (inject, CTX)`; shadow records a `context_warning` row in `shadow_decisions` and says nothing. Never denies. |
 | `hooks/pretool/own_merge.rs` | The PreToolUse admission of a tree leaf bringing its tree's feature branch, or the project's integration branch, into its OWN worktree branch: the run is a tree node, the merge's checkout is its worktree, the source is one of those two branches (or, #691, a sibling branch of the same tree the owner approved on a bound live ticket in `task_approved_merges`) and the target is neither. The merge still goes through the queue as a declared one; any other merge, a push, a deploy and a tag keep requiring approval. |
 | `hooks/pretool/query_count_tests.rs` | Test-only: bound (AC28) that a warm `Read` costs PreToolUse at most two SQL statements, counted at the driver by a global tracing layer over `sqlx::query` events under a probe span. |
-| `hooks/pretool/queued_git.rs` | The PreToolUse admission that hands a run's git operation to the VCS queue and refuses the command naming the request: any queueable operation of a call that would park, a merge alone of an allowed one; a retry names the unfinished request. |
+| `hooks/pretool/queued_git.rs` | The PreToolUse admission that hands a run's git operation to the VCS queue and refuses the command naming the request: any queueable operation of a call that would park, a merge alone of an allowed one; a retry names the unfinished request. Denies a tree leaf's allowed merge that no queue takes and git's pre-merge-commit guard would refuse. |
 | `hooks/pretool/run_cache.rs` | The per-run cache of what PreToolUse reads about a run: one joined read of the run row, its tree node and the job's `requested` flag, kept 3 s for an in-flight run and keyed by pool and run id. Fresh on purpose: rules, grants, declined actions, queued requests, roles, loadout and ticket notices. Entries of runs that left `run_handles` are evicted on the next call or insert. |
 | `hooks/pretool/tests/additive_claims.rs` | Tests of the additive-claims lift: an added path in an existing group is allowed; a new group, a changed command, a removed entry, a path outside the fence, a whole-file rewrite with another change and bad YAML are refused. |
 | `hooks/pretool/tests/approved_scope.rs` | Tests of the owner-approval lift (#483): approval and declared scope together, never-approvable files, and the condition each refusal names. |
@@ -952,6 +951,7 @@ the contract, not a snapshot.
 | `resources/pool_config.rs` | The pool limits the daemon writes for `scripts/heavy.py` to enforce. |
 | `resources/prune.rs` | Prunes the contents of system sites: logs, backups, staged binaries and scratch. |
 | `resources/reclaim.rs` | The reclaim loop by retention; parent of `reclaim/`. |
+| `resources/reclaim/caps.rs` | The one cap table: `CapTable`, `cap_table`, `enforce_caps`, `CapAction`. |
 | `resources/reclaim/delete.rs` | Removes a reclaimed site from disk. |
 | `resources/reclaim/order.rs` | The order in which due sites are reclaimed. |
 | `resources/reclaim/rules.rs` | The safety checks a site must pass before it may be reclaimed. |

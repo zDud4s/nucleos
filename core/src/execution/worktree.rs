@@ -323,6 +323,31 @@ async fn has_landed(project_root: &Path, branch: &str, target: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Queues the freshly added tree with the resource ledger. A wave slot is never a worktree owner,
+/// so it registers nothing.
+fn register_run_site(path: &Path, owner: Owner) {
+    use crate::resources::kinds::{Creator, Owner as SiteOwner, OwnerKind, SiteKind, SiteSpec};
+    let kind = match owner {
+        Owner::Run(_) => OwnerKind::Run,
+        Owner::Job(_) => OwnerKind::Job,
+        Owner::Item(_) => OwnerKind::Item,
+        Owner::Wave(_) => return,
+    };
+    let site = SiteKind::WorktreeRun;
+    crate::resources::sites::register_path(SiteSpec {
+        kind: site,
+        path: path.to_path_buf(),
+        project_id: None,
+        owner: SiteOwner {
+            kind,
+            id: Some(owner.id().to_string()),
+        },
+        created_by: Creator::Nucleos,
+        cap_bytes: site.default_cap_bytes(),
+        retention: site.default_retention(),
+    });
+}
+
 /// `create`, on a named starting point instead of wherever the project's checkout happens to stand.
 ///
 /// A conflict resolver's tree must be born on the merge's TARGET so it sees the queue's conflict.
@@ -367,6 +392,7 @@ pub async fn create_at(
         )));
     }
 
+    register_run_site(&path, owner);
     links::link_shell_node_modules(project_root, &path).await;
 
     // Asked here rather than passed in from outside: this is the only place that knows where the
@@ -1536,6 +1562,25 @@ mod tests {
             std::fs::read_to_string(marker).expect("marker readable"),
             "m"
         );
+    }
+
+    #[tokio::test]
+    async fn create_at_queues_the_tree_as_a_worktree_run_site() {
+        let repo = repo_with_shell(false);
+        let roots = space_free_tempdir();
+        let _env = WorktreeRootOverride::set(repo.path(), roots.path());
+
+        let info = create_at(repo.path(), Owner::Run(64), None)
+            .await
+            .expect("create the worktree");
+
+        let queued = crate::resources::sites::drain_pending();
+        let site = queued
+            .iter()
+            .find(|spec| spec.path == info.path)
+            .expect("the tree is queued");
+        assert_eq!(site.kind, crate::resources::kinds::SiteKind::WorktreeRun);
+        assert_eq!(site.owner.id.as_deref(), Some("64"));
     }
 
     #[tokio::test]
