@@ -128,8 +128,8 @@ const RANK: Partial<Record<StateKey, number>> = { waiting: 0, stuck: 1 };
 
 /**
  * The strip from one snapshot plus the transitions that arrived after it (the store does not
- * rewrite its snapshot). A parked merge the daemon reports twice (the vcs request and its
- * `land-owner-*` decision) is one token.
+ * rewrite its snapshot). One thing (same kind and id) listed by two stages is one token, and so is
+ * a parked merge the daemon reports twice (the vcs request and its `land-owner-*` decision).
  */
 export function buildJourney(snapshot: OpsSnapshot | null, recent: readonly OpsTransition[] = []): Journey {
   const buckets = new Map<StageId, Bucket>();
@@ -165,6 +165,29 @@ export function buildJourney(snapshot: OpsSnapshot | null, recent: readonly OpsT
     b.count += 1;
     b.items.push(held);
   };
+
+  // The daemon's "waiting" stage (unknown here, so "other") lists again what other stages hold.
+  // One kind and id is one token, and the copy in a known stage wins: it says where the thing is.
+  // Done before the transitions, so that each of them moves or ends the only copy.
+  const seen = new Map<string, Held>();
+  const knownFirst = [...buckets].sort(([a], [b]) => Number(a === "other") - Number(b === "other"));
+  for (const [stage, b] of knownFirst) {
+    for (let index = 0; index < b.items.length; ) {
+      const { item } = b.items[index];
+      const key = `${item.kind} ${item.id}`;
+      const kept = seen.get(key);
+      if (kept === undefined) {
+        seen.set(key, b.items[index]);
+        index += 1;
+        continue;
+      }
+      const dropped = take({ stage, index }).item;
+      // The wait, and with it the cause, survives even when only the dropped copy says so.
+      if (stateKey(dropped.state) === "waiting" && stateKey(kept.item.state) !== "waiting") {
+        kept.item = { ...kept.item, state: dropped.state };
+      }
+    }
+  }
 
   for (const row of recent) {
     const target = stageForName(row.to);
