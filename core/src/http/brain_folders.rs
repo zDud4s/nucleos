@@ -27,7 +27,7 @@ pub(super) fn routes() -> Router<AppState> {
 type Failure = (StatusCode, Json<FolderError>);
 
 /// `not_found` 404; `exists`, `not_empty`, `cycle` 409; `too_deep`, `invalid_name`, `too_long`,
-/// `invalid_path` 422; `forbidden` 403; a database failure 500.
+/// `invalid_path` 422; `forbidden` 403; `queue_full` 429; a database failure 500.
 fn status_of(code: FolderErrorCode) -> StatusCode {
     match code {
         FolderErrorCode::NotFound => StatusCode::NOT_FOUND,
@@ -39,6 +39,7 @@ fn status_of(code: FolderErrorCode) -> StatusCode {
         | FolderErrorCode::TooLong
         | FolderErrorCode::InvalidPath => StatusCode::UNPROCESSABLE_ENTITY,
         FolderErrorCode::Forbidden => StatusCode::FORBIDDEN,
+        FolderErrorCode::QueueFull => StatusCode::TOO_MANY_REQUESTS,
         FolderErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -431,6 +432,14 @@ mod tests {
             (status, error["error"].as_str()),
             (StatusCode::UNPROCESSABLE_ENTITY, Some("too_deep"))
         );
+    }
+
+    #[test]
+    fn a_full_proposals_queue_is_its_own_code_served_as_429() {
+        let code = FolderErrorCode::QueueFull;
+        assert_eq!(status_of(code), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(serde_json::to_value(code).unwrap(), "queue_full");
+        assert_eq!(code.as_str(), "queue_full");
     }
 
     #[tokio::test]
