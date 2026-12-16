@@ -106,13 +106,18 @@ The leaf prompt was trimmed so a leaf starts with less context. The measure is t
 | Before (leaf runs 2026-10-29 .. 2026-11-10) | 35 050 | 489 |
 | First reading after (since 2026-11-11T06:00) | 38 075 | 34 |
 
-The first reading after is +8.6%, on a small sample. Re-measure it with `scripts/leaf_initial_context.py`:
+The first reading after is +8.6%, on a small sample. Re-measure it from the daemon:
 
 ```
-python scripts/leaf_initial_context.py
+GET /analytics/context-fit?days=N
 ```
 
-The defaults compare the before window with everything since the cut. Use `--cut`, `--from` and `--before-until` to move the windows.
+Read the field `criteria.initial_context`, which is `{leaves, median}`. `days` is a whole number from 1 to 365 (default 7).
+
+- **What is counted:** one value per leaf node's context-fit card, the initial context of that node's first run. `leaves` is the number of cards that have a value, and `median` is null when there are none.
+- **The window:** the cards computed in the last `days` days, not the runs that started then. A card is computed when its node closes. A later recompute (for a missing card or a newer rules version) moves it into the window of the recompute.
+
+The table above came from `scripts/leaf_initial_context.py`, which counted every leaf run, bucketed by the run's creation time. Its figures are therefore not directly comparable with the endpoint's reading.
 
 ## Formatting before the gate (audit)
 
