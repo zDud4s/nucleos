@@ -753,7 +753,7 @@ async fn decision_status(pool: &SqlitePool, id: &str) -> Result<Option<String>, 
 }
 
 /// Whether the job's root node has branches and every one of them is `dropped`.
-fn root_branch_dropped(job: &TreeJob) -> bool {
+pub(super) fn root_branch_dropped(job: &TreeJob) -> bool {
     let mut mine = job
         .manifest
         .branches

@@ -16,6 +16,8 @@
 //! A launch is a single flight on `launch_attempts`: the attempt is counted before the launcher runs,
 //! and a launch that fails still counts.
 
+pub mod delivery;
+
 use std::collections::BTreeSet;
 use std::time::Duration as StdDuration;
 
@@ -264,6 +266,8 @@ async fn step(
         // The claim lapses when its holder (a session lease, a run) ends, but the tree it was
         // launched as may still be running (mid-merge, say): no second tree for the same ticket.
         Due::Launch if ticket_tree_is_live(pool, task.id).await? => Ok(()),
+        // Nor while the merge that delivers a conflict tree into its target is still queued.
+        Due::Launch if delivery::in_flight(pool, &task).await? => Ok(()),
         // At the project-wide cap of live leaves the pass is skipped before the attempt is counted:
         // the ticket keeps its launches and is looked at again on the next tick.
         Due::Launch if project_at_global_cap(pool, &task.project_id).await => Ok(()),
@@ -428,7 +432,20 @@ impl TicketLauncher for DaemonTicketLauncher {
             .await
             .map_err(|error| error.to_string())?;
         let id = format!("ticket-{}-{attempt}", task.id);
-        let body = tree_body(task, &id, goal_of(task, &block, kind), &root);
+        // A conflict into another branch than the integration one is delivered, not landed.
+        let brief = delivery::prepare_launch(pool, task, &root).await?;
+        let block = match &brief {
+            Some(brief) => format!("{block}\n\n{brief}"),
+            None => block,
+        };
+        let mut body = tree_body(task, &id, goal_of(task, &block, kind), &root);
+        if brief.is_some() {
+            body["land"] = json!("hold");
+            body["purpose"] = json!(format!(
+                "Resolves ticket {}; the daemon merges the fix into the conflict's target.",
+                task.id
+            ));
+        }
         post_tree(&self.state, body).await?;
         Ok(id)
     }

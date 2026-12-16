@@ -244,7 +244,30 @@ pub async fn on_tree_abandoned(pool: &SqlitePool, job: &TreeJob) {
 
 /// `finish_held` hook: the tree's landing is held. Fail-open.
 pub async fn on_tree_held(pool: &SqlitePool, job: &TreeJob) {
+    // Before the reopen: the queued merge is what keeps the launcher off the reopened ticket.
+    deliver_conflict(pool, job).await;
     reopen_logged(pool, job, "its tree's landing is held").await;
+}
+
+/// A conflict tree launched for delivery finishes held by design: once its work is complete, its
+/// branch goes to the conflict's target (`task_claims::launch::delivery`). An empty tree, a dropped
+/// root or unfinished branches deliver nothing.
+async fn deliver_conflict(pool: &SqlitePool, job: &TreeJob) {
+    use crate::task_claims::launch::delivery;
+    let (Some(ticket_id), Some(project_id), Some(branch)) = (
+        ticket_id_of(&job.id),
+        job.project_id.as_deref(),
+        job.feature_branch.as_deref(),
+    ) else {
+        return;
+    };
+    if !job.manifest.goal.contains(delivery::DELIVERY_MARK)
+        || super::landing::check_may_land(&job.manifest).is_err()
+        || super::retry::root_branch_dropped(job)
+    {
+        return;
+    }
+    delivery::deliver(pool, project_id, ticket_id, branch).await;
 }
 
 async fn reopen_logged(pool: &SqlitePool, job: &TreeJob, why: &str) {

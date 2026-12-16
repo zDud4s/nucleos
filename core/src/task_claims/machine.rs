@@ -418,7 +418,11 @@ fn fix_branch_ticket(target: &str) -> Option<i64> {
 }
 
 /// Whether ticket `task_id` already carries a report with exactly this text.
-async fn report_exists(pool: &SqlitePool, task_id: i64, text: &str) -> sqlx::Result<bool> {
+pub(super) async fn report_exists(
+    pool: &SqlitePool,
+    task_id: i64,
+    text: &str,
+) -> sqlx::Result<bool> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM task_claim_reports WHERE task_id = ? AND detail = ?)",
     )
