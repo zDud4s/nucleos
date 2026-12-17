@@ -1,7 +1,9 @@
-//! `nucleos.tests.yaml` edits that only add claims inside the run's own paths pass without a
-//! ticket; every other edit keeps asking for the owner's approval.
+//! `nucleos.tests.yaml` edits that only add claims inside the run's own paths, or keep both sides
+//! of a merge, pass without a ticket; every other edit keeps asking for the owner's approval.
 
 use super::*;
+use crate::execution::git_exec::testkit::git_ok;
+use std::ffi::OsStr;
 
 const BASE: &str = "version: 1
 tests:
@@ -151,4 +153,150 @@ async fn a_path_outside_the_fence_or_a_run_without_one_is_refused() {
 
     let open = Fixture::new(&[]).await;
     assert_unapproved(&open.edit("Cargo.toml]", "Cargo.toml, src/new.rs]").await);
+}
+
+/// [`BASE`] with a `reads` list in `core` and a `no_test` list holding a duplicate.
+const LISTS: &str = "version: 1
+tests:
+  groups:
+    core:
+      paths: [core/]
+      reads: [core/, VERSION]
+      command: bash scripts/gates.sh core
+    docs:
+      paths: [docs/]
+      command: bash scripts/gates.sh docs
+  no_test:
+    # Run by hand.
+    - scripts/queues.py
+    - scripts/queues.py
+";
+
+async fn with_lists() -> Fixture {
+    let fixture = Fixture::new(&["src/**", "nucleos.tests.yaml"]).await;
+    std::fs::write(fixture.root.join("nucleos.tests.yaml"), LISTS).unwrap();
+    fixture
+}
+
+#[tokio::test]
+async fn a_new_file_in_reads_is_allowed() {
+    let fixture = with_lists().await;
+
+    allowed(&fixture.edit("VERSION]", "VERSION, src/new.rs]").await);
+    // A group with no `reads` gains one.
+    allowed(
+        &fixture
+            .edit("[docs/]\n", "[docs/]\n      reads: [src/new.rs]\n")
+            .await,
+    );
+    // One file read by two groups.
+    let both = LISTS
+        .replace("VERSION]", "VERSION, src/new.rs]")
+        .replace("[docs/]\n", "[docs/]\n      reads: [src/new.rs]\n");
+    allowed(&fixture.write(&both).await);
+}
+
+#[tokio::test]
+async fn a_new_file_in_no_test_is_allowed_with_or_without_a_comment() {
+    let fixture = with_lists().await;
+
+    let bare = format!("{LISTS}    - src/new.rs\n");
+    allowed(&fixture.write(&bare).await);
+    let commented = format!("{LISTS}    # Run by hand too.\n    - src/new.rs\n");
+    allowed(&fixture.write(&commented).await);
+}
+
+#[tokio::test]
+async fn a_removal_or_change_around_reads_and_no_test_is_refused() {
+    let fixture = with_lists().await;
+    let added = format!("{LISTS}    - src/new.rs\n");
+
+    for content in [
+        // An entry, or the key, gone from `reads`.
+        added.replace("[core/, VERSION]", "[core/]"),
+        added.replace("      reads: [core/, VERSION]\n", ""),
+        // An entry gone from `no_test`, a duplicate included.
+        added.replacen("    - scripts/queues.py\n", "", 1),
+        // Another key of a group.
+        added.replace("gates.sh core", "gates.sh nothing"),
+        added.replace("[docs/]\n", "[docs/]\n      sweep: false\n"),
+        // The same file twice in one list, a missing file, a file outside the fence.
+        format!("{added}    - src/new.rs\n"),
+        format!("{LISTS}    - src/missing.rs\n"),
+        format!("{LISTS}    - other.rs\n"),
+        LISTS.replace("VERSION]", "VERSION, src/missing.rs]"),
+    ] {
+        assert_unapproved(&fixture.write(&content).await);
+    }
+}
+
+fn git(fixture: &Fixture, args: &[&str]) -> bool {
+    let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    git_ok(&fixture.root, &args)
+}
+
+fn side(entry: &str) -> String {
+    LISTS.replace("VERSION]", &format!("VERSION, {entry}]"))
+}
+
+/// A run with no declared paths whose worktree holds a conflicted merge of [`LISTS`]: ours added
+/// `ours.rs` to `core.reads`, theirs added `theirs.rs`. Neither file exists.
+async fn conflicted() -> Fixture {
+    let fixture = Fixture::new(&[]).await;
+    let commit = |content: &str| {
+        std::fs::write(fixture.root.join("nucleos.tests.yaml"), content).unwrap();
+        assert!(git(&fixture, &["add", "nucleos.tests.yaml"]));
+        assert!(git(&fixture, &["commit", "-qm", "map"]));
+    };
+    assert!(git(&fixture, &["init", "-q"]));
+    for (key, value) in [
+        ("user.name", "test"),
+        ("user.email", "test@example.invalid"),
+        ("core.autocrlf", "false"),
+        ("commit.gpgsign", "false"),
+    ] {
+        assert!(git(&fixture, &["config", key, value]));
+    }
+    commit(LISTS);
+    assert!(git(&fixture, &["checkout", "-qb", "theirs"]));
+    commit(&side("theirs.rs"));
+    assert!(git(&fixture, &["checkout", "-q", "-"]));
+    commit(&side("ours.rs"));
+    assert!(!git(&fixture, &["merge", "theirs"]), "the merge conflicts");
+    fixture
+}
+
+#[tokio::test]
+async fn a_merge_resolution_keeping_both_sides_is_allowed() {
+    let fixture = conflicted().await;
+
+    allowed(&fixture.write(&side("ours.rs, theirs.rs")).await);
+    allowed(&fixture.write(&side("theirs.rs, ours.rs")).await);
+}
+
+#[tokio::test]
+async fn a_merge_resolution_that_is_not_the_union_is_refused() {
+    let fixture = conflicted().await;
+    let union = side("ours.rs, theirs.rs");
+
+    for content in [
+        // An entry of either side dropped.
+        side("ours.rs"),
+        side("theirs.rs"),
+        // Something neither side has, and a changed scalar.
+        side("ours.rs, theirs.rs, src/new.rs"),
+        union.replace("gates.sh docs", "gates.sh nothing"),
+        union.replace("[docs/]\n", "[docs/]\n      sweep: false\n"),
+    ] {
+        assert_unapproved(&fixture.write(&content).await);
+    }
+}
+
+#[tokio::test]
+async fn without_merge_head_the_union_rule_is_not_applied() {
+    let fixture = conflicted().await;
+    // The markers stay in the file; with no merge in progress the union rule is skipped.
+    assert!(git(&fixture, &["merge", "--quit"]));
+
+    assert_unapproved(&fixture.write(&side("ours.rs, theirs.rs")).await);
 }
