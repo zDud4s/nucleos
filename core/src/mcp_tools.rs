@@ -4,6 +4,7 @@ use serde::Serialize;
 
 mod backlog_view;
 mod boxes;
+mod brain_tools;
 mod compact;
 mod context_tools;
 mod effects;
@@ -1071,6 +1072,11 @@ mod tests {
             [
                 "approve_proposal",
                 "ask_council",
+                "brain_ls",
+                "brain_move",
+                "brain_read",
+                "brain_search",
+                "brain_write",
                 "browser_act",
                 // Not a browser verb: it opens a conversation, not a page. See
                 // `the_browser_verbs_stay_exactly_six_plus_browser_agent`.
@@ -1197,6 +1203,58 @@ mod tests {
         assert_eq!(tool_effect("decision_append"), ToolEffect::Acts);
         assert_eq!(tool_effect("context_list"), ToolEffect::ReadsOwn);
         assert!(!registered.iter().any(|r| r == "context_supersede"));
+    }
+
+    /// The brain reads are registered, classified as reading our own state and served unboxed.
+    #[test]
+    fn the_brain_reads_are_registered_everywhere() {
+        let registered = every_tool_name();
+        for name in ["brain_ls", "brain_read", "brain_search"] {
+            assert!(
+                registered.iter().any(|r| r == name),
+                "{name} is not registered"
+            );
+            assert!(
+                TOOL_EFFECTS.iter().any(|(n, _)| *n == name),
+                "{name} is missing from TOOL_EFFECTS"
+            );
+            assert_eq!(tool_effect(name), ToolEffect::ReadsOwn);
+            assert!(
+                served_in_box(&McpBox::All, name),
+                "the unboxed server lost {name}"
+            );
+        }
+    }
+
+    /// The two brain writes are registered and classified as acting, so a turn that has read a
+    /// stranger's text cannot reach them, and are served unboxed. Together with the reads the brain
+    /// has five tools.
+    #[test]
+    fn the_brain_writes_are_registered_as_actions() {
+        let registered = every_tool_name();
+        let brain = registered
+            .iter()
+            .filter(|n| n.starts_with("brain_"))
+            .count();
+        assert_eq!(
+            brain, 5,
+            "the brain tools are ls, read, search, write, move"
+        );
+        for name in ["brain_write", "brain_move"] {
+            assert!(
+                registered.iter().any(|r| r == name),
+                "{name} is not registered"
+            );
+            assert!(
+                TOOL_EFFECTS.iter().any(|(n, _)| *n == name),
+                "{name} is missing from TOOL_EFFECTS"
+            );
+            assert_eq!(tool_effect(name), ToolEffect::Acts);
+            assert!(
+                served_in_box(&McpBox::All, name),
+                "the unboxed server lost {name}"
+            );
+        }
     }
 
     /// `vcs_request` publishes to a branch other people build on. It is the most consequential thing on
@@ -2050,8 +2108,9 @@ mod tests {
     ) -> i64 {
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, evidence, kind, title, body, status, created_at)
-             VALUES (?, ?, ?, ?, ?, 'memory', ?, 'body', ?, '2026-09-20T00:00:00Z')",
+               (layer, scope_kind, scope_id, source, evidence, kind, title, body, status, created_at, folder_id)
+             VALUES (?, ?, ?, ?, ?, 'memory', ?, 'body', ?, '2026-09-20T00:00:00Z',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(layer)
         .bind(scope_kind)

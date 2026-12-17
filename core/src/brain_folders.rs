@@ -30,14 +30,19 @@ mod backfill;
 mod events;
 mod items;
 mod notes;
+pub(crate) use notes::{AgentNote, agent_note, search_notes};
 mod ops;
+pub mod suggestions;
 mod tree;
 
 pub use backfill::{
     BACKFILL_NAME, backfill_batch, default_for, default_for_note, register_backfill,
 };
 pub use events::{FolderEvent, MAX_EVENTS, list_events};
-pub use items::{ResolvedItem, item_path, item_slug, move_item, move_item_in, resolve_item_path};
+pub use items::{
+    ResolvedItem, file_proposed_in, item_path, item_slug, move_item, move_item_in,
+    resolve_item_path,
+};
 pub use ops::{
     MovedCounts, create_folder, delete_folder, folder_text, move_contents, move_folder,
     rename_folder, set_agent_visible, set_folder_text,
@@ -98,8 +103,11 @@ pub const EVENT_ITEM_MOVE: &str = "item_move";
 pub const EVENT_TEXT: &str = "folder_text";
 /// Event: a folder's `agent_visible` was set. Detail `{"name", "from", "to"}` (stored values).
 pub const EVENT_VISIBILITY: &str = "folder_visibility";
+/// Event: the owner dismissed a folder suggestion; `folder_id` is the refused folder, which is never
+/// suggested for that item again. Detail `{}`.
+pub const EVENT_SUGGESTION_DISMISSED: &str = "suggestion_dismiss";
 /// Every event kind.
-pub const EVENT_KINDS: [&str; 7] = [
+pub const EVENT_KINDS: [&str; 8] = [
     EVENT_CREATE,
     EVENT_RENAME,
     EVENT_MOVE,
@@ -107,6 +115,7 @@ pub const EVENT_KINDS: [&str; 7] = [
     EVENT_ITEM_MOVE,
     EVENT_TEXT,
     EVENT_VISIBILITY,
+    EVENT_SUGGESTION_DISMISSED,
 ];
 
 /// Stored `agent_visible`: no setting of its own, the folder follows its parent (the default).
@@ -259,6 +268,8 @@ pub enum FolderErrorCode {
     InvalidPath,
     /// A name over [`MAX_NAME_CHARS`] or a text over [`MAX_TEXT_CHARS`].
     TooLong,
+    /// An agent's lesson body over [`MAX_TEXT_CHARS`]: `brain_write` refuses it whole.
+    TooLarge,
     /// The pending-proposals queue is full.
     QueueFull,
     /// The database failed.
@@ -278,6 +289,7 @@ impl FolderErrorCode {
             FolderErrorCode::InvalidName => "invalid_name",
             FolderErrorCode::InvalidPath => "invalid_path",
             FolderErrorCode::TooLong => "too_long",
+            FolderErrorCode::TooLarge => "too_large",
             FolderErrorCode::QueueFull => "queue_full",
             FolderErrorCode::Internal => "internal",
         }
@@ -394,6 +406,8 @@ pub(crate) async fn record_event(
 
 #[cfg(test)]
 mod rule_tests;
+#[cfg(test)]
+mod suggestion_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

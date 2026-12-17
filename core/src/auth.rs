@@ -498,7 +498,8 @@ const REMOTE_ADMIN_SEGMENTS: &[&str] = &[
     "assistant",
     // No route is read-only or run-creating, and a future GET must not open it to lower levels.
     "backlog",
-    // The owner's brain folders; in no scoped table, owner (Control/Admin) only.
+    // The owner's brain folders; owner (Control/Admin) only, except the assistant's `/brain/tree/*`
+    // routes (reads, a proposing write and a lesson move).
     "brain",
     "calendar",
     // Read-only status/banner of the OS sandbox; no route changes the switch.

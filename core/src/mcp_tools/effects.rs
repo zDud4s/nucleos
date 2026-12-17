@@ -95,6 +95,16 @@ pub(super) const TOOL_EFFECTS: &[(&str, ToolEffect)] = &[
     // `permitted_after_untrusted` reads this table BY NAME to keep a turn that has just read a
     // stranger's words from spending the owner's budget.
     ("ask_council", ToolEffect::Acts),
+    // The brain tree reads: the owner's notes (only from folders opened to agents) and the lessons
+    // `recall` already returns, scrubbed by `brain_tree`.
+    ("brain_ls", ToolEffect::ReadsOwn),
+    ("brain_read", ToolEffect::ReadsOwn),
+    ("brain_search", ToolEffect::ReadsOwn),
+    // The brain tree writes. Both ACT on the owner's brain: `brain_write` only proposes a lesson
+    // (nothing reaches a prompt until the owner approves it) and `brain_move` changes one lesson's
+    // folder, which no prompt depends on.
+    ("brain_write", ToolEffect::Acts),
+    ("brain_move", ToolEffect::Acts),
     // The browser's six, all `ReadsUntrusted`. The classification is an ASSERTION ABOUT THE FENCE,
     // not an observation about the verbs: `browser_act` clicks and types, and under the fence what
     // it produces is more of a stranger's prose, with a consequence bounded as below. If the fence

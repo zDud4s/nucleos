@@ -53,6 +53,13 @@ pub const ASSISTANT_ROUTES: &[(Method, &str)] = &[
     (Method::POST, "/knowledge"),
     (Method::POST, "/knowledge/recall"),
     (Method::POST, "/knowledge/findings"),
+    // The brain tree: reads (`brain_tree` hides what the owner did not open to agents), a write that
+    // only proposes a lesson, and a move of lessons.
+    (Method::POST, "/brain/tree/ls"),
+    (Method::POST, "/brain/tree/read"),
+    (Method::POST, "/brain/tree/search"),
+    (Method::POST, "/brain/tree/write"),
+    (Method::POST, "/brain/tree/move"),
     (Method::POST, "/council"),
     (Method::POST, "/team-actions"),
     (Method::POST, "/team-reports"),

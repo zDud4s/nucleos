@@ -26,8 +26,9 @@ async fn seed_active(
     let id = sqlx::query(
         "INSERT INTO knowledge
            (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status,
-            created_at, activated_at)
-         VALUES ('procedural', 'area', ?, 'study', 'memory', ?, ?, ?, 'active', ?, ?)",
+            created_at, activated_at, folder_id)
+         VALUES ('procedural', 'area', ?, 'study', 'memory', ?, ?, ?, 'active', ?, ?,
+                 (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
     )
     .bind(area)
     .bind(title)
@@ -58,9 +59,10 @@ async fn seed_dead(
     sqlx::query(
         "INSERT INTO knowledge
            (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status,
-            created_at, ended_at)
+            created_at, ended_at, folder_id)
          VALUES ('procedural', 'area', ?, 'study', 'memory', ?, 'old body', ?, ?,
-                 '2026-01-01T00:00:00+00:00', ?)",
+                 '2026-01-01T00:00:00+00:00', ?,
+                 (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
     )
     .bind(area)
     .bind(title)

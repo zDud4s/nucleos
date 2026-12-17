@@ -424,8 +424,8 @@ mod tests {
         updated: DateTime<Local>,
     ) -> i64 {
         sqlx::query_scalar(
-            "INSERT INTO owner_notes (note_text, origin, state, created_at, updated_at) \
-             VALUES (?, 'shell', ?, ?, ?) RETURNING id",
+            "INSERT INTO owner_notes (note_text, origin, state, created_at, updated_at, folder_id) \
+             VALUES (?, 'shell', ?, ?, ?, (SELECT id FROM brain_folders WHERE kind = 'inbox')) RETURNING id",
         )
         .bind(text)
         .bind(state)
@@ -571,16 +571,16 @@ mod tests {
         let archived_old = note(&pool, "archived old", "archived", long_ago, long_ago).await;
 
         sqlx::query(
-            "INSERT INTO knowledge (layer, scope_kind, source, kind, title, body, status, created_at) \
-             VALUES ('semantic', 'machine', 'owner', 'fact', 't', 'b', ?, 't')",
+            "INSERT INTO knowledge (layer, scope_kind, source, kind, title, body, status, created_at, folder_id) \
+             VALUES ('semantic', 'machine', 'owner', 'fact', 't', 'b', ?, 't', (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind("proposed")
         .execute(&pool)
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO knowledge (layer, scope_kind, source, kind, title, body, status, created_at) \
-             VALUES ('semantic', 'machine', 'owner', 'fact', 't', 'b', ?, 't')",
+            "INSERT INTO knowledge (layer, scope_kind, source, kind, title, body, status, created_at, folder_id) \
+             VALUES ('semantic', 'machine', 'owner', 'fact', 't', 'b', ?, 't', (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind("active")
         .execute(&pool)

@@ -2887,10 +2887,11 @@ mod tests {
         let (state, runner) = state_with_doctrine(None).await;
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
+               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
              VALUES ('semantic', 'machine', NULL, 'owner', 'memory',
                      'zanzibar house rule', 'body', 'active',
-                     '2026-08-19T00:00:00+00:00')",
+                     '2026-08-19T00:00:00+00:00',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .execute(&state.pool)
         .await
@@ -2921,10 +2922,11 @@ mod tests {
         let (state, runner) = state_with_doctrine(None).await;
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
+               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
              VALUES ('semantic', 'machine', NULL, 'owner', 'memory',
                      'zanzibar house rule', 'body', 'active',
-                     '2026-08-19T00:00:00+00:00')",
+                     '2026-08-19T00:00:00+00:00',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .execute(&state.pool)
         .await

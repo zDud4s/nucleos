@@ -293,7 +293,9 @@ function FolderBranch({ folder, ctx, depth }: { folder: FolderNode; ctx: Ctx; de
 
 function ItemRow({ item, ctx }: { item: TreeItem; ctx: Ctx }) {
   const move = useMoveItem();
-  const suggestion = ctx.suggestions.get(suggestionKey(item.kind, item.id));
+  // Only an unfiled item is offered a folder: a suggestion can outlive a move until the next weekly run.
+  const suggestion =
+    item.folder_id === ctx.tree.inbox_id ? ctx.suggestions.get(suggestionKey(item.kind, item.id)) : undefined;
   const ref = item.kind === "note" ? `note:${item.id}` : `knowledge:${item.id}`;
   return (
     <li

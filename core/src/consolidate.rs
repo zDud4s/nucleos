@@ -838,9 +838,10 @@ mod tests {
         sqlx::query(
             "INSERT INTO knowledge
                (layer, scope_kind, scope_id, source, generator, observations, fingerprint,
-                kind, title, body, status, created_at, activated_at)
+                kind, title, body, status, created_at, activated_at, folder_id)
              VALUES (?, ?, ?, ?, ?, ?, ?, 'memory', 'seeded title', 'seeded body', ?,
-                     '2026-09-29T00:00:00+00:00', '2026-09-29T00:00:00+00:00')",
+                     '2026-09-29T00:00:00+00:00', '2026-09-29T00:00:00+00:00',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(layer)
         .bind(scope_kind)
@@ -860,10 +861,11 @@ mod tests {
         sqlx::query(
             "INSERT INTO knowledge
                (layer, scope_kind, scope_id, source, generator, observations, fingerprint,
-                kind, title, body, status, created_at, activated_at)
+                kind, title, body, status, created_at, activated_at, folder_id)
              VALUES ('episodic', 'machine', NULL, 'consolidator', 'gate', 6, ?,
                      'memory', 'machine title', 'machine body', ?,
-                     '2026-09-29T00:00:00+00:00', '2026-09-29T00:00:00+00:00')",
+                     '2026-09-29T00:00:00+00:00', '2026-09-29T00:00:00+00:00',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(fingerprint)
         .bind(status)
@@ -2866,10 +2868,11 @@ Finished in 3.2s\n";
             "INSERT INTO knowledge
                (layer, scope_kind, scope_id, source, kind, title, body, status, trial,
                 trial_started_at, shown_count, outcome_count, green_count,
-                created_at, activated_at)
+                created_at, activated_at, folder_id)
              VALUES (?, 'project', ?, 'distiller', 'memory', 'trial title', 'trial body',
                      'active', ?, ?, ?, ?, ?,
-                     '2026-09-01T00:00:00+00:00', '2026-09-01T00:00:00+00:00')",
+                     '2026-09-01T00:00:00+00:00', '2026-09-01T00:00:00+00:00',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(layer)
         .bind(project)
@@ -2896,9 +2899,10 @@ Finished in 3.2s\n";
         sqlx::query(
             "INSERT INTO knowledge
                (layer, scope_kind, scope_id, source, kind, title, body, status, trial,
-                trial_started_at, outcome_count, green_count, created_at)
+                trial_started_at, outcome_count, green_count, created_at, folder_id)
              VALUES ('procedural', 'area', ?, 'owner', 'memory', 'Name things well', 'a body',
-                     'active', 1, ?, 12, 0, '2026-06-01T00:00:00+00:00')",
+                     'active', 1, ?, 12, 0, '2026-06-01T00:00:00+00:00',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(area)
         .bind(started)

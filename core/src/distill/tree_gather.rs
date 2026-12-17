@@ -401,8 +401,9 @@ mod tests {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
-             VALUES ('semantic', 'project', 'alpha', 'distiller', 'memory', 'Known cache rule', 'b', 'active', ?)",
+               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
+             VALUES ('semantic', 'project', 'alpha', 'distiller', 'memory', 'Known cache rule', 'b', 'active', ?,
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(&now)
         .execute(pool)
@@ -410,8 +411,9 @@ mod tests {
         .unwrap();
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, ended_at)
-             VALUES ('semantic', 'project', 'alpha', 'distiller', 'memory', 'Refused cache idea', 'b', 'rejected', ?, ?)",
+               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, ended_at, folder_id)
+             VALUES ('semantic', 'project', 'alpha', 'distiller', 'memory', 'Refused cache idea', 'b', 'rejected', ?, ?,
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(&now)
         .bind(&now)
