@@ -202,6 +202,8 @@ pub struct VerifyConfig {
     pub bypass_window_seconds: u64,
     /// The wall clock one unit may take before it is killed.
     pub unit_timeout_seconds: u64,
+    /// Seconds a running unit may use no CPU and write no output before it is killed and failed. 0 derives it from the duration of earlier runs.
+    pub stall_window_seconds: u64,
     /// The ceiling, in GB, on the whole machine's warm state.
     pub disk_cap_gb: u64,
     /// The argv prefixed to every unit when it runs (a machine's broker). Empty means none.
@@ -256,6 +258,7 @@ impl Default for VerifyConfig {
             bypass_after_seconds: 120,
             bypass_window_seconds: 600,
             unit_timeout_seconds: 1800,
+            stall_window_seconds: 0,
             disk_cap_gb: 60,
             broker_prefix: Vec::new(),
             cache_days: 7,

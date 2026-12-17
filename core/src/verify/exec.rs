@@ -35,6 +35,7 @@ use crate::verify_sched::{self, Candidate};
 use crate::warm;
 
 mod orphan_reaper;
+mod stall;
 mod warm_sweep;
 use warm_sweep::{Sweeping, sweep_once};
 
@@ -798,6 +799,21 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
     } else {
         executor.limits.unit_timeout_seconds().saturating_mul(1000)
     };
+    let history = verify_runs::durations_like(&executor.pool, claimed.id)
+        .await
+        .unwrap_or_default();
+    let watch = Arc::new(stall::StallWatch::new(
+        stall::limits(
+            executor.config.stall_window_seconds,
+            Duration::from_millis(timeout_ms),
+            history,
+        ),
+        executor
+            .machine_root
+            .as_deref()
+            .and_then(|root| stall::open_log(root, claimed.id, &argv, &claimed.worktree)),
+        std::time::Instant::now(),
+    ));
     if let Some(wait) = broker_wait {
         // Queue time inside the broker is not the unit's own run time (`broker_queue_wait_secs`).
         timeout_ms = timeout_ms.saturating_add(wait.saturating_mul(1000));
@@ -815,12 +831,13 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
     let started = Instant::now();
     let run = tokio::time::timeout(
         Duration::from_millis(timeout_ms).saturating_add(HARD_DEADLINE_GRACE),
-        crate::sandbox::gate::run_argv(
+        crate::sandbox::gate::run_argv_watched(
             mode,
             &argv,
             Path::new(&claimed.worktree),
             &env,
             Duration::from_millis(timeout_ms),
+            watch.clone(),
         ),
     );
     // A cancel drops the runner future, which kills the process tree like the timeout does. The
@@ -844,10 +861,13 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
             error: None,
         },
     };
+    // A stalled unit is red, never retried: the tree's fix path has to look at it.
+    let stalled = watch.verdict();
     if outcome.timed_out {
         tracing::warn!(
             id = claimed.id,
             secs = outcome.duration.as_secs(),
+            stalled = stalled.as_deref().unwrap_or(""),
             "verify executor: unit timed out"
         );
     }
@@ -889,7 +909,9 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
             ),
         }
     }
-    if let Some(reason) = infra_reason(&outcome) {
+    if stalled.is_none()
+        && let Some(reason) = infra_reason(&outcome)
+    {
         // An infrastructure failure measured nothing about the code: not red, no fix round. It goes
         // back to the queue a bounded number of times, then surfaces as an errored unit.
         match verify_runs::requeue_infra(&executor.writes(), claimed.id).await {
@@ -916,12 +938,17 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
     }
     // A gate script (`scripts/gates.sh`) hands its steps to the broker itself, so `broker_wait` says
     // "behind a broker" for it too, where `via_broker` (a prefix) does not.
-    let (status, exit_code) = status_of(&outcome, via_broker || broker_wait.is_some());
-    let tail = if status == verify_runs::STATUS_INFRA {
-        infra_tail(exit_code, &tail_of(&outcome))
-    } else {
-        tail_of(&outcome)
+    let (status, exit_code) = match stalled {
+        Some(_) => (verify_runs::STATUS_FAILED, None),
+        None => status_of(&outcome, via_broker || broker_wait.is_some()),
     };
+    let tail = match &stalled {
+        // At both ends: the row keeps only the last characters.
+        Some(reason) => format!("{reason}\n{}\n{reason}", outcome.tail),
+        None if status == verify_runs::STATUS_INFRA => infra_tail(exit_code, &tail_of(&outcome)),
+        None => tail_of(&outcome),
+    };
+    watch.finish_log(stalled.as_deref().unwrap_or(status));
     tracing::info!(
         id = claimed.id,
         status,
@@ -1233,6 +1260,77 @@ mod tests {
             assert_eq!(state.status, verify_runs::STATUS_QUEUED);
             assert_eq!(state.interruptions, 1);
         }
+    }
+
+    /// An executor whose stall window is short enough to test.
+    async fn impatient_executor(root: &Path) -> Arc<Executor> {
+        let config = VerifyConfig {
+            stall_window_seconds: 3,
+            ..VerifyConfig::default()
+        };
+        Executor::new(test_pool().await, config, Some(root.to_path_buf()))
+    }
+
+    /// Git's bash on Windows, where a bare `bash` may be WSL's.
+    fn bash() -> String {
+        if cfg!(windows) {
+            crate::git_bash::resolve()
+        } else {
+            "bash".to_owned()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_unit_that_sleeps_without_cpu_or_output_is_killed_and_failed() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let ex = impatient_executor(root.path()).await;
+        let id = ex
+            .submit(request(
+                wt.path(),
+                &[&bash(), "-c", "echo begun; sleep 50"],
+                None,
+                1,
+            ))
+            .await
+            .unwrap()
+            .id;
+        assert_eq!(ex.start_ready().await, 1);
+        let state = wait_terminal(&ex, id).await;
+        assert_eq!(state.status, verify_runs::STATUS_FAILED);
+        let tail = state.output_tail.unwrap();
+        assert!(tail.contains("stalled: no CPU/output for"), "{tail}");
+        assert!(tail.contains("begun"), "{tail}");
+        let log = root
+            .path()
+            .join("verify-logs")
+            .join(format!("verify-{id}.log"));
+        let log = std::fs::read_to_string(log).unwrap();
+        assert!(log.contains("begun") && log.contains("stalled:"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_busy_silent_unit_is_not_killed() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let ex = impatient_executor(root.path()).await;
+        let id = ex
+            .submit(request(
+                wt.path(),
+                &[
+                    &bash(),
+                    "-c",
+                    "end=$((SECONDS+8)); while ((SECONDS<end)); do :; done",
+                ],
+                None,
+                1,
+            ))
+            .await
+            .unwrap()
+            .id;
+        assert_eq!(ex.start_ready().await, 1);
+        let state = wait_terminal(&ex, id).await;
+        assert_eq!(state.status, verify_runs::STATUS_PASSED);
     }
 
     #[tokio::test]

@@ -52,7 +52,7 @@ if os.environ.get("SLEEPER_NESTED"):
         env=env, capture_output=True, text=True, timeout=60,
     )
     (d / f"{tag}.nested").write_text(str(cp.returncode))
-while not ((d / f"{tag}.stop").exists() or (d / "all.stop").exists()):
+while d.is_dir() and not ((d / f"{tag}.stop").exists() or (d / "all.stop").exists()):
     time.sleep(0.05)
 '''
 

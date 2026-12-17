@@ -77,6 +77,20 @@ fn start(command: Command, profile: &Profile, litter: &Litter) -> io::Result<Lau
     Ok(Launched { killer, child })
 }
 
+/// [`run_argv`] with a watcher that sees the output and may kill the tree early.
+pub async fn run_argv_watched(
+    mode: RunMode,
+    argv: &[String],
+    cwd: &Path,
+    env: &[(String, String)],
+    timeout: Duration,
+    watch: std::sync::Arc<dyn crate::gate::Watch>,
+) -> ArgvOutcome {
+    let profile = gate_profile(mode, cwd);
+    let launch = move |command: Command| start(command, &profile, &GATE_LITTER);
+    crate::gate::run_argv_watched(&launch, argv, cwd, env, timeout, Some(watch)).await
+}
+
 /// [`crate::gate::run_argv`] with the process started through the door under the profile of `mode`.
 pub async fn run_argv(
     mode: RunMode,

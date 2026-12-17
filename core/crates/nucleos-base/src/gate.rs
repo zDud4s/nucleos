@@ -320,6 +320,32 @@ pub async fn run_argv(
     env: &[(String, String)],
     timeout: Duration,
 ) -> ArgvOutcome {
+    run_argv_watched(launch, argv, cwd, env, timeout, None).await
+}
+
+/// Sees a running command's output and CPU use, and may have its tree killed before the timeout.
+pub trait Watch: Send + Sync {
+    /// A chunk of stdout or stderr, as it arrives.
+    fn output(&self, bytes: &[u8]);
+    /// How often [`Watch::kill`] is asked.
+    fn interval(&self) -> Duration;
+    /// `cpu` is what the whole tree has used so far, when readable. `true` kills the tree; the
+    /// outcome then reads `timed_out`, and the watcher remembers why.
+    fn kill(&self, cpu: Option<Duration>) -> bool;
+}
+
+/// How long a watched command's pipes may stay open after it exited.
+const WATCHED_DRAIN_CAP: Duration = Duration::from_secs(5 * 60);
+
+/// [`run_argv`], with a watcher.
+pub async fn run_argv_watched(
+    launch: Launch<'_>,
+    argv: &[String],
+    cwd: &Path,
+    env: &[(String, String)],
+    timeout: Duration,
+    watch: Option<Arc<dyn Watch>>,
+) -> ArgvOutcome {
     let started = std::time::Instant::now();
     let failed = |error: String| ArgvOutcome {
         exit_code: None,
@@ -368,14 +394,32 @@ pub async fn run_argv(
     let output = Arc::new(Mutex::new(TailBuffer::default()));
     let stdout = child.stdout.take().expect("stdout was piped");
     let stderr = child.stderr.take().expect("stderr was piped");
-    let stdout_task = tokio::spawn(drain_output(stdout, Arc::clone(&output)));
-    let stderr_task = tokio::spawn(drain_output(stderr, Arc::clone(&output)));
+    let stdout_task = tokio::spawn(drain_output(stdout, Arc::clone(&output), watch.clone()));
+    let stderr_task = tokio::spawn(drain_output(stderr, Arc::clone(&output), watch.clone()));
 
-    let status = match tokio::time::timeout(timeout, child.wait()).await {
+    // `None` when the watcher asks for the tree to be killed.
+    let waited = async {
+        let Some(watch) = &watch else {
+            return child.wait().await.map(Some);
+        };
+        let mut ticks = tokio::time::interval(watch.interval());
+        loop {
+            tokio::select! {
+                status = child.wait() => return status.map(Some),
+                _ = ticks.tick() => {
+                    if watch.kill(tree_killer.as_ref().and_then(|killer| killer.cpu_time())) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    };
+    let waited = tokio::time::timeout(timeout, waited).await;
+    let status = match waited {
         // Deliberately NOT disarming the killer here. `child.wait()` returning says the direct child
         // exited, not that its pipes closed, and the drain below still needs a way to take down
         // whatever is holding them.
-        Ok(Ok(status)) => status,
+        Ok(Ok(Some(status))) => status,
         Ok(Err(error)) => {
             if let Some(killer) = tree_killer.as_mut() {
                 killer.kill_now();
@@ -384,7 +428,7 @@ pub async fn run_argv(
             stderr_task.abort();
             return failed(format!("failed while waiting for gate command: {error}"));
         }
-        Err(_) => {
+        Ok(Ok(None)) | Err(_) => {
             if let Some(killer) = tree_killer.as_mut() {
                 killer.kill_now();
             }
@@ -417,7 +461,10 @@ pub async fn run_argv(
         }
         Ok(())
     };
-    let drain_budget = timeout.saturating_sub(started.elapsed()).max(DRAIN_GRACE);
+    let mut drain_budget = timeout.saturating_sub(started.elapsed()).max(DRAIN_GRACE);
+    if watch.is_some() {
+        drain_budget = drain_budget.min(WATCHED_DRAIN_CAP);
+    }
     match tokio::time::timeout(drain_budget, drain).await {
         Ok(Ok(())) => {
             if let Some(killer) = tree_killer.as_mut() {
@@ -514,7 +561,11 @@ impl TailBuffer {
     }
 }
 
-async fn drain_output<R>(mut reader: R, output: Arc<Mutex<TailBuffer>>) -> std::io::Result<()>
+async fn drain_output<R>(
+    mut reader: R,
+    output: Arc<Mutex<TailBuffer>>,
+    watch: Option<Arc<dyn Watch>>,
+) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin,
 {
@@ -523,6 +574,9 @@ where
         let read = reader.read(&mut bytes).await?;
         if read == 0 {
             return Ok(());
+        }
+        if let Some(watch) = &watch {
+            watch.output(&bytes[..read]);
         }
         output.lock().await.extend(&bytes[..read]);
     }

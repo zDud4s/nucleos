@@ -916,6 +916,22 @@ pub async fn set_failed_tests(
     Ok(())
 }
 
+/// The durations, in ms, of the last 50 passed runs of the same command, group and project as `id`:
+/// what the stall rule measures a unit against (`exec/stall.rs`).
+pub async fn durations_like(pool: &SqlitePool, id: i64) -> sqlx::Result<Vec<i64>> {
+    sqlx::query_scalar(
+        "SELECT other.duration_ms FROM verify_runs AS this JOIN verify_runs AS other \
+         ON other.project_id IS this.project_id AND other.group_name IS this.group_name \
+         AND other.argv = this.argv \
+         WHERE this.id = ? AND other.status = ? AND other.duration_ms IS NOT NULL \
+         ORDER BY other.id DESC LIMIT 50",
+    )
+    .bind(id)
+    .bind(STATUS_PASSED)
+    .fetch_all(pool)
+    .await
+}
+
 /// At daemon start, rows still `running` were cut off by the restart: they go back to the queue,
 /// or are given up on once they have been interrupted `MAX_INTERRUPTIONS` times. Returns
 /// `(requeued, given_up)`.

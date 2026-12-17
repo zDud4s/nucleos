@@ -137,7 +137,7 @@ class StartMarkerTests(unittest.TestCase):
         finally:
             if proc.poll() is None:
                 proc.kill()
-                proc.communicate()
+                proc.communicate(timeout=30)
 
     def test_a_guard_left_by_a_dead_process_does_not_hold_the_command(self) -> None:
         heavy = load_heavy()

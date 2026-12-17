@@ -43,7 +43,7 @@ with open(d / "order.txt", "a") as f:
     f.write(tag + "\n")
 (d / f"{tag}.token").write_text(os.environ.get("NUCLEOS_HEAVY_TOKEN", ""))
 (d / f"{tag}.start").write_text(str(os.getpid()))
-while not ((d / f"{tag}.stop").exists() or (d / "all.stop").exists()):
+while d.is_dir() and not ((d / f"{tag}.stop").exists() or (d / "all.stop").exists()):
     time.sleep(0.05)
 '''
 
@@ -82,7 +82,7 @@ if os.environ.get("HOLDER_NESTED"):
     (d / "inner.stop").write_text("x")
     out, err = p.communicate(timeout=30)
     (d / f"{tag}.inner_rc").write_text(str(p.returncode))
-while not ((d / f"{tag}.stop").exists() or (d / "all.stop").exists()):
+while d.is_dir() and not ((d / f"{tag}.stop").exists() or (d / "all.stop").exists()):
     time.sleep(0.05)
 sys.exit(int(os.environ.get("HOLDER_EXIT", "0")))
 '''
