@@ -147,6 +147,7 @@ pub async fn tick(state: &AppState) {
     wrap_running_nodes(state).await;
     super::watchdog::sweep(state).await;
     super::auto_default::sweep(state).await;
+    super::idle_watch::sweep(state).await;
     super::root::retry_failed_starts(state).await;
 }
 

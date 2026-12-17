@@ -46,6 +46,7 @@ pub mod handoff_park;
 mod handoff_recover;
 pub mod heartbeat;
 pub mod http;
+mod idle_watch;
 pub mod journal_facts;
 mod ladder;
 mod ladder_view;
