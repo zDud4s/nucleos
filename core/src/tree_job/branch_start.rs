@@ -727,6 +727,15 @@ async fn start_branch(
             format!("depth {child_depth} exceeds the limit of {max}"),
         ));
     }
+    // A shell branch that calls a route an unmerged branch adds starts on that branch.
+    let start = super::route_order::Start {
+        name: &name,
+        layer: &layer,
+        goal: &goal,
+        prompt: &prompt,
+        paths: &paths,
+    };
+    let base = super::route_order::base_for(&state.pool, &id, &start, base).await?;
     let nested = caller != job.root_node_id && !docs;
     let fresh_parent = if nested {
         nesting::parent_branch_of(&job.manifest, &caller)
@@ -970,6 +979,7 @@ async fn start_branch(
     // The shape of the start goes on the branch before its node exists, so that a crash between
     // the two leaves it and the replay does not write it twice.
     start_log::record_start(&state, &id, &shape).await;
+    super::route_order::record_named(&state.pool, &id, &name, &goal, &prompt).await;
 
     // 2. The worktree. A branch past `queued` was opened by an earlier call.
     let job = store::load(&state.pool, &id)
