@@ -145,3 +145,16 @@ b474a46291f04e44195b928a827177b5879f1b7e:sidecars/browser/fence/proxy_test.go:ge
 cd4607f07da708f95d4e8113c827bcf6971482b2:core/src/redact.rs:private-key:802
 cd4607f07da708f95d4e8113c827bcf6971482b2:core/src/redact.rs:stripe-access-token:822
 cd4607f07da708f95d4e8113c827bcf6971482b2:core/src/redact.rs:stripe-access-token:825
+74e616aaea70c8a26d3405ba29dd859a00fff885:sidecars/lib/channelkit/contract/fixtures/events/action-bad-token.json:generic-api-key:1
+fe0e8752f6ae19efb59cc3c19deda1312ba9557b:core/src/distill.rs:github-pat:2012
+9a0b8e1843b525cf4c7c2880e4a843863c0f5f3d:core/src/capture.rs:stripe-access-token:807
+1d05291f68c6dc96a3884b88ff69b177721e7614:.gitleaksignore:stripe-access-token:39
+c3fe053dad2775e21988b8b7e0f7126b0e041394:core/src/channels/contract/decode/event.rs:generic-api-key:724
+d9da3669b8aca4a38fa3b6c8434e21fc42bd4c47:core/src/capture/digest.rs:stripe-access-token:520
+cc9f83ba787155497fb0ed055a83f669240b4214:core/src/judge.rs:curl-auth-header:657
+fb987767f4773be729e4e41986b397b7784f5288:core/src/distill.rs:github-pat:1644
+fb987767f4773be729e4e41986b397b7784f5288:core/src/distill.rs:github-pat:1832
+0334e6aa83960810290bf71caf83be3a3e36c980:core/src/governance/redact.rs:gitlab-pat:944
+99c48752aa409fb872839c70e1c87a143d1e55ab:core/src/redact.rs:private-key:802
+99c48752aa409fb872839c70e1c87a143d1e55ab:core/src/redact.rs:stripe-access-token:822
+99c48752aa409fb872839c70e1c87a143d1e55ab:core/src/redact.rs:stripe-access-token:825
