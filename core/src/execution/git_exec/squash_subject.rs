@@ -1,0 +1,277 @@
+//! The subject of a landing commit: English, and saying what changed.
+//!
+//! A tree with no linked spec is named by its conductor-written title; otherwise the landed work
+//! subjects name the commit, then the tree's title or purpose, then `Land <branch>`. A spec title is
+//! never used (specs are written in Portuguese), and a candidate with Portuguese letters is skipped.
+
+use std::collections::HashSet;
+
+/// Longest subject, in characters.
+const SUBJECT_CAP: usize = 72;
+/// The accented vowels and c-cedilla, then a-tilde and o-tilde, lower case and upper case.
+const PORTUGUESE_LETTERS: &str = concat!(
+    "\u{e3}\u{f5}\u{e7}\u{e1}\u{e9}\u{ed}\u{f3}\u{fa}\u{e2}\u{ea}\u{f4}\u{e0}",
+    "\u{c3}\u{d5}\u{c7}\u{c1}\u{c9}\u{cd}\u{d3}\u{da}\u{c2}\u{ca}\u{d4}\u{c0}",
+);
+/// What a truncated checkpoint title ends with.
+const ELLIPSIS: char = '\u{2026}';
+
+/// What the tree whose feature branch is being landed says about itself.
+#[derive(Default)]
+struct Tree {
+    title: Option<String>,
+    purpose: Option<String>,
+    has_spec: bool,
+}
+
+/// A `tree_jobs` title and purpose, and whether a spec is linked to that tree.
+type TreeRow = (Option<String>, Option<String>, bool);
+
+/// The subject for landing `branch`, whose work commits are `work`, oldest first.
+pub(super) async fn landing_subject(
+    pool: Option<&sqlx::SqlitePool>,
+    project_id: &str,
+    branch: &str,
+    work: &[String],
+) -> String {
+    let tree = match pool {
+        Some(pool) => tree_of(pool, project_id, branch).await,
+        None => None,
+    };
+    choose(tree, branch, work)
+}
+
+/// The newest tree on `branch`. An unanswerable query reads as no tree: the work then names it.
+async fn tree_of(pool: &sqlx::SqlitePool, project_id: &str, branch: &str) -> Option<Tree> {
+    let found: Result<Option<TreeRow>, sqlx::Error> = sqlx::query_as(
+        "SELECT t.title, t.purpose, EXISTS(SELECT 1 FROM specs s WHERE s.tree_id = t.id \
+         AND s.project_id = t.project_id) \
+         FROM tree_jobs t WHERE t.project_id = ? AND t.feature_branch = ? \
+         ORDER BY t.rowid DESC LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(branch)
+    .fetch_optional(pool)
+    .await;
+    found.ok().flatten().map(|(title, purpose, has_spec)| Tree {
+        title: first_line(title),
+        purpose: first_line(purpose),
+        has_spec,
+    })
+}
+
+fn first_line(text: Option<String>) -> Option<String> {
+    text?
+        .lines()
+        .next()
+        .map(|line| line.trim().to_owned())
+        .filter(|line| !line.is_empty())
+}
+
+fn choose(tree: Option<Tree>, branch: &str, work: &[String]) -> String {
+    let tree = tree.unwrap_or_default();
+    // Without a tree `title` is `None`, so only a real spec-less tree is named here.
+    let own_title = tree.title.as_deref().filter(|_| !tree.has_spec);
+    own_title
+        .and_then(|title| english(title, ""))
+        .or_else(|| from_work(work))
+        .or_else(|| {
+            [&tree.title, &tree.purpose]
+                .into_iter()
+                .flatten()
+                .find_map(|text| english(text, ""))
+        })
+        .unwrap_or_else(|| fallback(branch))
+}
+
+/// `text` followed by `suffix`, within the cap; `None` when `text` has Portuguese letters.
+fn english(text: &str, suffix: &str) -> Option<String> {
+    if text.chars().any(|c| PORTUGUESE_LETTERS.contains(c)) {
+        return None;
+    }
+    let room = SUBJECT_CAP.saturating_sub(suffix.chars().count());
+    Some(format!("{}{suffix}", cut(text, room)))
+}
+
+/// At most `room` characters of `text`, ending on a word boundary when there is one.
+fn cut(text: &str, room: usize) -> &str {
+    let Some((end, next)) = text.char_indices().nth(room) else {
+        return text;
+    };
+    let head = &text[..end];
+    if next.is_whitespace() {
+        return head.trim_end();
+    }
+    match head.rsplit_once(char::is_whitespace) {
+        Some((words, _)) if !words.trim_end().is_empty() => words.trim_end(),
+        _ => head,
+    }
+}
+
+/// The last resort, taken whatever the branch is called. A branch name is one word, so it is cut by
+/// characters: a word boundary would leave only `Land`.
+fn fallback(branch: &str) -> String {
+    format!("Land {branch}").chars().take(SUBJECT_CAP).collect()
+}
+
+/// The first `feat`/`fix` work subject, else the first one, counting the others.
+fn from_work(work: &[String]) -> Option<String> {
+    let mut seen = HashSet::new();
+    let lines: Vec<&str> = work
+        .iter()
+        .filter_map(|line| clean(line))
+        .filter(|line| seen.insert(*line))
+        .collect();
+    let chosen = lines
+        .iter()
+        .find(|line| {
+            ["fix(", "feat(", "fix:", "feat:"]
+                .iter()
+                .any(|kind| line.starts_with(kind))
+        })
+        .or_else(|| lines.first())?;
+    let suffix = match lines.len() - 1 {
+        0 => String::new(),
+        more => format!(" (+{more} more)"),
+    };
+    english(chosen, &suffix)
+}
+
+/// A work subject without its checkpoint prefix, or `None` when it says nothing about the change.
+fn clean(line: &str) -> Option<&str> {
+    let mut text = line.trim();
+    if let Some((_, rest)) = text
+        .strip_prefix("nucleos(")
+        .and_then(|rest| rest.split_once("): "))
+    {
+        text = match rest.split_once(": ") {
+            Some((slug, after)) if is_slug(slug) => after,
+            _ => rest,
+        };
+    }
+    let text = text.trim().trim_end_matches(ELLIPSIS).trim_end();
+    let lower = text.to_ascii_lowercase();
+    let fixup = matches!(
+        lower.as_str(),
+        "" | "nucleos: autoformat"
+            | "nucleos: autoformat resolution"
+            | "checkpoint"
+            | "wip"
+            | "fmt"
+    ) || lower.starts_with("merge ");
+    (!fixup).then_some(text)
+}
+
+/// A node's name; `fix` and `feat` are commit types and stay.
+fn is_slug(text: &str) -> bool {
+    !matches!(text, "" | "fix" | "feat")
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn work(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|line| (*line).to_owned()).collect()
+    }
+
+    async fn tree(pool: &sqlx::SqlitePool, title: &str) {
+        sqlx::query(
+            "INSERT INTO tree_jobs (id, root_node_id, project_id, feature_branch, goal, state, \
+             manifest, created_at, updated_at, title, purpose) VALUES ('t1', 'n1', 'alpha', \
+             'feat/x', 'goal', 'done', '{}', 'now', 'now', ?, 'Purpose of the tree')",
+        )
+        .bind(title)
+        .execute(pool)
+        .await
+        .expect("tree");
+    }
+
+    #[tokio::test]
+    async fn a_spec_tree_gets_the_work_subject_never_the_spec_title() {
+        let pool = crate::testdb::fresh_pool().await;
+        tree(&pool, "Tree title").await;
+        sqlx::query(
+            "INSERT INTO specs (id, project_id, path, title, content_sha, tree_id, created_at, \
+             updated_at) VALUES ('s1', 'alpha', 'a.md', 'Spec title', 'sha', 't1', 'now', 'now')",
+        )
+        .execute(&pool)
+        .await
+        .expect("spec");
+        let subject =
+            landing_subject(Some(&pool), "alpha", "feat/x", &work(&["feat: add a"])).await;
+        assert_eq!(subject, "feat: add a");
+        let empty = landing_subject(Some(&pool), "alpha", "feat/x", &work(&["wip"])).await;
+        assert_eq!(empty, "Tree title");
+    }
+
+    #[tokio::test]
+    async fn a_tree_without_a_spec_uses_its_title() {
+        let pool = crate::testdb::fresh_pool().await;
+        tree(&pool, "Name landings in English\nsecond line").await;
+        let subject =
+            landing_subject(Some(&pool), "alpha", "feat/x", &work(&["feat: add a"])).await;
+        assert_eq!(subject, "Name landings in English");
+    }
+
+    #[test]
+    fn a_branch_without_a_tree_takes_the_first_feat_or_fix_and_counts_the_rest() {
+        let listed = work(&[
+            "tidy the module",
+            "nucleos(0c41f608-99bb): api: fix(api): answer 404",
+            "nucleos: autoformat",
+            "add a test",
+        ]);
+        assert_eq!(
+            choose(None, "fix/x", &listed),
+            "fix(api): answer 404 (+2 more)"
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_prefix_and_slug_are_cleaned() {
+        assert_eq!(
+            clean("nucleos(0c41f608-99bb): slug: Fix ticket #5: x\u{2026}"),
+            Some("Fix ticket #5: x")
+        );
+        assert_eq!(clean("nucleos(9): fix: a"), Some("fix: a"));
+        assert_eq!(clean("docs: a"), Some("docs: a"));
+        assert_eq!(clean("nucleos(9): slug: checkpoint"), None);
+        assert_eq!(clean("Merge branch 'master'"), None);
+    }
+
+    #[test]
+    fn a_portuguese_candidate_falls_through() {
+        let portuguese = || Tree {
+            title: Some("Corre\u{e7}\u{e3}o do t\u{ed}tulo".to_owned()),
+            purpose: Some("Name the landing".to_owned()),
+            has_spec: false,
+        };
+        let accented = "\u{cd}ndice novo";
+        assert_eq!(
+            choose(Some(portuguese()), "fix/x", &work(&["add a"])),
+            "add a"
+        );
+        assert_eq!(
+            choose(Some(portuguese()), "fix/x", &work(&[accented])),
+            "Name the landing"
+        );
+        assert_eq!(choose(None, "fix/x", &work(&[accented])), "Land fix/x");
+    }
+
+    #[test]
+    fn the_subject_is_capped_on_a_word_boundary_keeping_the_count() {
+        let long = "word ".repeat(30);
+        let subject = choose(None, "fix/x", &work(&[&long, "other"]));
+        assert_eq!(subject, format!("{} (+1 more)", ["word"; 12].join(" ")));
+        assert!(subject.chars().count() <= SUBJECT_CAP);
+        // Characters, not bytes.
+        let dashes = "\u{2014}".repeat(SUBJECT_CAP);
+        assert_eq!(choose(None, "fix/x", &work(&[&dashes])), dashes);
+        let branch = "a".repeat(100);
+        assert_eq!(choose(None, &branch, &[]).chars().count(), SUBJECT_CAP);
+    }
+}
