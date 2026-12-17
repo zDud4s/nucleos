@@ -157,8 +157,8 @@ async fn verdict_from(io: &impl GateIo, ticket: &Ticket) -> Result<GateVerdict, 
             ticket.ticket
         )));
     }
-    let verdict = verdict_of(scope_outcome(ticket));
-    if let Ok(GateVerdict::Red { .. }) = verdict {
+    let mut verdict = verdict_of(scope_outcome(ticket));
+    if let Ok(GateVerdict::Red { summary }) = &mut verdict {
         // A success with a note: no fix is spent on tests that are meant to fail.
         if let Some(note) = red_proof(ticket, &io.red_expected().await) {
             io.record_failures(ticket, false).await;
@@ -168,6 +168,10 @@ async fn verdict_from(io: &impl GateIo, ticket: &Ticket) -> Result<GateVerdict, 
             return Ok(GateVerdict::Inherited { note });
         }
         io.record_failures(ticket, true).await;
+        // The fix run gets every failing name, also those the kept output lost.
+        if let Some(list) = super::failed_list::unprinted(ticket) {
+            summary.push_str(&list);
+        }
     } else if let Ok(GateVerdict::Green) = verdict {
         io.record_failures(ticket, false).await;
     }
@@ -1128,6 +1132,18 @@ mod red_proof_tests {
     async fn a_red_without_a_declaration_is_unchanged() {
         let found = verdict(&[], &red(Some(&["a::tests::one"]))).await;
         assert!(matches!(found, Ok(GateVerdict::Red { .. })), "{found:?}");
+    }
+
+    #[tokio::test]
+    async fn a_red_names_the_failed_tests_the_kept_output_lost() {
+        let ticket = red(Some(&["a::tests::one", "b::tests::two"]));
+        match verdict(&[], &ticket).await {
+            Ok(GateVerdict::Red { summary }) => assert!(
+                summary.ends_with("\n      failed tests: 2\n      in a: one\n      in b: two"),
+                "{summary}"
+            ),
+            other => panic!("expected red, got {other:?}"),
+        }
     }
 }
 
