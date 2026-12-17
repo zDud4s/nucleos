@@ -1179,6 +1179,7 @@ if [ "$target" = hooks ] || [ "$target" = all ]; then
   else
     run "hooks: filter"   . "$py" scripts/test-hook-filter.py
     run "hooks: ask_daemon roles" . "$py" core/hooks/test_ask_daemon_roles.py
+    run "hooks: ask_daemon utf8" . "$py" core/hooks/test_ask_daemon_utf8.py
     run "hooks: conductor" . "$py" scripts/test-conductor-hook.py
     run "hooks: agent model" . "$py" scripts/test-agent-model-hook.py
     run "hooks: generated context" . "$py" scripts/test-generated-context-hook.py
