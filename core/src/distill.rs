@@ -2201,9 +2201,10 @@ mod tests {
         sqlx::query(
             "INSERT INTO knowledge
                (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status,
-                created_at, ended_at)
+                created_at, ended_at, folder_id)
              VALUES ('semantic', 'project', 'alpha', 'distiller', 'memory', ?, 'old body', ?, ?,
-                     '2026-01-01T00:00:00+00:00', ?)",
+                     '2026-01-01T00:00:00+00:00', ?,
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(title)
         .bind(fingerprint)
@@ -2222,9 +2223,10 @@ mod tests {
         sqlx::query(
             "INSERT INTO knowledge
                (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status,
-                created_at, ended_at)
+                created_at, ended_at, folder_id)
              VALUES ('procedural', 'area', 'coding', 'study', 'memory', 'Use LF endings', 'b', ?,
-                     'reverted', '2026-01-01T00:00:00+00:00', '2026-01-02T00:00:00+00:00')",
+                     'reverted', '2026-01-01T00:00:00+00:00', '2026-01-02T00:00:00+00:00',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(crate::knowledge::title_fingerprint("Use LF endings").unwrap())
         .execute(&pool)
@@ -3366,9 +3368,10 @@ mod tests {
             sqlx::query(
                 "INSERT INTO knowledge
                    (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status,
-                    trial, created_at, activated_at)
+                    trial, created_at, activated_at, folder_id)
                  VALUES ('procedural', 'area', 'coding', 'study', 'memory', ?, 'body', ?,
-                         'active', 0, ?, ?)",
+                         'active', 0, ?, ?,
+                         (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
             )
             .bind(&title)
             .bind(crate::knowledge::title_fingerprint(&title))
@@ -3617,8 +3620,9 @@ mod tests {
         let scope = super::chats::chat_scope_id("", key);
         for i in 0..super::chats::MAX_OBS_PER_CHAT_DAY {
             sqlx::query(
-                "INSERT INTO knowledge (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
-                 VALUES ('episodic', 'observation', ?, 'distiller', 'memory', ?, 'b', 'observed', ?)",
+                "INSERT INTO knowledge (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
+                 VALUES ('episodic', 'observation', ?, 'distiller', 'memory', ?, 'b', 'observed', ?,
+                         (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
             )
             .bind(&scope)
             .bind(format!("earlier {i}"))

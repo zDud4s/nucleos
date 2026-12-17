@@ -1930,8 +1930,9 @@ mod tests {
     async fn seed_active_knowledge(pool: &sqlx::SqlitePool, title: &str) -> i64 {
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
-             VALUES ('semantic', 'project', 'project-a', 'owner', 'memory', ?, 'body', 'active', ?)",
+               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
+             VALUES ('semantic', 'project', 'project-a', 'owner', 'memory', ?, 'body', 'active', ?,
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(title)
         .bind(Utc::now().to_rfc3339())
@@ -7569,9 +7570,10 @@ mod tests {
         ] {
             let id: i64 = sqlx::query_scalar(
                 "INSERT INTO knowledge
-                   (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
+                   (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
                  VALUES ('semantic', ?, ?, 'owner', 'memory', ?, 'body', 'active',
-                         '2026-08-19T00:00:00+00:00')
+                         '2026-08-19T00:00:00+00:00',
+                         (SELECT id FROM brain_folders WHERE kind = 'inbox'))
                  RETURNING id",
             )
             .bind(scope_kind)

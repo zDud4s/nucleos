@@ -39,8 +39,9 @@ async fn insert_area_rows(pool: &SqlitePool, area: &str, count: usize, trial: bo
         sqlx::query(
             "INSERT INTO knowledge
                (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status,
-                trial, created_at, activated_at)
-             VALUES ('procedural', 'area', ?, 'study', 'memory', ?, 'body', ?, 'active', ?, ?, ?)",
+                trial, created_at, activated_at, folder_id)
+             VALUES ('procedural', 'area', ?, 'study', 'memory', ?, 'body', ?, 'active', ?, ?, ?,
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(area)
         .bind(&title)

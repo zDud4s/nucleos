@@ -76,11 +76,15 @@ impl NucleosTools {
         self
     }
 
-    /// The whole router: the four `#[tool_router]` impls, `tools.rs`, `ops_tools.rs`,
-    /// `task_tools.rs` and `context_tools.rs`, added together. Split only to keep each file under the size ceiling;
-    /// every caller asks for this one.
+    /// The whole router: the five `#[tool_router]` impls, `tools.rs`, `ops_tools.rs`,
+    /// `task_tools.rs`, `context_tools.rs` and `brain_tools.rs`, added together. Split only to keep
+    /// each file under the size ceiling; every caller asks for this one.
     pub(super) fn tool_router() -> ToolRouter<Self> {
-        Self::work_tools() + Self::ops_tools() + Self::task_tools() + Self::context_tools()
+        Self::work_tools()
+            + Self::ops_tools()
+            + Self::task_tools()
+            + Self::context_tools()
+            + Self::brain_tools()
     }
 
     /// Whether this instance will announce and dispatch one name.

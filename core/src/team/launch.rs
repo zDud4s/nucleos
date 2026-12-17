@@ -1082,9 +1082,9 @@ mod tests {
     async fn seed_coding_rule(state: &AppState, title: &str) {
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, status, trial, created_at)
+               (layer, scope_kind, scope_id, source, kind, title, body, status, trial, created_at, folder_id)
              VALUES ('semantic', 'area', 'coding', 'seed', 'memory', ?, 'do it well', 'active', 0,
-                     '2026-11-30T00:00:00+00:00')",
+                     '2026-11-30T00:00:00+00:00', (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(title)
         .execute(&state.pool)

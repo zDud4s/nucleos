@@ -156,8 +156,9 @@ mod tests {
     ) -> i64 {
         let id = sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
-             VALUES ('episodic', 'observation', ?, 'distiller', 'memory', 't', 'b', ?, ?)",
+               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
+             VALUES ('episodic', 'observation', ?, 'distiller', 'memory', 't', 'b', ?, ?,
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(scope_id)
         .bind(status)
@@ -182,8 +183,9 @@ mod tests {
     async fn project_row_aged(pool: &SqlitePool, project: &str, at: DateTime<Utc>) -> i64 {
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
-             VALUES ('episodic', 'project', ?, 'distiller', 'memory', 't', 'b', 'active', ?)",
+               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
+             VALUES ('episodic', 'project', ?, 'distiller', 'memory', 't', 'b', 'active', ?,
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(project)
         .bind(at.to_rfc3339())

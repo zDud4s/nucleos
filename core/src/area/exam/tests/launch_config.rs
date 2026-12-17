@@ -71,8 +71,9 @@ async fn state_with_package_subject() -> (AppState, Arc<FakeCommandRunner>) {
     ] {
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status, trial, created_at)
-             VALUES ('procedural', ?, ?, 'owner', 'memory', ?, ?, ?, 'active', 0, '2026-11-30T00:00:00+00:00')",
+               (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status, trial, created_at, folder_id)
+             VALUES ('procedural', ?, ?, 'owner', 'memory', ?, ?, ?, 'active', 0, '2026-11-30T00:00:00+00:00',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(kind)
         .bind(id)

@@ -24,6 +24,9 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/knowledge/findings", post(post_finding))
         .route("/knowledge/{id}", get(get_knowledge))
         .route("/knowledge/{id}/revert", post(revert_knowledge))
+        // Approving a proposed lesson, optionally into another folder. In no `auth.rs` table on
+        // purpose: Control and Admin only.
+        .route("/knowledge/{id}/approve", post(approve_knowledge))
         // Decisions on a lesson on trial. In no `auth.rs` table on purpose: Control and Admin only.
         .route(
             "/knowledge/{id}/confirm-trial",
@@ -382,6 +385,58 @@ pub(super) async fn revert_knowledge(
             tracing::warn!(knowledge_id = id, %error, "reverting what is known failed");
             Err(StatusCode::INTERNAL_SERVER_ERROR)
         }
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct ApproveKnowledgeRequest {
+    /// The folder the owner chose; absent keeps the proposed one.
+    pub(super) folder_id: Option<i64>,
+}
+
+/// The owner's yes to a proposed lesson, by the lesson's id. A refused folder approves nothing.
+pub(super) async fn approve_knowledge(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(request): Json<ApproveKnowledgeRequest>,
+) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
+    use crate::brain_folders::FolderErrorCode;
+    use crate::knowledge::{DecisionError, LessonApprovalError};
+
+    let bare = |status: StatusCode| (status, Json(serde_json::json!({})));
+    let failed = || bare(StatusCode::INTERNAL_SERVER_ERROR);
+    let pool = state.pool.clone();
+    let proposal: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT proposal_id FROM knowledge WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&pool)
+            .await
+            .map_err(|_| failed())?;
+    let proposal = proposal
+        .ok_or_else(|| bare(StatusCode::NOT_FOUND))?
+        .ok_or_else(|| bare(StatusCode::CONFLICT))?;
+    let folder = request.folder_id;
+    let approved =
+        uncancellable(
+            async move { crate::knowledge::approve_lesson(&pool, proposal, folder).await },
+        )
+        .await
+        .map_err(|_| failed())?;
+    match approved {
+        Ok(_) => Ok(StatusCode::NO_CONTENT),
+        Err(LessonApprovalError::Folder(error)) => {
+            let status = match error.code() {
+                FolderErrorCode::NotFound => StatusCode::NOT_FOUND,
+                FolderErrorCode::Forbidden => StatusCode::FORBIDDEN,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            Err((status, Json(serde_json::json!(error))))
+        }
+        Err(LessonApprovalError::Decision(error)) => Err(bare(match error {
+            DecisionError::NotFound => StatusCode::NOT_FOUND,
+            DecisionError::NotPending => StatusCode::CONFLICT,
+            DecisionError::Malformed => StatusCode::UNPROCESSABLE_ENTITY,
+        })),
     }
 }
 
@@ -1009,6 +1064,104 @@ mod tests {
         crate::owner_notes::create(&state.pool, text, "shell")
             .await
             .unwrap()
+    }
+
+    /// A pending lesson an agent proposed into the Inbox.
+    async fn agent_lesson(state: &AppState) -> i64 {
+        let who = crate::brain_folders::Who::Agent("run-7".to_owned());
+        let written = crate::brain_tree::write(&state.pool, &who, "", "Title", "body", None)
+            .await
+            .unwrap();
+        written.path.rsplit_once("~k").unwrap().1.parse().unwrap()
+    }
+
+    async fn approve_into(state: &AppState, id: i64, folder_id: Option<i64>) -> StatusCode {
+        approve_knowledge(
+            State(state.clone()),
+            Path(id),
+            Json(ApproveKnowledgeRequest { folder_id }),
+        )
+        .await
+        .unwrap_or_else(|(status, _)| status)
+    }
+
+    /// The lesson's status and folder, its proposal's status, and the owner's folder events.
+    async fn decided(state: &AppState, id: i64) -> (String, i64, String, i64) {
+        sqlx::query_as(
+            "SELECT k.status, k.folder_id, p.status,
+                    (SELECT COUNT(*) FROM brain_folder_events WHERE who = 'owner')
+               FROM knowledge k JOIN proposals p ON p.id = k.proposal_id WHERE k.id = ?",
+        )
+        .bind(id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn approving_with_a_changed_folder_files_the_lesson_there_as_the_owner() {
+        let state = state().await;
+        let id = agent_lesson(&state).await;
+        let owner = crate::brain_folders::Who::Owner;
+        // Closed to agents: the owner's own choice does not need it open.
+        let folder = crate::brain_folders::create_folder(&state.pool, &owner, None, "Chosen")
+            .await
+            .unwrap();
+        let (_, _, _, events) = decided(&state, id).await;
+
+        assert_eq!(
+            approve_into(&state, id, Some(folder)).await,
+            StatusCode::NO_CONTENT
+        );
+
+        assert_eq!(
+            decided(&state, id).await,
+            (
+                "active".to_owned(),
+                folder,
+                "approved".to_owned(),
+                events + 1
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn approving_into_a_folder_that_takes_no_lesson_approves_nothing() {
+        let state = state().await;
+        let id = agent_lesson(&state).await;
+        let projects: i64 =
+            sqlx::query_scalar("SELECT id FROM brain_folders WHERE parent_id IS NULL AND name = ?")
+                .bind(crate::brain_folders::PROJECTS_NAME)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        let before = decided(&state, id).await;
+
+        assert_eq!(
+            approve_into(&state, id, Some(9999)).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            approve_into(&state, id, Some(projects)).await,
+            StatusCode::FORBIDDEN
+        );
+
+        assert_eq!(decided(&state, id).await, before);
+        assert_eq!(before.2, "pending");
+    }
+
+    #[tokio::test]
+    async fn approving_without_a_folder_keeps_the_proposed_one() {
+        let state = state().await;
+        let id = agent_lesson(&state).await;
+        let (_, proposed, _, events) = decided(&state, id).await;
+
+        assert_eq!(approve_into(&state, id, None).await, StatusCode::NO_CONTENT);
+        assert_eq!(
+            decided(&state, id).await,
+            ("active".to_owned(), proposed, "approved".to_owned(), events)
+        );
+        assert_eq!(approve_into(&state, id, None).await, StatusCode::CONFLICT);
     }
 
     fn by_target_query(kind: &str, target_ref: &str) -> Query<OwnerNoteByTargetQuery> {

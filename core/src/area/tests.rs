@@ -128,8 +128,9 @@ async fn insert_agent(pool: &SqlitePool, id: &str, source: &str) {
 async fn insert_row(pool: &SqlitePool, scope_id: &str, status: &str, trial: i64) {
     sqlx::query(
         "INSERT INTO knowledge
-           (layer, scope_kind, scope_id, source, kind, title, body, status, trial, created_at)
-         VALUES ('procedural', 'area', ?, 'owner', 'memory', 't', 'b', ?, ?, '2026-11-30T00:00:00+00:00')",
+           (layer, scope_kind, scope_id, source, kind, title, body, status, trial, created_at, folder_id)
+         VALUES ('procedural', 'area', ?, 'owner', 'memory', 't', 'b', ?, ?, '2026-11-30T00:00:00+00:00',
+                 (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
     )
     .bind(scope_id)
     .bind(status)
@@ -447,8 +448,9 @@ async fn seed_area_row(
 ) -> i64 {
     sqlx::query(
         "INSERT INTO knowledge
-           (layer, scope_kind, scope_id, source, kind, title, body, status, trial, trial_started_at, created_at)
-         VALUES ('semantic', 'area', ?, 'seed', 'memory', ?, ?, 'active', ?, ?, ?)",
+           (layer, scope_kind, scope_id, source, kind, title, body, status, trial, trial_started_at, created_at, folder_id)
+         VALUES ('semantic', 'area', ?, 'seed', 'memory', ?, ?, 'active', ?, ?, ?,
+                 (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
     )
     .bind(slug)
     .bind(title)
@@ -788,8 +790,9 @@ async fn no_area_or_an_unknown_one_gives_the_empty_block() {
 async fn insert_area_row(pool: &SqlitePool, slug: &str, title: &str, trial: i64) -> i64 {
     sqlx::query_scalar(
         "INSERT INTO knowledge
-           (layer, scope_kind, scope_id, source, kind, title, body, status, trial, created_at)
-         VALUES ('procedural', 'area', ?, 'owner', 'memory', ?, 'b', 'active', ?, '2026-11-30T00:00:00+00:00')
+           (layer, scope_kind, scope_id, source, kind, title, body, status, trial, created_at, folder_id)
+         VALUES ('procedural', 'area', ?, 'owner', 'memory', ?, 'b', 'active', ?, '2026-11-30T00:00:00+00:00',
+                 (SELECT id FROM brain_folders WHERE kind = 'inbox'))
          RETURNING id",
     )
     .bind(slug)

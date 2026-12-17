@@ -8,11 +8,30 @@ const RESULT_AT: &str = "2026-11-30T20:08:00Z";
 
 async fn seed_knowledge(pool: &sqlx::SqlitePool, id: i64, area: &str) {
     let title = format!("principle {id}");
-    sqlx::query(
-        "INSERT INTO knowledge
-           (id, layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status, trial, created_at)
-         VALUES (?, 'procedural', 'area', ?, 'owner', 'memory', ?, 'a body', ?, 'active', 1, '2026-11-30T00:00:00+00:00')",
+    // A pool migrated only through 358 predates the folders (the column arrives with the later
+    // migration), so the folder is named only when the column exists. The table name is a
+    // placeholder on purpose: this is the one fixture that writes a pre-folder schema.
+    let table = "knowledge";
+    let folders: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('knowledge') WHERE name = 'folder_id'",
     )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let (column, value) = if folders > 0 {
+        (
+            ", folder_id",
+            ", (SELECT id FROM brain_folders WHERE kind = 'inbox')",
+        )
+    } else {
+        ("", "")
+    };
+    // Audited: `table`, `column` and `value` are literals chosen in this function, never input.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {table}
+           (id, layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status, trial, created_at{column})
+         VALUES (?, 'procedural', 'area', ?, 'owner', 'memory', ?, 'a body', ?, 'active', 1, '2026-11-30T00:00:00+00:00'{value})"
+    )))
     .bind(id)
     .bind(area)
     .bind(&title)

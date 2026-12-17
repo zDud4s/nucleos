@@ -2,6 +2,11 @@
 //! in `owner_notes.rs` allows this file and no other in `brain_folders/`). It reads a note's
 //! folder, its first line (the title the tree shows) and its state, and writes `folder_id` only:
 //! never the text, the origin, the state or `updated_at`.
+//!
+//! [`agent_note`] and [`search_notes`] are the one exception to "first line only": `brain_tree`
+//! reads the text of a live note for an agent through them. They know nothing about visibility:
+//! the caller passes only folders the owner opened to agents (spec "brain em árvore", B1), and
+//! scrubs the text before it leaves.
 
 use sqlx::SqliteConnection;
 
@@ -127,6 +132,72 @@ pub(super) async fn fill_batch(
     .execute(conn)
     .await?;
     Ok(done.rows_affected())
+}
+
+/// One live note as an agent may be given it, once the caller has checked its folder.
+pub(crate) struct AgentNote {
+    pub id: i64,
+    pub folder_id: Option<i64>,
+    pub text: String,
+    pub origin: String,
+    pub created_at: String,
+}
+
+type AgentRow = (i64, Option<i64>, String, String, String);
+
+fn agent_row((id, folder_id, text, origin, created_at): AgentRow) -> AgentNote {
+    AgentNote {
+        id,
+        folder_id,
+        text,
+        origin,
+        created_at,
+    }
+}
+
+/// The note `id`, `None` when it does not exist or is not `active`.
+pub(crate) async fn agent_note(
+    conn: &mut SqliteConnection,
+    id: i64,
+) -> Result<Option<AgentNote>, sqlx::Error> {
+    let row: Option<AgentRow> = sqlx::query_as(
+        "SELECT id, folder_id, note_text, origin, created_at
+           FROM owner_notes WHERE id = ? AND state = 'active'",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(agent_row))
+}
+
+/// The live notes matching `matching` in the folders `folder_ids` (a JSON array), best first with
+/// their bm25 rank; `unfiled` also takes the notes with no folder.
+pub(crate) async fn search_notes(
+    conn: &mut SqliteConnection,
+    matching: &str,
+    folder_ids: &str,
+    unfiled: bool,
+    limit: i64,
+) -> Result<Vec<(AgentNote, f64)>, sqlx::Error> {
+    let rows: Vec<(i64, Option<i64>, String, String, String, f64)> = sqlx::query_as(
+        "SELECT n.id, n.folder_id, n.note_text, n.origin, n.created_at, bm25(owner_notes_fts)
+           FROM owner_notes_fts JOIN owner_notes n ON n.id = owner_notes_fts.rowid
+          WHERE owner_notes_fts MATCH ? AND n.state = 'active'
+            AND (n.folder_id IN (SELECT value FROM json_each(?)) OR (? AND n.folder_id IS NULL))
+          ORDER BY bm25(owner_notes_fts), n.id LIMIT ?",
+    )
+    .bind(matching)
+    .bind(folder_ids)
+    .bind(unfiled)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, folder_id, text, origin, created_at, rank)| {
+            (agent_row((id, folder_id, text, origin, created_at)), rank)
+        })
+        .collect())
 }
 
 /// Notes whose `folder_id` names a folder that does not exist.

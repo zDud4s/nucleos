@@ -643,9 +643,10 @@ mod tests {
     async fn seed(pool: &SqlitePool, scope_id: &str, status: &str, title: &str) -> i64 {
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
+               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
              VALUES ('semantic', 'project', ?, 'owner', 'memory', ?, 'body', ?,
-                     '2026-08-19T00:00:00+00:00')",
+                     '2026-08-19T00:00:00+00:00',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(scope_id)
         .bind(title)
@@ -678,9 +679,10 @@ mod tests {
     ) -> i64 {
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
+               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
              VALUES ('semantic', ?, ?, 'owner', 'memory', ?, 'body', ?,
-                     '2026-08-19T00:00:00+00:00')",
+                     '2026-08-19T00:00:00+00:00',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(scope_kind)
         .bind(scope_id)

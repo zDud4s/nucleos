@@ -736,9 +736,10 @@ pub mod tests {
             .unwrap();
         let finding = sqlx::query(
             r#"INSERT INTO knowledge
-                 (layer, scope_kind, scope_id, source, evidence, kind, title, body, status, created_at)
+                 (layer, scope_kind, scope_id, source, evidence, kind, title, body, status, created_at, folder_id)
                VALUES ('working', 'job', ?, 'run', '[{"t":"run","id":1}]', 'memory',
-                       'orphaned', 'b', 'live', '2026-09-20T00:00:00+00:00')"#,
+                       'orphaned', 'b', 'live', '2026-09-20T00:00:00+00:00',
+                       (SELECT id FROM brain_folders WHERE kind = 'inbox'))"#,
         )
         .bind(job_id.to_string())
         .execute(&state.pool)
@@ -770,9 +771,10 @@ pub mod tests {
     async fn seed_machine_knowledge(pool: &sqlx::SqlitePool, title: &str) -> i64 {
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
+               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
              VALUES ('semantic', 'machine', NULL, 'owner', 'memory', ?, 'body', 'active',
-                     '2026-08-19T00:00:00+00:00')",
+                     '2026-08-19T00:00:00+00:00',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(title)
         .execute(pool)

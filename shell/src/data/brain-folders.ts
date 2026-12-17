@@ -15,9 +15,9 @@ import { keys } from "./keys";
  * | agent visibility      | `PUT /brain/folders/{id}/agent-visible`        |
  * | what agents touched   | `GET /brain/folders/{id}/events`               |
  * | file a note / lesson  | `PATCH /owner-notes/{id}/folder`, `PATCH /knowledge/{id}/folder` |
- *
- * Folder suggestions have no daemon routes: the list is empty client-side, accepting files the item
- * with the move route above, and dismissing does nothing.
+ * | suggestions           | `GET /brain/folders/suggestions`               |
+ * | accept (moves it)     | `POST /brain/folders/suggestions/{kind}/{id}/accept` |
+ * | dismiss               | `POST /brain/folders/suggestions/{kind}/{id}/dismiss` |
  */
 
 export type FolderKind = "user" | "inbox" | "root";
@@ -89,11 +89,10 @@ export function useFolderEvents(id: number, enabled: boolean) {
   });
 }
 
-/** The daemon serves no suggestion routes yet, so the list is empty and no request is made. */
 export function useFolderSuggestions() {
   return useQuery({
     queryKey: keys.brainFolders.suggestions,
-    queryFn: (): Promise<FolderSuggestion[]> => Promise.resolve([]),
+    queryFn: () => apiFetch<FolderSuggestion[]>("/brain/folders/suggestions"),
     retry: false,
   });
 }
@@ -149,15 +148,17 @@ export const useMoveItem = () =>
     ),
   );
 
-/** "Move": the suggested folder becomes the item's, in one call. */
+const suggestionRoute = (v: { kind: ItemKind; id: number }, verb: "accept" | "dismiss") =>
+  `/brain/folders/suggestions/${v.kind}/${v.id}/${verb}`;
+
+/** "Move": the daemon files the item in the suggested folder. */
 export const useAcceptSuggestion = () =>
-  useFolderMutation((v: { kind: ItemKind; id: number; folderId: number }) =>
-    apiFetch<void>(
-      v.kind === "note" ? `/owner-notes/${v.id}/folder` : `/knowledge/${v.id}/folder`,
-      json("PATCH", { folder_id: v.folderId }),
-    ),
+  useFolderMutation((v: { kind: ItemKind; id: number }) =>
+    apiFetch<void>(suggestionRoute(v, "accept"), { method: "POST" }),
   );
 
-/** The daemon keeps no suggestions, so there is nothing to forget: dismissing is a client-side no-op. */
+/** "Dismiss": the daemon drops the suggestion and does not propose that folder again. */
 export const useDismissSuggestion = () =>
-  useFolderMutation((_v: { kind: ItemKind; id: number }) => Promise.resolve());
+  useFolderMutation((v: { kind: ItemKind; id: number }) =>
+    apiFetch<void>(suggestionRoute(v, "dismiss"), { method: "POST" }),
+  );

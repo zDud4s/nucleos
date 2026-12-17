@@ -30,6 +30,9 @@ mod select;
 mod signature;
 mod store;
 
+#[cfg(test)]
+mod folder_sweep_tests;
+
 pub use self::cover::*;
 pub use self::decide::*;
 pub use self::history::*;
@@ -564,9 +567,10 @@ mod tests {
     ) -> i64 {
         sqlx::query(
             r#"INSERT INTO knowledge
-                 (layer, scope_kind, scope_id, source, evidence, kind, title, body, status, created_at)
+                 (layer, scope_kind, scope_id, source, evidence, kind, title, body, status, created_at,
+                  folder_id)
                VALUES (?, 'job', ?, 'run', '[{"t":"run","id":1}]', 'memory', ?, 'b', ?,
-                       '2026-09-20T00:00:00+00:00')"#,
+                       '2026-09-20T00:00:00+00:00', (SELECT id FROM brain_folders WHERE kind = 'inbox'))"#,
         )
         .bind(layer)
         .bind(job_id.to_string())
@@ -791,9 +795,9 @@ mod tests {
         let (scope_kind, scope_id) = scope.columns();
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
+               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
              VALUES ('semantic', ?, ?, 'owner', 'memory', ?, 'body', ?,
-                     '2026-08-19T00:00:00+00:00')",
+                     '2026-08-19T00:00:00+00:00', (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(scope_kind)
         .bind(scope_id)
@@ -887,9 +891,10 @@ mod tests {
         let pool = test_pool().await;
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
+               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
              VALUES ('astrology', 'project', 'mine', 'owner', 'memory', 'mercury is retrograde',
-                     'so the build is flaky', 'active', '2026-09-20T00:00:00+00:00')",
+                     'so the build is flaky', 'active', '2026-09-20T00:00:00+00:00',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .execute(&pool)
         .await
@@ -960,9 +965,10 @@ mod tests {
         let pool = test_pool().await;
         sqlx::query(
             "INSERT INTO knowledge
-               (id, layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
+               (id, layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
              VALUES (7, 'semantic', 'project', 'mine', 'owner', 'memory', 'the estuary at dawn',
-                     'herons stand in the shallows', 'active', '2026-09-20T00:00:00+00:00')",
+                     'herons stand in the shallows', 'active', '2026-09-20T00:00:00+00:00',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .execute(&pool)
         .await
@@ -1038,9 +1044,9 @@ mod tests {
         seed(&pool, Some("mine"), "active", "the project's").await;
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
+               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
              VALUES ('working', 'job', '41', 'run', 'memory', 'this job''s own', 'body', 'active',
-                     '2026-09-20T00:00:00+00:00')",
+                     '2026-09-20T00:00:00+00:00', (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .execute(&pool)
         .await
@@ -1049,9 +1055,9 @@ mod tests {
         // is, and inheritance goes downwards only.
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
+               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
              VALUES ('working', 'job', '42', 'run', 'memory', 'another job''s', 'body', 'active',
-                     '2026-09-20T00:00:00+00:00')",
+                     '2026-09-20T00:00:00+00:00', (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .execute(&pool)
         .await
@@ -1079,12 +1085,15 @@ mod tests {
         let pool = test_pool().await;
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, evidence, kind, title, body, status, created_at)
+               (layer, scope_kind, scope_id, source, evidence, kind, title, body, status, created_at,
+                folder_id)
              VALUES
                ('working', 'job', '41', 'run', '[{\"t\":\"run\",\"id\":1}]', 'memory',
-                'forty-one finding', 'body', 'live', '2026-09-20T00:00:00+00:00'),
+                'forty-one finding', 'body', 'live', '2026-09-20T00:00:00+00:00',
+                (SELECT id FROM brain_folders WHERE kind = 'inbox')),
                ('working', 'job', '42', 'run', '[{\"t\":\"run\",\"id\":1}]', 'memory',
-                'forty-two finding', 'body', 'live', '2026-09-20T00:00:00+00:00')",
+                'forty-two finding', 'body', 'live', '2026-09-20T00:00:00+00:00',
+                (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .execute(&pool)
         .await
@@ -1111,12 +1120,15 @@ mod tests {
         let pool = test_pool().await;
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, evidence, kind, title, body, status, created_at)
+               (layer, scope_kind, scope_id, source, evidence, kind, title, body, status, created_at,
+                folder_id)
              VALUES
                ('working', 'project', 'p', 'run', '[{\"t\":\"run\",\"id\":1}]', 'memory',
-                'project live row', 'body', 'live', '2026-09-20T00:00:00+00:00'),
+                'project live row', 'body', 'live', '2026-09-20T00:00:00+00:00',
+                (SELECT id FROM brain_folders WHERE kind = 'inbox')),
                ('semantic', 'job', '41', 'run', '[{\"t\":\"run\",\"id\":1}]', 'memory',
-                'semantic live row', 'body', 'live', '2026-09-20T00:00:00+00:00')",
+                'semantic live row', 'body', 'live', '2026-09-20T00:00:00+00:00',
+                (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .execute(&pool)
         .await
@@ -1142,10 +1154,12 @@ mod tests {
         let pool = test_pool().await;
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, evidence, kind, title, body, status, created_at)
+               (layer, scope_kind, scope_id, source, evidence, kind, title, body, status, created_at,
+                folder_id)
              VALUES
                ('working', 'job', '41', 'run', '[{\"t\":\"run\",\"id\":1}]', 'memory',
-                'forty-one finding', 'body', 'live', '2026-09-20T00:00:00+00:00')",
+                'forty-one finding', 'body', 'live', '2026-09-20T00:00:00+00:00',
+                (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .execute(&pool)
         .await
@@ -1172,11 +1186,12 @@ mod tests {
         let pool = test_pool().await;
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, evidence, kind, title, body, status, created_at)
+               (layer, scope_kind, scope_id, source, evidence, kind, title, body, status, created_at,
+                folder_id)
              VALUES
                ('working', 'job', '41', 'run', '[{\"t\":\"run\",\"id\":1}]', 'memory',
                 'live finding', 'the recallword is here', 'live',
-                '2026-09-20T00:00:00+00:00')",
+                '2026-09-20T00:00:00+00:00', (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .execute(&pool)
         .await
@@ -1204,9 +1219,9 @@ mod tests {
         for n in 0..=MAX_READ {
             sqlx::query(
                 "INSERT INTO knowledge
-                   (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
+                   (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
                  VALUES ('semantic', 'project', 'p', 'owner', 'memory', ?, 'filler', 'active',
-                         '2026-09-20T00:00:00+00:00')",
+                         '2026-09-20T00:00:00+00:00', (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
             )
             .bind(format!("row {n}"))
             .execute(&pool)
@@ -1215,9 +1230,10 @@ mod tests {
         }
         let newest: i64 = sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
+               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
              VALUES ('semantic', 'project', 'p', 'owner', 'memory', 'the needle',
-                     'zanzibarword', 'active', '2026-09-20T00:00:00+00:00')",
+                     'zanzibarword', 'active', '2026-09-20T00:00:00+00:00',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .execute(&pool)
         .await
@@ -1834,9 +1850,10 @@ mod tests {
     async fn plant_observation(pool: &SqlitePool, status: &str) -> i64 {
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
+               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
              VALUES ('episodic', 'observation', 'alpha:chat:5', 'distiller', 'memory',
-                     'zebra preference observed', 'the zebra word', ?, '2026-10-22T00:00:00+00:00')",
+                     'zebra preference observed', 'the zebra word', ?, '2026-10-22T00:00:00+00:00',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(status)
         .execute(pool)
@@ -1896,9 +1913,10 @@ mod tests {
     async fn plant_project_lesson(pool: &SqlitePool) -> i64 {
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
+               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
              VALUES ('semantic', 'project', 'alpha', 'run', 'memory', 'a lesson', 'body',
-                     'proposed', '2026-10-22T00:00:00+00:00')",
+                     'proposed', '2026-10-22T00:00:00+00:00',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .execute(pool)
         .await
@@ -2051,8 +2069,8 @@ mod tests {
         let pool = test_pool().await;
         for (title, about) in [("about the code", None), ("about the owner", Some("owner"))] {
             sqlx::query(
-                "INSERT INTO knowledge (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, about)
-                 VALUES ('semantic', 'machine', NULL, 'distiller', 'memory', ?, 'b', 'proposed', '2026-10-22T00:00:00+00:00', ?)")
+                "INSERT INTO knowledge (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, about, folder_id)
+                 VALUES ('semantic', 'machine', NULL, 'distiller', 'memory', ?, 'b', 'proposed', '2026-10-22T00:00:00+00:00', ?, (SELECT id FROM brain_folders WHERE kind = 'inbox'))")
                 .bind(title).bind(about).execute(&pool).await.unwrap();
         }
         let rows = all(&pool).await.unwrap();
@@ -3046,26 +3064,32 @@ mod tests {
         sqlx::query(
             r#"INSERT INTO knowledge
                  (layer, scope_kind, scope_id, source, generator, evidence, observations, kind,
-                  title, body, status, proposal_id, supersedes, created_at)
+                  title, body, status, proposal_id, supersedes, created_at, folder_id)
                VALUES
                  ('episodic', 'project', 'p', 'consolidator', 'gate',
                   '[{"t":"run","id":1}]', 4, 'memory', 'measured episode', 'measured',
-                  'active', NULL, NULL, '2026-10-01T00:00:00+00:00'),
+                  'active', NULL, NULL, '2026-10-01T00:00:00+00:00',
+                  (SELECT id FROM brain_folders WHERE kind = 'inbox')),
                  ('episodic', 'project', 'p', 'consolidator', 'gate',
                   '[{"t":"run","id":1}]', NULL, 'memory', 'unmeasured episode', 'unmeasured',
-                  'active', NULL, NULL, '2026-10-01T00:00:00+00:00'),
+                  'active', NULL, NULL, '2026-10-01T00:00:00+00:00',
+                  (SELECT id FROM brain_folders WHERE kind = 'inbox')),
                  ('semantic', 'project', 'p', 'consolidator', 'gate',
                   '[{"t":"run","id":1}]', 4, 'memory', 'semantic consolidation', 'semantic',
-                  'active', NULL, NULL, '2026-10-01T00:00:00+00:00'),
+                  'active', NULL, NULL, '2026-10-01T00:00:00+00:00',
+                  (SELECT id FROM brain_folders WHERE kind = 'inbox')),
                  ('episodic', 'project', 'p', 'consolidator', 'gate',
                   '[{"t":"run","id":1}]', 4, 'memory', 'proposed measurement', 'proposed',
-                  'proposed', NULL, NULL, '2026-10-01T00:00:00+00:00'),
+                  'proposed', NULL, NULL, '2026-10-01T00:00:00+00:00',
+                  (SELECT id FROM brain_folders WHERE kind = 'inbox')),
                  ('episodic', 'project', 'p', 'consolidator', 'gate',
                   '[{"t":"run","id":1}]', 8, 'memory', 'measured merge successor', 'merged',
-                  'active', NULL, 4, '2026-10-01T00:00:00+00:00'),
+                  'active', NULL, 4, '2026-10-01T00:00:00+00:00',
+                  (SELECT id FROM brain_folders WHERE kind = 'inbox')),
                  ('episodic', 'project', 'p', 'consolidator', 'gate',
                   '[{"t":"run","id":1}]', NULL, 'memory', 'unmeasured merge successor',
-                  'not measured', 'active', NULL, 4, '2026-10-01T00:00:00+00:00')"#,
+                  'not measured', 'active', NULL, 4, '2026-10-01T00:00:00+00:00',
+                  (SELECT id FROM brain_folders WHERE kind = 'inbox'))"#,
         )
         .execute(&pool)
         .await
@@ -3144,16 +3168,20 @@ mod tests {
         sqlx::query(
             r#"INSERT INTO knowledge
                  (layer, scope_kind, scope_id, source, evidence, kind, title, body, status,
-                  created_at)
+                  created_at, folder_id)
                VALUES
                  ('working', 'job', '77', 'run', '[{"t":"vibes","id":1}]', 'memory',
-                  'unknown tag', 'bad tag', 'live', '2026-10-01T00:00:00+00:00'),
+                  'unknown tag', 'bad tag', 'live', '2026-10-01T00:00:00+00:00',
+                  (SELECT id FROM brain_folders WHERE kind = 'inbox')),
                  ('working', 'job', '77', 'run', 'run:1', 'memory',
-                  'untagged evidence', 'not JSON', 'live', '2026-10-01T00:00:00+00:00'),
+                  'untagged evidence', 'not JSON', 'live', '2026-10-01T00:00:00+00:00',
+                  (SELECT id FROM brain_folders WHERE kind = 'inbox')),
                  ('working', 'job', '77', 'run', '[]', 'memory',
-                  'empty evidence', 'empty array', 'live', '2026-10-01T00:00:00+00:00'),
+                  'empty evidence', 'empty array', 'live', '2026-10-01T00:00:00+00:00',
+                  (SELECT id FROM brain_folders WHERE kind = 'inbox')),
                  ('working', 'project', 'p', 'run', '[{"t":"run","id":1}]', 'memory',
-                  'project live row', 'wrong scope', 'live', '2026-10-01T00:00:00+00:00')"#,
+                  'project live row', 'wrong scope', 'live', '2026-10-01T00:00:00+00:00',
+                  (SELECT id FROM brain_folders WHERE kind = 'inbox'))"#,
         )
         .execute(&pool)
         .await
@@ -3613,9 +3641,9 @@ mod tests {
             let (scope_kind, scope_id) = scope.columns();
             sqlx::query(
                 "INSERT INTO knowledge
-                   (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
+                   (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
                  VALUES ('semantic', ?, ?, 'owner', 'memory', ?, ?, 'active',
-                         '2026-10-01T00:00:00+00:00')",
+                         '2026-10-01T00:00:00+00:00', (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
             )
             .bind(scope_kind)
             .bind(scope_id)
@@ -4133,9 +4161,10 @@ mod tests {
             sqlx::query(
                 "INSERT INTO knowledge
                    (layer, scope_kind, scope_id, source, kind, title, body, status, trial,
-                    trial_started_at, expires_after_runs, created_at, activated_at)
+                    trial_started_at, expires_after_runs, created_at, activated_at, folder_id)
                  VALUES (?, 'project', 'p', 'distiller', 'prompt', 'a lesson', 'its body', ?, ?,
-                         ?, 50, '2026-09-01T00:00:00+00:00', '2026-09-01T00:00:00+00:00')",
+                         ?, 50, '2026-09-01T00:00:00+00:00', '2026-09-01T00:00:00+00:00',
+                         (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
             )
             .bind(layer)
             .bind(status)
