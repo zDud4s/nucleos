@@ -4,13 +4,13 @@ import { composeCost, type TreeCost } from "../../data/trees";
 import { Button, ErrorNote } from "../../ui";
 import { CometLayer } from "../common/Comet";
 import { DvRoot, usePause } from "../common/Pause";
-import { deadlineFraction, hueFor, octilinearPath, opacityForAge, SELECTION_CYAN, timeMarks } from "../common/encoding";
+import { deadlineFraction, hueFor, octilinearPath, opacityForAge, SELECTION_CYAN } from "../common/encoding";
 import { Glyph, LinkPath, OuterArc, Waves } from "../common/encoding.tsx";
 import type { OpsStore } from "../common/opsStore";
 import type { OpsTransition } from "../common/opsTypes";
 import { entityForTable, useStatesLive } from "../states/useStatesLive";
 import { runsByNode, useNodeTree, useRefreshOnSeq, useTreeJob, useTreeJournal } from "./data";
-import { isCut, labelledEvents, METRO, metroLayout, NOW_X, shortAge, xAt, type Placed } from "./metro";
+import { axisTicks, eventLayer, isCut, laneStart, METRO, metroLayout, NOW_X, shortAge, type LaneDot, type Placed } from "./metro";
 import {
   branchMachine,
   buildTree,
@@ -20,6 +20,7 @@ import {
   ladderTicks,
   linkBlocked,
   stepWord,
+  type LaneEvent,
   type TreeNodeModel,
 } from "./model";
 import { NodePanel } from "./NodePanel";
@@ -123,16 +124,20 @@ function Node({
 }
 
 /** The lane itself: the fork from the parent, the run to the head, the merge back, the events. */
-function Lane({ item, now }: { item: Placed; now: number }) {
+function Lane({
+  item,
+  now,
+  dots,
+  onUnfold,
+}: {
+  item: Placed;
+  now: number;
+  dots: Array<LaneDot<LaneEvent & { x: number }>>;
+  onUnfold: (key: string) => void;
+}) {
   const { node, parent, y, forkX, headX, endX } = item;
   const blocked = linkBlocked(node);
-  const rise = parent === null ? 0 : Math.abs(y - parent.y);
-  const start = { x: Math.min(forkX + rise, headX), y };
-  const events = node.events.map((e) => ({
-    ...e,
-    x: Math.min(Math.max(xAt(e.at, now), start.x), headX),
-  }));
-  const labelled = labelledEvents(events, headX);
+  const start = laneStart(item);
   return (
     <g data-lane-of={node.key}>
       {parent === null ? null : (
@@ -148,47 +153,62 @@ function Lane({ item, now }: { item: Placed; now: number }) {
           </text>
         </g>
       ) : null}
-      {events.map((event) => {
-        // Next to the head the head's own line is under the lane, so the event reads above it.
-        const above = headX - event.x < 110;
-        return (
-          <g key={`${event.at}:${event.label}`} data-event>
-            <title>{`${event.label} · ${shortAge(now - event.at)}`}</title>
-            <circle cx={event.x} cy={y} r={2.5} fill="currentColor" />
-            {labelled.has(event) ? (
-              <>
-                <text x={event.x} y={above ? y - 15 : y + 12} textAnchor="middle" fontSize={9} fill="currentColor">
-                  {event.label}
-                </text>
-                <text x={event.x} y={above ? y - 6 : y + 21} textAnchor="middle" fontSize={8} fill="currentColor">
-                  {shortAge(now - event.at)}
-                </text>
-              </>
-            ) : null}
+      {dots.map((dot) =>
+        dot.kind === "ring" ? (
+          <g
+            key={dot.key}
+            data-fold={dot.key}
+            role="button"
+            tabIndex={0}
+            aria-label={`${dot.hidden.length} more events`}
+            className="cursor-pointer"
+            onClick={() => onUnfold(dot.key)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                onUnfold(dot.key);
+              }
+            }}
+          >
+            <title>{dot.hidden.map((e) => `${e.label} · ${shortAge(now - e.at)}`).join("\n")}</title>
+            <circle cx={dot.x} cy={y} r={7} fill="none" stroke="currentColor" strokeWidth={1} />
+            <text x={dot.x} y={y + 3} textAnchor="middle" fontSize={8} fill="currentColor">
+              {`+${dot.hidden.length}`}
+            </text>
           </g>
-        );
-      })}
+        ) : (
+          <g key={dot.key} data-event>
+            <title>{`${dot.event.label} · ${shortAge(now - dot.event.at)}`}</title>
+            <circle cx={dot.x} cy={y} r={2.5} fill="currentColor" />
+            {dot.label === null ? null : (
+              <text x={dot.label.x} y={dot.label.y} textAnchor="middle" fontSize={9} fill="currentColor">
+                {dot.label.text}
+              </text>
+            )}
+          </g>
+        ),
+      )}
     </g>
   );
 }
 
-function Axis({ height, cut }: { height: number; cut: boolean }) {
+function Axis({ height, cut, now }: { height: number; cut: boolean; now: number }) {
   return (
-    <g data-axis fontSize={9} fill="currentColor">
-      {timeMarks(METRO.width).map((mark) => (
-        <g key={mark.label} data-mark={mark.label}>
-          <line x1={METRO.left + mark.x} x2={METRO.left + mark.x} y1={14} y2={height} stroke="currentColor" strokeWidth={0.25} />
-          <text x={METRO.left + mark.x} y={10} textAnchor="middle">
+    <g data-axis fontSize={8} fill="currentColor">
+      {axisTicks(now).map((mark) => (
+        <g key={mark.label} data-mark={mark.label} opacity={0.45}>
+          <line x1={mark.x} x2={mark.x} y1={14} y2={height} stroke="currentColor" strokeWidth={0.25} />
+          <text x={mark.x} y={10} textAnchor="middle">
             {mark.label}
           </text>
         </g>
       ))}
-      <line x1={NOW_X} x2={NOW_X} y1={14} y2={height} stroke="currentColor" strokeWidth={0.75} />
-      <text x={NOW_X} y={10} textAnchor="middle">
+      <line x1={NOW_X} x2={NOW_X} y1={14} y2={height} stroke="currentColor" strokeWidth={0.75} opacity={0.6} />
+      <text x={NOW_X} y={10} textAnchor="middle" opacity={0.6}>
         now
       </text>
       {cut ? (
-        <text x={2} y={10} data-older>
+        <text x={2} y={10} data-older opacity={0.6}>
           ‹ older
         </text>
       ) : null}
@@ -234,6 +254,7 @@ export function TreeDiagram({
   const states = useProjectStates(job.data?.project_id ?? null);
   const live = useStatesLive(job.data?.project_id ?? null);
   const [selected, setSelected] = useState<string | null>(null);
+  const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const opsSeq = useSyncExternalStore(store.subscribe, () => store.getState().seq);
   useRefreshOnSeq(treeId, job.data?.root_node_id ?? null, opsSeq, journalSeq);
 
@@ -249,6 +270,8 @@ export function TreeDiagram({
   const finished = job.data.state === "finished";
   const width = NOW_X + METRO.right;
   const height = METRO.top + Math.max(...placed.map((p) => p.lane)) * METRO.lane + 36;
+  const layer = eventLayer(placed, now, open);
+  const unfold = (key: string) => setOpen((prev) => new Set(prev).add(key));
   const cut = placed.some(({ node }) => isCut(node.startAt, now) || node.events.some((e) => isCut(e.at, now)));
 
   // A transition travels back along the fork, from the node towards its parent.
@@ -278,9 +301,9 @@ export function TreeDiagram({
       </div>
       <div className="overflow-x-auto" ref={showNow}>
         <svg width={width} height={height} role="group" aria-label="Tree map">
-          <Axis height={height} cut={cut} />
+          <Axis height={height} cut={cut} now={now} />
           {placed.map((item) => (
-            <Lane key={item.node.key} item={item} now={now} />
+            <Lane key={item.node.key} item={item} now={now} dots={layer.get(item.node.key) ?? []} onUnfold={unfold} />
           ))}
           <g data-landing={held ? "held" : "master"}>
             <title>{job.data.feature_branch ?? ""}</title>
