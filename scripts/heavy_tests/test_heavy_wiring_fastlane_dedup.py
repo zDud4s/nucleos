@@ -33,7 +33,7 @@ if "metadata" in sys.argv[1:] or "clean" in sys.argv[1:]:
 with open(d / "order.txt", "a") as f:
     f.write(tag + "\n")
 (d / f"{tag}.start").write_text(str(os.getpid()))
-while not ((d / f"{tag}.stop").exists() or (d / "all.stop").exists()):
+while d.is_dir() and not ((d / f"{tag}.stop").exists() or (d / "all.stop").exists()):
     time.sleep(0.05)
 code = d / f"{tag}.exit"
 sys.exit(int(code.read_text()) if code.exists() else 0)

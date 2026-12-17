@@ -41,7 +41,7 @@ tag = sys.argv[-1]
 if "metadata" in sys.argv[1:] or "clean" in sys.argv[1:]:
     sys.exit(0)
 (d / f"{tag}.start").write_text(str(os.getpid()))
-while not ((d / f"{tag}.stop").exists() or (d / "all.stop").exists()):
+while d.is_dir() and not ((d / f"{tag}.stop").exists() or (d / "all.stop").exists()):
     time.sleep(0.05)
 '''
 

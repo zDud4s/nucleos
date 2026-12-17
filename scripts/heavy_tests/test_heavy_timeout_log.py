@@ -126,7 +126,7 @@ class TimeoutLogTests(unittest.TestCase):
             "import pathlib, time\n"
             f"pathlib.Path({str(marker)!r}).write_text('up')\n"
             f"s = pathlib.Path({str(stop)!r})\n"
-            "while not s.exists():\n"
+            "while s.parent.is_dir() and not s.exists():\n"
             "    time.sleep(0.1)\n"
         )
         env = clean_env(self.state, NUCLEOS_HEAVY_CAPACITY="1", NUCLEOS_HEAVY_POLL_S="0.1")
@@ -141,7 +141,7 @@ class TimeoutLogTests(unittest.TestCase):
                 holder.communicate(timeout=30)
             except subprocess.TimeoutExpired:
                 holder.kill()
-                holder.communicate()
+                holder.communicate(timeout=30)
 
         self.addCleanup(finish)
         deadline = time.time() + 30

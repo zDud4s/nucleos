@@ -107,6 +107,20 @@ impl TreeKiller {
         }
     }
 
+    /// The CPU time (user + kernel) the whole tree has used so far, or `None` when it cannot be
+    /// read. Windows: the job's accounting, which keeps what exited members used.
+    #[cfg(windows)]
+    pub fn cpu_time(&self) -> Option<std::time::Duration> {
+        self.job.as_ref()?.cpu_time()
+    }
+
+    /// Linux: the sum over the process group's members, each with the children it reaped. `None`
+    /// where there is no `/proc`.
+    #[cfg(not(windows))]
+    pub fn cpu_time(&self) -> Option<std::time::Duration> {
+        group_cpu_time(self.pid)
+    }
+
     #[cfg(windows)]
     fn terminate(&self) {
         // The job when there is one, and only then the snapshot walk: the fallback is strictly
@@ -243,6 +257,38 @@ pub fn pid_alive(pid: u32) -> bool {
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
+#[cfg(not(windows))]
+fn group_cpu_time(group: u32) -> Option<std::time::Duration> {
+    // SAFETY: `sysconf` reads one integer and touches no memory of this process.
+    let per_second = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) })
+        .ok()
+        .filter(|ticks| *ticks > 0)?;
+    let mut ticks = 0_u64;
+    let mut found = false;
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        // Fields after the command name, which may itself hold spaces and parentheses:
+        // state ppid pgrp ... utime(11) stime cutime cstime(14).
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        if fields.get(2).and_then(|pgrp| pgrp.parse().ok()) != Some(group) {
+            continue;
+        }
+        found = true;
+        ticks += fields
+            .iter()
+            .skip(11)
+            .take(4)
+            .filter_map(|field| field.parse::<u64>().ok())
+            .sum::<u64>();
+    }
+    found.then(|| std::time::Duration::from_millis(ticks.saturating_mul(1000) / per_second))
+}
+
 /// Sends `signal` to the process group `pid` leads, and to nothing else.
 ///
 /// `killpg(2)` and not the `kill` program, by measurement: Ubuntu 24.04's `/usr/bin/kill`
@@ -345,8 +391,10 @@ mod windows {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
@@ -443,6 +491,25 @@ mod windows {
                 return None;
             }
             Some(job)
+        }
+
+        pub fn cpu_time(&self) -> Option<std::time::Duration> {
+            // SAFETY: `self.0` is a live job handle and the buffer is the size the class asks for.
+            unsafe {
+                let mut usage: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
+                let asked = QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicAccountingInformation,
+                    (&raw mut usage).cast(),
+                    std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    std::ptr::null_mut(),
+                );
+                // Both totals count 100 ns intervals.
+                let ticks = usage.TotalUserTime.saturating_add(usage.TotalKernelTime);
+                (asked != 0).then(|| {
+                    std::time::Duration::from_micros(u64::try_from(ticks).unwrap_or(0) / 10)
+                })
+            }
         }
 
         pub fn terminate(&self) {

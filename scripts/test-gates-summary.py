@@ -251,6 +251,32 @@ def test_a_red_step_keeps_its_full_log() -> None:
         assert (len(green), len(red)) == (1, 2), (green, red)
 
 
+def test_a_steps_log_fills_while_the_step_runs() -> None:
+    # A step that hangs is killed from outside and never reaches `save_log`: what it printed must
+    # already be on disk. The step reads its own log; `tee` may lag, so it polls, bounded.
+    steps = r"""
+looking() {
+  echo "printed before the hang"
+  for ((i = 0; i < 100; i++)); do
+    if grep -qx 'printed before the hang' "$NUCLEOS_DEV_HOME"/scratch/gate-logs/running/*-fake__looking.log 2>/dev/null; then
+      echo seen-while-running; return 0
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+run "fake: looking" . looking
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        status, output = drive(steps, Path(tmp))
+        assert status == 0 and "\nseen-while-running\n" in output, (status, output[-2000:])
+        root = Path(tmp) / "dev" / "scratch" / "gate-logs"
+        # Once the step ends, its log is where it always was and the running copy is gone.
+        assert not list((root / "running").glob("*.log")), list((root / "running").iterdir())
+        (kept,) = root.glob("*.log")
+        assert "printed before the hang\n" in kept.read_text(encoding="utf-8")
+
+
 def test_old_logs_are_pruned_to_forty() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         logs = Path(tmp) / "dev" / "scratch" / "gate-logs"
@@ -735,6 +761,7 @@ test_any_other_nextest_red_is_not_retried()
 test_a_broker_queue_timeout_exits_75_unless_a_step_really_failed()
 test_a_red_step_keeps_its_full_log()
 test_old_logs_are_pruned_to_forty()
+test_a_steps_log_fills_while_the_step_runs()
 test_a_red_steps_own_lines_follow_its_name()
 test_the_gate_stops_at_its_first_red_step()
 test_three_red_steps_fit_well_inside_the_daemons_tail()
