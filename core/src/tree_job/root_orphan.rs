@@ -45,7 +45,7 @@ pub(crate) fn has_work_changes(porcelain: &str, links: &[String]) -> bool {
     porcelain.lines().any(|line| {
         let path = line.get(3..).unwrap_or("").trim().trim_matches('"');
         let path = path.trim_end_matches('/');
-        let daemon_file = (path.starts_with(".nucleos-") && path.ends_with("report.md"))
+        let daemon_file = crate::node_scope::is_daemon_report_file(path)
             || path == ".agents"
             || path.starts_with(".agents/")
             || path == "AGENTS.md"

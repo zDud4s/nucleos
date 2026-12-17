@@ -192,3 +192,5 @@ __pycache__/
 # A leaf that writes its node report beside the code instead of `<state_dir>/nodes/` leaves a
 # `.handoff-<label>.md` there, and the gate checkpoint commits it (three branches, 2026-11-13).
 .handoff-*.md
+# A root's report (and the `-rescue` variant a rescue run writes) must never reach the checkpoint commit.
+.nucleos-root-report*.md

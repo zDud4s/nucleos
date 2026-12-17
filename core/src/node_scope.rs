@@ -139,19 +139,17 @@ pub(crate) fn shared_covers_glob(shared: &[String], glob: &str) -> bool {
 }
 
 /// **Pure.** Whether the (folded, normalised, root-relative) path is one of the daemon's own report
-/// files: `.nucleos-report.md` or `.nucleos-<x>-report.md` (e.g. `.nucleos-root-report.md`), only
-/// as a basename at the worktree root. A nested path contains `/`, so it never matches.
-fn is_daemon_report_file(path: &str) -> bool {
+/// files: `.nucleos-report.md` or `.nucleos-<x>-report[-<y>].md` (e.g. `.nucleos-root-report.md`
+/// and the `.nucleos-root-report-rescue.md` a rescue run derives), only as a basename at the
+/// worktree root. A nested path contains `/`, so it never matches. The git exclude
+/// (`open::REPORT_EXCLUDE`) and `root_orphan::has_work_changes` must agree with this name test.
+pub(crate) fn is_daemon_report_file(path: &str) -> bool {
     if path.contains('/') {
         return false;
     }
-    let Some(middle) = path
-        .strip_prefix(".nucleos-")
-        .and_then(|rest| rest.strip_suffix("report.md"))
-    else {
-        return false;
-    };
-    middle.is_empty() || (middle.ends_with('-') && middle.len() > 1)
+    path.strip_prefix(".nucleos-")
+        .and_then(|rest| rest.strip_suffix(".md"))
+        .is_some_and(|stem| stem.split('-').any(|word| word == "report"))
 }
 
 /// **Pure.** Whether a node owning `owned` may write `file`. `root` is the run's worktree (its
@@ -297,6 +295,7 @@ mod tests {
             ".nucleos-report.md",
             r"C:\work\repo\.nucleos-report.md",
             ".nucleos-root-report.md",
+            ".nucleos-root-report-rescue.md",
         ] {
             assert_eq!(
                 check(&owned, &shared(), ROOT, file),
