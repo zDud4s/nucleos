@@ -138,6 +138,10 @@ export const keys = {
      * answer about one run and not a projection of the first.
      */
     stop: (id: number) => ["runs", "stop", id] as const,
+    /** `GET /runs/{id}/diff` — the files a run changed. */
+    diff: (id: number) => ["runs", "diff", id] as const,
+    /** `GET /runs/{id}/diff/file?path=` — one file's unified diff. */
+    diffFile: (id: number, path: string) => ["runs", "diff", id, "file", path] as const,
     /** The trace: a second answer about what one run was told. */
     briefing: (id: number) => ["runs", "briefing", id] as const,
     awaitingApproval: ["runs", "awaiting-approval"] as const,
@@ -161,6 +165,10 @@ export const keys = {
     count: ["waiting", "count"] as const,
     skippedItems: ["waiting", "skipped-items"] as const,
     refusedActions: ["waiting", "refused-actions"] as const,
+    /** The unified queue: `GET /waiting/items`. */
+    items: ["waiting", "items"] as const,
+    /** What was handled since `since` (RFC 3339): `GET /waiting/handled?since=`. */
+    handled: (since: string) => ["waiting", "handled", since] as const,
   },
 
   feed: {

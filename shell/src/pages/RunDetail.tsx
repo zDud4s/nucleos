@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { DAEMON_NAME } from "../copy";
 import { isApiRefusal, type ApiRefusal } from "../data/client";
 import { routeTriple } from "../data/route";
@@ -43,6 +43,8 @@ import { usePageKeys } from "../project/pageKeys";
 import { JudgeOpinionsBlock } from "./AutopilotJudge";
 import { readRunStream, type RunEvent } from "../lib/run-stream";
 import "./runs.css";
+import "./run-diff.css";
+import { useRunDiff, useRunDiffFile, type RunDiffFile } from "../data/useRunDiff";
 import { plural, pluralWord } from "../lib/plural";
 
 /**
@@ -56,6 +58,71 @@ import { plural, pluralWord } from "../lib/plural";
  * text a model wrote, and text a model wrote is untrusted input — there is no
  * `dangerouslySetInnerHTML` on this page and there must never be one.
  */
+/** The sections of a run `?tab=` may name. */
+export const RUN_TAB_VALUES: readonly string[] = ["gate", "steps", "output", "diff"];
+
+/** `?tab=` on a run: one of {@link RUN_TAB_VALUES}; anything else is dropped. */
+export function validateRunSearch(search: Record<string, unknown>): { tab?: string } {
+  const raw = search.tab;
+  return typeof raw === "string" && RUN_TAB_VALUES.includes(raw) ? { tab: raw } : {};
+}
+
+/**
+ * What each `?tab=` value looks for on the page, by the label a section carries. There are no real
+ * tabs here: `tab` picks a section, which is scrolled into view and focused. `diff` is the hook for
+ * the Diff section another branch adds; until a section with that label exists, it does nothing.
+ */
+export const TAB_SECTIONS: Readonly<Record<string, string>> = {
+  gate: "Test gate",
+  steps: "Why it stopped",
+  output: "Live output",
+  diff: "Diff",
+};
+
+/** The element a section label names: a `<section aria-label>`, or the section under a matching heading. */
+export function findRunSection(label: string, root: ParentNode = document): HTMLElement | null {
+  for (const s of Array.from(root.querySelectorAll<HTMLElement>("section[aria-label]"))) {
+    if (s.getAttribute("aria-label") === label) return s;
+  }
+  for (const h of Array.from(root.querySelectorAll<HTMLElement>("h2, h3"))) {
+    if (h.textContent?.trim() === label) return h.closest<HTMLElement>("section") ?? h;
+  }
+  return null;
+}
+
+/**
+ * Scroll to and focus the section `tab` names once it is on the page. Sections such as "Why it
+ * stopped" render after their own fetch, so while the target is missing the DOM is watched (for at
+ * most a few seconds) rather than looked at once.
+ */
+function useRunTabFocus(tab: string | undefined, ready: boolean) {
+  useEffect(() => {
+    if (!ready || tab === undefined) return;
+    const label = TAB_SECTIONS[tab];
+    if (label === undefined) return;
+    const go = (): boolean => {
+      const el = findRunSection(label);
+      if (el === null) return false;
+      el.tabIndex = -1;
+      const calm =
+        typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      el.scrollIntoView?.({ behavior: calm ? "auto" : "smooth", block: "start" });
+      el.focus({ preventScroll: true });
+      return true;
+    };
+    if (go()) return;
+    const watcher = new MutationObserver(() => {
+      if (go()) watcher.disconnect();
+    });
+    watcher.observe(document.body, { childList: true, subtree: true });
+    const giveUp = setTimeout(() => watcher.disconnect(), 5000);
+    return () => {
+      watcher.disconnect();
+      clearTimeout(giveUp);
+    };
+  }, [tab, ready]);
+}
+
 export function RunDetail() {
   const params = useParams({ strict: false }) as { runId?: string };
   const id = Number(params.runId);
@@ -111,6 +178,8 @@ function KnownRun({ id }: { id: number }) {
     ],
   });
   usePageKeys({ b: toRuns, f: toSessions });
+  const search = useSearch({ strict: false }) as Record<string, unknown>;
+  useRunTabFocus(validateRunSearch(search).tab, detail !== undefined);
 
   if (detail === undefined) {
     return (
@@ -493,6 +562,7 @@ function EndBlock({ run, id, alive }: { run: Run; id: number; alive: boolean }) 
       <div className="runs-end">
         <GateSection run={run} />
         <StopSection id={id} alive={alive} />
+        <DiffSection run={run} />
       </div>
     </Panel>
   );
@@ -601,6 +671,126 @@ function StopSection({ id, alive }: { id: number; alive: boolean }) {
       )}
     </Section>
   );
+}
+
+/* ----------------------------------------------------------------- diff -- */
+
+/**
+ * What the run changed: a list of files beside one read-only diff.
+ *
+ * Choosing a file REPLACES the diff shown. Nothing here expands: no disclosure, no `<details>`, no
+ * `aria-expanded`. The file's text is only asked for once it is the selected one.
+ */
+function DiffSection({ run }: { run: Run }) {
+  const alive = runIsAlive(run.status);
+  const list = useRunDiff(run.id, alive);
+  const files = list.data?.files ?? [];
+  const [picked, setPicked] = useState<string | null>(null);
+  const selected = files.find((f) => f.path === picked)?.path ?? files[0]?.path ?? null;
+  const file = useRunDiffFile(run.id, selected, alive);
+  const buttons = useRef<Map<string, HTMLButtonElement>>(new Map());
+
+  const move = (event: React.KeyboardEvent, from: number) => {
+    const to = event.key === "ArrowDown" ? from + 1 : event.key === "ArrowUp" ? from - 1 : from;
+    if (to === from || to < 0 || to >= files.length) return;
+    event.preventDefault();
+    const next = files[to].path;
+    setPicked(next);
+    buttons.current.get(next)?.focus();
+  };
+
+  return (
+    <Section label="Diff" level={3}>
+      {list.isError ? (
+        <>
+          <ErrorNote onRetry={() => void list.refetch()}>Couldn&apos;t load the diff</ErrorNote>
+          <p className="runs-gate-note">Couldn&apos;t load the diff</p>
+        </>
+      ) : list.data === undefined ? null : files.length === 0 ? (
+        <p className="runs-gate-note">No changes</p>
+      ) : (
+        <>
+          <div className="runs-diff">
+            <ul className="runs-diff-files" aria-label="Changed files" onKeyDown={(e) => {
+              const at = files.findIndex((f) => f.path === selected);
+              move(e, at);
+            }}>
+              {files.map((f) => (
+                <li key={f.path}>
+                  <DiffFileRow
+                    file={f}
+                    current={f.path === selected}
+                    onPick={() => setPicked(f.path)}
+                    register={(el) => {
+                      if (el === null) buttons.current.delete(f.path);
+                      else buttons.current.set(f.path, el);
+                    }}
+                  />
+                </li>
+              ))}
+            </ul>
+            <div>
+              {file.isError ? (
+                <>
+                  <ErrorNote onRetry={() => void file.refetch()}>Couldn&apos;t load the diff</ErrorNote>
+                  <p className="runs-diff-note">Couldn&apos;t load the diff</p>
+                </>
+              ) : file.data === undefined ? null : (
+                <>
+                  <pre className="runs-diff-block" tabIndex={0} aria-label={`Diff of ${selected ?? ""}`}>
+                    {file.data.text.split("\n").map((line, at) => (
+                      <span key={at} className={`runs-diff-line ${diffLineClass(line)}`}>
+                        {line === "" ? " " : line}
+                      </span>
+                    ))}
+                  </pre>
+                  {file.data.truncated && <p className="runs-diff-note">Truncated at 256 KB</p>}
+                </>
+              )}
+            </div>
+          </div>
+          {list.data.truncated && <p className="runs-diff-note">Showing first 200 files</p>}
+        </>
+      )}
+    </Section>
+  );
+}
+
+function DiffFileRow({
+  file,
+  current,
+  onPick,
+  register,
+}: {
+  file: RunDiffFile;
+  current: boolean;
+  onPick: () => void;
+  register: (el: HTMLButtonElement | null) => void;
+}) {
+  return (
+    <button
+      type="button"
+      ref={register}
+      className="runs-diff-file"
+      aria-current={current ? "true" : undefined}
+      tabIndex={current ? 0 : -1}
+      onClick={onPick}
+    >
+      <span className="runs-diff-path">{file.path}</span>
+      <span className="runs-diff-add">{`+${file.added}`}</span>
+      <span className="runs-diff-del">{`−${file.removed}`}</span>
+      {file.status !== "modified" && <span className="runs-diff-status">{file.status}</span>}
+    </button>
+  );
+}
+
+/** The tint a unified-diff line gets; file headers (`+++`/`---`) stay neutral. */
+function diffLineClass(line: string): string {
+  if (line.startsWith("@@")) return "runs-diff-line-hunk";
+  if (line.startsWith("+++") || line.startsWith("---")) return "";
+  if (line.startsWith("+")) return "runs-diff-line-add";
+  if (line.startsWith("-")) return "runs-diff-line-del";
+  return "";
 }
 
 function BriefingBlock({ id }: { id: number }) {

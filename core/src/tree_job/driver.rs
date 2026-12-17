@@ -226,7 +226,45 @@ async fn advance(state: &AppState, job_id: &str, gate: Option<GateFn>) {
     }
     for (node, question) in parks {
         // Only a newly created decision is announced: a park that already waits answers `None`.
-        match decisions::park_or_ask(&state.pool, job_id, &node, &question).await {
+        // A red gate parked after its fixes carries the failure parsed at landing as evidence.
+        let parked = match super::gate_summary::gate_red_payload(
+            &state.pool,
+            job_id,
+            &node,
+            &question,
+        )
+        .await
+        {
+            Some(payload) => {
+                decisions::park_with_payload(&state.pool, job_id, &node, &question, &payload)
+                    .await
+                    .map(Some)
+            }
+            None => {
+                // A path-fence refusal carries the files it names as evidence.
+                let files = super::path_fence::files_named_in(&question);
+                match crate::waiting::templates::fence_park_payload(
+                    &state.pool,
+                    &node,
+                    &question,
+                    &files,
+                )
+                .await
+                {
+                    Some(payload) => decisions::park_with_payload(
+                        &state.pool,
+                        job_id,
+                        &node,
+                        &question,
+                        &payload,
+                    )
+                    .await
+                    .map(Some),
+                    None => decisions::park_or_ask(&state.pool, job_id, &node, &question).await,
+                }
+            }
+        };
+        match parked {
             Ok(Some(_)) => super::owner_notice::announce_park(&state.pool, job_id, &question).await,
             Ok(None) => {}
             Err(error) => {
@@ -2529,6 +2567,68 @@ pub(crate) mod tests {
         assert!(
             question.contains(&format!("boom-{}-end", cap + 2)),
             "{question:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_red_gate_park_stores_the_gate_red_payload_parsed_at_landing() {
+        const JOB: &str = "drv-payload";
+        const NODE: &str = "api-node";
+        let fx = Fixture::new().await;
+        fx.seed_job(JOB, vec![code_branch("api", "building", Some(NODE))], None)
+            .await;
+        fx.add_node(JOB, NODE, "orchestrator").await;
+        fx.run_ended(NODE, Some("done")).await;
+        fx.save_launch(NODE).await;
+        let cap = FIX_CAP as usize;
+        let log = "running 5 tests\n\
+                   test a::one ... FAILED\n\
+                   test a::two ... ok\n\
+                   failures:\n\
+                   ---- a::one stdout ----\n\
+                   thread 'a::one' panicked at src/a.rs:42:9:\n\
+                   expected Running, got Parked\n\
+                   test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n";
+        let gate = FakeGate::answering((1..=cap + 2).map(|_| red(log)).collect());
+
+        for attempt in 1..=cap {
+            fx.tick(JOB, &gate).await;
+            wait_calls(&gate, attempt).await;
+            fx.wait_branch_state(JOB, "api", "red").await;
+            fx.tick(JOB, &gate).await;
+            fx.relaunched_run_reports_done(NODE).await;
+        }
+        for calls in [cap + 1, cap + 2] {
+            fx.tick(JOB, &gate).await;
+            wait_calls(&gate, calls).await;
+            fx.wait_branch_state(JOB, "api", "red").await;
+            fx.tick(JOB, &gate).await;
+            if calls == cap + 1 {
+                fx.relaunched_run_reports_done(NODE).await;
+            }
+        }
+
+        assert_eq!(fx.branch(JOB, "api").await.state, "parked");
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT payload FROM decisions WHERE node_id = ?")
+                .bind(NODE)
+                .fetch_one(&fx.state.pool)
+                .await
+                .unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(&stored.expect("the red-gate park stores a payload")).unwrap();
+        assert_eq!(payload["type"], "gate_red");
+        assert_eq!(payload["summary"], "1 of 5 tests failed");
+        assert_eq!(payload["answerable"], true);
+        assert_eq!(payload["choices"][0]["label"], "Re-open leaf");
+        let rows = payload["evidence"][0]["rows"].as_array().unwrap();
+        assert!(!rows.is_empty(), "the failing test is listed: {payload}");
+        assert!(
+            rows[0]["note"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("src/a.rs:42"),
+            "the first failure carries its location: {payload}"
         );
     }
 

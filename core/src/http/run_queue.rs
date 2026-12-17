@@ -23,6 +23,16 @@ pub(super) fn routes() -> Router<AppState> {
         // Why it stopped: the run row plus, for a `gate` or `timeout` kind only, the preceding
         // `shadow_decisions`. Read-only; see `run_stop.rs`.
         .route("/runs/{id}/stop", get(crate::execution::runs::get_run_stop))
+        // What the run changed against its merge-base with the project's target branch, and one
+        // file's unified diff. Read-only; see `run_diff.rs`.
+        .route(
+            "/runs/{id}/diff",
+            get(crate::execution::run_diff::get_run_diff),
+        )
+        .route(
+            "/runs/{id}/diff/file",
+            get(crate::execution::run_diff::get_run_diff_file),
+        )
         .route("/runs/{id}/knowledge", get(get_run_knowledge))
         .route("/runs/{id}/cancel", post(cancel_run))
         .route(

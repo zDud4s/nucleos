@@ -157,6 +157,7 @@ pub use nucleos_base::warm;
 pub use nucleos_base::web_client;
 #[cfg(test)]
 mod plan_guard_tests;
+pub mod waiting;
 pub mod wip;
 pub mod work_nodes;
 pub mod workflow_records;

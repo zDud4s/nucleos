@@ -29,14 +29,14 @@ import { Projects } from "./pages/Projects";
 import { Roster } from "./pages/Roster";
 import { NewProject } from "./pages/NewProject";
 import { Workspace } from "./project/Workspace";
-import { RunDetail } from "./pages/RunDetail";
+import { RunDetail, validateRunSearch as validateRunDetailSearch } from "./pages/RunDetail";
 import { Runs, validateRunSearch } from "./pages/Runs";
 import { TeamRunDetail } from "./pages/TeamRunDetail";
 import { Bench } from "./team/Bench";
 import { Voice, validateVoiceSearch } from "./pages/Voice";
 import { validateBrainSearch } from "./brain/search";
-import { Waiting, validateWaitingSearch } from "./pages/Waiting";
-import { WaitingQueue, validateWaitingQueueSearch } from "./pages/WaitingQueue";
+import { RecruitEdit } from "./pages/waiting/RecruitEdit";
+import { WaitingInbox, validateWaitingSearch } from "./pages/waiting/WaitingInbox";
 import { BrowserRedirect, WebTabs } from "./pages/WebTabs";
 import { validateSystemSearch } from "./pages/systemSearch";
 import { validateOperationSearch } from "./pages/operationSearch";
@@ -94,7 +94,7 @@ const Teams = lazyPage("/teams", () => import("./pages/Teams").then((m) => ({ de
 export const PAGES: Record<string, () => ReactNode> = {
   "/": Home,
   "/autopilot": Autopilot,
-  "/waiting": Waiting,
+  "/waiting": WaitingInbox,
   "/runs": Runs,
   "/analytics": Analytics,
   "/feed": Feed,
@@ -168,12 +168,14 @@ function someText(raw: unknown): string | undefined {
 /** The Bench's tab values (`team/Bench.tsx`), the only ones `?tab=` may carry. */
 const BENCH_TAB_VALUES: readonly string[] = ["work", "decisions", "roster", "routines", "charter"];
 
+export { validateRunSearch };
+
 const DETAIL_ROUTES: {
   path: string;
   component: () => ReactNode;
   validateSearch?: (search: Record<string, unknown>) => unknown;
 }[] = [
-  { path: "/runs/$runId", component: RunDetail },
+  { path: "/runs/$runId", component: RunDetail, validateSearch: validateRunDetailSearch },
   { path: "/agents/$agentId", component: AgentDetail },
   /*
     Adding a project has a route but draws a dialog: the roster, with the wizard on the shared
@@ -264,9 +266,10 @@ const DETAIL_ROUTES: {
   // Old bookmarks and feed rows still point at /browser; it now only forwards to the tab.
   { path: "/browser", component: BrowserRedirect },
   { path: "/system/$view", component: System, validateSearch: validateSystemSearch },
-  // One Waiting queue in full (`$queue` is a `QUEUES` key); `/waiting` shows each queue capped.
-  // The filters (tree/project, kind, age) and `?project=` live in the search.
-  { path: "/waiting/$queue", component: WaitingQueue, validateSearch: validateWaitingQueueSearch },
+  // The inbox with one filter chosen (`$queue` is a `QUEUES` key or `other`); `?project=` lives in the search.
+  // The recruit edit page: Waiting's "Edit…" on a `recruit:` item navigates here.
+  { path: "/waiting/recruit/$id", component: RecruitEdit },
+  { path: "/waiting/$queue", component: WaitingInbox, validateSearch: validateWaitingSearch },
 ];
 
 /** The quick-capture window's page. Not a nav item: only the window the capture chord opens shows it. */
