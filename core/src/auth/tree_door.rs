@@ -31,6 +31,7 @@ pub(super) async fn tree_run_admits(
     // For a route decided by which tree the run belongs to: what follows `{id}` in it.
     let tree_tail = match matched {
         "/trees/{id}/branch_start" if *method == Method::POST => Some("/branch_start"),
+        "/trees/{id}/merge-base" if *method == Method::POST => Some("/merge-base"),
         "/trees/{id}" if *method == Method::GET => Some(""),
         "/trees/{id}/cost" if *method == Method::GET => Some("/cost"),
         _ => None,

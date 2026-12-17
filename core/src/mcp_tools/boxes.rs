@@ -232,6 +232,7 @@ pub const WORKTREE_BOX_TOOLS: &[&str] = &[
     "tree_abandon",
     "tree_branch_start",
     "tree_launch",
+    "tree_merge_base",
     "tree_pending_rebase",
     "tree_status",
     "verify",
@@ -824,6 +825,12 @@ mod tests {
                 true,
             ),
             ("tree_launch", Method::POST, "/trees", true),
+            (
+                "tree_merge_base",
+                Method::POST,
+                "/trees/{id}/merge-base",
+                true,
+            ),
             ("tree_status", Method::GET, "/trees/{id}", true),
             ("tree_abandon", Method::POST, "/trees/{id}/abandon", true),
             (

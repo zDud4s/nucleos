@@ -133,6 +133,15 @@ pub(super) struct TreePendingRebaseParams {
     pub(super) reason: String,
 }
 
+/// The body of `POST /trees/{id}/merge-base`, with the job id lifted out into the path.
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct TreeMergeBaseParams {
+    /// The tree job the branch belongs to.
+    pub(super) id: String,
+    /// The branch (as `tree_status` names it) that should take its current base.
+    pub(super) branch: String,
+}
+
 /// The body of `POST /tree-decisions/{id}/answer`, with the decision id lifted out into the path.
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct DecisionAnswerParams {

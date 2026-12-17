@@ -96,6 +96,18 @@ impl DaemonClient {
         json_or_refusal(response, &format!("re-pointing a start of tree job {id}")).await
     }
 
+    /// `POST /trees/{id}/merge-base`: body is `{branch}`.
+    pub async fn tree_merge_base(&self, id: &str, body: &Value) -> Result<Value, String> {
+        let path = format!("/trees/{}/merge-base", super::nodes::encode_segment(id));
+        let response = self
+            .request(reqwest::Method::POST, &path)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        json_or_refusal(response, &format!("merging the base in tree job {id}")).await
+    }
+
     /// `POST /trees/{id}/abandon`: body is `{reason, force?}`.
     pub async fn tree_abandon(&self, id: &str, body: &Value) -> Result<Value, String> {
         let path = format!("/trees/{}/abandon", super::nodes::encode_segment(id));

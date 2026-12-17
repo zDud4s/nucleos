@@ -73,6 +73,7 @@ pub const ASSISTANT_ROUTES: &[(Method, &str)] = &[
     (Method::GET, "/trees/{id}"),
     (Method::POST, "/trees/{id}/abandon"),
     (Method::POST, "/trees/{id}/pending-rebase"),
+    (Method::POST, "/trees/{id}/merge-base"),
     (Method::GET, "/backlog"),
     (Method::POST, "/backlog/finish/cancel"),
     (Method::GET, "/cost/wait-advice"),
