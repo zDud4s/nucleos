@@ -1,0 +1,7 @@
+/* The "Atualizar" bar of the remote build: a small floating button, mounted outside the app tree. */
+.update-bar {
+  position: fixed;
+  top: max(var(--space-2, 8px), env(safe-area-inset-top));
+  right: max(var(--space-2, 8px), env(safe-area-inset-right));
+  z-index: 60;
+}

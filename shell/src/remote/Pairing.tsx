@@ -1,6 +1,7 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useGuardedAction } from "../lib/useGuardedAction";
 import { Button } from "../ui/Button";
+import { Disclosure } from "../ui/Disclosure";
 import { ErrorNote } from "../ui/ErrorNote";
 import { Field } from "../ui/Field";
 import { PasskeyEnrol } from "./StepUp";
@@ -9,6 +10,40 @@ import { pair, type RemoteSession } from "./session";
 export function defaultDeviceName(): string {
   const platform = typeof navigator === "undefined" ? "" : navigator.platform;
   return platform.trim() === "" ? "Browser" : platform.trim();
+}
+
+/** The Chromium `beforeinstallprompt` event, which lib.dom does not type. */
+interface InstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+}
+
+/** iPhone/iPad, not yet installed: there is no install event, only Share > Add to Home Screen. */
+export function isIosNotInstalled(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent;
+  // iPadOS 13+ reports a Mac user agent; touch points tell it apart.
+  const ios = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+  const standalone = (navigator as Navigator & { standalone?: boolean }).standalone;
+  return ios && standalone !== true;
+}
+
+/** The install prompt the browser offers (Android/Chrome), held until the user taps "Instalar". */
+function useInstallPrompt(): InstallPromptEvent | null {
+  const [event, setEvent] = useState<InstallPromptEvent | null>(null);
+  useEffect(() => {
+    const onPrompt = (e: Event) => {
+      e.preventDefault();
+      setEvent(e as InstallPromptEvent);
+    };
+    const onInstalled = () => setEvent(null);
+    window.addEventListener("beforeinstallprompt", onPrompt);
+    window.addEventListener("appinstalled", onInstalled);
+    return () => {
+      window.removeEventListener("beforeinstallprompt", onPrompt);
+      window.removeEventListener("appinstalled", onInstalled);
+    };
+  }, []);
+  return event;
 }
 
 /** Keep what a pairing code can contain; the daemon normalises, this only makes the field forgiving. */
@@ -25,6 +60,8 @@ export function Pairing({ onPaired }: { onPaired: (session: RemoteSession) => vo
   const [error, setError] = useState<string | null>(null);
   // An owner goes on to register a passkey before the app opens; anyone else goes straight in.
   const [enrolling, setEnrolling] = useState<RemoteSession | null>(null);
+  const installEvent = useInstallPrompt();
+  const [ios] = useState(isIosNotInstalled);
   // A pairing code is single-use, so a second in-flight submit would burn it for nothing:
   // further runs while one is pending share its promise.
   const { run: runPair, pending: busy } = useGuardedAction(() => pair(tidy(code), deviceName));
@@ -81,6 +118,20 @@ export function Pairing({ onPaired }: { onPaired: (session: RemoteSession) => vo
         <Button type="submit" variant="primary" disabled={busy || tidy(code) === ""}>
           {busy ? "Pairing…" : "Pair"}
         </Button>
+        {installEvent === null ? null : (
+          <Button
+            onClick={() => {
+              void installEvent.prompt();
+            }}
+          >
+            Instalar
+          </Button>
+        )}
+        {ios ? (
+          <Disclosure label="Instalar">
+            <p>Share &gt; Add to Home Screen. Then pair inside the installed app.</p>
+          </Disclosure>
+        ) : null}
       </form>
     </main>
   );

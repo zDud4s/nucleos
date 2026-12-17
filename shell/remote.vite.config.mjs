@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,12 +32,74 @@ function indexAsIndex(outDir) {
   };
 }
 
+/**
+ * Stamps the service worker and publishes the build id (spec R1, plugin Vite).
+ *
+ * - `BUILD_ID`: short sha256 of the sorted hashed file names plus `offline.html`.
+ * - `__PRECACHE__`: a closed list, the offline page, `/icons/*`, and the files of the ENTRY chunk
+ *   (its static imports, their CSS and fonts). Lazy chunks, `models/`, `docs/` and the SVGs are not
+ *   in it; lazy chunks are cached at run time by the worker (cache-first, immutable).
+ * - `version.json`: `{"build":"<id>"}`, so the page can compare itself with the worker.
+ *
+ * Runs in `closeBundle`, after Vite has emptied and filled `outDir`; `stage-docs.mjs` runs later
+ * and touches none of these files.
+ */
+function serviceWorkerStamp(outDir) {
+  let entryFiles = [];
+  let hashedNames = [];
+  return {
+    name: "remote-sw-stamp",
+    apply: "build",
+    generateBundle(_options, bundle) {
+      hashedNames = Object.keys(bundle).sort();
+      const seen = new Set();
+      const entryFile = new Set();
+      const visit = (fileName) => {
+        const chunk = bundle[fileName];
+        if (!chunk || chunk.type !== "chunk" || seen.has(fileName)) return;
+        seen.add(fileName);
+        entryFile.add(fileName);
+        for (const css of chunk.viteMetadata?.importedCss ?? []) entryFile.add(css);
+        for (const asset of chunk.viteMetadata?.importedAssets ?? []) entryFile.add(asset);
+        for (const imported of chunk.imports) visit(imported); // static imports only
+      };
+      for (const [fileName, chunk] of Object.entries(bundle)) {
+        if (chunk.type === "chunk" && chunk.isEntry) visit(fileName);
+      }
+      entryFiles = [...entryFile].filter((f) => /\.(js|css|woff2)$/.test(f)).sort();
+    },
+    closeBundle() {
+      const swPath = path.resolve(outDir, "sw.js");
+      if (!fs.existsSync(swPath)) return;
+      const publicDir = fileURLToPath(new URL("./public", import.meta.url));
+      const offline = fs.readFileSync(path.resolve(publicDir, "offline.html"));
+      const icons = fs
+        .readdirSync(path.resolve(publicDir, "icons"))
+        .filter((f) => f.endsWith(".png"))
+        .sort()
+        .map((f) => `/icons/${f}`);
+      const build = createHash("sha256")
+        .update(hashedNames.join("\n"))
+        .update(offline)
+        .digest("hex")
+        .slice(0, 10);
+      const precache = ["/offline.html", "/offline.css", ...icons, ...entryFiles.map((f) => `/${f}`)];
+      const source = fs.readFileSync(swPath, "utf8");
+      fs.writeFileSync(
+        swPath,
+        source.replace("__BUILD_ID__", build).replace("__PRECACHE__", JSON.stringify(precache)),
+      );
+      fs.writeFileSync(path.resolve(outDir, "version.json"), JSON.stringify({ build }));
+    },
+  };
+}
+
 export default defineConfig(async (env) => {
   const base = typeof appConfig === "function" ? await appConfig(env) : appConfig;
   const outDir = fileURLToPath(new URL("./dist-remote", import.meta.url));
 
   return mergeConfig(base, {
-    plugins: [indexAsIndex(outDir)],
+    plugins: [indexAsIndex(outDir), serviceWorkerStamp(outDir)],
     resolve: {
       alias: {
         "@tauri-apps/api/core": adapter("core"),

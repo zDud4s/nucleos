@@ -54,6 +54,10 @@ tests:
         - scripts/context_fit_measure.py
         - scripts/tests/test_devtime_tick_bench.py
       command: python scripts/tests/test_devtime_tick_bench.py
+    pwa_icons:
+      paths: [scripts/gen-pwa-icons.mjs]
+      reads: [scripts/gen-pwa-icons.mjs]
+      command: node --check scripts/gen-pwa-icons.mjs
     sidecars:
       paths: [sidecars/, scripts/build-sidecars.sh]
       reads: [sidecars/, scripts/build-sidecars.sh]

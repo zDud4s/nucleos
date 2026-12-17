@@ -431,6 +431,100 @@ if (sawElement && sawAttribute) {
   );
 }
 
+/*
+  The remote build's manifest and service worker, under the GATEWAY's policy.
+
+  The surfaces above run under Tauri's policy. The browser build that sidecars/remote/serve ships
+  runs under another one (`csp()` in security.go), and the two files a PWA needs are governed by
+  directives the Tauri policy does not have: `manifest-src` for the manifest, `worker-src` for the
+  worker. The policy is read out of the Go source, not copied, so dropping `manifest-src` there
+  turns this red.
+
+  Served here: the real `public/sw.js` (markers filled in), the real manifest, offline page and
+  icons, plus a probe page whose only script registers the worker. It is the same shape as the
+  gateway's `index.html`: no inline script, the nonce reaching `style-src` only.
+*/
+async function pwaUnderGatewayPolicy() {
+  const goSource = readFileSync(join(REPO, "sidecars/remote/serve/security.go"), "utf8");
+  const body = /func csp\(nonce string\) string \{([\s\S]*?)\n\}/.exec(goSource)?.[1];
+  const literals = [...(body ?? "").matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((m) => m[1]);
+  if (literals.length < 2) throw new Error("could not read csp() out of security.go");
+  const policy = literals.join("NONCE");
+  for (const directive of ["manifest-src 'self'", "worker-src 'self'"]) {
+    if (!policy.includes(directive)) throw new Error("the gateway policy has no `" + directive + "`");
+  }
+
+  const publicDir = join(SHELL, "public");
+  const probeJs = `
+    window.__pwa = { violations: [], ready: false, error: null };
+    document.addEventListener("securitypolicyviolation", (e) =>
+      window.__pwa.violations.push(e.violatedDirective + " " + e.blockedURI));
+    navigator.serviceWorker.register("/sw.js", { scope: "/" })
+      .then(() => navigator.serviceWorker.ready)
+      .then((reg) => { window.__pwa.scope = reg.scope; window.__pwa.active = !!reg.active; window.__pwa.ready = true; })
+      .catch((e) => { window.__pwa.error = String(e); window.__pwa.ready = true; });
+  `;
+  const probeHtml =
+    '<!doctype html><html><head><meta charset="UTF-8"><link rel="manifest" href="/manifest.webmanifest">' +
+    '<link rel="apple-touch-icon" href="/icons/apple-touch-icon-180.png"></head><body>' +
+    '<script src="/probe.js"></script></body></html>';
+  const sw = readFileSync(join(publicDir, "sw.js"), "utf8")
+    .replace("__BUILD_ID__", "csp-gate")
+    .replace("__PRECACHE__", JSON.stringify(["/offline.html", "/offline.css"]));
+
+  const gateway = createServer((request, response) => {
+    const path = new URL(request.url, "http://127.0.0.1").pathname;
+    let body;
+    let type;
+    if (path === "/") [body, type] = [probeHtml, "text/html"];
+    else if (path === "/probe.js") [body, type] = [probeJs, "text/javascript"];
+    else if (path === "/sw.js") [body, type] = [sw, "text/javascript"];
+    else if (path === "/manifest.webmanifest") {
+      [body, type] = [readFileSync(join(publicDir, path)), "application/manifest+json"];
+    } else if (/^\/(offline\.(html|css)|icons\/[\w.-]+\.png)$/.test(path)) {
+      body = readFileSync(join(publicDir, path));
+      type = TYPES[extname(path)];
+    } else {
+      response.statusCode = 404;
+      response.end("not here");
+      return;
+    }
+    response.setHeader("Content-Security-Policy", policy.replace("NONCE", String(randomInt(1, 2 ** 48 - 1))));
+    response.setHeader("Content-Type", type);
+    response.setHeader("Cache-Control", "no-cache");
+    response.end(body);
+  });
+  await new Promise((ok) => gateway.listen(0, "127.0.0.1", ok));
+  try {
+    await send("Page.navigate", { url: `http://127.0.0.1:${gateway.address().port}/` }, sessionId);
+    const deadline = Date.now() + SURFACE_TIMEOUT;
+    while (!(await evaluate("window.__pwa?.ready === true").catch(() => false))) {
+      if (Date.now() > deadline) throw new Error("the worker never became ready");
+      await new Promise((ok) => setTimeout(ok, 100));
+    }
+    const probe = JSON.parse(await evaluate("JSON.stringify(window.__pwa)"));
+    if (probe.error) throw new Error("service worker registration failed: " + probe.error);
+    if (probe.violations.length > 0) throw new Error("refused: " + probe.violations.join(", "));
+    if (!probe.active) throw new Error("the worker registered but never activated");
+    if (!probe.scope.endsWith("/") || new URL(probe.scope).pathname !== "/") {
+      throw new Error("the worker scope is " + probe.scope + ", not /");
+    }
+    const manifest = await send("Page.getAppManifest", {}, sessionId);
+    const problems = (manifest.errors ?? []).filter((e) => e.critical);
+    if (problems.length > 0) throw new Error("manifest: " + problems.map((e) => e.message).join("; "));
+    if (!manifest.data) throw new Error("the browser loaded no manifest (manifest-src refused it?)");
+    if (JSON.parse(manifest.data).display !== "standalone") throw new Error("manifest is not standalone");
+    console.log("ok   pwa — manifest and service worker load under the gateway policy");
+  } catch (error) {
+    failed = true;
+    console.log("FAIL pwa — " + error.message);
+  } finally {
+    gateway.close();
+  }
+}
+
+await pwaUnderGatewayPolicy();
+
 socket.close();
 server.close();
 

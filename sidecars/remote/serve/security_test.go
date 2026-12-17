@@ -135,7 +135,7 @@ func TestSecurityHeadersOnEveryResponse(t *testing.T) {
 		for _, part := range []string{
 			"default-src 'none'", "script-src 'self' 'wasm-unsafe-eval'", "font-src 'self'",
 			"img-src 'self' data: blob:", "media-src 'self' blob:", "connect-src 'self'",
-			"worker-src 'self' blob:", "object-src 'none'", "base-uri 'self'",
+			"worker-src 'self' blob:", "manifest-src 'self'", "object-src 'none'", "base-uri 'self'",
 			"frame-ancestors 'none'", "form-action 'self'",
 		} {
 			if !strings.Contains(policy, part) {

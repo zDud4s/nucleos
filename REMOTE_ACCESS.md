@@ -64,6 +64,23 @@ changes nothing.
 Revoke a device in the same panel; its session stops at once for new requests and open streams are cut
 within `stream_max_seconds`. A device can also log itself out.
 
+## Instalar no telemóvel
+
+The remote page installs as an app, so it opens full screen from the home screen.
+
+1. Open the address on the phone. On Android (Chrome) press **Instalar** on the pairing screen. On an
+   iPhone or iPad open **Instalar** there, or use Share, then **Add to Home Screen**.
+2. Open the installed app and **pair inside it**. On iOS the installed app keeps its own storage and
+   cookies, apart from Safari, so a session paired in Safari is not carried over. Never copy one.
+3. Each device holds **its own passkey**. Register it in the installed app, after pairing, not in the
+   browser tab.
+4. **Changing the tailnet hostname invalidates the passkeys** (they belong to the address) and moves the
+   app to a new origin. Install and pair again, and register new passkeys.
+
+The address stays on **Tailscale Serve**, reachable only inside your tailnet. **Funnel is never used.**
+When a newer version is available an **Atualizar** button appears. Nothing reloads until you press it, and
+if the composer holds a draft it asks before discarding it.
+
 ## The owner level and passkeys
 
 The **Owner** level is an admin device that also reaches what only the host reached before. It is

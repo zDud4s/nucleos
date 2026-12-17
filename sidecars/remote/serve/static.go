@@ -16,6 +16,42 @@ const noncePlaceholder = "__CSP_NONCE__"
 // maxIndexBytes bounds index.html, which is read into memory to substitute the nonce.
 const maxIndexBytes = 4 << 20
 
+// staticTypes pins the Content-Type by extension: Go's mime package consults the OS registry, which
+// is not reliable for scripts and manifests (and nosniff makes a wrong type fatal in the browser).
+var staticTypes = map[string]string{
+	".css":   "text/css; charset=utf-8",
+	".html":  "text/html; charset=utf-8",
+	".js":    "text/javascript; charset=utf-8",
+	".wasm":  "application/wasm",
+	".woff2": "font/woff2",
+}
+
+// setStaticHeaders sets the type and caching of an existing static file, by its cleaned path. Anything
+// not listed keeps what http.ServeContent derives.
+func setStaticHeaders(h http.Header, p string) {
+	var contentType, cacheControl string
+	switch {
+	case p == "/sw.js", p == "/offline.html", p == "/offline.css":
+		// no-cache rather than no-store: the browser may revalidate and get a 304.
+		contentType, cacheControl = staticTypes[path.Ext(p)], "no-cache"
+	case p == "/manifest.webmanifest":
+		contentType, cacheControl = "application/manifest+json", "no-cache"
+	case p == "/version.json":
+		contentType, cacheControl = "application/json", "no-cache"
+	case strings.HasPrefix(p, "/assets/"):
+		// Asset names carry a content hash, so a given URL never changes.
+		contentType, cacheControl = staticTypes[path.Ext(p)], "public, max-age=31536000, immutable"
+	case strings.HasPrefix(p, "/icons/"):
+		contentType, cacheControl = "image/png", "public, max-age=86400"
+	default:
+		return
+	}
+	if contentType != "" {
+		h.Set("Content-Type", contentType)
+	}
+	h.Set("Cache-Control", cacheControl)
+}
+
 // staticHandler serves the built web shell from the dist directory.
 type staticHandler struct {
 	fs http.FileSystem
@@ -48,6 +84,7 @@ func (s *staticHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		defer f.Close()
 		if st, serr := f.Stat(); serr == nil && st.Mode().IsRegular() {
+			setStaticHeaders(w.Header(), p)
 			http.ServeContent(w, r, st.Name(), st.ModTime(), f)
 			return
 		} else if serr == nil && st.IsDir() && s.serveDirIndex(w, r, p) {

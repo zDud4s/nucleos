@@ -41,7 +41,7 @@ func NonceFrom(ctx context.Context) string {
 func csp(nonce string) string {
 	return "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'nonce-" + nonce +
 		"'; font-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; " +
-		"worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+		"worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
 }
 
 // isDynamic reports whether a path is the authenticated surface, which must never be cached.
