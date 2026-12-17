@@ -755,6 +755,7 @@ pub(super) async fn gate_branch(
     if let Ok(Some(job)) = store::load(pool, job_id).await {
         super::worktree_heal::restore_links(&job.manifest.project_root, Path::new(worktree)).await;
     }
+    super::planned_routes::write(pool, job_id, branch, worktree).await;
     let head = head_of(worktree, ctx).await?;
     let io = |key, kind, recheck| VerifyIo {
         key,
