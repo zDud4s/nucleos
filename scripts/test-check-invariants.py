@@ -105,6 +105,18 @@ class ModuleMapShape(unittest.TestCase):
         self.assertEqual(len(found), 3, found)
         self.assertTrue(all("fix_module_map.py" in line for line in found))
 
+    def test_a_300_char_cell_passes_and_301_fails_naming_key_and_length(self):
+        cap = ci.MODULE_MAP_CELL_MAX_CHARS
+        self.assertEqual(cap, 300)
+        self.assertEqual(ci.map_shape_problems(self.text(f"| `a.rs` | {'x' * 300} |\n")), [])
+        found = ci.map_shape_problems(self.text(f"| `a.rs` | {'x' * 301} |\n"))
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("`a.rs`", found[0])
+        self.assertIn("301", found[0])
+        self.assertIn("cut the row to one sentence of responsibility", found[0])
+        # Characters, not bytes.
+        self.assertEqual(ci.map_shape_problems(self.text(f"| `a.rs` | {'é' * 300} |\n")), [])
+
     def test_normalize_joins_dedupes_sorts_and_leaves_the_rest(self):
         text = self.text("| `b.rs` | x |\n| `a.rs` | y |\n\n| `a.rs` | longer\nrow |\n")
         fixed = ci.normalize_map(text)

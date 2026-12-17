@@ -90,6 +90,43 @@ fn rust_files(dir: &Path) -> Vec<(String, PathBuf)> {
     found
 }
 
+/// The longest responsibility cell a map row may have, in characters (not bytes).
+const MODULE_MAP_CELL_MAX_CHARS: usize = 300;
+
+/// The problem with one map row (`| `path` | cell |`), or `None` when its cell fits the cap.
+///
+/// The cell is the text between the second `|` and the final `|`, stripped.
+fn row_cap_problem(line: &str) -> Option<String> {
+    let (key, rest) = line.strip_prefix("| `")?.split_once("` |")?;
+    let rest = rest.trim_end();
+    let cell = rest.strip_suffix('|').unwrap_or(rest).trim();
+    let length = cell.chars().count();
+    (length > MODULE_MAP_CELL_MAX_CHARS).then(|| {
+        format!(
+            "core/MODULE_MAP.md row `{key}` has a responsibility cell of {length} characters \
+             (max {MODULE_MAP_CELL_MAX_CHARS}): cut the row to one sentence of responsibility; \
+             design notes belong in the file's //! comment"
+        )
+    })
+}
+
+#[test]
+fn a_row_cell_of_the_cap_passes_and_one_past_it_fails() {
+    let row = |n: usize| format!("| `a.rs` | {} |", "x".repeat(n));
+    assert_eq!(row_cap_problem(&row(MODULE_MAP_CELL_MAX_CHARS)), None);
+    let problem = row_cap_problem(&row(MODULE_MAP_CELL_MAX_CHARS + 1))
+        .expect("a cell one past the cap should be flagged");
+    assert!(
+        problem.contains("`a.rs`") && problem.contains("301 characters"),
+        "{problem}"
+    );
+    // Characters, not bytes: 300 two-byte characters are within the cap.
+    assert_eq!(
+        row_cap_problem(&format!("| `a.rs` | {} |", "é".repeat(300))),
+        None
+    );
+}
+
 #[test]
 fn the_module_map_matches_the_files_on_disk() {
     let manifest_dir = core_root();
@@ -102,7 +139,7 @@ fn the_module_map_matches_the_files_on_disk() {
     // changelog) must not be able to vouch for a file that has no row in the map itself.
     let whole = fs::read_to_string(&map_path).expect("the module map should be readable");
     let mut in_map = false;
-    let mapped_files = whole
+    let map_rows = whole
         .lines()
         .filter(|line| {
             if let Some(heading) = line.strip_prefix("## ") {
@@ -110,6 +147,14 @@ fn the_module_map_matches_the_files_on_disk() {
             }
             in_map
         })
+        .collect::<Vec<_>>();
+    let too_long = map_rows
+        .iter()
+        .filter_map(|line| row_cap_problem(line))
+        .collect::<Vec<_>>();
+    assert!(too_long.is_empty(), "{}", too_long.join("\n"));
+    let mapped_files = map_rows
+        .into_iter()
         .filter_map(|line| {
             let field = line.strip_prefix("| `")?.split_once("` |")?.0;
             field.ends_with(".rs").then_some(field.to_owned())

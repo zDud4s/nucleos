@@ -92,6 +92,29 @@ def row_key(line):
     return line[3:].partition("` |")[0]
 
 
+MODULE_MAP_CELL_MAX_CHARS = 300
+
+
+def row_cell(line):
+    """The responsibility cell of a row: the text between the second `|` and the final `|`, stripped."""
+    cell = line.rstrip("\r").partition("` |")[2].rstrip()
+    if cell.endswith("|"):
+        cell = cell[:-1]
+    return cell.strip()
+
+
+def row_cap_problem(line):
+    """A problem line when the row's cell is over `MODULE_MAP_CELL_MAX_CHARS` characters, else None."""
+    length = len(row_cell(line))
+    if length <= MODULE_MAP_CELL_MAX_CHARS:
+        return None
+    return (
+        f"core/MODULE_MAP.md row `{row_key(line)}` has a responsibility cell of {length} characters "
+        f"(max {MODULE_MAP_CELL_MAX_CHARS}): cut the row to one sentence of responsibility; "
+        "design notes belong in the file's //! comment"
+    )
+
+
 def normalize_map(text):
     """The map text with its row block joined to one row per line, deduped and sorted by path.
 
@@ -139,6 +162,9 @@ def map_shape_problems(text):
         if not line.endswith("|"):
             problems.append(f"core/MODULE_MAP.md row `{row_key(line)}` does not end with `|`: {fix}")
         keys.append(row_key(line))
+        too_long = row_cap_problem(line)
+        if too_long:
+            problems.append(too_long)
     seen = set()
     for key in keys:
         if key in seen:
