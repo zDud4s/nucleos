@@ -496,6 +496,87 @@ mod tests {
             .to_path_buf()
     }
 
+    /// Written by the daemon into tree branch worktrees only, and git-excluded: the routes that
+    /// sibling branches of the tree will add but have not landed yet.
+    const PLANNED_ROUTES_FILE: &str = ".nucleos-planned-routes.json";
+
+    #[derive(serde::Deserialize)]
+    struct PlannedRoutes {
+        routes: Vec<PlannedRoute>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct PlannedRoute {
+        route: String,
+    }
+
+    /// The unmatched calls that no planned route accounts for.
+    ///
+    /// A missing or unparsable file tolerates nothing, which is what keeps the gate as strict on
+    /// `master` as it was.
+    fn unplanned(root: &Path, unmatched: &[Call]) -> Vec<Call> {
+        let planned: Vec<Vec<String>> = std::fs::read_to_string(root.join(PLANNED_ROUTES_FILE))
+            .ok()
+            .and_then(|text| serde_json::from_str::<PlannedRoutes>(&text).ok())
+            .map(|file| file.routes.iter().map(|r| segments(&r.route)).collect())
+            .unwrap_or_default();
+        unmatched
+            .iter()
+            .filter(|call| {
+                let asked = segments(&call.path);
+                !planned.iter().any(|route| fits(&asked, route))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn call(path: &str) -> Call {
+        Call {
+            path: path.to_string(),
+            file: "shell/src/x.ts".to_string(),
+            line: 1,
+        }
+    }
+
+    /// A checkout holding a planned-routes file that names `/runs/{}/diff`.
+    fn tree_branch() -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("a temp dir");
+        std::fs::write(
+            root.path().join(PLANNED_ROUTES_FILE),
+            r#"{"branch": "tree/x/shell", "routes": [{"route": "/runs/{}/diff", "branch": "tree/x/core"}]}"#,
+        )
+        .expect("a file");
+        root
+    }
+
+    #[test]
+    fn a_planned_route_is_tolerated_inside_a_tree_branch() {
+        let root = tree_branch();
+        assert!(unplanned(root.path(), &[call("/runs/{}/diff")]).is_empty());
+    }
+
+    #[test]
+    fn without_the_planned_routes_file_the_same_call_still_fails() {
+        let root = tempfile::tempdir().expect("a temp dir");
+        let calls = [call("/runs/{}/diff")];
+        assert_eq!(unplanned(root.path(), &calls), calls.to_vec());
+    }
+
+    #[test]
+    fn a_route_no_planned_branch_owns_still_fails() {
+        let root = tree_branch();
+        let calls = [call("/runs/{}/log"), call("/runs/{}")];
+        assert_eq!(unplanned(root.path(), &calls), calls.to_vec());
+    }
+
+    #[test]
+    fn an_unparsable_planned_routes_file_tolerates_nothing() {
+        let root = tempfile::tempdir().expect("a temp dir");
+        std::fs::write(root.path().join(PLANNED_ROUTES_FILE), "{\"routes\": [").expect("a file");
+        let calls = [call("/runs/{}/diff")];
+        assert_eq!(unplanned(root.path(), &calls), calls.to_vec());
+    }
+
     /// **The gate this module exists to be**, run against the repository it ships in.
     ///
     /// A screen calling a route the daemon does not serve compiles, ships, and fails in front of
@@ -517,10 +598,11 @@ mod tests {
             found.matched,
             found.calls,
         );
+        // Inside a tree branch a sibling may not have landed its route yet; see [`unplanned`].
+        let unserved = unplanned(&root, &found.unmatched);
         assert!(
-            found.unmatched.is_empty(),
-            "the shell asks for routes this daemon does not serve: {:?}",
-            found.unmatched,
+            unserved.is_empty(),
+            "the shell asks for routes this daemon does not serve: {unserved:?}",
         );
         // Every call site lands in exactly one pile. A call that fell out of all four would be one
         // this module read and then said nothing about, which is the one outcome its whole shape is

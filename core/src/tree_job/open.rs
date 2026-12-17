@@ -296,8 +296,9 @@ const REPORT_EXCLUDE: &str = "/.nucleos-*report.md";
 /// `workflow --sync` writes, and the classifier settings a run inherits from the project root.
 /// `info/exclude` only affects UNTRACKED files, so a repository that tracks any of these (this one
 /// tracks `.claude/hooks/ask_daemon.py`) keeps seeing its changes.
-const TREE_EXCLUDES: [&str; 5] = [
+const TREE_EXCLUDES: [&str; 6] = [
     REPORT_EXCLUDE,
+    "/.nucleos-planned-routes.json",
     "/.agents/",
     "/AGENTS.md",
     "/.claude/settings.json",
@@ -306,7 +307,7 @@ const TREE_EXCLUDES: [&str; 5] = [
 
 /// Adds [`TREE_EXCLUDES`] to the repository's `info/exclude`, which every worktree of the
 /// repository shares. Lines that are there already are not repeated.
-async fn exclude_reports(root: &str) -> Result<(), String> {
+pub(super) async fn exclude_reports(root: &str) -> Result<(), String> {
     let reported = git(root, &["rev-parse", "--git-path", "info/exclude"]).await?;
     // Git answers relative to the directory it ran in when the path is not absolute.
     let exclude = Path::new(root).join(reported);
