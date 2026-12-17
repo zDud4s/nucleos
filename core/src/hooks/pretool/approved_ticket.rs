@@ -95,7 +95,8 @@ pub(super) async fn gate(
 }
 
 /// An `allow` for an edit of `nucleos.tests.yaml` that only adds claims inside the run's own
-/// paths (see `additive_claims`); `None` for anything else, which then needs a ticket as before.
+/// paths, or resolves a merge as the union of both sides (see `additive_claims`); `None` for
+/// anything else, which then needs a ticket as before.
 async fn additive_claims_allow(
     state: &AppState,
     payload: &PreToolUsePayload,
@@ -114,34 +115,48 @@ async fn additive_claims_allow(
     let shared = crate::node_scope::project_limits(&state.pool, Some(project_id))
         .await
         .shared_files;
-    let claimed = match additive_claims::new_claims(
+    let lift = match additive_claims::new_claims(
         &payload.tool_name,
         &payload.tool_input,
         &current,
         Path::new(cwd),
         &owned,
         &shared,
-    ) {
-        Ok(claimed) => claimed,
+    )
+    .await
+    {
+        Ok(lift) => lift,
         Err(why) => {
             tracing::info!(run_id, %why, "tests.yaml edit is not purely additive: needs a ticket");
             return None;
         }
     };
-    let list = claimed.join(", ");
+    let (summary, reason) = match lift {
+        additive_claims::Lift::Claims(claimed) => {
+            let list = claimed.join(", ");
+            (
+                format!("additive claims only ({list})"),
+                format!("{target} only gains claims for {list}, inside this run's own paths"),
+            )
+        }
+        additive_claims::Lift::MergeUnion => (
+            "merge resolution keeping both sides".to_owned(),
+            format!("{target} only gains claims: it is the union of both sides of the merge"),
+        ),
+    };
     tracing::info!(
         run_id,
         tool = %payload.tool_name,
         action_class = "self-governing-file",
-        claimed = %list,
-        "pretooluse-decision: purely additive claims in nucleos.tests.yaml"
+        %summary,
+        "pretooluse-decision: purely additive edit of nucleos.tests.yaml"
     );
     let _ = crate::feed::append(
         &state.pool,
         None,
         "action_authorized",
         &format!(
-            "authorized {} of {target} for run {run_id}: additive claims only ({list})",
+            "authorized {} of {target} for run {run_id}: {summary}",
             payload.tool_name
         ),
         Some(run_id),
@@ -150,7 +165,7 @@ async fn additive_claims_allow(
     .await;
     Some(Decision {
         decision: "allow".to_owned(),
-        reason: format!("{target} only gains claims for {list}, inside this run's own paths"),
+        reason,
     })
 }
 
