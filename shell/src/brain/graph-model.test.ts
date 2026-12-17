@@ -80,8 +80,9 @@ describe("buildModel folders", () => {
 
   it("leaves the graph unchanged while the Folder kind is off", () => {
     const off = filters({ nodeKinds: new Set(ALL_KINDS) });
-    const args = [graph([note(1)]), [known(7)], [], off, []] as const;
-    expect(buildModel(...args, folderTree())).toEqual(buildModel(...args));
+    const run = (folders?: Parameters<typeof buildModel>[5]) =>
+      buildModel(graph([note(1)]), [known(7)], [], off, [], folders);
+    expect(run(folderTree())).toEqual(run());
   });
 
   it("draws folder nodes and folder→item edges while the Folder kind is on", () => {
