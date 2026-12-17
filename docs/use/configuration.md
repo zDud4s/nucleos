@@ -168,6 +168,7 @@ These documents are listed on the Machine tab under their names. Only those not 
 | `verify` | `capacity` | 4 | Weight units that may run at once on the machine |
 | | `max_concurrent_units` | 3 | Verify and gate units at once, whatever their weight |
 | | `unit_timeout_seconds` | 1800 | Wall clock before a unit is killed |
+| | stall_window_seconds | 0 | A unit with no CPU and no output this long is killed and failed; 0 derives it from earlier runs |
 | | `cache_days` | 7 | Days a green unit stays reusable |
 | | `disk_cap_gb` | 60 | Ceiling on the machine's warm verification state |
 | | `aging_seconds` | 1800 | Wait before a queued request moves up one priority level |
