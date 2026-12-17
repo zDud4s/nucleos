@@ -320,6 +320,8 @@ pub(super) const TOOL_EFFECTS: &[(&str, ToolEffect)] = &[
     ("tree_launch", ToolEffect::Acts),
     // `Acts`: it changes what a queued start waits for, so the sweep may open its paid run.
     ("tree_pending_rebase", ToolEffect::Acts),
+    // `Acts`: it queues a merge of the base into the caller's tree branch.
+    ("tree_merge_base", ToolEffect::Acts),
     ("tree_status", ToolEffect::ReadsOwn),
     ("triage_email", ToolEffect::Acts),
     // `Acts`: it deletes a branch and its worktree from the repository (a snapshot ref is kept).

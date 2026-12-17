@@ -61,6 +61,9 @@ use conflict::{conflict_attempts, park_if_unclaimed};
 #[cfg(test)]
 mod catchup_tests;
 mod gate_task;
+pub(super) mod resync;
+#[cfg(test)]
+mod resync_tests;
 
 /// How long the production gate waits for the verify queue.
 const GATE_WAIT: Duration = Duration::from_secs(900);
@@ -69,8 +72,8 @@ pub(super) const RESOLVER_GRACE: Duration = Duration::from_secs(15 * 60);
 
 /// What a gate measured for one branch. `Err` from a [`GateFn`] means nothing was measured (see
 /// [`NotMeasured`]), so the branch stays where it was. `retry::apply_gate_answer` records it:
-/// `Green` and `Red` as measured, `NothingRan` as green unmeasured, `Inherited` as green with the
-/// base's incident named.
+/// `Green` and `Red` as measured, `NothingRan` as green unmeasured, `Inherited` as green with its
+/// note named, `BaseRed` as a hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum GateVerdict {
     Green,
@@ -79,10 +82,15 @@ pub(super) enum GateVerdict {
     },
     /// The test map selects no unit for the branch's diff: nothing ran, so nothing could fail.
     NothingRan,
-    /// Red, but every failed test is already red on the base, under the master incident `note`
-    /// names (`verify::inherit::inherited_red`): not the branch's failure, so no fix is spent on it.
+    /// Red, but passed: quarantined flakes, or the tests the node declared `red_expected`.
     Inherited {
         note: String,
+    },
+    /// Red on what the base already has, outside the branch's diff: the branch is held for the base
+    /// (`inherited_wait`), neither green nor the branch's failure.
+    BaseRed {
+        note: String,
+        base_sha: Option<String>,
     },
 }
 
@@ -348,7 +356,7 @@ async fn branch_step(
         "building" | "fixing" | "reviewing" => at_work(state, job, name, gate, parks).await,
         // A manual transition or a restart mid-gate leaves `gating` with no gate in flight:
         // (re)start it. `spawn_gate` is a no-op while one is already running for the branch.
-        "gating" => {
+        "gating" if !super::inherited_wait::is_held(branch) => {
             let backing_off = super::retry::gate_backing_off(&branch.extra);
             if let Some(gate) = gate
                 && !backing_off
@@ -357,6 +365,7 @@ async fn branch_step(
             }
             Ok(())
         }
+        "gating" => resync::held_step(state, job, name, parks).await,
         "red" => red(state, job, name, parks).await,
         "green" => merge(state, job, name, parks).await,
         _ => Ok(()),
@@ -2342,22 +2351,35 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn an_inherited_red_turns_the_branch_green_without_spending_a_fix() {
+    async fn an_inherited_red_holds_the_branch_without_spending_a_fix() {
         const JOB: &str = "drv-inherited";
         const NODE: &str = "api-node";
         let fx = Fixture::new().await;
         gated_job(&fx, JOB, NODE).await;
-        let gate = FakeGate::answering(vec![GateVerdict::Inherited {
+        let gate = FakeGate::answering(vec![GateVerdict::BaseRed {
             note: "incident #4 (open, nobody has claimed it)".to_owned(),
+            base_sha: Some("abc123".to_owned()),
         }]);
 
         fx.tick(JOB, &gate).await;
         wait_calls(&gate, 1).await;
-        fx.wait_branch_state(JOB, "api", "green").await;
+        let mut api = fx.branch(JOB, "api").await;
+        for _ in 0..200 {
+            if super::super::inherited_wait::is_held(&api) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            api = fx.branch(JOB, "api").await;
+        }
 
-        let api = fx.branch(JOB, "api").await;
+        assert!(super::super::inherited_wait::is_held(&api), "{}", api.state);
+        assert_eq!(
+            api.extra[super::super::inherited_wait::MARKER]["base_sha"],
+            json!("abc123")
+        );
+        assert!(api.fix_attempts.is_empty(), "the fix cap is untouched");
         let last = api.gates.last().expect("the verdict is recorded");
-        assert_eq!(last["verdict"], json!("green"));
+        assert_eq!(last["verdict"], json!("inherited"));
         assert!(
             last["inherited"]
                 .as_str()
@@ -2374,7 +2396,7 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(fixes, 0, "no fix is spent on the base's red");
         fx.tick(JOB, &gate).await;
-        assert_eq!(fx.requests().await, 1, "the branch goes on to its merge");
+        assert_eq!(fx.requests().await, 0, "a held branch is not merged");
         assert_eq!(gate.calls().len(), 1);
         assert_eq!(count_of(&fx, "decisions").await, 0, "nobody was asked");
     }

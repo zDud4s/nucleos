@@ -100,6 +100,10 @@ pub fn apply_transition(branch: &mut Branch, to: &str) -> Result<(), EngineError
             to: to.to_owned(),
         });
     }
+    // A hold belongs to the gate that set it: only parking and resuming carry it over.
+    if to != "parked" && branch.state != "parked" {
+        branch.extra.remove(super::inherited_wait::MARKER);
+    }
     branch.state = to.to_owned();
     Ok(())
 }

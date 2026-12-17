@@ -390,6 +390,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "POST",
+        path: "/trees/{id}/merge-base",
+        purpose: "Post merge base.",
+        body: Body::Shapeless("MergeBody"),
+        handler: "post_merge_base",
+    },
+    RouteEntry {
+        method: "POST",
         path: "/trees/{id}/nodes/{node}/transition",
         purpose: "Post transition.",
         body: Body::Shapeless("TransitionBody"),

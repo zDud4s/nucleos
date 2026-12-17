@@ -889,6 +889,26 @@ impl NucleosTools {
     }
 
     #[tool(
+        description = "Merge the current base of a branch of your tree job into that branch, \
+                       through the VCS queue, as the daemon. Use this INSTEAD OF running \
+                       `git merge` yourself: the VCS-queue hook stops a hand merge and makes you \
+                       ask a decision. It works on a branch held on a red inherited from its \
+                       base. Calling it again answers the same request (`replayed: true`) and \
+                       queues no second merge. 404 for a branch that is not in the tree, 409 \
+                       for a finished job or a branch that is not held."
+    )]
+    pub(super) async fn tree_merge_base(
+        &self,
+        Parameters(TreeMergeBaseParams { id, branch }): Parameters<TreeMergeBaseParams>,
+    ) -> String {
+        json_result(
+            self.client
+                .tree_merge_base(&id, &serde_json::json!({ "branch": branch }))
+                .await,
+        )
+    }
+
+    #[tool(
         description = "Answer an open tree decision (`d-…`), the same way the shell does: the \
                        parked branch resumes, or its node is relaunched with your answer. The \
                        answer is recorded with origin `conductor`. Owner-level: refused from a \

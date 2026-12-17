@@ -451,7 +451,8 @@ pub(super) async fn apply_gate_answer(
             output: summary.clone(),
         }),
         Err(NotMeasured::Running(_)) => return Ok(None),
-        Err(NotMeasured::Failed(_)) => ScopeVerdict::Unavailable,
+        // For a hold the value is never read: its own arm below records it.
+        Err(NotMeasured::Failed(_)) | Ok(GateVerdict::BaseRed { .. }) => ScopeVerdict::Unavailable,
     };
     let Some(mut job) = store::load(pool, job_id).await.map_err(|e| e.to_string())? else {
         return Ok(None);
@@ -617,6 +618,13 @@ pub(super) async fn apply_gate_answer(
                     }
                 }
             }
+        }
+        // The base's red: the branch waits for it, with no verdict, fix, decision or merge.
+        Ok(GateVerdict::BaseRed { note, base_sha }) => {
+            clear_load_wait(&mut held.extra);
+            held.extra.remove(GATE_FAILURES);
+            let at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, false);
+            super::inherited_wait::hold(held, &note, base_sha.as_deref(), &at)?;
         }
         answer => {
             // An infrastructure red keeps its repeat count: `infra_red_step` (the red step) caps it,
