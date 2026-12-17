@@ -768,6 +768,7 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
     env.extend(executor.warm_env(&claimed).await);
     env.extend(executor.gate_env(&claimed).await);
     env.extend(crate::verify::skip_clippy::env(&executor.pool, claimed.id).await);
+    env.extend(crate::verify::no_fail_fast::env(&executor.pool, claimed.id).await);
     let project_root = match claimed.project_id.as_deref() {
         Some(project) => crate::inspect::project_root(&executor.pool, project)
             .await

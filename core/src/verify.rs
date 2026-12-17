@@ -22,6 +22,7 @@ pub mod gate_crates;
 pub mod guard;
 pub mod ide_box;
 pub mod inherit;
+pub mod no_fail_fast;
 pub mod observe;
 pub mod plan;
 pub mod postgate;

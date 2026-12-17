@@ -58,7 +58,7 @@ def posix_bash() -> str:
 BASH = posix_bash()
 
 
-def drive(steps: str, workdir: Path, keep_going: bool = True) -> tuple[int, str]:
+def drive(steps: str, workdir: Path, keep_going: bool = True, no_fail_fast: str = "") -> tuple[int, str]:
     """Source gates.sh, run `steps`, print the summary; return (status, stdout and stderr as one).
 
     One stream, the way the daemon reads a gate. `TMPDIR` points at `workdir/tmp` so the test can
@@ -75,7 +75,9 @@ def drive(steps: str, workdir: Path, keep_going: bool = True) -> tuple[int, str]
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             env=dict(os.environ, NUCLEOS_DEV_HOME=(workdir / "dev").as_posix(), TMPDIR=scratch.as_posix(),
-                     NUCLEOS_GATE_KEEP_GOING="1" if keep_going else "0"),
+                     NUCLEOS_GATE_KEEP_GOING="1" if keep_going else "0",
+                     # Set on every drive: the gate that runs this file may itself have it on.
+                     NUCLEOS_GATE_NO_FAIL_FAST=no_fail_fast),
             # Only a hung bash should hit this. Each drive forks bash, tee, tail and awk per step,
             # and Git-for-Windows fork emulation is slow on a loaded gate machine; there is no event
             # to wait on for a subprocess, so the bound is wide rather than tight. A fake step must
@@ -547,6 +549,180 @@ def test_a_real_compile_error_is_never_retried() -> None:
         assert status != 0 and "\nretry " not in output, (name, output[-2000:])
 
 
+FAKE_CARGO = """#!/bin/sh
+[ "$1 $2" = "nextest --version" ] && exit "$FAKE_NO_NEXTEST"
+echo "$*" >> "$FAKE_CALLS"
+"""
+
+
+def core_commands(no_fail_fast: str, nextest: bool) -> list[str]:
+    """Run the real `gates.sh core` against a fake `cargo`; the arguments of each test command."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        (work / "bin").mkdir()
+        cargo = work / "bin" / "cargo"
+        cargo.write_bytes(FAKE_CARGO.encode())
+        cargo.chmod(0o755)
+        calls = work / "calls"
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith("NUCLEOS_") and key != "CARGO_TARGET_DIR"}
+        env.update(NUCLEOS_DEV_HOME=(work / "dev").as_posix(), NUCLEOS_HEAVY_MAIN=work.as_posix(),
+                   NUCLEOS_HEAVY="0", NUCLEOS_BUILD_SLOTS="0", NUCLEOS_GATE_SKIP_CLIPPY="1",
+                   NUCLEOS_GATE_NO_FAIL_FAST=no_fail_fast, FAKE_CALLS=calls.as_posix(),
+                   FAKE_NO_NEXTEST="0" if nextest else "1")
+        # The fake goes first inside bash: Git's launcher puts its own directories ahead of an
+        # inherited search path.
+        script = 'cd "$1" && fake="$(cd "$2" && pwd)" && PATH="$fake:$PATH" exec bash scripts/gates.sh core'
+        done = subprocess.run([BASH, "-c", script, "core", ROOT.as_posix(), (work / "bin").as_posix()],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, timeout=600)
+        output = done.stdout.decode("utf-8", errors="replace")
+        assert calls.is_file(), output[-3000:]
+        found = [line for line in calls.read_text().splitlines()
+                 if line.startswith(("test ", "nextest run "))]
+    assert len(found) == 2, (found, output[-3000:])
+    return found
+
+
+def test_the_variable_selects_fail_fast_with_and_without_nextest() -> None:
+    for line in core_commands("1", nextest=True):
+        assert line.startswith("nextest run ") and "--no-fail-fast" in line and "--max-fail" not in line, line
+    for line in core_commands("", nextest=True):
+        assert line.startswith("nextest run ") and "--max-fail=1" in line and "--no-fail-fast" not in line, line
+    for line in core_commands("1", nextest=False):
+        assert line.startswith("test ") and "--no-fail-fast" in line.split(" -- ")[0], line
+    for line in core_commands("", nextest=False):
+        # Flags, not "fail": a path in the arguments may hold that word.
+        assert line.startswith("test ") and "--no-fail-fast" not in line and "--max-fail" not in line, line
+
+
+def drive_labelled(steps: list[tuple[str, int, str]], no_fail_fast: str = "1") -> tuple[int, str]:
+    """One fake step per (label, exit status, output), stopping at the first red as a gate does."""
+    with tempfile.TemporaryDirectory() as tmp:
+        script = ""
+        for n, (label, code, text) in enumerate(steps):
+            (Path(tmp) / f"out{n}").write_bytes(text.encode("utf-8"))
+            script += f's{n}() {{ cat out{n}; return {code}; }}\nrun "{label}" . s{n}\n'
+        return drive(script, Path(tmp), keep_going=False, no_fail_fast=no_fail_fast)
+
+
+def red_blocks(output: str) -> dict[str, list[str]]:
+    """`summary_blocks` of the failed steps alone, without the "not run" sections after them."""
+    return summary_blocks(output.split("\nnot run,", 1)[0])
+
+
+def nx(status: str, test: str) -> str:
+    return f"        {status} [   0.100s] nucleos-daemon::bin/nucleos-core {test}\n"
+
+
+def panic(test: str, path: str) -> str:
+    return f"    thread '{test}' (4242) panicked at {path}:12:5:\n    boom\n"
+
+
+def test_failed_tests_are_grouped_by_file_else_by_module() -> None:
+    text = (nx("FAIL", "a::tests::one") + panic("a::tests::one", "core\\src\\a.rs")
+            + nx("TRY 1 FAIL", "a::tests::two") + panic("a::tests::two", "core\\src\\a.rs")
+            + nx("TRY 2 FAIL", "a::tests::two")
+            + nx("TRY 1 FAIL", "f::flaky") + nx("FLAKY 2/2", "f::flaky")
+            + nx("TIMEOUT", "b::tests::slow") + nx("PASS", "b::tests::fine")
+            + "test c::tests::three ... FAILED\ntest c::tests::ok ... ok\n"
+            + "error: test run failed\n")
+    status, output = drive_labelled([("core: test", 100, text)])
+    assert status == 1, output[-2000:]
+    evidence = red_blocks(output)["core: test"]
+    assert evidence[:4] == ["failed tests: 4",
+                            "in core/src/a.rs: a::tests::one, a::tests::two",
+                            "in b::tests: slow",
+                            "in c::tests: three"], evidence
+    assert not any("more failed tests" in line for line in evidence), evidence
+
+    # Unset, the summary is what it always was.
+    status, output = drive_labelled([("core: test", 100, text)], no_fail_fast="")
+    assert status == 1 and "failed tests:" not in output, output[-2000:]
+
+
+def test_other_runners_name_their_failed_tests_too() -> None:
+    text = (" FAIL  src/a.test.ts > suite > does it\n"
+            "test at test/n.test.js:3:1\n✖ node case (1.2ms)\n"
+            "--- FAIL: TestGo (0.00s)\n    g_test.go:9: nope\nFAIL\tsidecars/x\t0.1s\n")
+    _, output = drive_labelled([("shell: test", 1, text)])
+    evidence = red_blocks(output)["shell: test"]
+    assert evidence[:4] == ["failed tests: 3", "in src/a.test.ts: suite > does it",
+                            "in test/n.test.js: node case", "in g_test.go: TestGo"], evidence
+
+
+def test_a_long_list_is_capped_and_fits_the_daemons_tail() -> None:
+    def many(count: int, long: str) -> str:
+        return "".join(nx("FAIL", f"area{i % 7}::{long}::case_{i:03d}") for i in range(count))
+
+    skipped = [(f"sidecars/number-{i}: test", 0, "") for i in range(20)]
+    for long in ("tests", "a_very_long_module_name_" * 6):
+        status, output = drive_labelled(
+            [("core: invariants", 100, many(45, long)), ("core: test", 100, many(200, long)), *skipped])
+        assert status == 1, output[-2000:]
+        summary = "\ngates FAILED:\n" + output.split("\ngates FAILED:\n", 1)[1]
+        assert len(summary.encode("utf-8")) <= TAIL, len(summary.encode("utf-8"))
+        blocks = red_blocks(output)
+        for label, total in (("core: invariants", 45), ("core: test", 200)):
+            evidence = blocks[label]
+            assert evidence[0] == f"failed tests: {total}", evidence
+            named = sum(len(line.split(": ", 1)[1].split(", ")) for line in evidence if line.startswith("in "))
+            assert 0 < named <= 30, (named, evidence)
+            assert f"... and {total - named} more failed tests not named" in evidence, evidence
+            if long == "tests":
+                assert named == 30, (named, evidence)
+
+
+def test_red_invariant_tests_do_not_skip_core_test_but_a_compile_error_does() -> None:
+    red = ("core: invariants", 100, nx("FAIL", "test_wiring::file_size"))
+    after = [("core: test", 0, "suite ran\n"), ("fake: later", 0, "")]
+    status, output = drive_labelled([red, *after])
+    assert status == 1 and "\nok   core: test\n" in output and "\nskip fake: later\n" in output, output[-2000:]
+    status, output = drive_labelled([red, *after], no_fail_fast="")
+    assert "\nskip core: test\n" in output, output[-2000:]
+    broken = ("core: invariants", 101, "error[E0432]: x\n" + COULD_NOT)
+    status, output = drive_labelled([broken, *after])
+    assert "\nskip core: test\n" in output, output[-2000:]
+    status, output = drive_labelled([("core: clippy", 101, "error: x\n"), *after])
+    assert "\nskip core: test\n" in output, output[-2000:]
+
+
+def test_a_partial_pass_is_run_again_in_full_only_under_the_variable() -> None:
+    steps = r"""
+unset NUCLEOS_HEAVY_FULL
+suite() {
+  echo x >> calls
+  echo "full=${NUCLEOS_HEAVY_FULL-unset}"
+  if [ "${NUCLEOS_HEAVY_FULL:-}" = 1 ]; then echo "whole suite"; return "$(cat full-status)"; fi
+  echo "heavy: PARTIAL pass - only 2 previously failing tests re-ran"
+  return "$(cat first-status)"
+}
+run "core: test" . suite
+echo "after full=${NUCLEOS_HEAVY_FULL-unset}"
+"""
+
+    def go(first: int, full: int, var: str) -> tuple[int, str, int]:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "first-status").write_text(str(first))
+            (Path(tmp) / "full-status").write_text(str(full))
+            status, output = drive(steps, Path(tmp), no_fail_fast=var)
+            return status, output, len((Path(tmp) / "calls").read_text().split())
+
+    for full, want in ((0, 0), (1, 1), (75, 75)):
+        status, output, calls = go(0, full, "1")
+        assert (status, calls) == (want, 2), (full, status, calls, output[-2000:])
+        assert "\nfull=1\nwhole suite\n" in output and "\nafter full=unset\n" in output, output[-2000:]
+    status, output, calls = go(1, 0, "1")
+    assert (status, calls) == (1, 1), ("a red narrowed run stays red", status, calls, output[-2000:])
+    status, output, calls = go(0, 1, "")
+    assert (status, calls) == (0, 1) and "note core: test: PARTIAL pass" in output, output[-2000:]
+
+
+test_the_variable_selects_fail_fast_with_and_without_nextest()
+test_failed_tests_are_grouped_by_file_else_by_module()
+test_other_runners_name_their_failed_tests_too()
+test_a_long_list_is_capped_and_fits_the_daemons_tail()
+test_red_invariant_tests_do_not_skip_core_test_but_a_compile_error_does()
+test_a_partial_pass_is_run_again_in_full_only_under_the_variable()
 test_a_compile_failure_carries_its_diagnostic_above_the_untouched_tail()
 test_only_the_first_compile_failure_gets_a_diagnostic_so_the_summary_stays_small()
 test_an_sccache_failure_alone_is_retried_once_and_the_retry_decides()

@@ -3,6 +3,7 @@
 
 use sqlx::SqlitePool;
 
+use super::failed_list;
 use super::report::parse_report;
 
 /// The longest digest of failing lines kept on a gate entry.
@@ -20,13 +21,16 @@ fn is_failure_line(line: &str) -> bool {
         || line.contains("panicked at")
 }
 
-/// The failing lines of the whole `output`, in order, without repeats, at most `FAILURES_MAX` bytes.
-/// Empty when the log names no failure.
+/// The failed tests of the whole `output` grouped by file (`failed_list`, which has its own cap),
+/// then its other failing lines, in order, without repeats, while the digest stays within
+/// `FAILURES_MAX` bytes. Empty when the log names no failure.
 pub(super) fn failure_digest(output: &str) -> String {
     let mut seen: Vec<&str> = Vec::new();
-    let mut digest = String::new();
+    let mut digest = failed_list::of_output(output);
+    let listed = !digest.is_empty();
     for line in output.lines().map(str::trim).filter(|l| is_failure_line(l)) {
-        if seen.contains(&line) {
+        // A line naming one test says nothing the list does not.
+        if seen.contains(&line) || (listed && !failed_list::parsed_names(line).is_empty()) {
             continue;
         }
         seen.push(line);
@@ -77,9 +81,12 @@ pub(super) fn passed_tests(output: &str) -> Vec<String> {
     passed
 }
 
-/// The names of the tests that failed in the whole `output`.
+/// The names of the tests that failed in the whole `output` (libtest and nextest lines), at most
+/// `TESTS_MAX`.
 pub(super) fn failed_tests(output: &str) -> Vec<String> {
-    tests_ending(output, "FAILED")
+    let mut names = failed_list::parsed_names(output);
+    names.truncate(TESTS_MAX);
+    names
 }
 
 /// The test names a gate entry kept under `key` (`"passed"` or `"failed_tests"`).
@@ -122,16 +129,24 @@ pub fn final_gate(manifest: &super::model::Manifest) -> Option<FinalGate> {
 }
 
 /// The findings a fix relaunch or an inbox question shows: the failing lines first, then as much of
-/// the log tail as `max` leaves room for.
+/// the log tail as `max` leaves room for. A list of failed tests is never cut, even past `max` (it
+/// has its own cap), and the tail does not repeat it.
 pub(super) fn findings(failures: &str, log_tail: &str, max: usize) -> String {
-    if failures.is_empty() || log_tail.contains(failures) {
+    let listed = failed_list::has_list(failures);
+    let shown = log_tail.contains(failures) && (!listed || log_tail.len() <= max);
+    if failures.is_empty() || shown {
         return keep_end(log_tail, max);
     }
     let head = format!("Failing:\n{failures}\n\nLog tail:\n");
     if head.len() >= max {
-        return keep_end(&head, max);
+        return if listed { head } else { keep_end(&head, max) };
     }
-    format!("{head}{}", keep_end(log_tail, max - head.len()))
+    let rest = if listed {
+        failed_list::without_lists(log_tail)
+    } else {
+        log_tail.to_owned()
+    };
+    format!("{head}{}", keep_end(&rest, max - head.len()))
 }
 
 fn keep_end(text: &str, max: usize) -> String {
@@ -240,7 +255,24 @@ mod tests {
         log.push_str(&"filler line\n".repeat(2000));
         log.push_str("FAIL core: test\n");
         let digest = failure_digest(&log);
-        assert_eq!(digest, "test tree_job::a::b ... FAILED\nFAIL core: test");
+        assert_eq!(
+            digest,
+            "failed tests: 1\nin tree_job::a: b\nFAIL core: test"
+        );
+    }
+
+    #[test]
+    fn a_long_list_of_failed_tests_reaches_the_findings_whole() {
+        let log: String = (0..40)
+            .map(|n| format!("        FAIL [ 0.010s] nucleos-core m::tests::{n:0>60}\n"))
+            .collect();
+        let digest = failure_digest(&log);
+        assert!(digest.len() > FAILURES_MAX, "{}", digest.len());
+        assert!(digest.starts_with("failed tests: 40\nin m: "), "{digest}");
+        assert!(digest.ends_with("... and 10 more failed tests not named"));
+        let out = findings(&digest, &log, 500);
+        assert!(out.contains(&digest), "{out}");
+        assert_eq!(failed_tests(&log).len(), 40);
     }
 
     #[test]
