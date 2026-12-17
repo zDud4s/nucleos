@@ -36,6 +36,10 @@ const RECORD_KEY: &str = "stalled";
 /// Marks the episode announced on the feed: `{"at": <updated_at the check left>}`. While the job
 /// carries that `updated_at` only the detector has touched it, so the episode goes on.
 const ANNOUNCED_KEY: &str = "stalled_announced";
+/// How long a same-signature match keeps suppressing the feed line. The signature holds branch names
+/// and states only, so a tree that moved some other way and stalled again on the same blockers would
+/// otherwise never be announced again: a stuck tree is re-announced at most once a day.
+const ANNOUNCE_SIG_TTL_SECS: i64 = 24 * 60 * 60;
 
 /// The question the owner was asked about this stall episode, on `manifest.extra`:
 /// `{"at": <updated_at the job carries after the ask>, "asks": n, "sig": <blocker signature>,
@@ -178,19 +182,33 @@ fn nudges_spent(job: &TreeJob) -> i64 {
 
 /// Whether this stall episode already has its feed line: the job has not changed since the detector
 /// last wrote it. Any other change is progress and ends the episode.
-fn announced(job: &TreeJob) -> bool {
-    job.manifest
-        .extra
-        .get(ANNOUNCED_KEY)
-        .is_some_and(|mark| mark["at"].as_str() == Some(job.updated_at.as_str()))
+/// A rewrite that leaves the blocker signature `sig` as it was is still the same episode, but only
+/// for `ANNOUNCE_SIG_TTL_SECS` after the mark was written; an empty `sig` has nothing to compare and falls
+/// back to the `updated_at` rule alone. A mark without a readable `marked_at` never matches by `sig`.
+fn announced(job: &TreeJob, sig: &str, now: DateTime<Utc>) -> bool {
+    job.manifest.extra.get(ANNOUNCED_KEY).is_some_and(|mark| {
+        mark["at"].as_str() == Some(job.updated_at.as_str())
+            || (!sig.is_empty()
+                && mark["sig"].as_str() == Some(sig)
+                && mark["marked_at"]
+                    .as_str()
+                    .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                    .is_some_and(|at| {
+                        now - at.with_timezone(&Utc)
+                            < chrono::Duration::seconds(ANNOUNCE_SIG_TTL_SECS)
+                    }))
+    })
 }
 
-/// Marks the episode announced, at the `updated_at` the job now carries.
-fn mark_announced(job: &mut TreeJob) {
+/// Marks the episode announced, at the `updated_at` the job now carries, with its blocker signature
+/// and the wall-clock time `now` of the mark.
+fn mark_announced(job: &mut TreeJob, sig: &str, now: DateTime<Utc>) {
     let at = job.updated_at.clone();
-    job.manifest
-        .extra
-        .insert(ANNOUNCED_KEY.to_owned(), json!({ "at": at }));
+    let marked_at = now.to_rfc3339_opts(SecondsFormat::Secs, false);
+    job.manifest.extra.insert(
+        ANNOUNCED_KEY.to_owned(),
+        json!({ "at": at, "sig": sig, "marked_at": marked_at }),
+    );
 }
 
 /// The node the job waits for: the first branch still in play, else the root.
@@ -456,8 +474,21 @@ pub(super) async fn check(
             }
             None => {}
         }
+        // The owner answered the stall question (its decision is closed): that is the end of
+        // the episode, so a stall on the same blockers gets a line of its own. Taken once.
+        let answered = job
+            .manifest
+            .extra
+            .get(ASKED_KEY)
+            .is_some_and(|mark| mark["decision_id"].as_str().is_some());
+        if answered {
+            job.manifest.extra.remove(ANNOUNCED_KEY);
+            if let Some(mark) = job.manifest.extra.get_mut(ASKED_KEY) {
+                mark["decision_id"] = json!(null);
+            }
+        }
         // One feed line per stall episode, not one per rung.
-        if !reask && !announced(&job) {
+        if !reask && !announced(&job, &signature, now) {
             let line = format!(
                 "{}: the tree has not moved for {minutes} minutes: nothing runs and nobody is asked",
                 super::store::short_name(pool, &job).await
@@ -537,7 +568,7 @@ pub(super) async fn check(
                 );
             }
         }
-        mark_announced(&mut job);
+        mark_announced(&mut job, &signature, now);
         store::update(pool, &job).await.map_err(|e| e.to_string())?;
         question.map(|question| (node, question))
     };
@@ -576,7 +607,12 @@ async fn adopt_decision_time(
         mark["at"] = json!(at);
         mark["decision_id"] = json!(decision.id);
     }
-    mark_announced(&mut job);
+    // The decision write has no signature of its own: keep the one the question was asked with.
+    let sig = asked_mark(&job).map(|mark| mark.2).unwrap_or_default();
+    // The decision's own time is the check's `now`; fall back to the clock if it does not parse.
+    let marked_at = DateTime::parse_from_rfc3339(&decision.at)
+        .map_or_else(|_| Utc::now(), |at| at.with_timezone(&Utc));
+    mark_announced(&mut job, &sig, marked_at);
     store::update(&state.pool, &job)
         .await
         .map_err(|e| e.to_string())
@@ -698,12 +734,101 @@ mod episode_tests {
             created_at: "2026-01-01T00:00:00Z".to_owned(),
             updated_at: "2026-01-01T00:00:00Z".to_owned(),
         };
-        assert!(!announced(&job));
-        mark_announced(&mut job);
-        assert!(announced(&job));
+        let now = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(!announced(&job, "s1", now));
+        mark_announced(&mut job, "s1", now);
+        assert!(announced(&job, "s1", now));
         job.updated_at = "2026-01-01T01:00:00Z".to_owned();
-        assert!(!announced(&job), "progress ends the episode");
+        assert!(
+            announced(&job, "s1", now),
+            "a rewrite with the same blockers is still the same episode"
+        );
+        assert!(
+            !announced(&job, "s2", now),
+            "different blockers are a new episode"
+        );
         assert!(job.manifest.extra.contains_key(ANNOUNCED_KEY));
+
+        // The signature match expires after a day.
+        assert!(announced(&job, "s1", now + chrono::Duration::hours(23)));
+        assert!(!announced(&job, "s1", now + chrono::Duration::hours(25)));
+
+        // An old mark without `marked_at` never matches by signature.
+        let mut old = job.clone();
+        old.manifest.extra.insert(
+            ANNOUNCED_KEY.to_owned(),
+            serde_json::json!({ "at": "2026-01-01T00:00:00Z", "sig": "s1" }),
+        );
+        assert!(!announced(&old, "s1", now));
+
+        // An empty signature falls back to the `updated_at` rule alone.
+        let mut bare = job.clone();
+        bare.manifest.extra.remove(ANNOUNCED_KEY);
+        mark_announced(&mut bare, "", now);
+        assert!(announced(&bare, "", now));
+        bare.updated_at = "2026-01-01T02:00:00Z".to_owned();
+        assert!(!announced(&bare, "", now), "no signature, no carry-over");
+    }
+
+    /// One announced stall, then a rewrite that leaves the blockers alone. Returns the clock at the
+    /// rewrite.
+    async fn announced_then_rewritten(fx: &Fixture) -> DateTime<Utc> {
+        fx.seed_job(JOB, vec![code_branch("api", "green", None)], None)
+            .await;
+        let at = step(Utc::now());
+        check(&fx.state, JOB, at).await.unwrap();
+        assert_eq!(feed_lines(fx).await, 1);
+        let mut job = fx.job(JOB).await;
+        job.updated_at =
+            (at + chrono::Duration::seconds(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+        store::update(&fx.state.pool, &job).await.unwrap();
+        at
+    }
+
+    #[tokio::test]
+    async fn the_same_blockers_within_a_day_are_not_announced_again() {
+        let fx = Fixture::new().await;
+        let at = announced_then_rewritten(&fx).await;
+        check(&fx.state, JOB, at + chrono::Duration::hours(23))
+            .await
+            .unwrap();
+        assert_eq!(feed_lines(&fx).await, 1);
+    }
+
+    #[tokio::test]
+    async fn the_same_blockers_after_a_day_are_announced_again() {
+        let fx = Fixture::new().await;
+        let at = announced_then_rewritten(&fx).await;
+        check(&fx.state, JOB, at + chrono::Duration::hours(25))
+            .await
+            .unwrap();
+        assert_eq!(feed_lines(&fx).await, 2);
+    }
+
+    #[tokio::test]
+    async fn an_owner_answer_ends_the_episode_even_with_the_same_blockers() {
+        let fx = Fixture::new().await;
+        let at = announced_then_rewritten(&fx).await;
+        // The question was asked and its decision answered: the mark carries a decision id and no
+        // decision is open.
+        let mut job = fx.job(JOB).await;
+        let sig = job.manifest.extra[ANNOUNCED_KEY]["sig"].clone();
+        job.manifest.extra.insert(
+            super::ASKED_KEY.to_owned(),
+            serde_json::json!({
+                "at": "2000-01-01T00:00:00Z",
+                "asks": 1,
+                "sig": sig,
+                "decision_id": "answered-decision",
+            }),
+        );
+        store::update(&fx.state.pool, &job).await.unwrap();
+        check(&fx.state, JOB, at + chrono::Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(feed_lines(&fx).await, 2);
     }
 
     #[tokio::test]
@@ -733,16 +858,41 @@ mod episode_tests {
         check(&fx.state, JOB, at).await.unwrap();
         assert_eq!(feed_lines(&fx).await, 1);
 
-        // The tree moves: somebody else rewrites the job.
+        // The tree moves: somebody else rewrites the job, and it now waits on something else.
         let mut job = fx.job(JOB).await;
         // The detector stamped `updated_at = at` itself, so the mover must write a different value.
         job.updated_at =
             (at + chrono::Duration::seconds(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+        job.manifest.branches.get_mut("api").unwrap().state = "fixing".to_owned();
         store::update(&fx.state.pool, &job).await.unwrap();
 
         at = step(at);
         check(&fx.state, JOB, at).await.unwrap();
         assert_eq!(feed_lines(&fx).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_rewrite_with_the_same_blockers_does_not_post_the_line_again() {
+        let fx = Fixture::new().await;
+        fx.seed_job(JOB, vec![code_branch("api", "green", None)], None)
+            .await;
+
+        let mut at = step(Utc::now());
+        check(&fx.state, JOB, at).await.unwrap();
+        assert_eq!(feed_lines(&fx).await, 1);
+
+        // Several rewrites that change nothing the tree waits on, each followed by a quiet spell.
+        for second in 1..=3 {
+            let mut job = fx.job(JOB).await;
+            job.updated_at = (at + chrono::Duration::seconds(second))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+            store::update(&fx.state.pool, &job).await.unwrap();
+
+            at = step(at);
+            check(&fx.state, JOB, at).await.unwrap();
+        }
+
+        assert_eq!(feed_lines(&fx).await, 1);
     }
 
     #[tokio::test]
