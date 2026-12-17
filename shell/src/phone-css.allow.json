@@ -1,0 +1,11 @@
+{
+  "comment": "Justified exceptions to the phone CSS rules in phone-css.test.ts. Each entry names the rule number, the file (relative to shell/src), the exact selector and the reason. An entry that matches nothing fails the test, so the list cannot rot.",
+  "entries": [
+    {
+      "rule": 2,
+      "file": "quick-capture/quick-capture.css",
+      "selector": ".quick-capture",
+      "reason": "A separate small borderless desktop window, never rendered in the phone PWA; it has no dynamic toolbar to track."
+    }
+  ]
+}

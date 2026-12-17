@@ -155,6 +155,7 @@
   position: sticky;
   top: var(--space-4);
   max-height: calc(100vh - var(--space-6));
+  max-height: calc(100dvh - var(--space-6));
   overflow-y: auto;
   padding: var(--space-5);
   border: var(--hairline) solid var(--border);

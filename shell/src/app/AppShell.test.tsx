@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -253,5 +253,40 @@ describe("AppShell - the voice shortcuts", () => {
     await waitFor(() => expect(registrations()).toHaveLength(1));
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(registrations()).toHaveLength(1);
+  });
+});
+
+/* --------------------------------------------------------------- the phone shell -- */
+
+describe("AppShell - the phone shell", () => {
+  function phoneViewport(phone: boolean) {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: phone && query.includes("40rem"),
+      media: query,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    }));
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("mounts the rail and no bars on a wide screen", async () => {
+    phoneViewport(false);
+    const { container } = await renderApp({ initialPath: "/" });
+    await screen.findByRole("navigation", { name: "Sections" });
+    expect(container.querySelector(".nav")).not.toBeNull();
+    expect(container.querySelector(".topbar")).toBeNull();
+    expect(container.querySelector(".tabbar")).toBeNull();
+  });
+
+  it("mounts the top bar and the tab bar, and no rail, on a phone", async () => {
+    phoneViewport(true);
+    const { container } = await renderApp({ initialPath: "/" });
+    await waitFor(() => expect(container.querySelector(".tabbar")).not.toBeNull());
+    expect(container.querySelector(".topbar")).not.toBeNull();
+    expect(container.querySelector(".nav")).toBeNull();
+    expect(container.querySelector(".app-main-notched")).toBeNull();
   });
 });

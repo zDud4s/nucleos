@@ -182,7 +182,7 @@
 
 .sy-kpis {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(20rem, 100%), 1fr));
   gap: 0;
   /* One hairline strip, not a row of boxed cards: the tiles are facts of equal standing. */
   background: var(--surface);
@@ -560,7 +560,7 @@
 .sy-limits {
   --sy-limit-tracks: minmax(0, 1fr) 8.5rem;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(20rem, 100%), 1fr));
   gap: var(--space-4);
 }
 
@@ -1600,7 +1600,7 @@ p.sy-notify-pop {
 .sy-prefrow-control.sy-prefrow-pair {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  width: 19rem;
+  width: min(19rem, 100%);
   gap: var(--space-2);
 }
 

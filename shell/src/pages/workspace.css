@@ -719,7 +719,7 @@ button.ws-lead-door:hover {
 /* Panels in a row, stretched to one height (equal to `.ui-panel-grid`, with a fluid column count). */
 .ws-card-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(20rem, 100%), 1fr));
   gap: var(--section-gap);
   align-items: stretch;
 }

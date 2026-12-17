@@ -467,9 +467,12 @@
     border-color var(--t3-fast) var(--t3-ease);
 }
 
-.app-home-stats .ui-stat-link:hover .ui-stat {
-  transform: translateY(var(--t3-lift));
-  box-shadow: var(--shadow-lift);
+/* Hover lift only where there is a hovering pointer: on touch it sticks after a tap. */
+@media (hover: hover) and (pointer: fine) {
+  .app-home-stats .ui-stat-link:hover .ui-stat {
+    transform: translateY(var(--t3-lift));
+    box-shadow: var(--shadow-lift);
+  }
 }
 
 .app-home-stats .ui-stat-link:active .ui-stat {

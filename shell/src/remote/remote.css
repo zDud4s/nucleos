@@ -1,5 +1,6 @@
 .remote-pairing {
   min-height: 100vh;
+  min-height: 100dvh;
   display: grid;
   place-items: center;
   padding: 24px;
@@ -19,4 +20,34 @@
 
 .remote-pairing-form p {
   margin: 0;
+}
+
+/* The "no connection to the tower" strip: a label and one retry button, always fully usable even
+   while the page under it is dimmed (`.app-main[data-stale="true"]`, in app.css). */
+.tower-banner {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-overlay, 20);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3, 12px);
+  padding: var(--space-2, 8px) var(--space-3, 12px);
+  border-bottom: 1px solid var(--tone-danger-border, var(--border));
+  background: var(--tone-danger-bg, var(--surface));
+  color: var(--tone-danger-fg, var(--text));
+  font-size: var(--text-sm, 13px);
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.tower-banner button {
+  min-height: var(--hit-min, 2rem);
+}
+
+/* On a phone it hangs under the sticky top bar instead of at the very top. */
+@media (max-width: 40rem) {
+  .tower-banner {
+    top: calc(var(--topbar) + env(safe-area-inset-top, 0px));
+  }
 }

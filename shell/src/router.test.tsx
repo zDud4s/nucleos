@@ -4,7 +4,7 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider } from "@tanstack/react-router";
 import { NAV_PATHS } from "./app/nav";
 import { createAppQueryClient } from "./app/queryClient";
-import { PAGES, createAppRouter } from "./router";
+import { DETAIL_ROUTES, PAGES, createAppRouter } from "./router";
 import { Bench } from "./team/Bench";
 import { daemonFetch, daemonState, renderApp } from "./test/harness";
 
@@ -147,6 +147,21 @@ describe("the app router", () => {
     const paths = Object.values(byId).map((route) => route.fullPath);
     expect(paths).toContain("/teams/$teamId");
     expect(paths).toContain("/team-runs/$runId");
+  });
+
+  it("gives every detail route a parent for Back, and only System's view is a tab", () => {
+    const details = DETAIL_ROUTES.map((detail) => detail.path);
+    for (const detail of DETAIL_ROUTES) {
+      expect(detail.parent.startsWith("/")).toBe(true);
+      expect(detail.parent).not.toBe(detail.path);
+      const root = "/" + (detail.parent.split("/")[1] ?? "");
+      // The parent sits under a nav path, so Back always lands on a page the nav owns.
+      expect(NAV_PATHS).toContain(root);
+      // A parent is a nav path itself or a concrete detail pattern, never a dangling guess.
+      expect(NAV_PATHS.includes(detail.parent) || detail.parent.includes("$")).toBe(true);
+    }
+    expect(new Set(details).size).toBe(details.length);
+    expect(DETAIL_ROUTES.filter((detail) => detail.tab).map((detail) => detail.path)).toEqual(["/system/$view"]);
   });
 
   /**

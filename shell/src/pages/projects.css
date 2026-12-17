@@ -512,6 +512,7 @@
   margin: 0;
   padding: var(--space-3);
   max-height: max(20rem, calc(100vh - 14rem));
+  max-height: max(20rem, calc(100dvh - 14rem));
   overflow: auto;
   background: var(--surface-sunken);
   border: 1px solid var(--border);
@@ -694,6 +695,7 @@
   margin: 0;
   padding: var(--space-3);
   max-height: max(20rem, calc(100vh - 14rem));
+  max-height: max(20rem, calc(100dvh - 14rem));
   overflow: auto;
   font-family: var(--font-mono);
   font-size: var(--text-sm);

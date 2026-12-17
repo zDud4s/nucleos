@@ -42,8 +42,17 @@ export function useVisible(): boolean {
   const [visible, setVisible] = useState(() => document.visibilityState === "visible");
   useEffect(() => {
     const onChange = () => setVisible(document.visibilityState === "visible");
+    // `pagehide` closes streams before the page is frozen into the bfcache (iOS does not always
+    // fire `visibilitychange` first); `pageshow` reopens them on resume. Never `unload`.
+    const onHide = () => setVisible(false);
     document.addEventListener("visibilitychange", onChange);
-    return () => document.removeEventListener("visibilitychange", onChange);
+    window.addEventListener("pagehide", onHide);
+    window.addEventListener("pageshow", onChange);
+    return () => {
+      document.removeEventListener("visibilitychange", onChange);
+      window.removeEventListener("pagehide", onHide);
+      window.removeEventListener("pageshow", onChange);
+    };
   }, []);
   return visible;
 }

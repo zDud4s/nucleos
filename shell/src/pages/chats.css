@@ -826,6 +826,7 @@
   gap: var(--space-3);
   width: min(42rem, calc(100vw - 2 * var(--space-4)));
   max-height: min(36rem, calc(100vh - 6rem));
+  max-height: min(36rem, calc(100dvh - 6rem));
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: var(--space-4);
@@ -4827,4 +4828,15 @@ button.agent-card:hover {
   min-width: 0;
   overflow: hidden;
   padding-inline: var(--space-2);
+}
+
+/* Phone: the quota notch is not drawn, so the composer needs no right-hand gutter for Send, and it
+   rides above the on-screen keyboard (`--kb`, written on :root by the keyboard-inset hook). */
+@media (max-width: 40rem) {
+  .chats-composer,
+  .chats-detail-inner > .chats-composer-box {
+    padding-inline-end: 0;
+    max-width: var(--composer);
+    padding-bottom: var(--kb, 0px);
+  }
 }

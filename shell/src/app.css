@@ -27,6 +27,7 @@
   display: grid;
   grid-template-columns: auto 1fr;
   height: 100vh;
+  height: 100dvh;
   overflow: hidden;
 }
 
@@ -989,6 +990,7 @@
   --nav-mark-inset: calc(var(--nav-axis) - var(--space-2) - 1rem);
   width: 15rem;
   height: 100vh;
+  height: 100dvh;
   border-right: 1px solid var(--border);
   background: var(--surface);
 }
@@ -1232,6 +1234,7 @@
   flex-direction: column;
   width: 19rem;
   max-height: min(30rem, calc(100vh - 5.5rem));
+  max-height: min(30rem, calc(100dvh - 5.5rem));
   overflow: hidden;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
@@ -2358,6 +2361,7 @@
   display: grid;
   place-items: center;
   min-height: 100vh;
+  min-height: 100dvh;
   padding: var(--space-6);
   background: var(--bg);
 }
@@ -2545,3 +2549,94 @@
 
 /* The two quicklink cards and then the "Where to look next" list were here. The cards now are
    the doors (`StatCard to`), so the list that repeated the sidebar is gone. */
+
+/* ======================================================== phone shell (R5/R6) ==
+   Everything below applies only under 40rem (or to touch / no-hover devices), so a desktop window at
+   1200px and up renders exactly as before. The sibling `app/phone/phone.css` styles `.topbar`,
+   `.tabbar` and `.ui-sheet`; this block owns the frame they sit in. */
+
+@media (max-width: 40rem) {
+  html,
+  body {
+    overscroll-behavior: none;
+  }
+
+  /* One column: the rail is gone, the tab bar is fixed to the viewport, the page scrolls itself. */
+  .app-shell {
+    display: block;
+    height: 100vh;
+    height: 100dvh;
+  }
+
+  /* R6.1: no quota-notch strip on a phone (the notch is not rendered). The extra selectors outrank
+     the 60rem rule above and the per-page `:has()` opt-outs. */
+  .app-shell > main.app-main.app-main-notched {
+    padding-right: 0;
+  }
+
+  .app-shell > main.app-main {
+    height: 100%;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    /* Room for the fixed tab bar, so the last row is never under it. */
+    padding-bottom: calc(var(--tabbar) + env(safe-area-inset-bottom, 0px) + var(--space-3));
+  }
+
+  /* R6.2: the page gives up its 24px gutter. Side safe-area keeps a notch in landscape clear. */
+  .app-page {
+    padding-inline: max(var(--space-3), env(safe-area-inset-left, 0px))
+      max(var(--space-3), env(safe-area-inset-right, 0px));
+  }
+
+  /* R6.4: grids that asked for more than a phone has. */
+  .app-home-lead {
+    grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr));
+  }
+
+  /* R6.9: code never makes the page slide sideways. */
+  pre {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+}
+
+@media (pointer: coarse) {
+  /* R5.5: no double-tap wait on controls. */
+  button,
+  a,
+  [role="button"],
+  [role="tab"] {
+    touch-action: manipulation;
+  }
+
+  /* R5.6: a finger-sized row for the shell's own navigation. */
+  .nav-item {
+    min-height: var(--hit-min);
+  }
+
+  /* R6.7: keyboard hints mean nothing without a keyboard. */
+  .ws-tab-keys,
+  .ui-kbd,
+  .ui-kbd-group {
+    display: none;
+  }
+}
+
+@media (hover: none) {
+  /* R5.8: an action that only appears on hover is unreachable by touch. */
+  .row-action,
+  [data-reveal-on-hover] {
+    opacity: 1;
+  }
+}
+
+/* R4: the tower is unreachable. What is on screen is the last thing that loaded, so the page is
+   dimmed and cannot be acted on; the banner (`.tower-banner`, in `remote/remote.css`) stays usable.
+   Only present while the tower is down, so it never touches a normal desktop window. */
+.app-main[data-stale="true"] .app-page {
+  opacity: 0.55;
+}
+
+.app-main[data-stale="true"] .app-page :is(button, [role="button"], [type="submit"], input, textarea, select):not(.tower-banner *) {
+  pointer-events: none;
+}

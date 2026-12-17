@@ -1,7 +1,7 @@
 // @vitest-environment node
 // §spec novo-frontend
 import { describe, expect, it } from "vitest";
-import { NAV, NAV_ITEMS, NAV_PATHS, SYSTEM_ITEM, navItemForPath } from "./nav";
+import { NAV, NAV_ITEMS, NAV_PATHS, PHONE_TABS, SYSTEM_ITEM, navItemForPath } from "./nav";
 
 /**
  * The sidebar, checked as a table.
@@ -107,6 +107,13 @@ describe("the nav table", () => {
 
   it("answers with nothing for a path it does not own", () => {
     expect(navItemForPath("/runs/412")).toBeUndefined();
+  });
+
+  it("keeps the phone tabs real, unique and including waiting", () => {
+    const ids = NAV_ITEMS.map((item) => item.id);
+    for (const tab of PHONE_TABS) expect(ids).toContain(tab);
+    expect(new Set(PHONE_TABS).size).toBe(PHONE_TABS.length);
+    expect(PHONE_TABS).toContain("waiting");
   });
 
   it("no nav entry points at /errands", () => {

@@ -170,13 +170,20 @@ const BENCH_TAB_VALUES: readonly string[] = ["work", "decisions", "roster", "rou
 
 export { validateRunSearch };
 
-const DETAIL_ROUTES: {
+/**
+ * `parent` is where Back goes when there is no history to go back to: a nav path, or a detail path
+ * whose params (`$projectId`) are filled from the current location. `tab` marks `/system/$view`,
+ * a tab of System and not a detail, so the phone top bar draws no Back there.
+ */
+export const DETAIL_ROUTES: {
   path: string;
+  parent: string;
+  tab?: true;
   component: () => ReactNode;
   validateSearch?: (search: Record<string, unknown>) => unknown;
 }[] = [
-  { path: "/runs/$runId", component: RunDetail, validateSearch: validateRunDetailSearch },
-  { path: "/agents/$agentId", component: AgentDetail },
+  { path: "/runs/$runId", parent: "/runs", component: RunDetail, validateSearch: validateRunDetailSearch },
+  { path: "/agents/$agentId", parent: "/agents", component: AgentDetail },
   /*
     Adding a project has a route but draws a dialog: the roster, with the wizard on the shared
     `Modal` over it (owner's call 2026-10-09, overriding the earlier page-not-dialog reading of
@@ -184,9 +191,10 @@ const DETAIL_ROUTES: {
     to `/projects`. It sits under `/projects/` because that is what it is about, and cannot be confused with a
     project called `new`: that one would be `/projects/new/state`, three segments rather than two.
   */
-  { path: "/projects/new", component: NewProject },
+  { path: "/projects/new", parent: "/projects", component: NewProject },
   {
     path: "/projects/$projectId/$view",
+    parent: "/projects",
     component: Workspace,
     /*
       An optional number. Not validated into a range or checked against the daemon — a run id in a
@@ -218,6 +226,7 @@ const DETAIL_ROUTES: {
    */
   {
     path: "/projects/$projectId/inspect/$view",
+    parent: "/projects/$projectId/state",
     component: Projects,
     /*
       Where in the tree, and what was searched for. The page's header has always
@@ -240,10 +249,11 @@ const DETAIL_ROUTES: {
       under: someText(search.under),
     }),
   },
-  { path: "/chats/$chatId", component: Chats },
-  { path: "/council/$councilId", component: Council },
+  { path: "/chats/$chatId", parent: "/chats", component: Chats },
+  { path: "/council/$councilId", parent: "/council", component: Council },
   {
     path: "/teams/$teamId",
+    parent: "/teams",
     component: Bench,
     /*
       Which Bench tab is open, so "3 decisions" can link to `?tab=decisions` and a reload or Back
@@ -255,21 +265,21 @@ const DETAIL_ROUTES: {
       return typeof raw === "string" && BENCH_TAB_VALUES.includes(raw) ? { tab: raw } : {};
     },
   },
-  { path: "/team-runs/$runId", component: TeamRunDetail },
-  { path: "/mail/$emailId", component: MailDetail },
-  { path: "/web/pages/$pageId", component: WebTabs },
+  { path: "/team-runs/$runId", parent: "/teams", component: TeamRunDetail },
+  { path: "/mail/$emailId", parent: "/mail", component: MailDetail },
+  { path: "/web/pages/$pageId", parent: "/web", component: WebTabs },
   // The Archive tab of the Web page (Sessions is /web itself); a route of its own so the tab
   // survives a reload.
-  { path: "/web/archive", component: WebTabs },
+  { path: "/web/archive", parent: "/web", component: WebTabs },
   // The Sessions tab's old address; it only forwards.
-  { path: "/web/sessions", component: BrowserRedirect },
+  { path: "/web/sessions", parent: "/web", component: BrowserRedirect },
   // Old bookmarks and feed rows still point at /browser; it now only forwards to the tab.
-  { path: "/browser", component: BrowserRedirect },
-  { path: "/system/$view", component: System, validateSearch: validateSystemSearch },
+  { path: "/browser", parent: "/web", component: BrowserRedirect },
+  { path: "/system/$view", parent: "/system", tab: true, component: System, validateSearch: validateSystemSearch },
   // The inbox with one filter chosen (`$queue` is a `QUEUES` key or `other`); `?project=` lives in the search.
   // The recruit edit page: Waiting's "Edit…" on a `recruit:` item navigates here.
-  { path: "/waiting/recruit/$id", component: RecruitEdit },
-  { path: "/waiting/$queue", component: WaitingInbox, validateSearch: validateWaitingSearch },
+  { path: "/waiting/recruit/$id", parent: "/waiting", component: RecruitEdit },
+  { path: "/waiting/$queue", parent: "/waiting", component: WaitingInbox, validateSearch: validateWaitingSearch },
 ];
 
 /** The quick-capture window's page. Not a nav item: only the window the capture chord opens shows it. */

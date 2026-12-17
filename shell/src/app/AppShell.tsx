@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, type ReactNode } from "react";
 import { Outlet, useNavigate, useRouter, useRouterState } from "@tanstack/react-router";
 import { useAllChats } from "../data/chats";
 import { mostUrgentCapture, useOpenCaptures } from "../data/captures";
@@ -7,6 +7,11 @@ import { POLL } from "../data/poll";
 import { useProjects, useSystemHealth, wantsAttention } from "../data/system";
 import { useWaitingCount } from "../data/waiting";
 import { useHistoryNavigation } from "../lib/useHistoryNavigation";
+import { useIsPhone } from "../lib/useIsPhone";
+import { useKeyboardInset } from "../lib/useKeyboardInset";
+import { isRemote } from "../remote/host";
+import { useTowerLink } from "../remote/connection";
+import { TowerBanner } from "../remote/TowerBanner";
 import { unreadTotal } from "../lib/turns";
 import { PageTransition, PaletteProvider, usePaletteGroup, type PaletteGroup } from "../ui";
 import { AttentionHeartbeat } from "./AttentionHeartbeat";
@@ -29,6 +34,9 @@ import { SandboxBanner } from "./SandboxBanner";
 import { Sidebar } from "./Sidebar";
 import { UpdateNotice } from "./UpdateNotice";
 import { NAV_ITEMS } from "./nav";
+import { PageTitleProvider } from "./phone/page-title";
+import { TabBar } from "./phone/TabBar";
+import { TopBar } from "./phone/TopBar";
 
 /**
  * Everything that is true on every page.
@@ -101,6 +109,21 @@ function Frame() {
    * Voice page they would not exist until it was opened; see `data/hotkeys.ts`).
    */
   useHotkeyRegistration();
+  // Structure is decided here, appearance by CSS: the rail on a desktop, the top and tab bars on a
+  // phone — never both, so a hidden one is not still in the tab order.
+  const phone = useIsPhone();
+  const badges = {
+    proposals: waiting,
+    chats: chats.data === undefined ? undefined : unreadTotal(chats.data),
+    captures: captures.data === undefined ? undefined : captures.data.length,
+  };
+  const urgentCapture = mostUrgentCapture(captures.data);
+  const projectEntries = projects.data?.map((project) => ({
+    id: project.project_id,
+    mode: project.mode,
+    pending: project.open_review_items,
+  }));
+  const systemAlert = wantsAttention(health.data);
 
   return (
     <OverlayProvider>
@@ -110,7 +133,9 @@ function Frame() {
         draws what they did — see `Dictation.tsx`.
       */}
       <DictationProvider>
+      <PageTitleProvider>
       <div className="app-shell">
+        {phone ? <KeyboardInset /> : null}
         <AttentionHeartbeat />
         <DesktopNotifier />
         <BrowserBridge />
@@ -118,19 +143,12 @@ function Frame() {
         <PageDictationShortcuts />
         <Destinations />
         <GlobalSearch />
+        {phone ? null : (
         <Sidebar
-          urgentCapture={mostUrgentCapture(captures.data)}
-          badges={{
-            proposals: waiting,
-            chats: chats.data === undefined ? undefined : unreadTotal(chats.data),
-            captures: captures.data === undefined ? undefined : captures.data.length,
-          }}
-          projects={projects.data?.map((project) => ({
-            id: project.project_id,
-            mode: project.mode,
-            pending: project.open_review_items,
-          }))}
-          systemAlert={wantsAttention(health.data)}
+          urgentCapture={urgentCapture}
+          badges={badges}
+          projects={projectEntries}
+          systemAlert={systemAlert}
           besideSystem={
             <>
               <NotificationsDrawer />
@@ -178,6 +196,7 @@ function Frame() {
           <hr className="nav-rule" />
           <KillSwitchControl />
         </Sidebar>
+        )}
         {/*
           The gutter the contained notch stands in, reserved in BOTH modes. It used to be asked for
           only while the notch was contained, and that made moving the notch move the app: the page
@@ -186,7 +205,8 @@ function Frame() {
           The owner's call: moving the notch must not move anything else. With the notch floating
           the strip is empty — and on a maximised window it is still where the floating notch sits.
         */}
-        <main className="app-main app-main-notched">
+        <Main className={phone ? "app-main" : "app-main app-main-notched"}>
+          {phone ? <TopBar projects={projectEntries} /> : null}
           <SandboxBanner />
           {/*
             The notch, contained. Against the right edge of the window rather than inside the page,
@@ -194,17 +214,51 @@ function Frame() {
             is the edge the floating window hangs from too, so the drawing does not move between
             the two hosts.
           */}
-          <ContainedNotch />
+          {phone ? null : <ContainedNotch />}
           <div className="app-page">
             <PageTransition routeKey={section}>
               <Outlet />
             </PageTransition>
           </div>
-        </main>
+        </Main>
+        {phone ? (
+          <TabBar
+            badges={badges}
+            urgentCapture={urgentCapture}
+            systemAlert={systemAlert}
+            onOpenDecisions={openDecisions}
+          />
+        ) : null}
       </div>
+      </PageTitleProvider>
       </DictationProvider>
     </PaletteProvider>
     </OverlayProvider>
+  );
+}
+
+/** Writes `--kb` while the on-screen keyboard is up; mounted on a phone only. */
+function KeyboardInset() {
+  useKeyboardInset();
+  return null;
+}
+
+/**
+ * The page column. On the remote it also carries the tower flag, and marks the page stale while the
+ * link is down (`app.css` dims it); the desktop app renders a plain `main` and asks nothing.
+ */
+function Main({ className, children }: { className: string; children: ReactNode }) {
+  if (!isRemote()) return <main className={className}>{children}</main>;
+  return <RemoteMain className={className}>{children}</RemoteMain>;
+}
+
+function RemoteMain({ className, children }: { className: string; children: ReactNode }) {
+  const { state } = useTowerLink();
+  return (
+    <main className={className} data-stale={state === "down" ? "true" : undefined}>
+      <TowerBanner />
+      {children}
+    </main>
   );
 }
 

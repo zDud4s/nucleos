@@ -15,6 +15,8 @@ import { docsKnown } from "../app/docs-link";
 const HOVER_OPEN_DELAY_MS = 700;
 /** How long a tip with a link stays after the pointer leaves, so it can reach the link. */
 const HOVER_CLOSE_DELAY_MS = 150;
+/** Mouse events this soon after a touch press are the browser's emulation of it, not a hover. */
+const TOUCH_MOUSE_WINDOW_MS = 1000;
 
 /** What a render-prop trigger is handed, so it can wire its own control to the tip. */
 export interface TipState {
@@ -77,6 +79,9 @@ export function Tip({ tip, children, name, shortcut, persist, className, docs }:
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pressed = useRef(false);
   const refocusing = useRef(false);
+  // When the last touch press began; the emulated mouse events that follow it are ignored.
+  const touchedAt = useRef(0);
+  const recentTouch = () => touchedAt.current !== 0 && Date.now() - touchedAt.current < TOUCH_MOUSE_WINDOW_MS;
   const clearHoverTimer = () => {
     if (hoverTimer.current !== null) clearTimeout(hoverTimer.current);
     hoverTimer.current = null;
@@ -169,6 +174,9 @@ export function Tip({ tip, children, name, shortcut, persist, className, docs }:
       className={className === undefined ? "ui-tip" : `ui-tip ${className}`}
       ref={setRoot}
       onMouseEnter={() => {
+        // A touch is followed by an emulated mouseenter and then the click: reacting to it would
+        // open the tip on the hover and close it again on the click's toggle.
+        if (recentTouch()) return;
         clearHoverTimer();
         hoverTimer.current = setTimeout(() => {
           hoverTimer.current = null;
@@ -176,6 +184,7 @@ export function Tip({ tip, children, name, shortcut, persist, className, docs }:
         }, HOVER_OPEN_DELAY_MS);
       }}
       onMouseLeave={() => {
+        if (recentTouch()) return;
         // Leaving cancels a pending open. A plain tip closes at once; one with a link lingers
         // briefly so the pointer can cross onto it.
         clearHoverTimer();
@@ -190,8 +199,10 @@ export function Tip({ tip, children, name, shortcut, persist, className, docs }:
       }}
       onPointerDown={(event) => {
         // A mouse press focuses the trigger; that focus must not keep the tip up after the
-        // pointer leaves. Keyboard focus (no press first) still opens it.
-        if (event.pointerType !== "touch") pressed.current = true;
+        // pointer leaves. Keyboard focus (no press first) still opens it. A touch press is the
+        // same: the click's toggle owns open and close, focus must not hold it open behind it.
+        pressed.current = true;
+        if (event.pointerType === "touch") touchedAt.current = Date.now();
       }}
       onFocus={() => {
         if (refocusing.current) return;

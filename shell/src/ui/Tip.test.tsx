@@ -108,6 +108,35 @@ describe("Tip", () => {
     expect(screen.queryByText("the reason")).toBeNull();
   });
 
+  it("opens on a touch tap and ignores the emulated mouse events that follow it", () => {
+    const { container } = render(<Tip tip="the reason">the line</Tip>);
+    const root = container.querySelector(".ui-tip") as HTMLElement;
+    const trigger = screen.getByText("the line");
+    fireEvent.pointerDown(trigger, { pointerType: "touch" });
+    fireEvent.mouseEnter(root);
+    fireEvent.focus(trigger);
+    fireEvent.click(trigger);
+    expect(screen.getByText("the reason")).toBeTruthy();
+    fireEvent.mouseLeave(root);
+    expect(screen.getByText("the reason")).toBeTruthy();
+  });
+
+  it("closes on a touch tap elsewhere, and a second tap on the trigger toggles it off", () => {
+    render(<Tip tip="the reason">the line</Tip>);
+    const trigger = screen.getByText("the line");
+    fireEvent.pointerDown(trigger, { pointerType: "touch" });
+    fireEvent.click(trigger);
+    expect(screen.getByText("the reason")).toBeTruthy();
+    fireEvent.pointerDown(document.body, { pointerType: "touch" });
+    expect(screen.queryByText("the reason")).toBeNull();
+    fireEvent.pointerDown(trigger, { pointerType: "touch" });
+    fireEvent.click(trigger);
+    expect(screen.getByText("the reason")).toBeTruthy();
+    fireEvent.pointerDown(trigger, { pointerType: "touch" });
+    fireEvent.click(trigger);
+    expect(screen.queryByText("the reason")).toBeNull();
+  });
+
   it("describes its trigger by the tip", () => {
     render(<Tip tip="the reason">the line</Tip>);
     const trigger = screen.getByText("the line");

@@ -4863,6 +4863,7 @@ span.ui-skeleton-card {
   grid-template-rows: auto 1fr;
   width: min(26rem, 100vw);
   height: 100vh;
+  height: 100dvh;
   border-left: 1px solid var(--border);
   background: var(--surface);
   box-shadow: var(--shadow-lg);
@@ -5313,4 +5314,141 @@ table,
 }
 .ui-lift:active {
   transform: scale(var(--t3-press));
+}
+
+/* ====================================================== phone and touch (R5/R6) ==
+   One block at the end, every rule under a media query: desktop at 1200px and up is untouched.
+   Phone STRUCTURE (top bar, tab bar, sheet) lives in `app/phone/phone.css`; this is the shared look
+   of the primitives on a small or coarse screen. */
+
+/* R5.6: targets of 44px for the text trigger, chips, selects, rows and tabs on touch. */
+@media (pointer: coarse) {
+  .ui-tip-text,
+  .ui-chip,
+  .ui-select,
+  .ui-tab,
+  a.ui-rows-row,
+  button.ui-rows-row,
+  .ui-rows-row[role="button"] {
+    min-height: var(--hit-min);
+  }
+
+  /* The text trigger is inline: it needs a box to have a height. */
+  .ui-tip-text {
+    display: inline-flex;
+    align-items: center;
+  }
+}
+
+@media (pointer: coarse), (max-width: 40rem) {
+  /* R5.6: iOS zooms the page when a field under 16px is focused. `:where` keeps specificity at zero
+     and `!important` beats every per-component `font-size` (81 of them are under 16px) without
+     having to list them. Checkboxes, radios and the like are not text fields. */
+  :where(
+      input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]),
+      textarea,
+      select
+    ) {
+    font-size: max(1rem, 16px) !important;
+  }
+}
+
+@media (max-width: 40rem) {
+  /* R5.8: small and medium dialogs rise from the bottom edge as a sheet. */
+  .ui-modal-sm,
+  .ui-modal-md {
+    inset: auto 0 0 0;
+    translate: none;
+    width: auto;
+    max-width: none;
+    max-height: 90vh;
+    max-height: 90dvh;
+    border-width: 1px 0 0;
+    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  /* Large dialogs, drawers and the palette take the whole screen. */
+  .ui-modal-lg,
+  .ui-drawer,
+  .ui-palette {
+    inset: 0;
+    translate: none;
+    transform: none;
+    width: 100vw;
+    max-width: none;
+    height: 100vh;
+    height: 100dvh;
+    max-height: none;
+    border: 0;
+    border-radius: 0;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  /* Toasts sit centred above the tab bar, not in the corner behind it. */
+  .ui-toaster {
+    right: var(--space-4);
+    left: var(--space-4);
+    bottom: calc(var(--tabbar) + env(safe-area-inset-bottom, 0px) + var(--space-3));
+    align-items: center;
+    padding-bottom: 0;
+  }
+
+  .ui-undo-toast {
+    margin-bottom: calc(var(--tabbar) + env(safe-area-inset-bottom, 0px));
+  }
+
+  /* R6.3: tab lists scroll sideways on one line instead of wrapping (the `.ws-tabs` pattern). */
+  .ui-tab-list {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scroll-snap-type: x proximity;
+    mask-image: linear-gradient(
+      to right,
+      transparent 0,
+      #000 var(--scroll-fade-l),
+      #000 calc(100% - var(--scroll-fade-r)),
+      transparent 100%
+    );
+    -webkit-mask-image: linear-gradient(
+      to right,
+      transparent 0,
+      #000 var(--scroll-fade-l),
+      #000 calc(100% - var(--scroll-fade-r)),
+      transparent 100%
+    );
+    animation: scroll-fade-l linear both, scroll-fade-r linear both;
+    animation-timeline: scroll(self inline), scroll(self inline);
+    animation-range: 0 var(--space-4), calc(100% - var(--space-4)) 100%;
+    animation-duration: auto !important;
+  }
+
+  .ui-tab-list > .ui-tab {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  /* R5.8: the tip pop is a mini-sheet pinned above the tab bar, so it never clips at an edge. */
+  .ui-tip-pop {
+    position: fixed;
+    top: auto;
+    right: var(--space-4);
+    bottom: calc(var(--tabbar) + env(safe-area-inset-bottom, 0px) + var(--space-3));
+    left: var(--space-4);
+    transform: none;
+    padding-top: 0;
+  }
+
+  .ui-tip-box {
+    width: auto;
+    max-width: none;
+  }
+}
+
+/* The hover lift is for a pointer that hovers; on touch it sticks after a tap. */
+@media (hover: none) {
+  .ui-lift:hover {
+    transform: none;
+  }
 }

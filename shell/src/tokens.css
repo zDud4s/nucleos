@@ -175,6 +175,11 @@
   /* Minimum hit target for a button, switch, icon button or tab. Defined here; applied per page. */
   --hit-min: 2rem;
 
+  /* Phone chrome heights: the top bar and the fixed bottom tab bar (safe-area inset is added by the
+     consumer). Unused above 40rem. */
+  --topbar: 2.75rem;
+  --tabbar: 3.5rem;
+
   /* ------------------------------------------------------ chart series -- */
   /* Categorical, for series that are identities (a project, a mode, a token type) and carry no
      verdict. Never a tone (those mean a state) and never the accent (that means a link).
@@ -505,5 +510,12 @@
   }
   .squircle {
     corner-shape: squircle;
+  }
+}
+
+/* A finger needs 44px, a mouse is fine with 32px. */
+@media (pointer: coarse) {
+  :root {
+    --hit-min: 2.75rem;
   }
 }

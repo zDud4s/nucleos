@@ -155,6 +155,9 @@ export const SYSTEM_ITEM: NavItem = {
 /** Every item in the sidebar, groups flattened, System last. */
 export const NAV_ITEMS: NavItem[] = [...NAV.flatMap((group) => group.items), SYSTEM_ITEM];
 
+/** The fixed tabs of the phone bar, by `NAV_ITEMS` id; everything else sits behind "More". */
+export const PHONE_TABS = ["home", "waiting", "chats", "runs"] as const;
+
 /** Every route the app has. `router.tsx` builds exactly this set. */
 export const NAV_PATHS: string[] = NAV_ITEMS.map((item) => item.path);
 

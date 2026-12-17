@@ -19,6 +19,7 @@ export interface ParityEntry {
 export const PARITY: ParityEntry[] = [
   // Files that branch on isRemote().
   { where: "app/BrowserBridge.tsx", status: "exception", why: "owner tabs use host native webviews and are not started remotely; replacing them with a tower Chrome screencast is the owner's decision, with measurements coming from the task 5.5 script" },
+  { where: "app/AppShell.tsx", status: "adapted", why: "remotely the shell mounts the tower link banner at the top of the content and marks it data-stale while the link is down; the desktop shell has no tower link" },
   { where: "app/Dictation.tsx", status: "adapted", why: "remotely the browser captures with lib/capture.ts, posts to /voice/capture and types the text into the field focused when recording started, or copies it to the clipboard (shown if the copy is refused); no host command is called (task 5.2)" },
   { where: "data/hotkeys.ts", status: "exception", why: "an OS-wide chord cannot be registered from a browser tab; remotely the registration is skipped and the Voice page says the shortcuts only work while the page is focused, where PageDictationShortcuts answers them (task 5.2)" },
   { where: "data/machines.ts", status: "exception", why: "pairings live in the installed shell's storage and OS vault, and requests to a paired machine are made by the host; a browser tab lists only its own machine and never learns the desktop's pairings (task 6.3)" },

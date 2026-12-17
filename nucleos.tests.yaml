@@ -331,6 +331,9 @@ tests:
     - scripts/preview-shots.mjs
     - scripts/preview-shots-all.mjs
     - scripts/preview-why.mjs
+    # Phone viewport check (360/390, touch, 44px targets) and desktop guard; manual until stable (spec R9.5).
+    - scripts/phone-check.mjs
+    - scripts/lib/cdp.mjs
     - scripts/csp-in-the-window.mjs
     - scripts/tool-surface.mjs
     - scripts/doctor.sh
