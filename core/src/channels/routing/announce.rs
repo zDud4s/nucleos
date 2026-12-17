@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use nucleos_base::notify_policy::Policy;
 use sqlx::SqlitePool;
 
-use super::category::category_of;
+use super::category::{category_of, is_feed_only};
 use super::policy::{passes, resolved_policy};
 use super::{dedup, digest, render};
 use crate::channels::outbox::{self, Class, NewAction, Subject};
@@ -197,7 +197,10 @@ pub(super) async fn announce_feed(
 
         let mut tx = pool.begin().await?;
         let mut batch = HashSet::new();
-        for row in rows.iter().filter(|row| passes(policy, &row.2)) {
+        for row in rows
+            .iter()
+            .filter(|row| passes(policy, &row.2) && !is_feed_only(&row.2))
+        {
             let node = node_title(&mut tx, row).await;
             let (conversation, text) = destination(row, node.as_deref(), &home, topics);
             // A repeat is consumed unsent: the cursor passes it with the rest of the batch.
@@ -690,7 +693,7 @@ mod tests {
     async fn route_feed_goes_to_the_category_topic_with_the_project_prefix() {
         let state = ready(true, &[], true).await;
         set_topics(&state, &ALL_TOPICS);
-        line(&state, None, "worktree_removed", "a", None).await;
+        line(&state, None, "worktree_gate_held", "a", None).await;
         line(&state, None, "session_wake_failed", "b", None).await;
         line(&state, None, "verify_wake_refused", "c", None).await;
         line(&state, Some("alpha"), "node_done", "d", None).await;
@@ -701,7 +704,7 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                pair("-100:3", "\u{1F9F9} A"),
+                pair("-100:3", "\u{1F9F9} Worktree gate held: a"),
                 pair(
                     "-100:4",
                     "\u{26A0}\u{FE0F} Could not wake the session that launched a tree"
@@ -769,6 +772,25 @@ mod tests {
             .await
             .unwrap();
         let last = line(&state, Some("alpha"), "node_done", "quiet", None).await;
+        assert!(routed(&state).await.is_empty());
+        assert_eq!(feed_cursor(&state).await, last);
+    }
+
+    #[tokio::test]
+    async fn route_feed_cleanup_noise_is_never_sent_but_the_cursor_advances() {
+        let state = ready(true, &[], true).await;
+        set_topics(&state, &ALL_TOPICS);
+        line(&state, None, "worktree_removed", "a", None).await;
+        line(&state, None, "branch_gc", "removed 1 branch: x", None).await;
+        line(&state, None, "worktree_branch_kept", "kept b", None).await;
+        let last = line(&state, Some("alpha"), "node_done", "d", None).await;
+        assert_eq!(routed(&state).await.len(), 1);
+        assert_eq!(feed_cursor(&state).await, last);
+
+        let state = ready(true, &[], true).await;
+        set_topics(&state, &ALL_TOPICS);
+        line(&state, None, "worktree_removed", "a", None).await;
+        let last = line(&state, None, "branch_gc", "removed 1 branch: x", None).await;
         assert!(routed(&state).await.is_empty());
         assert_eq!(feed_cursor(&state).await, last);
     }

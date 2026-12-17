@@ -240,9 +240,16 @@ async fn a_deleted_topic_reroutes_once_and_is_recreated_once() {
     hello(&state, true).await;
     accept_all(&state).await;
     // A Limpeza line: its topic is thread 12, Outros is thread 14.
-    nucleos_base::feed::append(&state.pool, None, "worktree_removed", "a line", None, None)
-        .await
-        .unwrap();
+    nucleos_base::feed::append(
+        &state.pool,
+        None,
+        "worktree_gate_scoped",
+        "a line",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     pass(&state, Utc::now()).await;
     let first = sends(&state).await;
     assert_eq!(first.len(), 1, "{first:?}");
@@ -317,9 +324,16 @@ async fn sent_before_the_ack(outros_active: bool) -> Vec<String> {
         let (outros, _) = asked.iter().find(|(_, c)| c == "outros").unwrap();
         ack(&state, *outros, ok("14")).await;
     }
-    nucleos_base::feed::append(&state.pool, None, "worktree_removed", "a line", None, None)
-        .await
-        .unwrap();
+    nucleos_base::feed::append(
+        &state.pool,
+        None,
+        "worktree_gate_scoped",
+        "a line",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     pass(&state, Utc::now()).await;
     assert_eq!(topic(&state, "limpeza").await.0, "creating");
     sends(&state)

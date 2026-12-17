@@ -66,6 +66,20 @@ const GERAL_KINDS: [&str; 7] = [
     "channel_topics_unavailable",
 ];
 
+/// Routine cleanup lines: they stay on the in-app feed and are never sent to a channel.
+const FEED_ONLY_KINDS: [&str; 5] = [
+    "worktree_removed",
+    "worktree_released",
+    "worktree_branch_kept",
+    "branch_gc",
+    "discarded_refs_pruned",
+];
+
+/// Whether `kind` is routine cleanup noise that no channel should receive.
+pub fn is_feed_only(kind: &str) -> bool {
+    FEED_ONLY_KINDS.contains(&kind)
+}
+
 const VERIFICACAO_PREFIXES: [&str; 2] = ["verify_", "postgate_"];
 
 const FALHAS_SUFFIXES: [&str; 7] = [
@@ -334,6 +348,27 @@ mod tests {
             for kind in kinds {
                 assert_eq!(category_of(kind), expected, "{kind}");
             }
+        }
+    }
+
+    #[test]
+    fn routine_cleanup_kinds_are_feed_only() {
+        for kind in [
+            "worktree_removed",
+            "worktree_released",
+            "worktree_branch_kept",
+            "branch_gc",
+            "discarded_refs_pruned",
+        ] {
+            assert!(is_feed_only(kind), "{kind}");
+        }
+        for kind in [
+            "worktree_gc_failed",
+            "worktree_gate_held",
+            "node_done",
+            "job_failed",
+        ] {
+            assert!(!is_feed_only(kind), "{kind}");
         }
     }
 

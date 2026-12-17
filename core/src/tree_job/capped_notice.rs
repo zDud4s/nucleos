@@ -76,18 +76,38 @@ pub(super) async fn note_capped(state: &AppState, job_id: &str) -> Result<(), St
     store::update(&state.pool, &job)
         .await
         .map_err(|e| e.to_string())?;
-    for name in marked {
-        let text = format!(
-            "{} (tree {}): branch {name} has been refused on the live-branch cap for over an hour; \
-             a branch that holds a slot may be dead",
-            job.goal, job.id
-        );
-        if let Err(error) = crate::storage::retry_write(|| notify_owner(state, text.clone())).await
-        {
-            tracing::warn!(job = %job.id, %error, "could not tell the owner of a capped start");
-        }
+    // One message per tree, however many starts were just marked.
+    let tree_name = store::short_name(&state.pool, &job).await;
+    let text = capped_notice_text(&tree_name, &job.id, &marked);
+    if let Err(error) = crate::storage::retry_write(|| notify_owner(state, text.clone())).await {
+        tracing::warn!(job = %job.id, %error, "could not tell the owner of a capped start");
     }
     Ok(())
+}
+
+/// PURE: the one notice for a tree whose `branches` are refused on the cap: the first three names,
+/// then a count of the rest.
+fn capped_notice_text(tree_name: &str, tree_id: &str, branches: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let mut names = branches
+        .iter()
+        .take(SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if branches.len() > SHOWN {
+        names.push_str(&format!(" and {} more", branches.len() - SHOWN));
+    }
+    let noun = if branches.len() == 1 {
+        "branch"
+    } else {
+        "branches"
+    };
+    let verb = if branches.len() == 1 { "has" } else { "have" };
+    format!(
+        "{tree_name} (tree {tree_id}): {noun} {names} {verb} been refused on the live-branch cap \
+         for over an hour; a branch that holds a slot may be dead"
+    )
 }
 
 /// Enqueues `text` to the primary channel's home conversation; with no destination the owner sees
@@ -155,5 +175,40 @@ mod tests {
         );
         assert_eq!(mark_capped(&mut manifest, now), vec!["a".to_owned()]);
         assert!(mark_capped(&mut manifest, now).is_empty());
+    }
+
+    #[test]
+    fn capped_notice_names_the_tree_by_its_first_goal_line_only() {
+        let paragraph = "Later paragraph body that must never reach the owner. ".repeat(10);
+        let big_goal = format!(
+            "Fix the telegram spam\n\n{paragraph}\n\n{paragraph}\n\n{paragraph}\n\n{paragraph}"
+        );
+        assert!(big_goal.chars().count() >= 2000);
+        let name = store::short_name_of(None, &big_goal);
+        let text = capped_notice_text(&name, "tree-1", &["feat/a".to_owned()]);
+        assert!(text.contains("Fix the telegram spam"));
+        assert!(!text.contains("Later paragraph"));
+        assert!(text.chars().count() < 300);
+    }
+
+    #[test]
+    fn capped_notice_lists_three_branches_then_counts_the_rest() {
+        let branches: Vec<String> = ["alpha", "bravo", "charlie", "delta", "echo"]
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
+        let text = capped_notice_text("Topics", "tree-1", &branches);
+        assert!(text.contains("alpha"));
+        assert!(text.contains("bravo"));
+        assert!(text.contains("charlie"));
+        assert!(text.contains("2 more"));
+        assert!(!text.contains("delta"));
+    }
+
+    #[test]
+    fn capped_notice_for_one_branch_names_it_and_the_tree() {
+        let text = capped_notice_text("Topics", "tree-42", &["feat/only".to_owned()]);
+        assert!(text.contains("feat/only"));
+        assert!(text.contains("tree-42"));
     }
 }
