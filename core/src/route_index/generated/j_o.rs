@@ -138,6 +138,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "POST",
+        path: "/knowledge/{id}/approve",
+        purpose: "Approving a proposed lesson, optionally into another folder.",
+        body: Body::Shapeless("ApproveKnowledgeRequest"),
+        handler: "approve_knowledge",
+    },
+    RouteEntry {
+        method: "POST",
         path: "/knowledge/{id}/confirm-trial",
         purpose: "Decisions on a lesson on trial.",
         body: Body::None,

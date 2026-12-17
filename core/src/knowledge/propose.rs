@@ -1145,9 +1145,10 @@ mod rework_core_tests {
         // Nor does a proposed one, even on trial.
         let proposed = sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, status, trial, created_at)
+               (layer, scope_kind, scope_id, source, kind, title, body, status, trial, created_at, folder_id)
              VALUES ('episodic', 'project', 'alpha', 'distiller', 'memory', 'Waiting', 'b',
-                     'proposed', 1, '2026-01-01T00:00:00+00:00')",
+                     'proposed', 1, '2026-01-01T00:00:00+00:00',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .execute(&pool)
         .await

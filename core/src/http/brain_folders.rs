@@ -3,15 +3,34 @@
 //! (default-deny): no run, service, team, assistant or narrower API token reaches it, so every
 //! write here is made as [`Who::Owner`] and `agent_visible` can only be set by the owner.
 //! Errors answer `{"error": "<code>", "detail": "..."}` with the module's codes.
+//!
+//! The exception is `/brain/tree/{ls,read,search,write,move}`, the routes behind the `brain_*` MCP
+//! tools: the assistant scope reaches them, and `brain_tree` applies what an agent may see and do
+//! (a write only proposes; a move is of lessons only). Their writes are made as `Who::Agent`.
 
 use super::*;
 use crate::brain_folders::{
     self as folders, FolderError, FolderErrorCode, ItemKind, ItemRef, Visibility, Who,
 };
+use crate::brain_tree;
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
+        .route("/brain/tree/ls", post(brain_ls))
+        .route("/brain/tree/read", post(brain_read))
+        .route("/brain/tree/search", post(brain_search))
+        .route("/brain/tree/write", post(brain_write))
+        .route("/brain/tree/move", post(brain_move))
         .route("/brain/folders", get(get_tree).post(create_folder))
+        .route("/brain/folders/suggestions", get(get_suggestions))
+        .route(
+            "/brain/folders/suggestions/{kind}/{id}/accept",
+            post(accept_suggestion),
+        )
+        .route(
+            "/brain/folders/suggestions/{kind}/{id}/dismiss",
+            post(dismiss_suggestion),
+        )
         .route(
             "/brain/folders/{id}",
             delete(delete_folder).patch(patch_folder),
@@ -27,7 +46,7 @@ pub(super) fn routes() -> Router<AppState> {
 type Failure = (StatusCode, Json<FolderError>);
 
 /// `not_found` 404; `exists`, `not_empty`, `cycle` 409; `too_deep`, `invalid_name`, `too_long`,
-/// `invalid_path` 422; `forbidden` 403; `queue_full` 429; a database failure 500.
+/// `invalid_path` 422; `too_large` 413; `forbidden` 403; `queue_full` 429; a database failure 500.
 fn status_of(code: FolderErrorCode) -> StatusCode {
     match code {
         FolderErrorCode::NotFound => StatusCode::NOT_FOUND,
@@ -38,6 +57,7 @@ fn status_of(code: FolderErrorCode) -> StatusCode {
         | FolderErrorCode::InvalidName
         | FolderErrorCode::TooLong
         | FolderErrorCode::InvalidPath => StatusCode::UNPROCESSABLE_ENTITY,
+        FolderErrorCode::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         FolderErrorCode::Forbidden => StatusCode::FORBIDDEN,
         FolderErrorCode::QueueFull => StatusCode::TOO_MANY_REQUESTS,
         FolderErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
@@ -91,6 +111,120 @@ pub(super) struct ItemFolderBody {
 #[derive(Deserialize)]
 pub(super) struct EventsQuery {
     limit: Option<i64>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct BrainLsRequest {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct BrainReadRequest {
+    path: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct BrainSearchRequest {
+    q: String,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+/// List one brain folder as an agent may see it.
+pub(super) async fn brain_ls(
+    State(state): State<AppState>,
+    Json(request): Json<BrainLsRequest>,
+) -> Result<Json<brain_tree::Listing>, Failure> {
+    brain_tree::ls(&state.pool, &request.path, request.cursor.as_deref())
+        .await
+        .map(Json)
+        .map_err(fail)
+}
+
+/// Read one brain folder's text or one item as an agent may see it.
+pub(super) async fn brain_read(
+    State(state): State<AppState>,
+    Json(request): Json<BrainReadRequest>,
+) -> Result<Json<brain_tree::Reading>, Failure> {
+    brain_tree::read(&state.pool, &request.path)
+        .await
+        .map(Json)
+        .map_err(fail)
+}
+
+/// Search the brain as an agent may see it.
+pub(super) async fn brain_search(
+    State(state): State<AppState>,
+    Json(request): Json<BrainSearchRequest>,
+) -> Result<Json<brain_tree::Hits>, Failure> {
+    brain_tree::search(&state.pool, &request.q, request.path.as_deref())
+        .await
+        .map(Json)
+        .map_err(fail)
+}
+
+#[derive(Deserialize)]
+pub(super) struct BrainWriteRequest {
+    #[serde(default)]
+    path: String,
+    title: String,
+    body: String,
+    #[serde(default)]
+    project: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct BrainMoveRequest {
+    from: String,
+    to: String,
+}
+
+/// Who an agent call is: `agent:run-<id>` from the run header the MCP client sends (it cannot be
+/// named in the body), `agent:assistant` without one.
+fn agent_of(headers: &axum::http::HeaderMap) -> Who {
+    let run = headers
+        .get(crate::daemon_client::RUN_ID_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<i64>().ok());
+    match run {
+        Some(id) => Who::Agent(format!("run-{id}")),
+        None => Who::Agent("assistant".to_string()),
+    }
+}
+
+/// Propose one lesson as an agent: it waits for the owner's approval, in the folder named when the
+/// owner opened it to agents and in the Inbox otherwise.
+pub(super) async fn brain_write(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<BrainWriteRequest>,
+) -> Result<Json<brain_tree::Written>, Failure> {
+    brain_tree::write(
+        &state.pool,
+        &agent_of(&headers),
+        &request.path,
+        &request.title,
+        &request.body,
+        request.project.as_deref(),
+    )
+    .await
+    .map(Json)
+    .map_err(fail)
+}
+
+/// Move one live lesson to another folder as an agent.
+pub(super) async fn brain_move(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<BrainMoveRequest>,
+) -> Result<Json<brain_tree::Moved>, Failure> {
+    brain_tree::move_lesson(&state.pool, &agent_of(&headers), &request.from, &request.to)
+        .await
+        .map(Json)
+        .map_err(fail)
 }
 
 /// The whole tree: folders, items, the unfiled count and the Inbox id.
@@ -237,6 +371,47 @@ pub(super) async fn move_lesson(
     Json(body): Json<ItemFolderBody>,
 ) -> Result<StatusCode, Failure> {
     move_item(&state, ItemKind::Lesson, id, body.folder_id).await
+}
+
+/// The folders the accepted themes propose for Inbox items; ids and a score, never note text.
+pub(super) async fn get_suggestions(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<folders::suggestions::Suggestion>>, Failure> {
+    folders::suggestions::list(&state.pool)
+        .await
+        .map(Json)
+        .map_err(fail)
+}
+
+/// The item a suggestion path names; a kind that is not one has no suggestion.
+fn suggested_item(kind: &str, id: i64) -> Result<ItemRef, Failure> {
+    let kind = ItemKind::parse(kind).ok_or_else(|| {
+        fail(FolderError::new(
+            FolderErrorCode::NotFound,
+            format!("suggestion for {kind} {id} not found"),
+        ))
+    })?;
+    Ok(ItemRef { kind, id })
+}
+
+pub(super) async fn accept_suggestion(
+    State(state): State<AppState>,
+    Path((kind, id)): Path<(String, i64)>,
+) -> Result<StatusCode, Failure> {
+    folders::suggestions::accept(&state.pool, suggested_item(&kind, id)?)
+        .await
+        .map_err(fail)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn dismiss_suggestion(
+    State(state): State<AppState>,
+    Path((kind, id)): Path<(String, i64)>,
+) -> Result<StatusCode, Failure> {
+    folders::suggestions::dismiss(&state.pool, suggested_item(&kind, id)?)
+        .await
+        .map_err(fail)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
@@ -636,7 +811,54 @@ mod tests {
         ("GET", "/brain/folders/7/events"),
         ("PATCH", "/owner-notes/7/folder"),
         ("PATCH", "/knowledge/7/folder"),
+        ("GET", "/brain/folders/suggestions"),
+        ("POST", "/brain/folders/suggestions/note/7/accept"),
+        ("POST", "/brain/folders/suggestions/lesson/7/dismiss"),
     ];
+
+    #[tokio::test]
+    async fn suggestions_are_listed_accepted_and_dismissed() {
+        let state = state().await;
+        let folder = new_folder(&state, "a", None).await;
+        let lesson = add_lesson(&state, "waiting").await;
+        sqlx::query(
+            "INSERT INTO brain_folder_suggestions
+               (item_kind, item_id, folder_id, theme_id, score, created_at)
+             VALUES ('lesson', ?, ?, NULL, 0.75, 't')",
+        )
+        .bind(lesson)
+        .bind(folder)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+        let (status, json) = call(&state, "GET", "/brain/folders/suggestions", None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            json,
+            serde_json::json!([{
+                "item_kind": "lesson", "item_id": lesson, "folder_id": folder,
+                "theme_id": null, "score": 0.75, "created_at": "t",
+            }])
+        );
+
+        for uri in [
+            "/brain/folders/suggestions/note/999/accept".to_string(),
+            "/brain/folders/suggestions/note/999/dismiss".to_string(),
+            format!("/brain/folders/suggestions/knowledge/{lesson}/accept"),
+        ] {
+            let (status, json) = call(&state, "POST", &uri, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+            assert_eq!(json["error"], "not_found", "{uri}");
+        }
+
+        let accept = format!("/brain/folders/suggestions/lesson/{lesson}/accept");
+        let (status, _) = call(&state, "POST", &accept, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let dismiss = format!("/brain/folders/suggestions/lesson/{lesson}/dismiss");
+        let (status, _) = call(&state, "POST", &dismiss, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
 
     #[test]
     fn only_the_owner_reaches_the_folder_routes_so_agent_visible_is_the_owners_alone() {

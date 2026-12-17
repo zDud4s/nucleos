@@ -564,9 +564,10 @@ mod tests {
         sqlx::query(
             "INSERT INTO knowledge
                (layer, scope_kind, scope_id, source, kind, title, body, status, cause_key,
-                distill_cause, created_at, ended_at)
+                distill_cause, created_at, ended_at, folder_id)
              VALUES ('episodic', 'project', ?, 'distiller', 'memory', 'Old lesson', 'b', ?, ?,
-                     'rework', '2026-01-01T00:00:00+00:00', ?)",
+                     'rework', '2026-01-01T00:00:00+00:00', ?,
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(PROJECT)
         .bind(status)

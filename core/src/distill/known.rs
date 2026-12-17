@@ -62,8 +62,9 @@ mod tests {
     ) {
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, ended_at)
-             VALUES ('semantic', 'project', ?, ?, 'memory', ?, 'body', ?, ?, ?)",
+               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, ended_at, folder_id)
+             VALUES ('semantic', 'project', ?, ?, 'memory', ?, 'body', ?, ?, ?,
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(project)
         .bind(source)

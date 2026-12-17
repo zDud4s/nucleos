@@ -395,9 +395,10 @@ mod tests {
     ) -> sqlx::Result<i64> {
         let result = sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
+               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
              VALUES ('semantic', ?, ?, 'owner', 'memory', ?, 'body', 'active',
-                     '2026-08-19T00:00:00+00:00')",
+                     '2026-08-19T00:00:00+00:00',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(scope_kind)
         .bind(scope_id)

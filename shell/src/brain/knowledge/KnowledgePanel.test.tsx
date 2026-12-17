@@ -90,6 +90,25 @@ describe("KnowledgePanel", () => {
     expect(screen.getByRole("button", { name: "Refuse" })).toBeTruthy();
   });
 
+  it("says where a proposed lesson is filed, with a way to change it, beside Approve", async () => {
+    serve([known({ id: 5, title: "Needs PATH", status: "proposed", proposal_id: 33 })]);
+    const rest = daemon.apiFetch.getMockImplementation()!;
+    daemon.apiFetch.mockImplementation((path: string, init?: RequestInit) => {
+      if (path !== "/brain/folders") return rest(path, init);
+      return Promise.resolve({
+        folders: [{ id: 3, parent_id: 1, name: "Ideas", kind: "folder", path: "Ideas" }],
+        items: [{ id: 5, kind: "lesson", title: "Needs PATH", folder_id: 3, status: "proposed" }],
+        unfiled: 0,
+        inbox_id: 2,
+      });
+    });
+    await panel(5);
+
+    expect(await screen.findByText("→ Ideas")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Change folder" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeTruthy();
+  });
+
   it("an active row can be reverted", async () => {
     serve([known({ id: 5, status: "active" })]);
     await panel(5);

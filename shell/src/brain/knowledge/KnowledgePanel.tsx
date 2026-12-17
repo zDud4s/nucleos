@@ -10,6 +10,7 @@ import {
 import { useNotesGraph, type NotesGraph } from "../../data/owner-notes";
 import { useProjects } from "../../data/system";
 import { Button, ConfirmButton, ErrorNote, Quiet, Skeleton } from "../../ui";
+import { ProposedFolder } from "../folders/ProposedFolder";
 import { ForceGraph } from "../ForceGraph";
 import { Segments } from "../Segments";
 import { backlinks, buildModel, localModel } from "../graph-model";
@@ -77,6 +78,7 @@ export function KnowledgePanel({ id, onSelect }: KnowledgePanelProps) {
   if (row.status === "proposed" && proposalId !== null) {
     decisions = (
       <>
+        <ProposedFolder lessonId={row.id} title={row.title} />
         <Button variant="approve" disabled={deciding} onClick={() => approve.mutate(proposalId)}>
           Approve
         </Button>

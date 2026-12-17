@@ -24,8 +24,9 @@ pub(super) async fn seed(
     vector: &[f32],
 ) -> i64 {
     let id = sqlx::query(
-        "INSERT INTO knowledge (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, evidence, distill_cause, status, created_at)
-         VALUES ('semantic', ?, ?, 'distiller', 'memory', ?, 'body', ?, ?, 'job_failed', ?, ?)",
+        "INSERT INTO knowledge (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, evidence, distill_cause, status, created_at, folder_id)
+         VALUES ('semantic', ?, ?, 'distiller', 'memory', ?, 'body', ?, ?, 'job_failed', ?, ?,
+                 (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
     )
     .bind(scope.0)
     .bind(scope.1)
@@ -161,8 +162,9 @@ async fn rows_older_than_ninety_days_and_rows_without_a_vector_are_left_out() {
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO knowledge (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
-         VALUES ('semantic','project','delta','distiller','memory','No vector','b','proposed',?)",
+        "INSERT INTO knowledge (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
+         VALUES ('semantic','project','delta','distiller','memory','No vector','b','proposed',?,
+                 (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
     )
     .bind(Utc::now().to_rfc3339())
     .execute(&pool)

@@ -1,12 +1,26 @@
 //! Knowledge decision paths and decision errors.
 
 use super::*;
+use crate::brain_folders::{FolderError, ItemKind, ItemRef, PROJECTS_NAME, Who, move_item_in};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum DecisionError {
     NotFound,
     NotPending,
     Malformed,
+}
+
+/// Why [`approve_lesson`] approved nothing: the decision itself, or the folder the owner asked for.
+#[derive(Debug)]
+pub enum LessonApprovalError {
+    Decision(DecisionError),
+    Folder(FolderError),
+}
+
+impl From<DecisionError> for LessonApprovalError {
+    fn from(error: DecisionError) -> Self {
+        Self::Decision(error)
+    }
 }
 
 /// Which row a pending proposal is asking about, or why it is not answerable.
@@ -103,6 +117,36 @@ pub async fn approve_as(
     proposal_id: i64,
     target: Option<&Scope>,
 ) -> Result<i64, DecisionError> {
+    approve_with(pool, proposal_id, target, None)
+        .await
+        .map_err(|error| match error {
+            LessonApprovalError::Decision(error) => error,
+            // No folder was asked for, so none can be refused.
+            LessonApprovalError::Folder(_) => DecisionError::Malformed,
+        })
+}
+
+/// [`approve`], optionally filing the lesson in `folder` instead of the one it was proposed in.
+///
+/// One transaction: a folder that does not exist (`not_found`) or is the `Projects` container
+/// (`forbidden`), which holds no lessons, leaves the proposal pending and the lesson where it was.
+/// The move is the owner's, so it needs no agent visibility, and it writes the usual folder event.
+/// `None` keeps the proposed folder.
+pub async fn approve_lesson(
+    pool: &SqlitePool,
+    proposal_id: i64,
+    folder: Option<i64>,
+) -> Result<i64, LessonApprovalError> {
+    approve_with(pool, proposal_id, None, folder).await
+}
+
+/// The body of [`approve_as`] and [`approve_lesson`].
+async fn approve_with(
+    pool: &SqlitePool,
+    proposal_id: i64,
+    target: Option<&Scope>,
+    folder: Option<i64>,
+) -> Result<i64, LessonApprovalError> {
     let knowledge_id = pending_knowledge(pool, proposal_id).await?;
 
     let now = chrono::Utc::now().to_rfc3339();
@@ -128,7 +172,7 @@ pub async fn approve_as(
             if !matches!(target, Scope::Project(_) | Scope::Team(_) | Scope::Agent(_))
                 || supersedes.is_some()
             {
-                return Err(DecisionError::Malformed);
+                return Err(DecisionError::Malformed.into());
             }
             let from = scope_label(&kind, id.as_deref());
             let to = scope_label(columns.0, columns.1.as_deref());
@@ -161,7 +205,7 @@ pub async fn approve_as(
                 .await
                 .map_err(|_| DecisionError::NotFound)?;
                 if archived.rows_affected() != 1 {
-                    return Err(DecisionError::NotPending);
+                    return Err(DecisionError::NotPending.into());
                 }
                 sqlx::query(
                     "INSERT INTO knowledge_events (knowledge_id, from_status, to_status, note, at)
@@ -242,7 +286,7 @@ pub async fn approve_as(
         .map_err(|_| DecisionError::NotFound)?,
     };
     if activated.rows_affected() != 1 {
-        return Err(DecisionError::NotPending);
+        return Err(DecisionError::NotPending.into());
     }
 
     // An episode armed while it waited (`arm_trial_in`) starts its trial here: the owner's yes is
@@ -336,8 +380,40 @@ pub async fn approve_as(
     .await
     .map_err(|_| DecisionError::NotFound)?;
 
+    if let Some(folder_id) = folder {
+        file_approved(&mut tx, knowledge_id, folder_id)
+            .await
+            .map_err(LessonApprovalError::Folder)?;
+    }
+
     tx.commit().await.map_err(|_| DecisionError::NotFound)?;
     Ok(knowledge_id)
+}
+
+/// The owner's choice of folder, made while approving.
+async fn file_approved(
+    conn: &mut sqlx::SqliteConnection,
+    knowledge_id: i64,
+    folder_id: i64,
+) -> Result<(), FolderError> {
+    let container: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM brain_folders
+                         WHERE id = ? AND parent_id IS NULL AND name = ?)",
+    )
+    .bind(folder_id)
+    .bind(PROJECTS_NAME)
+    .fetch_one(&mut *conn)
+    .await?;
+    if container {
+        return Err(FolderError::forbidden(format!(
+            "{PROJECTS_NAME} holds no lessons"
+        )));
+    }
+    let item = ItemRef {
+        kind: ItemKind::Lesson,
+        id: knowledge_id,
+    };
+    move_item_in(conn, &Who::Owner, item, folder_id).await
 }
 
 /// A person said no, and the refusal is kept.

@@ -152,8 +152,9 @@ async fn seed_runs_for_agent(pool: &sqlx::SqlitePool, agent: &str, n: usize) {
 async fn trial_row(pool: &sqlx::SqlitePool, area: &str, title: &str) -> i64 {
     sqlx::query(
         "INSERT INTO knowledge
-           (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status, trial, created_at)
-         VALUES ('procedural', 'area', ?, 'owner', 'memory', ?, 'a body', ?, 'active', 1, '2026-11-30T00:00:00+00:00')",
+           (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status, trial, created_at, folder_id)
+         VALUES ('procedural', 'area', ?, 'owner', 'memory', ?, 'a body', ?, 'active', 1, '2026-11-30T00:00:00+00:00',
+                 (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
     )
     .bind(area)
     .bind(title)

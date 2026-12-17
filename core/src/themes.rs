@@ -398,6 +398,59 @@ async fn set_meta(pool: &SqlitePool, key: &str, value: &str) -> sqlx::Result<()>
     Ok(())
 }
 
+/// An accepted theme's id and its non-excluded members, each with whether it is clustering material.
+pub(crate) type AcceptedGroup = (i64, Vec<(crate::brain_folders::ItemRef, bool)>);
+
+/// The accepted themes' groups, for the folder suggestions. A member is eligible when it is one of
+/// [`candidates`] for its theme's model: embedded, live, and not a gate lesson. Ids only.
+pub(crate) async fn accepted_groups(pool: &SqlitePool) -> sqlx::Result<Vec<AcceptedGroup>> {
+    use crate::brain_folders::{ItemKind, ItemRef};
+    let rows: Vec<(i64, String, String, i64)> = sqlx::query_as(
+        "SELECT t.id, t.model, m.member_kind, m.member_id
+           FROM themes t JOIN theme_members m ON m.theme_id = t.id
+          WHERE t.state = 'accepted' AND m.excluded = 0
+          ORDER BY t.id, m.member_kind, m.member_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut eligible = std::collections::HashMap::new();
+    let mut groups: Vec<AcceptedGroup> = Vec::new();
+    for (theme_id, model, member_kind, id) in rows {
+        if !eligible.contains_key(&model) {
+            let keys: std::collections::HashSet<(&'static str, i64)> = candidates(pool, &model)
+                .await?
+                .into_iter()
+                .map(|c| (c.key.0.as_str(), c.key.1))
+                .collect();
+            eligible.insert(model.clone(), keys);
+        }
+        let kind = match member_kind.as_str() {
+            "note" => ItemKind::Note,
+            "knowledge" => ItemKind::Lesson,
+            _ => continue,
+        };
+        let material = eligible[&model].contains(&(member_kind.as_str(), id));
+        if groups.last().is_none_or(|(last, _)| *last != theme_id) {
+            groups.push((theme_id, Vec::new()));
+        }
+        if let Some((_, members)) = groups.last_mut() {
+            members.push((ItemRef { kind, id }, material));
+        }
+    }
+    Ok(groups)
+}
+
+/// Refreshes the folder suggestions after the themes changed. They are derived data, so a failure
+/// is logged and never fails the caller.
+async fn refresh_folder_suggestions(pool: &SqlitePool) {
+    if let Err(error) = crate::brain_folders::suggestions::recompute(pool).await {
+        tracing::warn!(
+            "themes: folder suggestions were not refreshed: {}",
+            error.detail
+        );
+    }
+}
+
 /// The weekly step the distiller's tick calls. Seals at the start of an attempt, retries a failure with
 /// the distiller's backoff up to `MAX_PASS_ATTEMPTS`, then waits the normal week. A failure logs the
 /// SQL error text and nothing else.
@@ -437,6 +490,7 @@ pub async fn run_weekly(pool: &SqlitePool, model: &str, now: DateTime<Utc>) {
     match cluster_pass(pool, model, now).await {
         Ok(_) => {
             let _ = set_meta(pool, ATTEMPTS_KEY, "0").await;
+            refresh_folder_suggestions(pool).await;
         }
         Err(error) => tracing::warn!("themes: clustering failed: {error}"),
     }
@@ -788,6 +842,7 @@ pub async fn accept(pool: &SqlitePool, id: i64, name: Option<&str>) -> Result<()
     .bind(id)
     .execute(pool)
     .await?;
+    refresh_folder_suggestions(pool).await;
     Ok(())
 }
 
@@ -1635,6 +1690,32 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) mod tests_support {
+    /// A theme in `state` with no members, returning its id.
+    pub(crate) async fn theme(pool: &sqlx::SqlitePool, state: &str) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO themes (name, state, model, dim, created_at)
+             VALUES ('t', ?, 'm', 3, 't') RETURNING id",
+        )
+        .bind(state)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Adds a member of `kind` (`note` or `knowledge`) to the theme.
+    pub(crate) async fn join(pool: &sqlx::SqlitePool, theme_id: i64, kind: &str, member_id: i64) {
+        sqlx::query(
+            "INSERT INTO theme_members (theme_id, member_kind, member_id, added_at)
+             VALUES (?, ?, ?, 't')",
+        )
+        .bind(theme_id)
+        .bind(kind)
+        .bind(member_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
     /// A knowledge row of `source` and `status` with a stored vector for model `m`.
     pub(crate) async fn knowledge_row(
         pool: &sqlx::SqlitePool,
@@ -1644,8 +1725,9 @@ pub(crate) mod tests_support {
         v: [f32; 3],
     ) -> i64 {
         let id: i64 = sqlx::query_scalar(
-            "INSERT INTO knowledge (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
-             VALUES ('semantic', 'machine', NULL, ?, 'memory', ?, 'b', ?, 't') RETURNING id",
+            "INSERT INTO knowledge (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
+             VALUES ('semantic', 'machine', NULL, ?, 'memory', ?, 'b', ?, 't',
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox')) RETURNING id",
         )
         .bind(source)
         .bind(title)

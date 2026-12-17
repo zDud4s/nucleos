@@ -858,6 +858,63 @@ impl DaemonClient {
         response.json().await.map_err(|e| e.to_string())
     }
 
+    /// List one brain folder. A refusal comes back as the core's own `{error, detail}` body.
+    pub async fn brain_ls(&self, path: &str, cursor: Option<&str>) -> Result<Value, String> {
+        let body = serde_json::json!({ "path": path, "cursor": cursor });
+        self.brain_tree_read("/brain/tree/ls", body).await
+    }
+
+    /// Read a brain folder's text or one item.
+    pub async fn brain_read(&self, path: &str) -> Result<Value, String> {
+        let body = serde_json::json!({ "path": path });
+        self.brain_tree_read("/brain/tree/read", body).await
+    }
+
+    /// Search the brain, optionally under one folder.
+    pub async fn brain_search(&self, q: &str, path: Option<&str>) -> Result<Value, String> {
+        let body = serde_json::json!({ "q": q, "path": path });
+        self.brain_tree_read("/brain/tree/search", body).await
+    }
+
+    /// Propose one lesson to the owner's brain; nothing is filed until the owner approves it.
+    pub async fn brain_write(
+        &self,
+        path: &str,
+        title: &str,
+        body: &str,
+        project: Option<&str>,
+    ) -> Result<Value, String> {
+        let body = serde_json::json!({
+            "path": path, "title": title, "body": body, "project": project,
+        });
+        self.brain_tree_read("/brain/tree/write", body).await
+    }
+
+    /// Move one lesson to another folder of the brain.
+    pub async fn brain_move(&self, from: &str, to: &str) -> Result<Value, String> {
+        let body = serde_json::json!({ "from": from, "to": to });
+        self.brain_tree_read("/brain/tree/move", body).await
+    }
+
+    async fn brain_tree_read(&self, route: &str, body: Value) -> Result<Value, String> {
+        let response = self
+            .request(reqwest::Method::POST, route)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let said = response.text().await.unwrap_or_default();
+            return Err(if said.trim().is_empty() {
+                format!("the core refused: {status}")
+            } else {
+                said
+            });
+        }
+        response.json().await.map_err(|e| e.to_string())
+    }
+
     /// Leave a finding in the calling job's scope for its next node.
     ///
     /// The run id in `RUN_ID_HEADER` identifies the sender; the daemon resolves the job from its

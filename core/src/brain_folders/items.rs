@@ -202,6 +202,35 @@ pub async fn move_item_in(
     Ok(())
 }
 
+/// Files a lesson an agent has just proposed in `folder_id` and records it: one
+/// [`EVENT_ITEM_MOVE`] event by `who`, with `from` null (the lesson had no place yet) and the
+/// folder's path. Unlike [`move_item_in`] it writes the event even when the folder is the one the
+/// writer chose by default, so the owner sees every agent proposal in the folder's history.
+pub async fn file_proposed_in(
+    conn: &mut SqliteConnection,
+    who: &Who,
+    lesson_id: i64,
+    folder_id: i64,
+) -> Result<(), FolderError> {
+    let item = ItemRef {
+        kind: ItemKind::Lesson,
+        id: lesson_id,
+    };
+    tree::require_folder(conn, folder_id).await?;
+    let to_path = tree::folder_path(conn, folder_id).await?;
+    set_item_folder(conn, item, folder_id).await?;
+    record_event(
+        conn,
+        who,
+        EVENT_ITEM_MOVE,
+        Some(folder_id),
+        Some(item),
+        serde_json::json!({ "from": null, "to": to_path, "proposed": true }),
+    )
+    .await?;
+    Ok(())
+}
+
 // ---- paths ----
 
 /// Folds a title into a path slug: ASCII only, lower case, runs of anything but letters and digits

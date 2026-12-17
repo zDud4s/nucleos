@@ -1084,9 +1084,10 @@ pub mod fixtures {
         let at = (chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339();
         sqlx::query(
             "INSERT INTO knowledge
-               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at)
+               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
              VALUES ('episodic', 'observation', 'alpha:chat:1', 'distiller', 'memory',
-                     'stale', 'stale', 'observed', ?)",
+                     'stale', 'stale', 'observed', ?,
+                     (SELECT id FROM brain_folders WHERE kind = 'inbox'))",
         )
         .bind(at)
         .execute(pool)

@@ -4,6 +4,7 @@ import type { Known } from "../data/knowledge";
 import type { NoteLink, NotesGraph, OwnerNote } from "../data/owner-notes";
 import type { GEdgeType, GFilters, GNodeKind } from "./graph-types";
 import type { FolderTree } from "../data/brain-folders";
+import { defaultGraphFilters } from "./GraphFilters";
 import { neighbours } from "./graph-util";
 import { backlinks, buildModel, localModel } from "./graph-model";
 
@@ -71,6 +72,16 @@ describe("buildModel folders", () => {
     const m = buildModel(graph([note(1)]), [known(7)], [], off, [], folderTree());
     expect(ids(m).some((id) => id.startsWith("folder:"))).toBe(false);
     expect(m.edges.some((e) => e.type === "in_folder")).toBe(false);
+  });
+
+  it("has the Folder kind off by default", () => {
+    expect(defaultGraphFilters().nodeKinds.has("folder")).toBe(false);
+  });
+
+  it("leaves the graph unchanged while the Folder kind is off", () => {
+    const off = filters({ nodeKinds: new Set(ALL_KINDS) });
+    const args = [graph([note(1)]), [known(7)], [], off, []] as const;
+    expect(buildModel(...args, folderTree())).toEqual(buildModel(...args));
   });
 
   it("draws folder nodes and folder→item edges while the Folder kind is on", () => {
