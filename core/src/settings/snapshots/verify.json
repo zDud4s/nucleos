@@ -124,6 +124,13 @@
       "minimum": 0,
       "type": "integer"
     },
+    "stall_window_seconds": {
+      "default": 0,
+      "description": "Seconds a running unit may use no CPU and write no output before it is killed and failed. 0 derives it from the duration of earlier runs.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
     "unit_timeout_seconds": {
       "default": 1800,
       "description": "The wall clock one unit may take before it is killed.",

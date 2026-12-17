@@ -68,7 +68,7 @@ if os.name == "nt":
     (d / f"{tag}.pclass.tmp").write_text(str(k.GetPriorityClass(k.GetCurrentProcess())))
     os.replace(d / f"{tag}.pclass.tmp", d / f"{tag}.pclass")
 if not os.environ.get("FAKE_FAST"):
-    while not ((d / f"{tag}.stop").exists() or (d / "all.stop").exists()):
+    while d.is_dir() and not ((d / f"{tag}.stop").exists() or (d / "all.stop").exists()):
         time.sleep(0.05)
 '''
 

@@ -1,0 +1,375 @@
+//! The stall rule and hard ceiling of a running verify unit, and its gate log.
+//!
+//! A unit is **stalled** when, for a whole window, its process tree used next to no CPU and wrote no
+//! output. Time spent queued is not counted, neither for the window nor for the ceiling: the heavy
+//! broker and `gates.sh`'s build slot say they are waiting, and each such line excuses the time
+//! until the next one is due. A compile may run outside the tree (an sccache server), so a unit
+//! whose last line is cargo's build progress gets a longer window.
+
+use std::io::Write;
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use crate::gate::Watch;
+use crate::resources::kinds::{Creator, Owner, OwnerKind, SiteKind, SiteSpec};
+use crate::resources::sites::ensure_dir;
+
+/// Bounds of the window derived from history; the floor is also the window with no history.
+const WINDOW_FLOOR: Duration = Duration::from_secs(15 * 60);
+const WINDOW_CAP: Duration = Duration::from_secs(60 * 60);
+/// The ceiling is at least this many times the p95 of earlier runs.
+const CEILING_P95_FACTOR: u32 = 3;
+/// How much longer the window is while the last line is build progress.
+const BUILD_STRETCH: u32 = 3;
+/// How long one waiting line excuses: `heavy.py` prints every 30 s, `gates.sh` every 60 s.
+const WAIT_CREDIT: Duration = Duration::from_secs(90);
+/// Printed once, then nothing until the other run's result: excused until the next line.
+const FOLLOWING: &str = "heavy: waiting for the result of queued run";
+const WAITING: [&str; 2] = ["heavy: waiting", "build-slot: waiting"];
+const BUILDING: [&str; 4] = ["Compiling", "Building", "Checking", "Blocking waiting"];
+/// A tree using less than 1/200 of one core over the window is idle.
+const IDLE_CPU_DIVISOR: u32 = 200;
+const IDLE_CPU_MIN: Duration = Duration::from_millis(50);
+const LINE_CAP: usize = 4096;
+const LOG_CAP: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Limits {
+    pub window: Duration,
+    pub ceiling: Duration,
+}
+
+/// `configured` is `verify.stall_window_seconds` (0 = from history), `timeout` the unit's own
+/// timeout without any broker wait, `history_ms` the durations of earlier passed runs.
+pub(super) fn limits(configured: u64, timeout: Duration, mut history_ms: Vec<i64>) -> Limits {
+    history_ms.sort_unstable();
+    let at = |index: usize| {
+        history_ms
+            .get(index)
+            .map(|ms| Duration::from_millis(u64::try_from(*ms).unwrap_or(0)))
+    };
+    let median = at(history_ms.len() / 2);
+    let p95 = at((history_ms.len() * 95).div_ceil(100).saturating_sub(1));
+    let window = if configured > 0 {
+        Duration::from_secs(configured)
+    } else {
+        median
+            .unwrap_or(WINDOW_FLOOR)
+            .clamp(WINDOW_FLOOR, WINDOW_CAP)
+    };
+    let ceiling = p95.map_or(timeout, |p95| {
+        timeout.max(p95.saturating_mul(CEILING_P95_FACTOR))
+    });
+    Limits { window, ceiling }
+}
+
+struct State {
+    started: Instant,
+    last_tick: Instant,
+    /// The last sign of life, and the tree's CPU total at that moment.
+    mark: Instant,
+    mark_cpu: Duration,
+    cpu: Duration,
+    waiting_until: Option<Instant>,
+    following: bool,
+    queued: Duration,
+    line: Vec<u8>,
+    building: bool,
+    verdict: Option<String>,
+    log: Option<std::fs::File>,
+    logged: usize,
+}
+
+impl State {
+    fn alive(&mut self, now: Instant) {
+        self.mark = now;
+        self.mark_cpu = self.cpu;
+    }
+
+    fn read_line(&mut self, now: Instant) {
+        let text = String::from_utf8_lossy(&self.line);
+        let text = text.trim();
+        if !text.is_empty() {
+            self.following = text.starts_with(FOLLOWING);
+            self.waiting_until = WAITING
+                .iter()
+                .any(|prefix| text.starts_with(prefix))
+                .then(|| now + WAIT_CREDIT);
+            self.building = BUILDING.iter().any(|prefix| text.starts_with(prefix));
+        }
+        self.line.clear();
+    }
+
+    fn log_bytes(&mut self, bytes: &[u8]) {
+        let room = LOG_CAP.saturating_sub(self.logged);
+        if let Some(log) = self.log.as_mut()
+            && room > 0
+        {
+            let bytes = &bytes[..bytes.len().min(room)];
+            // Best effort: the log is for a person; the row keeps the tail regardless.
+            let _ = log.write_all(bytes);
+            self.logged += bytes.len();
+        }
+    }
+}
+
+/// Watches one unit. Given to the runner, then asked for its verdict.
+pub(super) struct StallWatch {
+    limits: Limits,
+    state: Mutex<State>,
+}
+
+impl StallWatch {
+    pub(super) fn new(limits: Limits, log: Option<std::fs::File>, now: Instant) -> Self {
+        Self {
+            limits,
+            state: Mutex::new(State {
+                started: now,
+                last_tick: now,
+                mark: now,
+                mark_cpu: Duration::ZERO,
+                cpu: Duration::ZERO,
+                waiting_until: None,
+                following: false,
+                queued: Duration::ZERO,
+                line: Vec::new(),
+                building: false,
+                verdict: None,
+                log,
+                logged: 0,
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Why the watch had the unit killed, when it did.
+    pub(super) fn verdict(&self) -> Option<String> {
+        self.lock().verdict.clone()
+    }
+
+    /// The last line of the log.
+    pub(super) fn finish_log(&self, outcome: &str) {
+        self.lock()
+            .log_bytes(format!("\n== {outcome} ==\n").as_bytes());
+    }
+
+    fn output_at(&self, bytes: &[u8], now: Instant) {
+        let mut state = self.lock();
+        state.log_bytes(bytes);
+        state.alive(now);
+        for &byte in bytes {
+            if byte == b'\n' || byte == b'\r' {
+                state.read_line(now);
+            } else if state.line.len() < LINE_CAP {
+                state.line.push(byte);
+            }
+        }
+    }
+
+    fn kill_at(&self, cpu: Option<Duration>, now: Instant) -> bool {
+        let mut state = self.lock();
+        let since_last = now.saturating_duration_since(state.last_tick);
+        state.last_tick = now;
+        if let Some(cpu) = cpu {
+            state.cpu = cpu;
+        }
+        if state.following || state.waiting_until.is_some_and(|until| now < until) {
+            state.queued += since_last;
+            state.alive(now);
+            return false;
+        }
+        let ran = now
+            .saturating_duration_since(state.started)
+            .saturating_sub(state.queued);
+        if ran >= self.limits.ceiling {
+            state.verdict = Some(format!(
+                "stalled: ran past the hard ceiling of {} min",
+                self.limits.ceiling.as_secs().div_ceil(60)
+            ));
+            return true;
+        }
+        // With no CPU reading, a silent unit cannot be told from a busy one: the ceiling is left.
+        let Some(cpu) = cpu else {
+            return false;
+        };
+        let idle_cpu = (self.limits.window / IDLE_CPU_DIVISOR).max(IDLE_CPU_MIN);
+        if cpu.abs_diff(state.mark_cpu) >= idle_cpu {
+            state.alive(now);
+            return false;
+        }
+        let window = if state.building {
+            self.limits.window.saturating_mul(BUILD_STRETCH)
+        } else {
+            self.limits.window
+        };
+        if now.saturating_duration_since(state.mark) < window {
+            return false;
+        }
+        state.verdict = Some(format!(
+            "stalled: no CPU/output for {} min",
+            window.as_secs().div_ceil(60)
+        ));
+        true
+    }
+}
+
+impl Watch for StallWatch {
+    fn output(&self, bytes: &[u8]) {
+        self.output_at(bytes, Instant::now());
+    }
+
+    fn interval(&self) -> Duration {
+        (self.limits.window / 10).clamp(Duration::from_millis(100), Duration::from_secs(5))
+    }
+
+    fn kill(&self, cpu: Option<Duration>) -> bool {
+        self.kill_at(cpu, Instant::now())
+    }
+}
+
+/// Opens `<root>/verify-logs/verify-<id>.log` and writes its header. A requeued unit appends.
+pub(super) fn open_log(
+    root: &Path,
+    id: i64,
+    argv: &[String],
+    worktree: &str,
+) -> Option<std::fs::File> {
+    let dir = root.join("verify-logs");
+    let site = SiteSpec {
+        kind: SiteKind::Log,
+        path: dir.clone(),
+        project_id: None,
+        owner: Owner {
+            kind: OwnerKind::System,
+            id: None,
+        },
+        created_by: Creator::Nucleos,
+        cap_bytes: SiteKind::Log.default_cap_bytes(),
+        retention: SiteKind::Log.default_retention(),
+    };
+    let opened = ensure_dir(site).and_then(|_| {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(format!("verify-{id}.log")))?;
+        writeln!(
+            file,
+            "== verify unit {id} started {} in {worktree}: {argv:?} ==",
+            chrono::Utc::now().to_rfc3339()
+        )?;
+        Ok(file)
+    });
+    opened
+        .inspect_err(
+            |error| tracing::warn!(%error, id, "verify executor: cannot open the gate log"),
+        )
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    fn watch(window: u64, ceiling: u64, start: Instant) -> StallWatch {
+        let limits = Limits {
+            window: Duration::from_secs(window),
+            ceiling: Duration::from_secs(ceiling),
+        };
+        StallWatch::new(limits, None, start)
+    }
+
+    /// Ticks every 10 s over `from..=to` with a tree that uses no CPU; the second it was killed.
+    fn idle_until_killed(watch: &StallWatch, start: Instant, from: u64, to: u64) -> Option<u64> {
+        (from..=to)
+            .step_by(10)
+            .find(|second| watch.kill_at(Some(Duration::ZERO), start + SECOND * *second as u32))
+    }
+
+    #[test]
+    fn limits_follow_history_between_a_floor_and_a_cap() {
+        let timeout = Duration::from_secs(7200);
+        let none = limits(0, timeout, Vec::new());
+        assert_eq!(none.window, WINDOW_FLOOR);
+        assert_eq!(none.ceiling, timeout);
+        let long = limits(0, timeout, vec![3_000_000; 20]);
+        assert_eq!(long.window, Duration::from_secs(3000));
+        assert_eq!(long.ceiling, Duration::from_secs(9000));
+        assert_eq!(limits(0, timeout, vec![90_000_000]).window, WINDOW_CAP);
+        assert_eq!(limits(7, timeout, vec![3_000_000]).window, SECOND * 7);
+    }
+
+    #[test]
+    fn a_silent_idle_tree_is_stalled_after_the_window() {
+        let start = Instant::now();
+        let watch = watch(60, 3600, start);
+        assert_eq!(idle_until_killed(&watch, start, 10, 600), Some(60));
+        assert!(
+            watch
+                .verdict()
+                .unwrap()
+                .starts_with("stalled: no CPU/output")
+        );
+    }
+
+    #[test]
+    fn cpu_use_and_output_each_keep_a_unit_alive() {
+        let start = Instant::now();
+        let busy = watch(60, 3600, start);
+        for second in (10..=600).step_by(10) {
+            assert!(!busy.kill_at(Some(SECOND * second), start + SECOND * second));
+        }
+        let talking = watch(60, 3600, start);
+        for second in (10..=600).step_by(10) {
+            talking.output_at(b"test ok\n", start + SECOND * second);
+            assert!(!talking.kill_at(Some(Duration::ZERO), start + SECOND * second));
+        }
+    }
+
+    #[test]
+    fn queued_time_counts_for_neither_the_window_nor_the_ceiling() {
+        let start = Instant::now();
+        let queued = watch(60, 300, start);
+        for second in (10..=900).step_by(10) {
+            if second % 30 == 0 {
+                queued.output_at(
+                    b"heavy: waiting 30s, position 2 in the queue\n",
+                    start + SECOND * second,
+                );
+            }
+            assert!(!queued.kill_at(Some(Duration::ZERO), start + SECOND * second));
+        }
+        // The lines stop: the credit runs out and the window runs from there.
+        assert!(idle_until_killed(&queued, start, 910, 1200).is_some_and(|second| second < 1100));
+    }
+
+    #[test]
+    fn following_another_run_is_excused_until_the_next_line() {
+        let start = Instant::now();
+        let watch = watch(60, 300, start);
+        watch.output_at(
+            b"heavy: waiting for the result of queued run 7 (same command)\n",
+            start,
+        );
+        assert_eq!(idle_until_killed(&watch, start, 10, 3000), None);
+    }
+
+    #[test]
+    fn build_progress_stretches_the_window_and_the_ceiling_still_ends_it() {
+        let start = Instant::now();
+        let building = watch(60, 3600, start);
+        building.output_at(b"   Compiling nucleos-core v0.1.0\n", start);
+        assert_eq!(idle_until_killed(&building, start, 10, 600), Some(180));
+        let endless = watch(60, 100, start);
+        for second in (10..100).step_by(10) {
+            assert!(!endless.kill_at(Some(SECOND * second), start + SECOND * second));
+        }
+        assert!(endless.kill_at(Some(SECOND * 100), start + SECOND * 100));
+        assert!(endless.verdict().unwrap().contains("hard ceiling"));
+    }
+}

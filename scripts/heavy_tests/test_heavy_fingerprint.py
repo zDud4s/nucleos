@@ -52,7 +52,7 @@ sys.stdout.flush()
 sys.stderr.flush()
 stop = os.environ.get("FAKE_STOP_FILE")
 if stop:
-    while not pathlib.Path(stop).exists():
+    while pathlib.Path(stop).parent.is_dir() and not pathlib.Path(stop).exists():
         time.sleep(0.05)
 sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
 '''

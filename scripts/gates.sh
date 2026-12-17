@@ -54,10 +54,12 @@ trap 'rm -rf "$captures"' EXIT
 # (#820), including those pruned by an older gates.sh in another worktree, which only looks at
 # `gate-logs/*.log`. Every failure here is swallowed, so a full disk or an odd filesystem can never
 # turn a green step red or change an exit code.
-save_log() {
-  # save_log <label> <capture> <status>
-  local label="$1" capture="$2" status="$3" home logs name path
-  [ "$capture" = /dev/null ] && return 0
+#
+# While a step runs, its output also goes to `gate-logs/running/` (`start_log`), so a step that hangs
+# and is killed still leaves what it printed. `save_log` replaces that file with the one above.
+log_path() {
+  # log_path <subdir> <label>: sets `logs` (the directory) and `path`, stamped now.
+  local home name
   if [ -n "${NUCLEOS_DEV_HOME:-}" ]; then
     home="$NUCLEOS_DEV_HOME"
   elif [ -d /c/nucleos-dev ]; then
@@ -65,15 +67,37 @@ save_log() {
   else
     home="${TMPDIR:-/tmp}"
   fi
-  logs="$home/scratch/gate-logs"
-  [ "$status" -ne 0 ] && [ "$status" -ne 75 ] && logs="$logs/failed"
-  name="$(printf '%s' "$label" | tr -c 'A-Za-z0-9._-' '_')"
+  logs="$home/scratch/gate-logs$1"
+  name="$(printf '%s' "$2" | tr -c 'A-Za-z0-9._-' '_')"
   path="$logs/$(date -u +%Y%m%dT%H%M%SZ)-$$-$name.log"
+}
+
+prune_logs() {
+  # Newest first by name (the UTC stamp leads), so everything past the 40th goes.
+  ( ls -1 "$1"/*.log 2>/dev/null | sort -r | tail -n +41 | while IFS= read -r old; do rm -f "$old"; done ) 2>/dev/null || true
+}
+
+start_log() {
+  # start_log <label>: sets `live` to the file the step's output is teed into, or /dev/null.
+  local logs path
+  live=/dev/null
+  log_path /running "$1"
+  { mkdir -p "$logs" && : >"$path"; } 2>/dev/null || return 0
+  live="$path"
+  prune_logs "$logs"
+}
+
+save_log() {
+  # save_log <label> <capture> <status>
+  local label="$1" capture="$2" status="$3" sub="" logs path
+  [ "$capture" = /dev/null ] && return 0
+  [ "$status" -ne 0 ] && [ "$status" -ne 75 ] && sub=/failed
+  log_path "$sub" "$label"
   {
     mkdir -p "$logs" && cp "$capture" "$path"
   } 2>/dev/null || return 0
-  # Newest first by name (the UTC stamp leads), so everything past the 40th goes.
-  ( ls -1 "$logs"/*.log 2>/dev/null | sort -r | tail -n +41 | while IFS= read -r old; do rm -f "$old"; done ) 2>/dev/null || true
+  [ "${live:-/dev/null}" != /dev/null ] && rm -f "$live" 2>/dev/null
+  prune_logs "$logs"
   [ "$status" -ne 0 ] && printf 'full log: %s\n' "$path"
   return 0
 }
@@ -187,7 +211,7 @@ cargo_only_sccache_transport() {
 
 run() {
   # run <label> <dir> <command...>
-  local label="$1" dir="$2" capture=/dev/null status started retried="" workers diag rerun="" listed kept
+  local label="$1" dir="$2" capture=/dev/null live=/dev/null status started retried="" workers diag rerun="" listed kept
   shift 2
   [ -n "$captures" ] && capture="$captures/step"
   printf '\n=== %s ===\n' "$label"
@@ -222,7 +246,8 @@ run() {
     case "$2" in test|vet) set -- heavy_run "$@" ;; esac
   fi
   started="$SECONDS"
-  ( cd "$dir" && "$@" ) 2>&1 | tee "$capture"
+  [ "$capture" != /dev/null ] && start_log "$label"
+  ( cd "$dir" && "$@" ) 2>&1 | tee "$capture" "$live"
   status="${PIPESTATUS[0]}"
   # heavy.py's failed-first may have re-run only the tests that failed last time. A tree gate
   # (NUCLEOS_GATE_NO_FAIL_FAST=1) must not go green on that: the step runs again in full and that
@@ -246,7 +271,8 @@ run() {
     retried="the first run exited $status on vitest worker start/response timeouts only"
     save_log "$label first try" "$capture" "$status"
     printf '\nretry %s: %s; running the suite once more with VITEST_MAX_WORKERS=%s\n' "$label" "$retried" "$workers"
-    ( cd "$dir" && export VITEST_MAX_WORKERS="$workers" NUCLEOS_HEAVY_FULL=1 && "$@" ) 2>&1 | tee "$capture"
+    start_log "$label"
+    ( cd "$dir" && export VITEST_MAX_WORKERS="$workers" NUCLEOS_HEAVY_FULL=1 && "$@" ) 2>&1 | tee "$capture" "$live"
     status="${PIPESTATUS[0]}"
   fi
   # Ticket #694: a test executable that vanished between nextest's list and its spawn leaves the
@@ -258,7 +284,8 @@ run() {
     save_log "$label first try" "$capture" "$status"
     spawn_enoent_diagnosis "$capture"
     printf '\nretry %s: %s; running the step once more\n' "$label" "$retried"
-    ( cd "$dir" && NUCLEOS_HEAVY_FULL=1 && export NUCLEOS_HEAVY_FULL && "$@" ) 2>&1 | tee "$capture"
+    start_log "$label"
+    ( cd "$dir" && NUCLEOS_HEAVY_FULL=1 && export NUCLEOS_HEAVY_FULL && "$@" ) 2>&1 | tee "$capture" "$live"
     status="${PIPESTATUS[0]}"
   fi
   # Ticket #820: a compile that failed only because sccache dropped it says nothing about the
@@ -269,7 +296,8 @@ run() {
     retried="the first run exited $status on sccache transport/server errors only, with no compiler diagnostic"
     save_log "$label first try" "$capture" "$status"
     printf '\nretry %s: %s; running the step once more\n' "$label" "$retried"
-    ( cd "$dir" && NUCLEOS_HEAVY_FULL=1 && export NUCLEOS_HEAVY_FULL && "$@" ) 2>&1 | tee "$capture"
+    start_log "$label"
+    ( cd "$dir" && NUCLEOS_HEAVY_FULL=1 && export NUCLEOS_HEAVY_FULL && "$@" ) 2>&1 | tee "$capture" "$live"
     status="${PIPESTATUS[0]}"
   fi
   save_log "$label" "$capture" "$status"
@@ -1308,7 +1336,7 @@ if [ "$target" = broker ]; then
     # NUCLEOS_HEAVY_LOCAL: the code under test is this checkout's broker, not master's staged one.
     # NUCLEOS_DEV_ANOMALIES=0: unittest does not load conftest.py, and a detached anomaly tick
     # spawned by a test's broker run writes into (and holds files open in) that test's temp dir.
-    NUCLEOS_HEAVY_LOCAL=1 NUCLEOS_DEV_ANOMALIES=0 run "broker: tests" . "$py" -m unittest discover -s scripts/heavy_tests -p 'test_*.py'
+    NUCLEOS_HEAVY_LOCAL=1 NUCLEOS_DEV_ANOMALIES=0 run "broker: tests" . "$py" scripts/heavy_tests/run_bounded.py -s scripts/heavy_tests -p 'test_*.py'
   fi
 fi
 
