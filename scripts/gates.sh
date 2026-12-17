@@ -187,13 +187,16 @@ cargo_only_sccache_transport() {
 
 run() {
   # run <label> <dir> <command...>
-  local label="$1" dir="$2" capture=/dev/null status started retried="" workers diag
+  local label="$1" dir="$2" capture=/dev/null status started retried="" workers diag rerun="" listed kept
   shift 2
   [ -n "$captures" ] && capture="$captures/step"
   printf '\n=== %s ===\n' "$label"
   # A step the broker never admitted stops the gate even under KEEP_GOING: the machine is saturated,
   # so every later heavy step would wait out its own queue timeout too. Exit 75 early instead.
-  if [ -n "$unadmitted" ] || { [ -n "$failures" ] && [ "${NUCLEOS_GATE_KEEP_GOING:-0}" != 1 ]; }; then
+  # One exception (NUCLEOS_GATE_NO_FAIL_FAST=1): `core: invariants` red on failing tests alone does not
+  # skip `core: test`, so one gate reports the failures of both. A compile error still skips it.
+  if [ -n "$unadmitted" ] || { [ -n "$failures" ] && [ "${NUCLEOS_GATE_KEEP_GOING:-0}" != 1 ] \
+      && ! { [ "$label" = "core: test" ] && [ -n "${invariants_tests_red:-}" ]; }; }; then
     printf 'skip %s\n' "$label"
     skipped="$skipped  $label"$'\n'
     return 0
@@ -221,6 +224,17 @@ run() {
   started="$SECONDS"
   ( cd "$dir" && "$@" ) 2>&1 | tee "$capture"
   status="${PIPESTATUS[0]}"
+  # heavy.py's failed-first may have re-run only the tests that failed last time. A tree gate
+  # (NUCLEOS_GATE_NO_FAIL_FAST=1) must not go green on that: the step runs again in full and that
+  # verdict is taken. The retries below then judge the full run. A red narrowed run stays red.
+  if [ "${NUCLEOS_GATE_NO_FAIL_FAST:-}" = 1 ] && [ "$status" -eq 0 ] \
+      && grep -q 'heavy: PARTIAL pass' "$capture" 2>/dev/null; then
+    rerun="only the previously failing tests had re-run (PARTIAL pass)"
+    save_log "$label partial pass" "$capture" "$status"
+    printf '\nfull run %s: %s; running the whole step\n' "$label" "$rerun"
+    ( cd "$dir" && NUCLEOS_HEAVY_FULL=1 && export NUCLEOS_HEAVY_FULL && "$@" ) 2>&1 | tee "$capture"
+    status="${PIPESTATUS[0]}"
+  fi
   # A loaded machine can leave `shell: test` red with every test passing, because a fork did not
   # start within vitest's own time limit. Then, and only then, the whole suite runs once more with
   # fewer workers and that second status is the verdict. NUCLEOS_HEAVY_FULL=1 keeps the broker from
@@ -274,10 +288,33 @@ run() {
     diag=""
     [ -z "$diag_shown" ] && diag="$(compile_diagnostic "$capture")"
     [ -n "$diag" ] && diag_shown=1 && diag="$diag"$'\n'
-    failures="$failures  $label"$'\n'"$diag$(kept_lines "$capture")"$'\n'
+    # NUCLEOS_GATE_NO_FAIL_FAST=1: a test step names its failed tests. Only a mark goes in here;
+    # `print_summary` writes the list, once it knows what else has to fit in the daemon's tail.
+    listed=""
+    if [ "${NUCLEOS_GATE_NO_FAIL_FAST:-}" = 1 ] && [ -n "$captures" ]; then
+      case "$label" in
+        *test|"core: invariants")
+          failed_n=$((${failed_n:-0} + 1))
+          failed_tests "$capture" > "$captures/failed.$failed_n"
+          if [ -s "$captures/failed.$failed_n" ]; then
+            listed=$'\001'"failed:$failed_n"$'\n'
+            if [ "$label" = "core: invariants" ] && ! grep -q 'could not compile' "$capture"; then
+              invariants_tests_red=1
+            fi
+          fi ;;
+      esac
+    fi
+    # Beside a list, a shorter tail: the names are the evidence and the two share the daemon's bytes.
+    if [ -n "$listed" ]; then
+      kept="$(summary_lines=4; summary_bytes=300; kept_lines "$capture")"
+    else
+      kept="$(kept_lines "$capture")"
+    fi
+    failures="$failures  $label"$'\n'"$listed$diag$kept"$'\n'
   fi
   # Repeated under the verdict: the retry line itself is a whole suite's output further up.
   [ -n "$retried" ] && printf 'note %s: this verdict is from a retry; %s\n' "$label" "$retried"
+  [ -n "$rerun" ] && printf 'note %s: this verdict is from a full run; %s\n' "$label" "$rerun"
   # Measurement hook: how long each step took, so a slow gate can be pinned on a step.
   printf 'elapsed %s: %ss\n' "$label" "$((SECONDS - started))"
 }
@@ -290,8 +327,12 @@ run() {
 #                               worktrees (see scripts/heavy.py `with_target_dir`).
 #   NUCLEOS_GATE_JOBS           cargo `-j` (build parallelism).
 #   NUCLEOS_GATE_TEST_THREADS   `--test-threads` for nextest / the libtest binaries.
-#   NUCLEOS_GATE_NO_FAIL_FAST   `1` runs `core: test` (nextest) with `--no-fail-fast` instead of the
-#                               default `--max-fail=1`, so every failure is reported.
+#   NUCLEOS_GATE_NO_FAIL_FAST   `1` (the daemon, on tree branch gates and fix-loop re-gates) reports
+#                               every failure in one gate: the core test steps run with
+#                               `--no-fail-fast` (unset: nextest `--max-fail=1`, libtest cargo's own
+#                               fail-fast), `core: test` still runs after `core: invariants` failed on
+#                               tests, a PARTIAL (failed-first) pass is re-run in full, and the
+#                               summary names the failed tests.
 #   NUCLEOS_GATE_SKIP_CLIPPY    `1` skips the `core: clippy` step. Only the verify executor sets it,
 #                               on a test unit whose check unit passed for the same tree
 #                               (core/src/verify/skip_clippy.rs); every other caller keeps clippy.
@@ -388,6 +429,118 @@ kept_lines() {
       }' "$1" 2>/dev/null
 }
 
+failed_tests() {
+  # failed_tests <capture>: one `<file><TAB><test>` line per failed test, from nextest, libtest, go,
+  # vitest and `node --test` output. <file> is where the test panicked (or was reported), else its
+  # module path. A test nextest saw pass on a retry (FLAKY) is not a failure.
+  LC_ALL=C awk '
+      function add(key, group, name) {
+        if (key in at) return
+        at[key] = ++n; keys[n] = key; file[n] = group; test[n] = name
+      }
+      { gsub(/\r/, ""); gsub(/\033\[[0-9;]*m/, "") }
+      match($0, /thread \047[^\047]*\047( \([0-9]+\))? panicked at /) {
+        where = substr($0, RSTART + RLENGTH); name = substr($0, RSTART + 8)
+        sub(/\047.*/, "", name); sub(/.*\047, /, "", where)
+        if (sub(/:[0-9]+:[0-9]+:?$/, "", where) && !(name in panic)) {
+          gsub(/\\/, "/", where); panic[name] = where
+        }
+      }
+      match($0, /^[ \t]*(TRY [0-9]+ )?(FAIL|FAIL \+ LEAK|TIMEOUT|LEAK-FAIL|EXECFAIL|EXEC-FAIL|ABORT|SIG[A-Z]+|FLAKY|PASS|LEAK)([ \t]+[0-9]+\/[0-9]+)?[ \t]+\[[^]]*\][ \t]+(\([ \t]*[0-9]+\/[0-9]+\)[ \t]+)?/) {
+        rest = substr($0, RLENGTH + 1)
+        head = substr($0, 1, RLENGTH); sub(/\[.*/, "", head)
+        if (split(rest, field, " ") == 2) {
+          key = field[1] " " field[2]
+          if (head ~ /FLAKY|PASS/ || (head ~ /LEAK/ && head !~ /FAIL/)) passed[key] = 1
+          else { add(key, "", field[2]); if (key in at) bin[at[key]] = field[1] }
+        }
+        next
+      }
+      /^test .* \.\.\. FAILED/ {
+        name = substr($0, 6); sub(/ \.\.\. FAILED.*/, "", name); sub(/ - should panic$/, "", name)
+        if (match(name, /\.rs - /)) add(name, substr(name, 1, RSTART + 2), substr(name, RSTART + 6))
+        else add(name, "", name)
+        next
+      }
+      /^[ \t]*--- FAIL: / {
+        name = $0; sub(/^[ \t]*--- FAIL: /, "", name); sub(/ \(.*/, "", name)
+        add("go " (++go), "", name); gofile = at["go " go]; gopending[gofile] = 1
+        next
+      }
+      gofile && /^[ \t]+[^ \t:]+\.go:[0-9]+:/ {
+        where = $1; sub(/:.*/, "", where); file[gofile] = where; gofile = 0
+        next
+      }
+      /^FAIL[ \t]+[^ \t]+/ {
+        for (i in gopending) if (file[i] == "") file[i] = $2
+        split("", gopending); gofile = 0
+        next
+      }
+      /^ +FAIL +[^ []/ {
+        where = $0; sub(/^ +FAIL +/, "", where); sub(/^\|[^|]*\| +/, "", where)
+        if (split(where, field, " ") && field[1] ~ /\.[cm]?[jt]sx?$/) {
+          name = where
+          if (!sub(/^[^ ]+ > /, "", name)) name = "(suite failed)"
+          add("js " where, field[1], name)
+        }
+        next
+      }
+      /^[ \t]*test at .+:[0-9]+:[0-9]+$/ {
+        nodefile = $0; sub(/^[ \t]*test at /, "", nodefile); sub(/:[0-9]+:[0-9]+$/, "", nodefile)
+        gsub(/\\/, "/", nodefile)
+        next
+      }
+      nodefile != "" && /^[ \t]*\342\234\226 / {
+        name = $0; sub(/^[ \t]*\342\234\226 +/, "", name); sub(/ +\([0-9.]+m?s\)$/, "", name)
+        add("node " nodefile " " name, nodefile, name); nodefile = ""
+      }
+      END {
+        for (i = 1; i <= n; i++) {
+          if (keys[i] in passed) continue
+          group = file[i]; name = test[i]
+          if (group == "" && (name in panic)) group = panic[name]
+          if (group == "" && match(name, /.*::/)) {
+            group = substr(name, 1, RLENGTH - 2); name = substr(name, RLENGTH + 1)
+          }
+          if (group == "") group = (i in bin) ? bin[i] : "(crate root)"
+          gsub(/\t/, " ", name)
+          print group "\t" name
+        }
+      }' "$1" 2>/dev/null
+}
+
+failed_list() {
+  # failed_list <tsv from failed_tests> <bytes>: the summary's evidence lines for those tests, at
+  # most 30 named and grouped by file, in at most <bytes>. The total is always given; names are cut
+  # from the left (a test's own name is at the end), harder and harder, before any is left out.
+  LC_ALL=C awk -F '\t' -v budget="$2" '
+      function cut(s, w) { return length(s) <= w ? s : "..." substr(s, length(s) - w + 4) }
+      { file[NR] = $1; test[NR] = $2 }
+      END {
+        want = NR < 30 ? NR : 30
+        head = "      failed tests: " NR
+        split("120 70 40 24", caps, " ")
+        for (c = 1; c <= 4; c++) {
+          # 60 bytes are held back for the "not named" line.
+          used = length(head) + 61; named = 0; groups = 0
+          split("", line)
+          split("", slot)
+          for (i = 1; i <= want; i++) {
+            group = cut(file[i], caps[c] < 60 ? 60 : caps[c]); name = cut(test[i], caps[c] + 0)
+            cost = (group in slot) ? length(name) + 2 : length(group) + length(name) + 12
+            if (used + cost > budget) break
+            used += cost; named++
+            if (group in slot) line[slot[group]] = line[slot[group]] ", " name
+            else { slot[group] = ++groups; line[groups] = "      in " group ": " name }
+          }
+          if (named == want) break
+        }
+        print head
+        for (g = 1; g <= groups; g++) print line[g]
+        if (NR > named) print "      ... and " (NR - named) " more failed tests not named"
+      }' "$1" 2>/dev/null
+}
+
 compile_diagnostic() {
   # compile_diagnostic <capture>: for output that says "could not compile", the reason, which cargo
   # prints far above the tail (#820): the first two `error` blocks (six lines each) and up to four
@@ -427,8 +580,31 @@ compile_diagnostic() {
       }' "$1" 2>/dev/null
 }
 
+fill_failed_lists() {
+  # Put each failed-test list where `run` left its mark. The daemon keeps the last 4096 bytes and
+  # core reads the summary from its `gates FAILED:` line, so the lists share what the rest of the
+  # summary leaves of 3900.
+  local LC_ALL=C i mark rest room share list left=0
+  [ "${failed_n:-0}" -gt 0 ] || return 0
+  rest="$failures$unadmitted$skipped"
+  # 120: the section headings of print_summary.
+  room=$((3900 - ${#rest} - 120))
+  for ((i = 1; i <= failed_n; i++)); do [ -s "$captures/failed.$i" ] && left=$((left + 1)); done
+  for ((i = 1; i <= failed_n; i++)); do
+    mark=$'\001'"failed:$i"$'\n'
+    case "$failures" in *"$mark"*) ;; *) continue ;; esac
+    share=$((room / left))
+    [ "$share" -ge 300 ] || share=300
+    list="$(failed_list "$captures/failed.$i" "$share")"$'\n'
+    failures="${failures%%"$mark"*}$list${failures#*"$mark"}"
+    room=$((room - ${#list}))
+    left=$((left - 1))
+  done
+}
+
 print_summary() {
   if [ -n "$failures" ]; then
+    fill_failed_lists
     printf '\ngates FAILED:\n%s' "$failures" >&2
     # After the evidence, so it stays inside the daemon's 4096-byte tail with it.
     [ -n "$unadmitted" ] && printf '\nnot run (broker queue timeout):\n%s' "$unadmitted" >&2
@@ -803,7 +979,7 @@ if [ "$target" = core ] || [ "$target" = all ]; then
   # Fail fast: `--max-fail=1` stops the run at the first test that fails for good. nextest counts a
   # failure only after the `retries` of .config/nextest.toml are spent, so a flake that passes on
   # its retry does not stop the run. NUCLEOS_GATE_NO_FAIL_FAST=1 restores `--no-fail-fast` (every
-  # failure reported) for a full diagnosis.
+  # failure reported): the daemon sets it on tree gates, so one fix round sees every failure.
   #
   # Invariants first: the static guards (file_size, module_map, no_legacy_telegram,
   # routes_still_used, engine_names, migration_numbers, context_files_are_generated) are compiled
@@ -834,8 +1010,11 @@ if [ "$target" = core ] || [ "$target" = all ]; then
     gate_threads libtest
     # libtest has no filter expressions: the selected crates run whole, a superset of the filter.
     [ -n "$gate_filter" ] && echo "core: no cargo-nextest, so the filter is ignored and the selected crates run whole"
-    run "core: invariants" . cargo test ${gate_args[@]+"${gate_args[@]}"} -p nucleos-daemon test_wiring:: ${gate_tt[@]+"${gate_tt[@]}"}
-    run "core: test"   . cargo test ${gate_args[@]+"${gate_args[@]}"} ${gate_pkgs[@]+"${gate_pkgs[@]}"} ${gate_tt[@]+"${gate_tt[@]}"}
+    # Unset, no flag: cargo's own fail-fast. The flag goes before `gate_tt`, which opens `--`.
+    gate_ff_lt=()
+    [ "${NUCLEOS_GATE_NO_FAIL_FAST:-}" = 1 ] && gate_ff_lt=(--no-fail-fast)
+    run "core: invariants" . cargo test ${gate_args[@]+"${gate_args[@]}"} -p nucleos-daemon ${gate_ff_lt[@]+"${gate_ff_lt[@]}"} test_wiring:: ${gate_tt[@]+"${gate_tt[@]}"}
+    run "core: test"   . cargo test ${gate_args[@]+"${gate_args[@]}"} ${gate_pkgs[@]+"${gate_pkgs[@]}"} ${gate_ff_lt[@]+"${gate_ff_lt[@]}"} ${gate_tt[@]+"${gate_tt[@]}"}
   fi
 fi
 
