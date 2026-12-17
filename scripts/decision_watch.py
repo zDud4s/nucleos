@@ -3,7 +3,7 @@
     python scripts/decision_watch.py [--since N] [--owner-only] [--kind K ...] [--once]
                                      [--long-poll] [--verbose]
 
-Reads `GET /api/decisions/events` (spec 2026-12-14, 3.5): SSE by default, long-poll with
+Reads `GET /decisions/events` (spec 2026-12-14, 3.5): SSE by default, long-poll with
 `--long-poll` or when the server does not answer with an event stream. stdout carries only the
 event lines (flushed), diagnostics go to stderr. The last `seq` seen is kept in memory and asked
 for again (`since=`) after every drop; the wait between attempts grows 1s -> 15s. An event whose
@@ -33,7 +33,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PORT = "8791"  # daemon_client::DEFAULT_PORT
-PATH = "/api/decisions/events"
+PATH = "/decisions/events"
 WAIT_S = 25  # long-poll wait; the server caps it at 55
 BACKOFF_MIN, BACKOFF_MAX = 1.0, 15.0
 
@@ -108,7 +108,8 @@ def open_stream(url: str, token: str, sse: bool, timeout: float):
         err.close()
         if err.code in (401, 403):
             raise Refused(f"daemon answered {err.code}") from None
-        raise ConnectionError(f"daemon answered {err.code}") from None
+        raise ConnectionError(
+            f"daemon answered {err.code} for {urllib.parse.urlparse(url).path}") from None
 
 
 class Watcher:
@@ -192,8 +193,11 @@ class Watcher:
                 return 2
             except (urllib.error.URLError, OSError, http.client.HTTPException,
                     ConnectionError, ValueError) as exc:
-                # Only the class and the status text: a URL or header never goes in here.
-                log(f"{type(exc).__name__}; retrying in {delay:.0f}s")
+                # The class, or the status line of an HTTP answer (path only, no query or
+                # header): the token never goes in here.
+                what = str(exc) if isinstance(exc, ConnectionError) and str(exc) \
+                    else type(exc).__name__
+                log(f"{what}; retrying in {delay:.0f}s")
             if self.args.once:
                 return 1
             time.sleep(delay)

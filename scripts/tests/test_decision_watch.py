@@ -26,7 +26,7 @@ def ev(seq, kind="gate_red", owner=True):
 
 
 class Fake:
-    """Serves `/api/decisions/events`; `respond(fake, handler, query)` decides each answer."""
+    """Serves only `/decisions/events` (anything else is a 404); `respond(fake, handler, query)` decides each answer."""
 
     def __init__(self, respond):
         self.requests = []  # (query dict, headers dict)
@@ -40,6 +40,11 @@ class Fake:
             def do_GET(self):
                 query = parse_qs(urlparse(self.path).query)
                 fake.requests.append((query, dict(self.headers)))
+                if urlparse(self.path).path != "/decisions/events":
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if self.headers.get("Authorization") != f"Bearer {TOKEN}":
                     self.send_response(401)
                     self.send_header("Content-Length", "0")
@@ -193,6 +198,14 @@ class Sse(unittest.TestCase):
 
 
 class Refusal(unittest.TestCase):
+    def test_404_is_logged_with_its_status_and_path(self):
+        fake = Fake(lambda f, h, q: json_reply(h, {"error": "nope"}, 404))
+        self.addCleanup(fake.close)
+        out = run_script(fake, "--once")
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertIn("daemon answered 404 for /decisions/events", out.stderr)
+        self.assertNotIn(TOKEN, out.stdout + out.stderr)
+
     def test_401_exits_2_and_never_prints_the_token(self):
         fake = Fake(lambda f, h, q: json_reply(h, {"events": [], "last_seq": 0}))
         self.addCleanup(fake.close)
