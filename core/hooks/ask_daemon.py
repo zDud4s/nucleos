@@ -480,7 +480,7 @@ def read_control_token(cwd: str, git_timeout=10, print_timeout=20, total_timeout
     try:
         common = subprocess.run(
             ["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            capture_output=True, text=True, timeout=left(git_timeout),
+            capture_output=True, text=True, encoding="utf-8", timeout=left(git_timeout),
         )
         if common.returncode != 0:
             return None, "repo"
@@ -883,7 +883,12 @@ def read_stdin_once():
     what it printed before this function existed.
     """
     try:
-        payload = json.load(sys.stdin)
+        # The CLI writes UTF-8; the text layer would decode with the Windows code page, and the
+        # lone surrogates it leaves behind are refused by the daemon's JSON parser. A stand-in
+        # stream with no `.buffer` (the tests' `StringIO`) is already text.
+        buffer = getattr(sys.stdin, "buffer", None)
+        raw = sys.stdin.read() if buffer is None else buffer.read().decode("utf-8")
+        payload = json.loads(raw)
     except Exception as exc:
         return None, f"failed to parse hook payload from stdin ({exc}) - failing closed"
     if not isinstance(payload, dict):
@@ -2751,6 +2756,17 @@ def report_agent_outcome(payload: dict) -> None:
         pass
 
 
+def write_utf8(stream, text: str) -> None:
+    """Writes `text` as UTF-8, which is what the CLI reads, whatever the Windows code page is."""
+    buffer = getattr(stream, "buffer", None)
+    if buffer is None:
+        stream.write(text)
+        return
+    stream.flush()
+    buffer.write(text.encode("utf-8", "replace"))
+    buffer.flush()
+
+
 def bundle_hooks(payload: dict, extra: str = "") -> None:
     """Runs the hooks the project's pinned workflow bundles declare for this session event.
 
@@ -2794,14 +2810,14 @@ def bundle_hooks(payload: dict, extra: str = "") -> None:
         if not isinstance(result, dict):
             continue
         if result.get("exit_code") == 2:
-            sys.stderr.write(str(result.get("stderr") or ""))
+            write_utf8(sys.stderr, str(result.get("stderr") or ""))
             sys.exit(2)
         out = result.get("stdout")
         if isinstance(out, str) and out.strip():
             outputs.append(out)
     outputs = with_context(outputs, payload.get("hook_event_name"), extra)
     if outputs:
-        print(merged_stdout(outputs))
+        write_utf8(sys.stdout, merged_stdout(outputs) + "\n")
     sys.exit(0)
 
 
