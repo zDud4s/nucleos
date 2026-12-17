@@ -322,6 +322,9 @@ const READ_ONLY_ROUTES: &[(Method, &str)] = &[
     // A stop report reads rows that already happened and starts nothing, so a read-only grant is
     // safer than handing out Admin.
     (Method::GET, "/runs/{id}/stop"),
+    // What a run changed, against its merge-base: the same files `GET /runs/{id}` points at.
+    (Method::GET, "/runs/{id}/diff"),
+    (Method::GET, "/runs/{id}/diff/file"),
     (Method::GET, "/jobs"),
     (Method::GET, "/jobs/{id}"),
     (Method::GET, "/proposals"),

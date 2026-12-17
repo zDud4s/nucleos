@@ -491,7 +491,7 @@ struct ReopenRequest {
     by: Option<String>,
 }
 
-/// Puts a decision a rule closed back to open.
+/// Puts a decision a rule closed, or one the owner answered, back to open.
 async fn post_decision_reopen(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -506,7 +506,7 @@ async fn post_decision_reopen(
         }
         Err(store::StoreError::Invalid(_)) => refuse(
             StatusCode::CONFLICT,
-            format!("decision {id} was not closed by triage"),
+            format!("decision {id} is already open"),
         ),
         Err(error) => failed("could not reopen the decision", error),
     }

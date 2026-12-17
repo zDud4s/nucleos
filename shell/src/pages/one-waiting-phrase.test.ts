@@ -11,11 +11,9 @@ import { describe, expect, it } from "vitest";
  * queue. This test is the fence: a new page that borrows the phrase fails here
  * rather than in a screenshot nobody reads.
  *
- * The Waiting page is Waiting.tsx plus its module directory waiting/. It keeps
- * one match on purpose, scoped by the word "git" (an `aria-label` that
- * `getByRole("list", { name })` depends on), so the rule for those files is
- * "every match also says git". Other page sub-directories (files/, ...) are
- * scanned too, so a split page cannot hide the phrase from the fence.
+ * The Waiting inbox (the module directory waiting/) says the phrase nowhere, so Home
+ * is the only page that owns it. Other page sub-directories (files/, ...) are scanned
+ * too, so a split page cannot hide the phrase from the fence.
  */
 
 const moduleUrl = import.meta.url.startsWith("file:")
@@ -39,33 +37,19 @@ function pageSources(): Map<string, string> {
 describe("the bare phrase 'waiting on you'", () => {
   it("one page owns the bare phrase", () => {
     const sources = pageSources();
-    const isWaitingPage = (name: string) =>
-      name === "Waiting.tsx" || name.startsWith("waiting/");
     const matching = [...sources]
       .filter(([, source]) =>
         source.split(/\r?\n/).some((line) => PHRASE.test(line)),
       )
-      .map(([name]) => (isWaitingPage(name) ? "Waiting page" : name))
-      .filter((name, i, all) => all.indexOf(name) === i)
+      .map(([name]) => name)
       .sort();
 
-    expect(matching).toEqual(["Home.tsx", "Waiting page"]);
+    expect(matching).toEqual(["Home.tsx"]);
 
     const home = sources.get("Home.tsx")!;
     expect(
       home.split(/\r?\n/).filter((line) => PHRASE.test(line)).length,
     ).toBeGreaterThan(0);
-
-    const waitingLines = [...sources]
-      .filter(([name]) => isWaitingPage(name))
-      .flatMap(([, source]) => source.split(/\r?\n/))
-      .filter((line) => PHRASE.test(line));
-    expect(waitingLines.length).toBeGreaterThan(0);
-    for (const line of waitingLines) {
-      expect(line, `unscoped phrase on the Waiting page: ${line.trim()}`).toMatch(
-        /git/i,
-      );
-    }
   });
 
   it("the rail badge is fed by the one count", () => {

@@ -1,0 +1,41 @@
+/* The recruit edit page: one readable column of fields, the capabilities as tick boxes, and the
+   decisions in a row under them. `.ui-field` gives its controls a 14rem floor; here they fill the column. */
+.waiting-recruit-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  max-width: 40rem;
+}
+
+.waiting-recruit-form .ui-field :is(input:not(.ui-check), textarea) {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.waiting-recruit-form .ui-field textarea {
+  min-height: 6rem;
+  resize: vertical;
+}
+
+.waiting-recruit-caps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  padding-top: var(--space-1);
+}
+
+.waiting-recruit-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  margin-top: var(--space-4);
+}
+
+/* Not a `.ui-field`: its `input` rule (padding, 14rem floor) would reach the tick boxes. */
+.waiting-recruit-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}

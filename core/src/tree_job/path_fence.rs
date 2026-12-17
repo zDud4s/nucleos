@@ -415,7 +415,7 @@ async fn head_of(job: &TreeJob, branch: &Branch) -> Result<String, String> {
 
 /// The files a fence refusal names as outside the declared paths, in the order it lists them. Empty
 /// when the refusal is about a migration number only.
-pub(super) fn files_named_in(reason: &str) -> Vec<String> {
+pub(crate) fn files_named_in(reason: &str) -> Vec<String> {
     const MARK: &str = "declared paths [";
     let Some(start) = reason.find(MARK) else {
         return Vec::new();

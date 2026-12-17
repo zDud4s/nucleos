@@ -508,3 +508,10 @@ export function DecisionNotes({
     </>
   );
 }
+
+/** A queue's address in `/waiting/$queue`: the `QUEUES` key. */
+export type QueueKey = keyof typeof QUEUES;
+
+export function isQueueKey(raw: string | undefined): raw is QueueKey {
+  return raw !== undefined && Object.prototype.hasOwnProperty.call(QUEUES, raw);
+}

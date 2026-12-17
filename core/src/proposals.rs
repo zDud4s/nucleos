@@ -1405,6 +1405,74 @@ pub async fn matching_queued_request(
     .await
 }
 
+/// Refuses only the action and lets the run continue without it, returning the resumed run's id.
+/// Only for a pending `action-approval` of a run outside a job; uncancellable because it commits a
+/// transaction and only then launches the continued run. Shared by the HTTP route and the
+/// Waiting `choose` route.
+pub async fn decline_action_and_label(
+    state: &crate::state::AppState,
+    id: i64,
+) -> Result<i64, (axum::http::StatusCode, String)> {
+    use axum::http::StatusCode;
+    let proposal = crate::proposals::get(&state.pool, id)
+        .await
+        .map_err(|error| {
+            tracing::warn!(proposal_id = id, %error, "reading a proposal to decline failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the proposal could not be read".to_owned(),
+            )
+        })?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("there is no proposal {id}")))?;
+    let pool = state.pool.clone();
+    let state = state.clone();
+    match crate::door::uncancellable(async move { crate::execution::runs::decline_action(&state, id).await })
+        .await
+        .map_err(|status| (status, "the decline task did not finish".to_owned()))?
+    {
+        Ok(run_id) => {
+            // Declining only the action is the label `explain` of the park it answered.
+            if let Some(proposal_run_id) = proposal.run_id {
+                crate::judge::resolve_review::label_from_decision(
+                    &pool,
+                    proposal_run_id,
+                    proposal.tool_input.as_deref(),
+                    crate::judge::resolve_review::PersonsDecision::Decline,
+                )
+                .await;
+            }
+            Ok(run_id)
+        }
+        Err(crate::execution::runs::ResumeError::ProposalNotFound) => {
+            Err((StatusCode::NOT_FOUND, format!("there is no proposal {id}")))
+        }
+        Err(crate::execution::runs::ResumeError::ProposalNotPending) => Err((
+            StatusCode::CONFLICT,
+            "this proposal has already been decided".to_owned(),
+        )),
+        Err(crate::execution::runs::ResumeError::BelongsToAJob) => Err((
+            StatusCode::CONFLICT,
+            "this run is a job's node; approve or reject it, and the job's own policy decides the rest"
+                .to_owned(),
+        )),
+        Err(crate::execution::runs::ResumeError::NotResumable(reason)) => Err((
+            StatusCode::CONFLICT,
+            format!("this run cannot continue: {reason}"),
+        )),
+        Err(crate::execution::runs::ResumeError::Braked(reason)) => Err((
+            StatusCode::CONFLICT,
+            format!("this run cannot continue: {reason}"),
+        )),
+        Err(crate::execution::runs::ResumeError::Db(error)) => {
+            tracing::warn!(proposal_id = id, %error, "declining an action failed");
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the decline could not be recorded".to_owned(),
+            ))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

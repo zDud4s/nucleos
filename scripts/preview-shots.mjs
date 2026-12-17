@@ -360,7 +360,10 @@ async function shoot(name, { path, tab, press, drag, hover, story, window: windo
   */
   const apology = await evaluate(`(() => {
     const said = document.body.innerText.trim();
-    return said.startsWith("Something went wrong!") && said.length < 200;
+    return (
+      (said.startsWith("Something went wrong!") && said.length < 200) ||
+      said.includes("This page could not be drawn")
+    );
   })()`).catch(() => false);
   if (apology) pageErrors.push("the router's error boundary — the page threw while rendering");
 
@@ -518,6 +521,9 @@ const SHOTS_TO_TAKE = [
   ["38e-waiting", { path: "/waiting" }],
   ["38f-waiting-light", { path: "/waiting", theme: "light" }],
   ["38g-waiting-review", { path: "/waiting", press: "Review all", viewport: { width: 1440, height: 900 } }],
+  ["38h-waiting-merge-item", { path: "/waiting", press: "Merge run-30988", viewport: { width: 1440, height: 900 } }],
+  ["38i-waiting-approvals", { path: "/waiting/approvals", viewport: { width: 1440, height: 900 } }],
+  ["38j-waiting-recruit-edit", { path: "/waiting/recruit/21", viewport: { width: 1440, height: 900 } }],
   /* The two other ways into a project: the switcher at the top of the rail, open,
      and the rail's own project rows, which the route opens inside a workspace. */
   ["37a-switcher-open", { path: "/fleet", press: "NucleOS" }],

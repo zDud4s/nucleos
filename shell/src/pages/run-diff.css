@@ -1,0 +1,104 @@
+/* The Diff section of a run: a file list beside one read-only diff. Tints come from the tone
+   tokens; the +/- stays in the text, so colour is never the only signal. */
+
+.runs-diff {
+  display: grid;
+  grid-template-columns: minmax(12rem, 18rem) minmax(0, 1fr);
+  gap: var(--space-3);
+  align-items: start;
+}
+
+@media (max-width: 720px) {
+  .runs-diff {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.runs-diff-files {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.runs-diff-file {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-2);
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  text-align: left;
+  cursor: pointer;
+}
+
+.runs-diff-file:hover,
+.runs-diff-file[aria-current="true"] {
+  background: var(--surface-raised);
+}
+
+.runs-diff-path {
+  flex: 1 1 100%;
+  overflow-wrap: anywhere;
+}
+
+.runs-diff-add {
+  color: var(--tone-active-fg);
+}
+
+.runs-diff-del {
+  color: var(--tone-danger-fg);
+}
+
+.runs-diff-status {
+  color: var(--text-muted);
+}
+
+.runs-diff-block {
+  margin: 0;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-sunken);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+.runs-diff-block:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.runs-diff-line {
+  display: block;
+  padding-inline: var(--space-3);
+  white-space: pre;
+}
+
+.runs-diff-line-add {
+  background: var(--tone-active-bg);
+}
+
+.runs-diff-line-del {
+  background: var(--tone-danger-bg);
+}
+
+.runs-diff-line-hunk {
+  color: var(--text-muted);
+}
+
+.runs-diff-note {
+  margin: var(--space-2) 0 0;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}

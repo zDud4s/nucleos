@@ -1,3 +1,4 @@
+import { PREVIEW_WAITING_ITEMS_ENVELOPE, previewWaitingHandled } from "./waiting-items-fixture";
 import type { ChatSummary } from "../data/chats";
 import type { DeclarableGitOp, DeclarableOp, Landing, ShellRule } from "../data/project-policy";
 import type { ProjectRepo, ReadOutcome } from "../data/project-github";
@@ -4825,6 +4826,12 @@ export function answer(path: string, init?: RequestInit): unknown {
   if (path === "/decisions?status=closed") return HANDLED_DECISIONS;
   if (path.startsWith("/decisions?status=answered")) return [];
   // The preview settles nothing, so every escalated or blocked row is still waiting.
+  // The unified queue (waiting rework): the items, what was handled today, and the three writes.
+  if (path === "/waiting/items") return PREVIEW_WAITING_ITEMS_ENVELOPE;
+  if (path === "/waiting/handled" || path.startsWith("/waiting/handled?")) {
+    return previewWaitingHandled(splitQuery(path)[1].get("since"));
+  }
+  if (init?.method === "POST" && /^\/waiting\/items\/[^/]+\/(choose|answer|reopen)$/.test(path)) return undefined;
   if (path === "/waiting/git") {
     return VCS_REQUESTS.filter(
       (row) =>
@@ -5026,6 +5033,9 @@ export function answerText(path: string): string | null {
 export function refusal(path: string): number | null {
   const [route, query] = splitQuery(path);
   if (route === "/files" && query.get("path") === "scans") return 500;
+  /* No briefing: the shell opens its briefing dialog whenever one answers, and that modal would
+     cover every page photographed. Refused, the shell shows nothing, as with a daemon that has none. */
+  if (route === "/journal/briefing") return 503;
   const reader = /^\/projects\/([^/]+)\/(ls|cat|grep|diff)$/.exec(route);
   if (reader === null) return null;
   const root = PROJECTS.find((row) => row.project_id === reader[1])?.project_root ?? null;

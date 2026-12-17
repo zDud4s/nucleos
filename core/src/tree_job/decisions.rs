@@ -237,6 +237,28 @@ pub async fn park(
     node_id: &str,
     question: &str,
 ) -> Result<Decision, DecisionError> {
+    park_inner(pool, tree_id, node_id, question, None).await
+}
+
+/// [`park`] storing `payload` (the JSON of a Waiting payload) on the decision. A reopened decision
+/// has its payload rewritten, so the old evidence never outlives the question it belonged to.
+pub async fn park_with_payload(
+    pool: &SqlitePool,
+    tree_id: &str,
+    node_id: &str,
+    question: &str,
+    payload: &str,
+) -> Result<Decision, DecisionError> {
+    park_inner(pool, tree_id, node_id, question, Some(payload)).await
+}
+
+async fn park_inner(
+    pool: &SqlitePool,
+    tree_id: &str,
+    node_id: &str,
+    question: &str,
+    payload: Option<&str>,
+) -> Result<Decision, DecisionError> {
     // The manifest is read and written whole, so a handler that changes it holds the job's lock.
     let lock = super::http::job_lock(tree_id);
     let _guard = lock.lock().await;
@@ -289,20 +311,22 @@ pub async fn park(
     let mut tx = pool.begin().await?;
     if reused.is_some() {
         sqlx::query(
-            "UPDATE decisions SET question = ?, answer = NULL, origin = ?, at = ?, status = ?
+            "UPDATE decisions SET question = ?, answer = NULL, origin = ?, at = ?, status = ?,
+                                  payload = ?
              WHERE id = ?",
         )
         .bind(&decision.question)
         .bind(&decision.origin)
         .bind(&decision.at)
         .bind(&decision.status)
+        .bind(payload)
         .bind(&decision.id)
         .execute(&mut *tx)
         .await?;
     } else {
         sqlx::query(
-            "INSERT INTO decisions (id, tree_id, node_id, question, answer, origin, at, status)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO decisions (id, tree_id, node_id, question, answer, origin, at, status, payload)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&decision.id)
         .bind(&decision.tree_id)
@@ -312,6 +336,7 @@ pub async fn park(
         .bind(&decision.origin)
         .bind(&decision.at)
         .bind(&decision.status)
+        .bind(payload)
         .execute(&mut *tx)
         .await?;
     }
@@ -385,6 +410,31 @@ pub(super) async fn ask_pending_with_id(
     question: &str,
     id: &str,
 ) -> Result<Decision, DecisionError> {
+    ask_pending_inner(pool, tree_id, node_id, question, id, None).await
+}
+
+/// [`ask_pending_with_id`] storing `payload` on the new row. A twin or an existing id is returned
+/// untouched: its stored payload is not rewritten.
+#[allow(dead_code)] // the producers of chunk 3b call it
+pub(super) async fn ask_pending_with_payload(
+    pool: &SqlitePool,
+    tree_id: &str,
+    node_id: &str,
+    question: &str,
+    id: &str,
+    payload: &str,
+) -> Result<Decision, DecisionError> {
+    ask_pending_inner(pool, tree_id, node_id, question, id, Some(payload)).await
+}
+
+async fn ask_pending_inner(
+    pool: &SqlitePool,
+    tree_id: &str,
+    node_id: &str,
+    question: &str,
+    id: &str,
+    payload: Option<&str>,
+) -> Result<Decision, DecisionError> {
     let Some(job) = store::load(pool, tree_id).await? else {
         return Err(DecisionError::NoBranch(format!(
             "tree job {tree_id} not found"
@@ -411,8 +461,8 @@ pub(super) async fn ask_pending_with_id(
     // Nothing below may ask the pool for a connection while `tx` holds one.
     let mut tx = pool.begin().await?;
     let inserted = sqlx::query(
-        "INSERT OR IGNORE INTO decisions (id, tree_id, node_id, question, answer, origin, at, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO decisions (id, tree_id, node_id, question, answer, origin, at, status, payload)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&decision.id)
     .bind(&decision.tree_id)
@@ -422,6 +472,7 @@ pub(super) async fn ask_pending_with_id(
     .bind(&decision.origin)
     .bind(&decision.at)
     .bind(&decision.status)
+    .bind(payload)
     .execute(&mut *tx)
     .await?;
     if inserted.rows_affected() == 0 {
@@ -451,6 +502,25 @@ pub async fn ask_ownerless(
     id: &str,
     question: &str,
 ) -> Result<Decision, DecisionError> {
+    ask_ownerless_inner(pool, id, question, None).await
+}
+
+/// [`ask_ownerless`] storing `payload` on the new row (an existing id keeps its own payload).
+pub async fn ask_ownerless_with_payload(
+    pool: &SqlitePool,
+    id: &str,
+    question: &str,
+    payload: &str,
+) -> Result<Decision, DecisionError> {
+    ask_ownerless_inner(pool, id, question, Some(payload)).await
+}
+
+async fn ask_ownerless_inner(
+    pool: &SqlitePool,
+    id: &str,
+    question: &str,
+    payload: Option<&str>,
+) -> Result<Decision, DecisionError> {
     let decision = Decision {
         id: id.to_owned(),
         tree_id: None,
@@ -466,8 +536,8 @@ pub async fn ask_ownerless(
     // Nothing below may ask the pool for a connection while `tx` holds one.
     let mut tx = pool.begin().await?;
     let inserted = sqlx::query(
-        "INSERT OR IGNORE INTO decisions (id, tree_id, node_id, question, answer, origin, at, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO decisions (id, tree_id, node_id, question, answer, origin, at, status, payload)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&decision.id)
     .bind(&decision.tree_id)
@@ -477,6 +547,7 @@ pub async fn ask_ownerless(
     .bind(&decision.origin)
     .bind(&decision.at)
     .bind(&decision.status)
+    .bind(payload)
     .execute(&mut *tx)
     .await?;
     if inserted.rows_affected() == 0 {
@@ -539,6 +610,28 @@ async fn ask_root(
     tree_id: &str,
     node_id: &str,
     question: &str,
+) -> Result<Option<Decision>, DecisionError> {
+    ask_root_inner(pool, tree_id, node_id, question, None).await
+}
+
+/// [`ask_root`] storing `payload` on the new row.
+#[allow(dead_code)] // the producers of chunk 3b call it
+pub(super) async fn ask_root_with_payload(
+    pool: &SqlitePool,
+    tree_id: &str,
+    node_id: &str,
+    question: &str,
+    payload: &str,
+) -> Result<Option<Decision>, DecisionError> {
+    ask_root_inner(pool, tree_id, node_id, question, Some(payload)).await
+}
+
+async fn ask_root_inner(
+    pool: &SqlitePool,
+    tree_id: &str,
+    node_id: &str,
+    question: &str,
+    payload: Option<&str>,
 ) -> Result<Option<Decision>, DecisionError> {
     let lock = super::http::job_lock(tree_id);
     let _guard = lock.lock().await;
@@ -606,8 +699,8 @@ async fn ask_root(
     // Nothing below may ask the pool for a connection while `tx` holds one.
     let mut tx = pool.begin().await?;
     sqlx::query(
-        "INSERT INTO decisions (id, tree_id, node_id, question, answer, origin, at, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO decisions (id, tree_id, node_id, question, answer, origin, at, status, payload)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&decision.id)
     .bind(&decision.tree_id)
@@ -617,6 +710,7 @@ async fn ask_root(
     .bind(&decision.origin)
     .bind(&decision.at)
     .bind(&decision.status)
+    .bind(payload)
     .execute(&mut *tx)
     .await?;
     write_manifest(&mut tx, tree_id, &manifest, &decision.at).await?;
@@ -1113,6 +1207,17 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<Decision>, DecisionError> {
 }
 
 /// The decision `id`, or `None` when there is none.
+/// The stored Waiting payload JSON of decision `id`: `None` when the row is missing or carries
+/// none (a free-text producer).
+pub async fn payload(pool: &SqlitePool, id: &str) -> Result<Option<String>, DecisionError> {
+    let stored: Option<Option<String>> =
+        sqlx::query_scalar("SELECT payload FROM decisions WHERE id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(stored.flatten())
+}
+
 pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<Decision>, DecisionError> {
     let row: Option<Decision> = sqlx::query_as(select_decisions!("WHERE id = ?"))
         .bind(id)
@@ -1472,6 +1577,8 @@ mod tests {
             ("reopened_at", 0, 0),
             ("reopened_by", 0, 0),
             ("cause", 0, 0),
+            // The structured Waiting payload (JSON), NULL for a free-text producer.
+            ("payload", 0, 0),
         ]
         .into_iter()
         .map(|(name, not_null, pk)| (name.to_owned(), "TEXT".to_owned(), not_null, pk))
@@ -2535,6 +2642,159 @@ mod tests {
         let branch = branch_of(&pool, BRANCH).await;
         assert_eq!(branch.state, "parked");
         assert_eq!(branch.park.unwrap()["decision_id"], json!(first.id));
+    }
+
+    // ----- the structured payload (waiting-rework §S4.4, §S6.4) -----
+
+    const PAYLOAD_A: &str = r#"{"type":"gate_red","summary":"3 of 412 tests failed"}"#;
+    const PAYLOAD_B: &str = r#"{"type":"fence","summary":"outside its paths"}"#;
+
+    #[tokio::test]
+    async fn the_payload_migration_applies_to_a_database_that_already_holds_rows() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE decisions (id TEXT PRIMARY KEY, question TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO decisions (id, question) VALUES ('d-old', 'q')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        sqlx::raw_sql(include_str!("../../migrations/0425_decisions_payload.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(payload(&pool, "d-old").await.unwrap(), None);
+        sqlx::query("UPDATE decisions SET payload = ? WHERE id = 'd-old'")
+            .bind(PAYLOAD_A)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            payload(&pool, "d-old").await.unwrap().as_deref(),
+            Some(PAYLOAD_A)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_free_text_writers_store_no_payload() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_two_branches(&pool, "building", "building").await;
+
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+        let pending = ask_pending(&pool, TREE, OTHER_NODE, "pick C or D")
+            .await
+            .unwrap();
+        let ownerless = ask_ownerless(&pool, "d-own", "cap").await.unwrap();
+
+        for id in [&parked.id, &pending.id, &ownerless.id] {
+            assert_eq!(payload(&pool, id).await.unwrap(), None, "{id}");
+        }
+        assert_eq!(payload(&pool, "d-missing").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn park_with_payload_stores_the_payload_verbatim() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_one_branch(&pool, "building").await;
+
+        let parked = park_with_payload(&pool, TREE, NODE, QUESTION, PAYLOAD_A)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            payload(&pool, &parked.id).await.unwrap().as_deref(),
+            Some(PAYLOAD_A)
+        );
+        assert_eq!(stored(&pool, &parked.id).await, parked);
+    }
+
+    #[tokio::test]
+    async fn park_reopening_a_decision_rewrites_its_payload() {
+        let pool = crate::testdb::fresh_pool().await;
+        let first = fence_parked(&pool).await;
+        sqlx::query("UPDATE decisions SET payload = ? WHERE id = ?")
+            .bind(PAYLOAD_A)
+            .bind(&first.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        answer(&pool, &first.id, "split it up", CHANNEL)
+            .await
+            .unwrap();
+
+        let second = park_with_payload(&pool, TREE, NODE, "again", PAYLOAD_B)
+            .await
+            .unwrap();
+
+        assert_eq!(second.id, first.id);
+        assert_eq!(
+            payload(&pool, &first.id).await.unwrap().as_deref(),
+            Some(PAYLOAD_B)
+        );
+
+        // A free-text reopen drops the stale payload instead of keeping it.
+        answer(&pool, &first.id, "again", CHANNEL).await.unwrap();
+        let third = park(&pool, TREE, NODE, "once more").await.unwrap();
+        assert_eq!(third.id, first.id);
+        assert_eq!(payload(&pool, &first.id).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn ask_pending_with_payload_stores_it_and_leaves_a_twin_alone() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_one_branch(&pool, "building").await;
+
+        let asked = ask_pending_with_payload(&pool, TREE, NODE, QUESTION, "d-p1", PAYLOAD_A)
+            .await
+            .unwrap();
+        let twin = ask_pending_with_payload(&pool, TREE, NODE, QUESTION, "d-p2", PAYLOAD_B)
+            .await
+            .unwrap();
+
+        assert_eq!(asked.id, "d-p1");
+        assert_eq!(twin.id, "d-p1");
+        assert_eq!(decision_rows(&pool).await, 1);
+        assert_eq!(
+            payload(&pool, "d-p1").await.unwrap().as_deref(),
+            Some(PAYLOAD_A)
+        );
+    }
+
+    #[tokio::test]
+    async fn ask_ownerless_with_payload_stores_it_and_keeps_the_first_on_a_repeat() {
+        let pool = crate::testdb::fresh_pool().await;
+
+        ask_ownerless_with_payload(&pool, "d-own", "cap", PAYLOAD_A)
+            .await
+            .unwrap();
+        ask_ownerless_with_payload(&pool, "d-own", "cap", PAYLOAD_B)
+            .await
+            .unwrap();
+
+        assert_eq!(decision_rows(&pool).await, 1);
+        assert_eq!(
+            payload(&pool, "d-own").await.unwrap().as_deref(),
+            Some(PAYLOAD_A)
+        );
+    }
+
+    #[tokio::test]
+    async fn ask_root_with_payload_stores_it_on_the_root_decision() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_tree(&pool, &[("root", "dropped", ROOT)]).await;
+
+        let asked = ask_root_with_payload(&pool, TREE, ROOT, QUESTION, PAYLOAD_A)
+            .await
+            .unwrap()
+            .expect("a dropped root is asked");
+
+        assert_eq!(
+            payload(&pool, &asked.id).await.unwrap().as_deref(),
+            Some(PAYLOAD_A)
+        );
     }
 
     // ----- the owner-answer predicate -----
