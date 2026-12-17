@@ -58,8 +58,8 @@
 # `/shell/`, that stray stayed unignored, `git status` listed it, and
 # `select_tests.py --gate` exited 2 (STALE CATALOG, no group claims the path) — which
 # parks the mandated test gate for EVERY task, not just the one that created it.
-# Measured 2026-09-18; same failure shape the `no_gate` list in `.ai/tests/catalog.yaml`
-# records for `preview-shots-all.mjs` on 2026-09-07.
+# Measured 2026-09-18; same failure shape the unlisted-script entries in `nucleos.tests.yaml`
+# record for `preview-shots-all.mjs` on 2026-09-07.
 node_modules/
 /shell/dist/
 /shell/src-tauri/target/
@@ -161,7 +161,7 @@ shell/target-test/
 # `scripts/test-usage-split.py` used to import a module that lived in `scripts/`, and the
 # cache appeared in a tracked directory — where the test selector, which refuses to answer
 # for any path no catalog group claims, stopped the gate over a build artefact. F5 moved
-# that test and its module to `.ai/scripts/`, itself gitignored wholesale, so this specific
+# that test and its module out of `scripts/`, so this specific
 # case is moot. The lines stay: any script in `scripts/` that imports a sibling module would
 # bring the same failure mode back.
 __pycache__/
@@ -171,7 +171,7 @@ __pycache__/
 # NucleOS, so they live beside the checkout and never in the public tree.
 /scripts/free-disk.ps1
 # The owner's ablation harness for the AI workflow (it scores agent layers against historical fixes).
-# It measures the development workflow, not the product, and its results live in the local .ai/eval/.
+# It measures the development workflow, not the product, and its results are never tracked.
 /scripts/eval/
 
 # Test litter: `space_free_tempdir` helpers create git repos with tempdir_in(current_dir()), which
