@@ -1159,6 +1159,7 @@ mod tests {
                 "tree_abandon",
                 "tree_branch_start",
                 "tree_launch",
+                "tree_merge_base",
                 "tree_pending_rebase",
                 "tree_status",
                 "triage_email",
@@ -2971,6 +2972,7 @@ mod tests {
                 "tree_abandon",
                 "tree_branch_start",
                 "tree_launch",
+                "tree_merge_base",
                 "tree_pending_rebase",
                 "tree_status",
                 "verify",
@@ -3208,6 +3210,7 @@ mod tests {
                 "tree_abandon",
                 "tree_branch_start",
                 "tree_launch",
+                "tree_merge_base",
                 "tree_pending_rebase",
             ]
             .contains(&name);
@@ -3252,6 +3255,7 @@ mod tests {
                 "tree_abandon",
                 "tree_branch_start",
                 "tree_launch",
+                "tree_merge_base",
                 "tree_pending_rebase",
                 "tree_status",
                 "verify",

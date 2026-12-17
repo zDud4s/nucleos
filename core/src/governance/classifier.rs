@@ -103,6 +103,8 @@ const SUBAGENT_TOOLS: &[&str] = &["Agent", "Task"];
 /// `spec_backlog` doors and `Monitor`, which only watches the output of a command the run started.
 const TREE_AGENT_TOOLS: &[&str] = &[
     "mcp__nucleos__tree_branch_start",
+    // The daemon merges the branch's base into it; a leaf asks for it instead of `git merge`.
+    "mcp__nucleos__tree_merge_base",
     "mcp__nucleos__node_open",
     "mcp__nucleos__node_update",
     "mcp__nucleos__node_close",

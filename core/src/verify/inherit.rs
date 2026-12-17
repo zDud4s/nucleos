@@ -636,6 +636,15 @@ pub async fn inherited_red(
     if let Some(note) = master_red_note(pool, ticket, now).await {
         return Some(note);
     }
+    quarantined_red(pool, ticket, now).await
+}
+
+/// The flake half of [`inherited_red`]: a red that is quarantined rather than the base's.
+pub async fn quarantined_red(
+    pool: &SqlitePool,
+    ticket: &Ticket,
+    now: DateTime<Utc>,
+) -> Option<String> {
     let failed = failed_test_ids(ticket)?;
     super::flake::quarantine_note(pool, ticket, &failed, now).await
 }
@@ -666,7 +675,11 @@ pub(super) fn failed_test_ids(ticket: &Ticket) -> Option<BTreeSet<String>> {
     (!ids.is_empty()).then_some(ids)
 }
 
-async fn master_red_note(pool: &SqlitePool, ticket: &Ticket, now: DateTime<Utc>) -> Option<String> {
+pub async fn master_red_note(
+    pool: &SqlitePool,
+    ticket: &Ticket,
+    now: DateTime<Utc>,
+) -> Option<String> {
     let units = &ticket.units;
     if !ticket.done
         || ticket.verdict.as_deref() != Some("failed")

@@ -256,15 +256,16 @@ async fn a_late_red_verdict_is_recorded_on_the_next_call() {
 }
 
 #[tokio::test]
-async fn a_red_the_base_already_has_is_inherited_not_the_branch_s() {
+async fn a_red_the_base_already_has_holds_the_branch_for_the_base() {
     let fake = Fake::default();
     *fake.inherited.lock().unwrap() = Some("incident #4".to_owned());
     assert!(gate_at_head(&fake, "h1", WAIT).await.is_err());
     fake.set(ticket(100, true, Some("failed")));
     assert_eq!(
         gate_at_head(&fake, "h1", WAIT).await,
-        Ok(GateVerdict::Inherited {
-            note: "incident #4".to_owned()
+        Ok(GateVerdict::BaseRed {
+            note: "incident #4".to_owned(),
+            base_sha: None
         })
     );
     assert_eq!(fake.submits(), 1);

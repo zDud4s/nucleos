@@ -111,6 +111,7 @@ pub fn branch_admission(
     let growth_gb: f64 = live_code_branches(manifest)
         .filter(|branch| branch.name != ROOT_BRANCH)
         .filter(|branch| GROWING_STATES.contains(&branch.state.as_str()))
+        .filter(|branch| !super::inherited_wait::is_held(branch))
         .map(|branch| {
             let size = live_sizes_gb.get(&branch.name).copied().unwrap_or(0.0);
             (layer_cost_gb(manifest, &branch.layer) - size).max(0.0)
@@ -330,6 +331,7 @@ pub(crate) fn slot_candidates(manifest: &Manifest) -> Vec<&Branch> {
         .filter(|branch| branch.name != ROOT_BRANCH)
         .filter(|branch| !parents.contains(branch.name.as_str()))
         .filter(|branch| !super::retry::gate_waiting_on_load(&branch.extra))
+        .filter(|branch| !super::inherited_wait::is_held(branch))
         .collect()
 }
 

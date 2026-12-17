@@ -38,6 +38,8 @@ const ATTEMPTS_KEY: &str = "catchup_attempts";
 /// The queued merge of the integration branch into the feature branch, and the tries spent on it.
 const BASE_REQUEST_KEY: &str = "catchup_base_request_id";
 const BASE_ATTEMPTS_KEY: &str = "catchup_base_attempts";
+/// The integration sha [`follow_integration`] last acted on.
+const FOLLOWED_KEY: &str = "resync_integration_sha";
 const SIGNATURE_KEY: &str = "red_signature";
 const SIGNATURE_HEAD_KEY: &str = "red_signature_head";
 /// The gate's record of the last red's failed tests, `{group: [ids]}` (see `gate.rs`).
@@ -53,7 +55,7 @@ pub(super) enum Outcome {
     Handled,
 }
 
-fn git_ref(name: &str) -> String {
+pub(super) fn git_ref(name: &str) -> String {
     format!("refs/heads/{name}")
 }
 
@@ -174,13 +176,41 @@ async fn catch_up_feature(state: &AppState, job: &mut TreeJob, name: &str) -> Re
     Ok(true)
 }
 
-fn set_extra(job: &mut TreeJob, name: &str, key: &str, value: Option<Value>) {
+pub(super) fn set_extra(job: &mut TreeJob, name: &str, key: &str, value: Option<Value>) {
     if let Some(held) = job.manifest.branches.get_mut(name) {
         match value {
             Some(value) => held.extra.insert(key.to_owned(), value),
             None => held.extra.remove(key),
         };
     }
+}
+
+/// [`catch_up_feature`] for a held branch: one merge per integration sha, however many catch-ups the
+/// branch has already spent. `Ok(true)` = the tick is spent.
+pub(super) async fn follow_integration(
+    state: &AppState,
+    job: &mut TreeJob,
+    name: &str,
+) -> Result<bool, String> {
+    let Some(branch) = job.manifest.branches.get(name) else {
+        return Ok(false);
+    };
+    if stored_request_id(branch, BASE_REQUEST_KEY).is_none() {
+        let seen = branch.extra.get(FOLLOWED_KEY).cloned();
+        let root = job.manifest.project_root.clone();
+        let (base, _) = crate::tree_job::open::project_tree_config(&root).await;
+        let Ok(tip) = git(&root, &["rev-parse", "--verify", &git_ref(&base)]).await else {
+            return Ok(false);
+        };
+        let tip = json!(tip.trim());
+        if seen.as_ref() == Some(&tip) {
+            return Ok(false);
+        }
+        set_extra(job, name, FOLLOWED_KEY, Some(tip));
+        set_extra(job, name, BASE_ATTEMPTS_KEY, None);
+        persist(&state.pool, job).await?;
+    }
+    catch_up_feature(state, job, name).await
 }
 
 /// Settles a queued catch-up, or queues one when the branch is behind. See the module doc.

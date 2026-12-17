@@ -438,6 +438,7 @@ pub(super) async fn check(
         if job.state == JOB_TERMINAL_STATE
             || super::after::is_waiting(&job)
             || waits_on_admission(&job)
+            || super::inherited_wait::only_waits_on_base(&job.manifest)
             || !quiet(&job, now)
             || has_live_run(state, &job).await?
             || has_open_decision(state, &job).await?

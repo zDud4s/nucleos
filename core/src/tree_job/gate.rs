@@ -8,8 +8,9 @@
 //!
 //! The ticket is narrowed by the test map's filters (`verify::submit_narrowed`): the tree's land
 //! measures every group whole, so a branch's gate only has to tell its own break. A red whose every
-//! failed test the live master incident already holds is the base's (`GateVerdict::Inherited`). So is
-//! passed, with its own note, a red on exactly the tests the branch's node declared `red_expected`.
+//! failed test the base already has, on files outside the branch's diff, holds the branch for the base
+//! (`GateVerdict::BaseRed`, `inherited_wait`). A quarantined flake, and a red on exactly the tests the
+//! branch's node declared `red_expected`, pass with a note (`GateVerdict::Inherited`).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -65,6 +66,14 @@ pub(super) trait GateIo {
     async fn wait(&self, id: i64, wait: Duration) -> Result<Option<Ticket>, String>;
     /// The base's incident, when every failure of the red `ticket` is already red there.
     async fn inherited(&self, ticket: &Ticket) -> Option<String>;
+    /// The note of a red on quarantined flakes, which passes.
+    async fn quarantined(&self, _ticket: &Ticket) -> Option<String> {
+        None
+    }
+    /// The base's tip, recorded on a held branch.
+    async fn base_sha(&self) -> Option<String> {
+        None
+    }
     /// Submits a new scope ticket and answers its id. `force` runs units this worktree already ended
     /// at the same fingerprint.
     async fn submit(&self, force: bool) -> Result<i64, String>;
@@ -165,6 +174,10 @@ async fn verdict_from(io: &impl GateIo, ticket: &Ticket) -> Result<GateVerdict, 
             return Ok(GateVerdict::Inherited { note });
         }
         if let Some(note) = io.inherited(ticket).await {
+            let base_sha = io.base_sha().await;
+            return Ok(GateVerdict::BaseRed { note, base_sha });
+        }
+        if let Some(note) = io.quarantined(ticket).await {
             return Ok(GateVerdict::Inherited { note });
         }
         io.record_failures(ticket, true).await;
@@ -188,7 +201,9 @@ async fn note_afresh(
     verdict: &Result<GateVerdict, NotMeasured>,
 ) -> Result<(), String> {
     match verdict {
-        Ok(GateVerdict::Red { .. }) => io.remember_afresh(Some(head.to_owned())).await,
+        Ok(GateVerdict::Red { .. } | GateVerdict::BaseRed { .. }) => {
+            io.remember_afresh(Some(head.to_owned())).await
+        }
         Ok(GateVerdict::Green | GateVerdict::NothingRan) => {
             if io.afresh_head().await?.as_deref() == Some(head) {
                 io.remember_afresh(None).await?;
@@ -236,7 +251,10 @@ pub(super) async fn gate_at_head(
                 note_afresh(io, head, &ticket, &verdict).await?;
                 match verdict {
                     Ok(verdict) => {
-                        if matches!(verdict, GateVerdict::Red { .. }) {
+                        if matches!(
+                            verdict,
+                            GateVerdict::Red { .. } | GateVerdict::BaseRed { .. }
+                        ) {
                             io.remember(None).await?;
                         }
                         return Ok(verdict);
@@ -290,7 +308,10 @@ pub(super) async fn gate_at_head(
     let verdict = verdict_from(io, &ticket).await;
     // Before the ticket is forgotten: a stop in between must not lose the mark.
     note_afresh(io, head, &ticket, &verdict).await?;
-    if matches!(verdict, Err(_) | Ok(GateVerdict::Red { .. })) {
+    if matches!(
+        verdict,
+        Err(_) | Ok(GateVerdict::Red { .. } | GateVerdict::BaseRed { .. })
+    ) {
         // Answered now, so a later call must not find it and report it again. A red is forgotten
         // too: a re-gate of the same HEAD (after a decision answer, a rescue or a load backoff)
         // measures afresh instead of re-reading a verdict that may have been the machine's.
@@ -653,14 +674,28 @@ impl GateIo for VerifyIo<'_> {
     }
 
     async fn inherited(&self, ticket: &Ticket) -> Option<String> {
+        let diff = self.branch_diff().await;
+        if super::inherited_wait::own_red(ticket, diff.as_ref()) {
+            return None;
+        }
         if let Some(note) =
-            crate::verify::inherit::inherited_red(self.pool, ticket, chrono::Utc::now()).await
+            crate::verify::inherit::master_red_note(self.pool, ticket, chrono::Utc::now()).await
         {
             return Some(note);
         }
-        // Only a test step's red can be a repo-wide check on a file the branch did not touch.
-        let diff = self.branch_diff().await?;
-        super::gate_preexisting::preexisting_note(ticket, &diff)
+        super::gate_preexisting::preexisting_note(ticket, &diff?)
+    }
+
+    async fn quarantined(&self, ticket: &Ticket) -> Option<String> {
+        crate::verify::inherit::quarantined_red(self.pool, ticket, chrono::Utc::now()).await
+    }
+
+    async fn base_sha(&self) -> Option<String> {
+        let job = store::load(self.pool, self.job_id).await.ok()??;
+        super::driver::git(self.worktree, &["rev-parse", &job.manifest.feature_branch])
+            .await
+            .ok()
+            .map(|sha| sha.trim().to_owned())
     }
 
     async fn afresh_head(&self) -> Result<Option<String>, String> {
