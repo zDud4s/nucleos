@@ -17,7 +17,7 @@ use crate::state::AppState;
 use crate::tree_job::decisions::DecisionError;
 
 /// Why an answer was not recorded.
-pub(super) enum AnswerError {
+pub(crate) enum AnswerError {
     Blank,
     /// No such row, or an id of a kind that takes no answer.
     NotFound,
@@ -43,7 +43,7 @@ fn answerable(id: &str) -> bool {
 }
 
 /// Records the owner's answer to one decision and wakes the work it unblocks. Returns the question.
-pub(super) async fn answer_one(
+pub(crate) async fn answer_one(
     state: &AppState,
     id: &str,
     text: &str,
@@ -146,6 +146,17 @@ async fn listed(
         ..Default::default()
     };
     store::list_owner_decisions_filtered(&state.pool, &filter).await
+}
+
+/// `POST /decisions/accept-proposals` for a list of ids, as the report JSON
+/// (`{accepted, skipped, failed: [{id, reason}]}`). Shared with `POST /waiting/items/accept-proposals`.
+pub(crate) async fn accept_ids(
+    state: &AppState,
+    ids: Vec<String>,
+) -> Result<Value, store::StoreError> {
+    accept(state, Scope::Ids(ids))
+        .await
+        .map(|report| json!(report))
 }
 
 async fn accept(state: &AppState, scope: Scope) -> Result<Accepted, store::StoreError> {
@@ -370,7 +381,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_accepted_proposal_reopens_and_a_typed_answer_does_not() {
+    async fn an_accepted_proposal_and_a_typed_answer_both_reopen() {
         let state = state().await;
         question(&state, "sq-accepted", "open", Some("ten")).await;
         question(&state, "sq-typed", "open", Some("ten")).await;
@@ -386,11 +397,12 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{id}");
             assert_eq!(row(&state, table, id).await, ("open".to_owned(), None));
         }
+        // An answer the owner typed reopens as well (waiting-rework decision D5).
         let (status, _) = post(&state, "/decisions/sq-typed/reopen", json!({})).await;
-        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(status, StatusCode::OK);
         assert_eq!(
-            row(&state, "spec_questions", "sq-typed").await.0,
-            "answered"
+            row(&state, "spec_questions", "sq-typed").await,
+            ("open".to_owned(), None)
         );
     }
 }

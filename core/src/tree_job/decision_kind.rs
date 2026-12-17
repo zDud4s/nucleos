@@ -73,7 +73,7 @@ fn split_tag(question: &str) -> (Option<&str>, &str) {
 }
 
 /// The question without its kind tag.
-pub(crate) fn strip_tag(question: &str) -> &str {
+pub fn strip_tag(question: &str) -> &str {
     split_tag(question).1
 }
 
@@ -90,7 +90,7 @@ pub(super) fn header_of(question: &str) -> &str {
 }
 
 /// The kind of `question` as the text `auto_resolve::verdict` takes. An unknown tag is owner-only.
-pub(crate) fn kind_of(question: &str) -> &'static str {
+pub fn kind_of(question: &str) -> &'static str {
     let base = match split_tag(question).0 {
         Some(tag) => DecisionKind::parse(tag).map_or("unknown", DecisionKind::as_str),
         None => from_header_wording(header_of(question)),

@@ -1,0 +1,96 @@
+/* The Waiting detail and its evidence. Every class is prefixed wp-. Amber (tone-pending) lives on .wp-impact only. */
+/* The pane body already pads the page (waiting-list.css); the detail adds none of its own. */
+.wp-nb { white-space: nowrap; }
+.wp-muted { color: var(--text-muted); }
+.wp-add { color: var(--tone-active-fg); }
+.wp-del { color: var(--tone-danger-fg); }
+.wp-link { color: var(--text); text-decoration: underline; text-underline-offset: 2px; }
+.wp-link:hover, .wp-link:focus-visible { color: var(--text-muted); }
+.wp-tile-lg { width: 32px; height: 32px; }
+
+.wp-detail { position: relative; flex: 1 0 auto; display: flex; flex-direction: column; padding: 0; }
+/* A faint wash of the item's own tone behind the masthead: identity without a stripe or a card. */
+.wp-detail::before { content: ""; position: absolute; inset: -40px -40px auto -40px; height: 360px; pointer-events: none; background: radial-gradient(ellipse 80% 100% at 15% -25%, color-mix(in srgb, var(--wp-t) 12%, transparent), transparent 75%); }
+.wp-detail > * { position: relative; }
+
+/* Masthead: tinted type tile, type, project and node, age on the right. */
+.wp-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 0 0 clamp(16px, 2.5vh, 28px); font: 13px/1.4 var(--font-body); color: var(--text-muted); }
+.wp-meta-type { color: var(--text); font-weight: 600; }
+.wp-meta .wp-sep { color: var(--text-faint); }
+.wp-meta-age { margin-left: auto; font-weight: 500; font-variant-numeric: tabular-nums; }
+.wp-title { display: block; font: 600 28px/1.18 var(--font-display); letter-spacing: -0.02em; margin: 0 0 12px; text-wrap: balance; }
+.wp-title .wp-code { font-size: 0.82em; }
+.wp-cause { margin: 0 0 16px; max-width: 64ch; font: var(--text-md)/1.5 var(--font-body); color: var(--text); }
+/* Amber lives here and nowhere else. */
+.wp-impact { display: flex; align-items: center; gap: 8px; align-self: flex-start; margin: 0 0 24px; padding: 6px 12px; border-radius: 8px; background: var(--tone-pending-bg); border: 1px solid var(--tone-pending-border); font: var(--text-base)/1.45 var(--font-body); color: var(--text); }
+.wp-impact svg { flex: none; color: var(--tone-pending-fg); }
+
+/* Identifiers: mono at a matched size; colour and weight come from the surrounding style. */
+.wp-code { font-family: var(--font-mono); font-size: 0.9em; font-weight: inherit; white-space: nowrap; }
+.wp-well .wp-code { white-space: normal; overflow-wrap: anywhere; }
+
+/* The well: evidence on top, proposal and links anchored to its foot. */
+.wp-well { flex: none; display: flex; flex-direction: column; padding: 24px 28px 20px; background: var(--surface-sunken); border: 1px solid var(--border); border-radius: 12px; font: var(--text-md)/1.45 var(--font-body); }
+.wp-ev { margin: 0 0 24px; }
+.wp-ev-head { margin: 0 0 12px; font-size: var(--text-lg); }
+.wp-foot { margin-top: 0; padding-top: 16px; border-top: 1px solid var(--border-row); }
+.wp-well > .wp-foot:first-child { border-top: 0; padding-top: 0; }
+.wp-proposal { margin: 0 0 8px; font: var(--text-md)/1.5 var(--font-body); }
+.wp-proposal b { font-weight: 600; }
+
+.wp-rows { list-style: none; margin: 0; padding: 0; }
+.wp-erow { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; column-gap: 12px; align-items: baseline; padding: 14px 0; border-top: 1px solid var(--border-row); }
+.wp-rows-plain .wp-erow { grid-template-columns: minmax(0, 1fr) auto; }
+.wp-rows-plain .wp-erow-mark { display: none; }
+.wp-erow-mark { display: inline-flex; align-self: baseline; transform: translateY(3px); }
+.wp-erow-main { display: flex; flex-wrap: wrap; column-gap: 12px; align-items: baseline; min-width: 0; overflow-wrap: anywhere; }
+.wp-erow-below { flex-basis: 100%; }
+.wp-mark { display: inline-flex; }
+.wp-mark-fail, .wp-mark-remove { color: var(--tone-danger-fg); }
+.wp-mark-add { color: var(--tone-active-fg); }
+.wp-counts { font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+.wp-facts { margin: 0; }
+.wp-fact { display: grid; grid-template-columns: minmax(80px, 112px) minmax(0, 1fr); gap: 16px; align-items: baseline; padding: 14px 0; border-top: 1px solid var(--border-row); }
+.wp-fact dt { color: var(--text-muted); white-space: nowrap; }
+.wp-fact dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+
+/* Two choices side by side: name, then pros and cons, one hairline between. */
+.wp-col-name { margin: 0 0 12px; font: 600 var(--text-lg)/1.4 var(--font-display); letter-spacing: -0.005em; }
+.wp-cols { display: grid; grid-template-columns: 1fr 1fr; }
+.wp-cols > div { padding-right: 28px; }
+.wp-cols > div + div { padding: 0 0 0 28px; border-left: 1px solid var(--border-row); }
+.wp-points { list-style: none; margin: 0; padding: 0; }
+.wp-points li { display: grid; grid-template-columns: 20px minmax(0, 1fr); padding: 8px 0; }
+
+.wp-compare { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.wp-compare th, .wp-compare td { text-align: left; padding: 14px 14px 14px 0; vertical-align: baseline; font-weight: 400; overflow-wrap: anywhere; border-top: 1px solid var(--border-row); }
+.wp-compare thead th, .wp-compare thead td { border-top: 0; padding-bottom: 8px; }
+.wp-compare thead th { font: 600 var(--text-md)/1.3 var(--font-display); }
+.wp-compare tbody th { width: 96px; color: var(--text-muted); }
+.wp-compare thead td { width: 96px; }
+.wp-tag { display: block; margin: 2px 0 0; font: 400 12.5px/1.3 var(--font-body); }
+
+/* Where the context lives: plain links, nothing expands. */
+.wp-links { margin: 0; color: var(--text-muted); font: var(--text-sm)/1.7 var(--font-body); }
+.wp-links > span { display: inline; }
+.wp-dot { color: var(--text-faint); white-space: pre; }
+.wp-rel { color: var(--text-muted); text-decoration: none; transition: background-color 120ms; }
+.wp-rel:hover, .wp-rel:focus-visible { color: var(--text); text-decoration: underline; text-underline-offset: 2px; }
+.wp-rel:focus-visible, .wp-link:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; border-radius: 2px; }
+
+@media (max-width: 1200px) {
+  .wp-title { font-size: 24px; }
+  .wp-well { padding: 16px 20px; }
+  .wp-cols > div { padding-right: 16px; }
+  .wp-cols > div + div { padding-left: 16px; }
+  .wp-compare th, .wp-compare td { padding-right: 8px; }
+  .wp-compare tbody th, .wp-compare thead td { width: 68px; }
+  .wp-fact { grid-template-columns: minmax(64px, 88px) minmax(0, 1fr); gap: 12px; }
+}
+@media (max-width: 1050px) {
+  .wp-detail::before { inset: -28px -24px auto -24px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .wp-rel { transition-duration: 0ms; }
+}

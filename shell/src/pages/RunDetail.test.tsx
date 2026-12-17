@@ -4,7 +4,12 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
-const daemon = vi.hoisted(() => ({ apiFetch: vi.fn(), apiText: vi.fn(), probeHealth: vi.fn() }));
+const daemon = vi.hoisted(() => ({
+  apiFetch: vi.fn(),
+  apiText: vi.fn(),
+  apiStream: vi.fn(),
+  probeHealth: vi.fn(),
+}));
 vi.mock("../data/client", async (original) => ({
   ...(await original<typeof import("../data/client")>()),
   ...daemon,
@@ -12,6 +17,7 @@ vi.mock("../data/client", async (original) => ({
 
 import { ApiUnavailable } from "../data/client";
 import { keys } from "../data/keys";
+import type { RunDiff } from "../data/useRunDiff";
 import type {
   BriefingItem,
   RunBriefing,
@@ -24,6 +30,7 @@ import { daemonFetch, daemonState, project, renderApp } from "../test/harness";
 beforeEach(() => {
   daemon.apiFetch.mockReset();
   daemon.apiText.mockReset();
+  daemon.apiStream.mockReset();
   daemon.probeHealth.mockReset();
 
   daemon.probeHealth.mockResolvedValue(true);
@@ -76,11 +83,16 @@ function detailFetch(
   asked: string[],
   stop?: RunStop,
   briefing?: RunBriefing,
+  diff: RunDiff | Error = diffList([]),
 ): (path: string, init?: RequestInit) => Promise<unknown> {
   const shared = daemonFetch(daemonState({ projects: [project({ project_id: "alpha" })] }));
   return async (path, init) => {
     if (init?.method !== undefined && init.method !== "GET") return await shared(path, init);
     if (path === `/runs/${run.id}`) return run;
+    if (path === `/runs/${run.id}/diff`) {
+      if (diff instanceof Error) throw diff;
+      return diff;
+    }
     // Refused when a test passes none, deliberately: that is the shape of every
     // test written before this route existed, and serving them a report would
     // hide the thing worth pinning — that the block stays silent rather than
@@ -102,6 +114,16 @@ function detailFetch(
     if (path === "/presets") return [];
     return await shared(path, init);
   };
+}
+
+/** A `GET /runs/{id}/diff` answer. */
+function diffList(files: RunDiff["files"], truncated = false): RunDiff {
+  return { v: 1, base: "abc", head: "def", files, truncated };
+}
+
+/** What `apiStream` hands back for one file's diff: the response, so `X-Truncated` can be read. */
+function diffText(text: string, truncated = false): Response {
+  return new Response(text, { headers: truncated ? { "X-Truncated": "1" } : {} });
 }
 
 /** The daemon has no live tail for this run — a 204, which `apiFetch` hands back as `undefined`. */
@@ -904,5 +926,234 @@ describe("RunDetail - a chat turn", () => {
 
     await screen.findByText("Details");
     expect(screen.queryByRole("link", { name: "See the conversation" })).toBeNull();
+  });
+});
+
+/* ---------------------------------------------------------------- ?tab= -- */
+
+describe("RunDetail — ?tab=", () => {
+  it("keeps the four known sections and drops anything else", async () => {
+    const { validateRunSearch, RUN_TAB_VALUES } = await import("./RunDetail");
+    for (const tab of ["gate", "steps", "output", "diff"]) {
+      expect(validateRunSearch({ tab })).toEqual({ tab });
+    }
+    expect(RUN_TAB_VALUES).toEqual(["gate", "steps", "output", "diff"]);
+    expect(validateRunSearch({ tab: "nope" })).toEqual({});
+    expect(validateRunSearch({ tab: 3 })).toEqual({});
+    expect(validateRunSearch({ tab: ["gate"] })).toEqual({});
+    expect(validateRunSearch({})).toEqual({});
+  });
+
+  it("finds a section by aria-label, or by the heading above it", async () => {
+    const { findRunSection } = await import("./RunDetail");
+    const root = document.createElement("div");
+    root.innerHTML =
+      '<section id="a" aria-label="Live output"></section><section id="b"><h3> Test gate </h3></section>';
+    expect(findRunSection("Live output", root)?.id).toBe("a");
+    expect(findRunSection("Test gate", root)?.id).toBe("b");
+    expect(findRunSection("Diff", root)).toBeNull();
+  });
+
+  it("scrolls to and focuses the gate for ?tab=gate", async () => {
+    const scroll = vi.fn();
+    Element.prototype.scrollIntoView = scroll;
+    daemon.apiFetch.mockImplementation(
+      detailFetch(detail({ gate_status: "failed", gate_exit_code: 1, gate_output: "boom" }), NO_TAIL, []),
+    );
+
+    await renderApp({ initialPath: "/runs/5?tab=gate" });
+
+    const heading = await screen.findByRole("heading", { name: "Test gate" });
+    const section = heading.closest("section") as HTMLElement;
+    await waitFor(() => expect(document.activeElement).toBe(section));
+    expect(scroll).toHaveBeenCalled();
+  });
+
+  it("waits for 'Why it stopped' to render, then focuses it for ?tab=steps", async () => {
+    Element.prototype.scrollIntoView = vi.fn();
+    daemon.apiFetch.mockImplementation(detailFetch(detail(), NO_TAIL, [], stopReport()));
+
+    await renderApp({ initialPath: "/runs/5?tab=steps" });
+
+    const heading = await screen.findByRole("heading", { name: "Why it stopped" });
+    const section = heading.closest("section") as HTMLElement;
+    await waitFor(() => expect(document.activeElement).toBe(section));
+  });
+
+  it("scrolls to and focuses the Diff section for ?tab=diff", async () => {
+    const scroll = vi.fn();
+    Element.prototype.scrollIntoView = scroll;
+    daemon.apiFetch.mockImplementation(detailFetch(detail(), NO_TAIL, []));
+
+    await renderApp({ initialPath: "/runs/5?tab=diff" });
+
+    const heading = await screen.findByRole("heading", { name: "Diff" });
+    const section = heading.closest("section") as HTMLElement;
+    await waitFor(() => expect(document.activeElement).toBe(section));
+    expect(scroll).toHaveBeenCalled();
+  });
+});
+
+/* ------------------------------------------------------------------ diff -- */
+
+const PATCH = [
+  "--- a/src/a.ts",
+  "+++ b/src/a.ts",
+  "@@ -1,2 +1,2 @@",
+  "-old line",
+  "+new line",
+  " same",
+].join("\n");
+
+async function diffSection(): Promise<HTMLElement> {
+  const heading = await screen.findByRole("heading", { name: "Diff" });
+  return heading.closest("section") as HTMLElement;
+}
+
+describe("RunDetail — the diff", () => {
+  const files: RunDiff["files"] = [
+    { path: "src/a.ts", added: 3, removed: 1, status: "modified" },
+    { path: "src/b.ts", added: 9, removed: 0, status: "added" },
+  ];
+
+  it("lists the files with +/− and shows the first one's diff", async () => {
+    daemon.apiFetch.mockImplementation(detailFetch(detail(), NO_TAIL, [], undefined, undefined, diffList(files)));
+    daemon.apiStream.mockResolvedValue(diffText(PATCH));
+
+    await renderApp({ initialPath: "/runs/5" });
+    const section = await diffSection();
+
+    const first = await within(section).findByRole("button", { name: /src\/a\.ts/ });
+    expect(first.getAttribute("aria-current")).toBe("true");
+    expect(first.textContent).toContain("+3");
+    expect(first.textContent).toContain("−1");
+    const second = within(section).getByRole("button", { name: /src\/b\.ts/ });
+    expect(second.textContent).toContain("added");
+    expect(first.textContent).not.toContain("modified");
+
+    await within(section).findByLabelText("Diff of src/a.ts");
+    expect(daemon.apiStream).toHaveBeenCalledWith("/runs/5/diff/file?path=src%2Fa.ts");
+  });
+
+  it("tints + and − lines, and leaves the file headers alone", async () => {
+    daemon.apiFetch.mockImplementation(detailFetch(detail(), NO_TAIL, [], undefined, undefined, diffList(files)));
+    daemon.apiStream.mockResolvedValue(diffText(PATCH));
+
+    await renderApp({ initialPath: "/runs/5" });
+    const section = await diffSection();
+    const block = await within(section).findByLabelText("Diff of src/a.ts");
+
+    expect(within(block).getByText("+new line").className).toContain("runs-diff-line-add");
+    expect(within(block).getByText("-old line").className).toContain("runs-diff-line-del");
+    expect(within(block).getByText("+++ b/src/a.ts").className).not.toContain("runs-diff-line-add");
+    expect(within(block).getByText("--- a/src/a.ts").className).not.toContain("runs-diff-line-del");
+    expect(block.querySelector("textarea, [contenteditable]")).toBeNull();
+  });
+
+  it("replaces the diff when another file is picked, and never expands anything", async () => {
+    daemon.apiFetch.mockImplementation(detailFetch(detail(), NO_TAIL, [], undefined, undefined, diffList(files)));
+    daemon.apiStream.mockImplementation(async (path: string) =>
+      diffText(path.includes("b.ts") ? "+only in b" : PATCH),
+    );
+
+    await renderApp({ initialPath: "/runs/5" });
+    const section = await diffSection();
+    await within(section).findByLabelText("Diff of src/a.ts");
+
+    fireEvent.click(within(section).getByRole("button", { name: /src\/b\.ts/ }));
+
+    await within(section).findByLabelText("Diff of src/b.ts");
+    await waitFor(() => expect(section.querySelectorAll(".runs-diff-block")).toHaveLength(1));
+    expect(within(section).queryByText("+new line")).toBeNull();
+    expect(within(section).getByText("+only in b")).toBeTruthy();
+    expect(section.querySelector("details, [aria-expanded], .ui-disclosure")).toBeNull();
+  });
+
+  it("asks for a file only once it is selected", async () => {
+    daemon.apiFetch.mockImplementation(detailFetch(detail(), NO_TAIL, [], undefined, undefined, diffList(files)));
+    daemon.apiStream.mockResolvedValue(diffText(PATCH));
+
+    await renderApp({ initialPath: "/runs/5" });
+    await diffSection();
+    await screen.findByLabelText("Diff of src/a.ts");
+
+    const paths = daemon.apiStream.mock.calls.map((call) => call[0]);
+    expect(paths).toEqual(["/runs/5/diff/file?path=src%2Fa.ts"]);
+  });
+
+  it("moves the selection with the arrow keys", async () => {
+    daemon.apiFetch.mockImplementation(detailFetch(detail(), NO_TAIL, [], undefined, undefined, diffList(files)));
+    daemon.apiStream.mockResolvedValue(diffText(PATCH));
+
+    await renderApp({ initialPath: "/runs/5" });
+    const section = await diffSection();
+    const first = await within(section).findByRole("button", { name: /src\/a\.ts/ });
+    const second = within(section).getByRole("button", { name: /src\/b\.ts/ });
+
+    first.focus();
+    fireEvent.keyDown(first, { key: "ArrowDown" });
+    await waitFor(() => expect(second.getAttribute("aria-current")).toBe("true"));
+    expect(document.activeElement).toBe(second);
+
+    fireEvent.keyDown(second, { key: "ArrowUp" });
+    await waitFor(() => expect(first.getAttribute("aria-current")).toBe("true"));
+    expect(document.activeElement).toBe(first);
+  });
+
+  it("says so when nothing changed", async () => {
+    daemon.apiFetch.mockImplementation(detailFetch(detail(), NO_TAIL, []));
+
+    await renderApp({ initialPath: "/runs/5" });
+    const section = await diffSection();
+
+    await within(section).findByText("No changes");
+    expect(daemon.apiStream).not.toHaveBeenCalled();
+  });
+
+  it("notes a list cut at 200 files and a diff cut at 256 KB", async () => {
+    daemon.apiFetch.mockImplementation(
+      detailFetch(detail(), NO_TAIL, [], undefined, undefined, diffList(files, true)),
+    );
+    daemon.apiStream.mockResolvedValue(diffText(`${PATCH}\n… truncated`, true));
+
+    await renderApp({ initialPath: "/runs/5" });
+    const section = await diffSection();
+
+    await within(section).findByText("Showing first 200 files");
+    await within(section).findByText("Truncated at 256 KB");
+  });
+
+  it("does not note a cut that did not happen", async () => {
+    daemon.apiFetch.mockImplementation(detailFetch(detail(), NO_TAIL, [], undefined, undefined, diffList(files)));
+    daemon.apiStream.mockResolvedValue(diffText(PATCH));
+
+    await renderApp({ initialPath: "/runs/5" });
+    const section = await diffSection();
+    await within(section).findByLabelText("Diff of src/a.ts");
+
+    expect(within(section).queryByText("Showing first 200 files")).toBeNull();
+    expect(within(section).queryByText("Truncated at 256 KB")).toBeNull();
+  });
+
+  it("says the diff could not be loaded when the list fails", async () => {
+    daemon.apiFetch.mockImplementation(
+      detailFetch(detail(), NO_TAIL, [], undefined, undefined, new Error("boom")),
+    );
+
+    await renderApp({ initialPath: "/runs/5" });
+    const section = await diffSection();
+
+    await within(section).findByText("Couldn't load the diff");
+  });
+
+  it("says the diff could not be loaded when one file fails, and keeps the list", async () => {
+    daemon.apiFetch.mockImplementation(detailFetch(detail(), NO_TAIL, [], undefined, undefined, diffList(files)));
+    daemon.apiStream.mockRejectedValue(new Error("boom"));
+
+    await renderApp({ initialPath: "/runs/5" });
+    const section = await diffSection();
+
+    await within(section).findByText("Couldn't load the diff");
+    expect(within(section).getByRole("button", { name: /src\/b\.ts/ })).toBeTruthy();
   });
 });

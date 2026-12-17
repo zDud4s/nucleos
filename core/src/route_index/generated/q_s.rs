@@ -180,6 +180,20 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "GET",
+        path: "/runs/{id}/diff",
+        purpose: "What the run changed against its merge-base with the project's target branch, and one file's unified diff.",
+        body: Body::None,
+        handler: "get_run_diff",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/runs/{id}/diff/file",
+        purpose: "Get run diff file.",
+        body: Body::None,
+        handler: "get_run_diff_file",
+    },
+    RouteEntry {
+        method: "GET",
         path: "/runs/{id}/judge-verdicts",
         purpose: "Get judge opinions of run.",
         body: Body::None,

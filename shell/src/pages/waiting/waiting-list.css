@@ -1,0 +1,75 @@
+/* The Waiting inbox: grouped list on the left, the detail slot on the right. Every class is prefixed wp-. */
+/* The page owns its scrolling: the list and the detail pane scroll, the window does not. */
+.app-main:has(.wp-root) { overflow: hidden; }
+.app-page:has(.wp-root) { padding-bottom: 0; }
+.wp-root { position: relative; display: flex; flex-direction: column; height: calc(100vh - 1.5rem); min-height: 0; }
+/* The undo toast floats over the empty lower right: it must not take height from the page. */
+.wp-root > .ui-undo-toast { position: absolute; right: 16px; bottom: 92px; z-index: 5; }
+/* The vertical rule is the only divider. */
+.wp-root .ui-page-header { border-bottom: 0; margin-bottom: 0; }
+.wp-head-tools { display: flex; align-items: center; gap: 12px; }
+/* The page does not scroll, so an open "What unblocks" panel scrolls inside itself. */
+.wp-root > .blocking { flex: 0 1 auto; max-height: 50%; min-height: var(--hit-min); overflow: auto; }
+.wp-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* Type colour: one tint per kind of item, used on the tile only. */
+[data-tone="danger"] { --wp-t: var(--tone-danger-fg); --wp-tb: var(--tone-danger-bg); --wp-tbd: var(--tone-danger-border); }
+[data-tone="accent"] { --wp-t: var(--text); --wp-tb: var(--surface-raised); --wp-tbd: var(--border-strong); }
+[data-tone="info"] { --wp-t: var(--tone-info-fg); --wp-tb: var(--tone-info-bg); --wp-tbd: var(--tone-info-border); }
+[data-tone="neutral"] { --wp-t: var(--text-muted); --wp-tb: var(--surface-raised); --wp-tbd: var(--border-strong); }
+.wp-tile { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 8px; color: var(--wp-t); background: var(--wp-tb); border: 1px solid var(--wp-tbd); box-sizing: border-box; }
+
+.wp-inbox { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(300px, 360px) minmax(0, 1fr); }
+.wp-list { overflow: auto; border-right: 1px solid var(--border); padding: 4px 8px 24px; }
+.wp-row {
+  display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; column-gap: 12px; row-gap: 2px; align-items: start;
+  width: 100%; text-align: left; background: none; border: 0; border-radius: 8px;
+  padding: 10px 12px; min-height: 62px; box-sizing: border-box; cursor: pointer; color: var(--text); font: inherit;
+  transition: background-color 120ms;
+}
+.wp-row .wp-tile { grid-row: 1 / span 2; margin-top: 1px; }
+.wp-row:hover { background: color-mix(in srgb, var(--text) 5%, var(--bg)); }
+.wp-row[aria-current="true"] { background: color-mix(in srgb, var(--text) 10%, var(--bg)); }
+.wp-row[aria-current="true"] .wp-tile { background: color-mix(in srgb, var(--wp-t) 20%, var(--bg)); }
+.wp-row:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.wp-row-title { grid-column: 2; grid-row: 1; font: 500 var(--text-base)/1.35 var(--font-body); color: color-mix(in srgb, var(--text) 80%, var(--bg)); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
+.wp-row:hover .wp-row-title, .wp-row[aria-current="true"] .wp-row-title { color: var(--text); }
+.wp-age { grid-column: 3; grid-row: 1; min-width: 36px; text-align: right; font: 500 12px/20px var(--font-body); font-variant-numeric: tabular-nums; color: var(--text-muted); white-space: nowrap; }
+.wp-row-sum { grid-column: 2 / -1; grid-row: 2; font-size: 12.5px; line-height: 1.4; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wp-none { padding: 24px 16px; color: var(--text-faint); }
+
+/* Group headers, the only collapsible element: the whole row toggles; Accept shows on hover or focus. */
+.wp-grp { position: relative; display: flex; align-items: center; min-height: 32px; margin-top: 12px; }
+.wp-group:first-child .wp-grp { margin-top: 0; }
+.wp-grp-h { margin: 0; flex: 1; min-width: 0; }
+.wp-grp-toggle {
+  display: grid; grid-template-columns: 28px auto auto 1fr; align-items: center; column-gap: 12px; width: 100%; min-height: 32px;
+  padding: 0 12px; box-sizing: border-box; background: none; border: 0; border-radius: 8px; text-align: left; cursor: pointer; color: var(--text-muted);
+  transition: background-color 120ms;
+}
+.wp-grp-toggle:hover { background: color-mix(in srgb, var(--text) 5%, var(--bg)); }
+.wp-grp-toggle:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.wp-chev { color: var(--text-faint); transition: transform 120ms; }
+.wp-grp-toggle[aria-expanded="false"] .wp-chev { transform: rotate(-90deg); }
+.wp-grp-name { font: 500 11px/1 var(--font-body); letter-spacing: 0.06em; text-transform: uppercase; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.wp-grp-count { font: 11px/1 var(--font-body); font-variant-numeric: tabular-nums; color: var(--text-faint); }
+/* Out of flow so a long group name keeps the whole row while Accept is hidden. */
+.wp-grp-act { position: absolute; right: 4px; top: 0; bottom: 0; display: flex; align-items: center; background: var(--bg); opacity: 0; transition: opacity 120ms; }
+.wp-group:hover .wp-grp-act, .wp-group:focus-within .wp-grp-act { opacity: 1; }
+
+.wp-empty { padding: 64px 24px; text-align: center; color: var(--text-muted); font: 500 16px var(--font-display); }
+
+/* Detail slot: the next branch mounts Detail and the action bar inside it. */
+.wp-pane { overflow: hidden; position: relative; display: flex; flex-direction: column; min-width: 0; outline: none; }
+.wp-pane:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.wp-pane-body { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; scrollbar-gutter: stable; padding: 40px; }
+
+@media (max-width: 1200px) {
+  .wp-inbox { grid-template-columns: minmax(280px, 320px) minmax(0, 1fr); }
+}
+@media (max-width: 1050px) {
+  .wp-pane-body { padding: 28px 24px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .wp-row, .wp-grp-toggle, .wp-chev, .wp-grp-act { transition: none; }
+}

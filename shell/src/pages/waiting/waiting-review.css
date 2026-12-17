@@ -1,0 +1,44 @@
+/* Review: one centred column over a faint glow of the item's tone, no card. */
+
+.wp-review { position: relative; flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
+.wp-review::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 420px; pointer-events: none; background: radial-gradient(ellipse 45% 100% at 50% 0, color-mix(in srgb, var(--wp-t, var(--text-muted)) 13%, transparent), transparent); }
+.wp-review > * { position: relative; }
+
+.wp-rtop { flex: none; display: flex; align-items: center; gap: 24px; width: 100%; max-width: 880px; margin: 0 auto; padding: 16px 40px 8px; box-sizing: border-box; }
+.wp-rtop > .ui-button-quiet:first-child { margin-left: -12px; }
+.wp-rcount { font: 500 13px var(--font-body); font-variant-numeric: tabular-nums; color: var(--text-muted); white-space: nowrap; }
+.wp-rcount b { color: var(--text); font-weight: 600; }
+.wp-pips { flex: 1; display: flex; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.wp-pips li { flex: 1; height: 4px; border-radius: 2px; background: var(--border-strong); }
+.wp-pips li[data-s="done"] { background: var(--text-muted); }
+.wp-pips li[data-s="now"] { background: var(--text); }
+
+.wp-rcard { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; width: 100%; max-width: 880px; margin: 0 auto; box-sizing: border-box; }
+.wp-rcard .wp-detail { padding: 32px 40px 20px; }
+.wp-rcard .wp-detail::before { display: none; }
+.wp-rcard .wp-title { font-size: 40px; line-height: 1.1; letter-spacing: -0.03em; margin-bottom: 16px; text-wrap: pretty; }
+.wp-rcard .wp-cause { font-size: var(--text-lg); }
+
+/* The inbox's slot bar, wider and taller; the rule above it spans the column's content only. */
+.wp-review .wp-actions { --wp-slot: 156px; width: 100%; max-width: 880px; height: 84px; margin: 0 auto; border-top: 0; background: none; }
+.wp-review .wp-actions > .wp-actions-in { height: 100%; border-top: 1px solid var(--border); }
+.wp-review .wp-actions .wp-slot { height: 46px; }
+.wp-review .wp-actions .wp-slot .ui-button { font-size: 15px; }
+.wp-review .wp-actions > .wp-actions-in > .ui-button-quiet { min-height: 46px; font-size: 15px; }
+.wp-review .wp-prop { background: var(--bg); }
+
+.wp-clear { display: flex; flex-direction: column; align-items: center; gap: 16px; max-width: 680px; margin: 80px auto; text-align: center; color: var(--text-muted); }
+.wp-clear h2 { margin: 0; font: 600 36px/1.1 var(--font-display); letter-spacing: -0.025em; color: var(--text); }
+.wp-summary { display: flex; flex-wrap: wrap; justify-content: center; gap: 16px; }
+.wp-summary b { color: var(--text); }
+.wp-clear-actions { display: flex; gap: 8px; }
+
+@media (max-width: 1200px) {
+  .wp-review .wp-actions { --wp-slot: 140px; padding: 0 24px; }
+  .wp-rtop { padding-left: 24px; padding-right: 24px; }
+  .wp-rcard .wp-detail { padding-left: 24px; padding-right: 24px; }
+  .wp-rcard .wp-title { font-size: 32px; }
+}
+@media (max-width: 1050px) {
+  .wp-review .wp-actions { --wp-slot: 140px; }
+}

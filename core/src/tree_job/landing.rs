@@ -280,13 +280,23 @@ pub fn apply_gate_verdict(
             GateResult::Green,
             json!({"at": at, "verdict": "green", "exit": 0}),
         ),
-        ScopeVerdict::Measured(GateOutcome::Failed { exit_code, output }) => (
-            GateResult::Red,
-            json!({"at": at, "verdict": "red", "exit": exit_code, "log_tail": tail(output),
+        ScopeVerdict::Measured(GateOutcome::Failed { exit_code, output }) => {
+            let mut entry = json!({"at": at, "verdict": "red", "exit": exit_code,
+                   "log_tail": tail(output),
                    "failures": super::gate_summary::failure_digest(output),
                    "passed": super::gate_summary::passed_tests(output),
-                   "failed_tests": super::gate_summary::failed_tests(output)}),
-        ),
+                   "failed_tests": super::gate_summary::failed_tests(output)});
+            // What the park reads, so it does not parse the text again; absent when the output
+            // names nothing recognisable.
+            let failure = super::gate_summary::parse_gate_failure(output);
+            if !failure.is_empty()
+                && let (Some(map), Ok(value)) =
+                    (entry.as_object_mut(), serde_json::to_value(&failure))
+            {
+                map.insert(super::gate_summary::GATE_FAILURE_KEY.to_owned(), value);
+            }
+            (GateResult::Red, entry)
+        }
         undecided => {
             let reason = match undecided {
                 ScopeVerdict::Measured(GateOutcome::Errored { reason }) => reason.clone(),

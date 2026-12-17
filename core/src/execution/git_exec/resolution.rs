@@ -140,7 +140,7 @@ pub(super) const DISCARD_SAMPLE_LINES: usize = 8;
 /// `git`, for a reader that is not executing a queued request and so has no `Outcome` to return.
 ///
 /// Goes through `remaining`, so a spent budget is refused before a child is spawned.
-pub(super) async fn git_read(
+pub(crate) async fn git_read(
     repo: &Path,
     args: &[&str],
     deadline: std::time::Instant,

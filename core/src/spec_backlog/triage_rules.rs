@@ -535,8 +535,9 @@ async fn triage_decisions(
     Ok(())
 }
 
-/// Puts a row back to `open`, recording who reopened it. Only a row closed with a reason, or one
-/// answered with exactly its proposed answer (an accepted proposal), can be reopened; a rule never
+/// Puts a row back to `open`, recording who reopened it. A row closed with a reason or any row
+/// that was answered (by the triage job, by an accepted proposal or by the owner in their own
+/// words) can be reopened; an open row is refused. A rule never
 /// closes it again. Work an answer already relaunched is not undone.
 pub async fn reopen(pool: &SqlitePool, id: &str, by: &str) -> Result<(), StoreError> {
     // A closed row, a question the triage job answered (`answered` with a reason) or an accepted
@@ -548,7 +549,7 @@ pub async fn reopen(pool: &SqlitePool, id: &str, by: &str) -> Result<(), StoreEr
         answer = CASE WHEN status = 'answered' THEN NULL ELSE answer END, \
         answered_at = CASE WHEN status = 'answered' THEN NULL ELSE answered_at END \
         WHERE id = ? AND ((closed_reason IS NOT NULL AND status IN ('closed', 'answered')) \
-        OR (status = 'answered' AND TRIM(proposed_answer) <> '' AND answer = proposed_answer))";
+        OR status = 'answered')";
     let tables: &[&str] = if has_decisions(pool).await? {
         &["spec_questions", "decisions"]
     } else {
@@ -578,7 +579,7 @@ pub async fn reopen(pool: &SqlitePool, id: &str, by: &str) -> Result<(), StoreEr
     }
     if found {
         Err(StoreError::Invalid(format!(
-            "{id} was not closed by triage"
+            "{id} is not closed or answered"
         )))
     } else {
         Err(StoreError::NotFound(format!("decision {id}")))

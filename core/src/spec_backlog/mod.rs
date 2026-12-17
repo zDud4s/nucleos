@@ -1,6 +1,7 @@
 //! Spec backlog: a registry of spec files, their criteria, dependencies and owner questions.
 
 mod accept;
+pub(crate) use accept::{AnswerError, accept_ids, answer_one};
 pub mod audit;
 mod audit_memo;
 mod backoff;
