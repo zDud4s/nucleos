@@ -79,7 +79,8 @@ class CacheTests(unittest.TestCase):
         env.update(NUCLEOS_HEAVY_DIR=str(self.state), NUCLEOS_HEAVY_LOCAL="1",
                    NUCLEOS_HEAVY_POLL_S="0.1", NUCLEOS_HEAVY_CAPACITY="4",
                    CARGO_TARGET_DIR=str(self.tmp / "td"), FAKE_ARGV_LOG=str(self.log),
-                   FAKE_OUT_FILE=str(self.out), FAKE_EXIT=str(exit_code))
+                   FAKE_OUT_FILE=str(self.out), FAKE_EXIT=str(exit_code),
+                   NUCLEOS_DEV_ANOMALIES="0")
         env.update(env_kw)
         before = len(self.calls())
         exe = str(self.bin / (argv[0] + (".cmd" if os.name == "nt" else "")))
