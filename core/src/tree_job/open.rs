@@ -286,10 +286,10 @@ pub(super) async fn git(root: &str, args: &[&str]) -> Result<String, String> {
 }
 
 /// The pattern of the report files a tree node writes in its worktree (`.nucleos-report.md`, and the
-/// root's `.nucleos-root-report.md`). These are the fallback location, used when the node has no
+/// root's `.nucleos-root-report.md`, and its `-rescue` variant). These are the fallback location, used when the node has no
 /// state dir to write its report to; they are kept out of git, or `checkpoint` (`git add -A`) would
 /// commit them and a node with no other work would look like it has a diff.
-const REPORT_EXCLUDE: &str = "/.nucleos-*report.md";
+const REPORT_EXCLUDE: &str = "/.nucleos-*report*.md";
 
 /// Everything a tree worktree holds that is the daemon's and not the branch's, so `checkpoint`
 /// (`git add -A`) must not commit it: the report files, the agents' workflow files that
@@ -1805,7 +1805,7 @@ mod tests {
     #[test]
     fn daemon_files_and_links_are_not_work_changes() {
         let links = vec!["shell/node_modules".to_owned()];
-        let porcelain = " M AGENTS.md\n?? .nucleos-root-report.md\n M .claude/settings.json\n?? shell/node_modules";
+        let porcelain = " M AGENTS.md\n?? .nucleos-root-report.md\n?? .nucleos-root-report-rescue.md\n M .claude/settings.json\n?? shell/node_modules";
         assert!(!has_work_changes(porcelain, &links));
         assert!(has_work_changes(
             &format!("{porcelain}\n?? core/new.rs"),
