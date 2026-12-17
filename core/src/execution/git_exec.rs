@@ -29,6 +29,7 @@ mod publish;
 mod repo;
 mod resolution;
 mod squash;
+mod squash_subject;
 mod stale_locks;
 mod step_renumber;
 mod steps;

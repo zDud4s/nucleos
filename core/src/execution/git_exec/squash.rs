@@ -4,6 +4,7 @@
 //! steps committed on top) is then re-committed with the old target as the only parent, before the gate
 //! so the measured sha is the published one. The landed branch is never rewritten.
 
+use super::squash_subject::landing_subject;
 use super::*;
 
 /// Tree branches are `tree/<tree>`, and a leaf's is `tree/<tree>/<leaf>`.
@@ -107,11 +108,8 @@ pub(super) async fn squash_landing(
         ));
     }
     let work: Vec<String> = listed.stdout.lines().map(str::to_owned).collect();
-    let subject = match pool {
-        Some(pool) => tree_subject(pool, project_id, source).await,
-        None => None,
-    };
-    let message = landing_message(subject.as_deref().unwrap_or(source), &work, source, tip);
+    let subject = landing_subject(pool, project_id, source, &work).await;
+    let message = landing_message(&subject, &work, source, tip);
 
     let tree = format!("{}^{{tree}}", computed.new);
     let made = git(
@@ -137,27 +135,6 @@ pub(super) async fn squash_landing(
     }
     computed.new = sha;
     Ok(())
-}
-
-/// The title of the tree whose feature branch is `branch`: its spec's, else its own, else its
-/// purpose. `None` for any other branch, which is then named by itself.
-async fn tree_subject(pool: &sqlx::SqlitePool, project_id: &str, branch: &str) -> Option<String> {
-    let found: Result<Option<Option<String>>, sqlx::Error> = sqlx::query_scalar(
-        "SELECT COALESCE((SELECT s.title FROM specs s WHERE s.tree_id = t.id \
-         AND s.project_id = t.project_id LIMIT 1), t.title, t.purpose) \
-         FROM tree_jobs t WHERE t.project_id = ? AND t.feature_branch = ? \
-         ORDER BY t.rowid DESC LIMIT 1",
-    )
-    .bind(project_id)
-    .bind(branch)
-    .fetch_optional(pool)
-    .await;
-    found
-        .ok()
-        .flatten()
-        .flatten()
-        .and_then(|text| text.lines().next().map(|line| line.trim().to_owned()))
-        .filter(|line| !line.is_empty())
 }
 
 #[cfg(test)]
@@ -282,7 +259,7 @@ mod tests {
         assert_eq!(parents(&repo, &sha), [old]);
         assert_eq!(git_text(&repo, &["rev-parse", "master"]), sha);
         let message = git_text(&repo, &["log", "-1", "--format=%B", &sha]);
-        assert!(message.starts_with("feat/x\n"), "{message}");
+        assert!(message.starts_with("add a (+1 more)\n"), "{message}");
         assert!(message.contains("- add a\n- add b\n"), "{message}");
         assert!(message.contains("Landed-Branch: feat/x\n"), "{message}");
         assert!(message.contains(&format!("Landed-Tip: {tip}")), "{message}");
