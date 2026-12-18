@@ -18,6 +18,7 @@ import type { WaitingItem } from "../../data/waiting-items";
 import { ActionBar } from "./ActionBar";
 import { AnswerBox } from "./AnswerBox";
 import { Detail } from "./Detail";
+import { AutoClosed } from "./AutoClosed";
 import { Empty } from "./Empty";
 import { useWaitingKeys } from "./useWaitingKeys";
 import { InboxList } from "./InboxList";
@@ -105,6 +106,9 @@ export function WaitingInbox({ queue: givenQueue, project: givenProject }: Waiti
   usePaletteGroup(jumps);
   const [picked, setPicked] = useState<{ queue: string | undefined; filter: InboxFilter } | null>(null);
   const filter: InboxFilter = picked !== null && picked.queue === queue ? picked.filter : (base ?? "all");
+
+  /** The "Fechadas automaticamente" filter, outside the inbox's own filters: it lists closed decisions, not items. */
+  const [auto, setAuto] = useState(false);
 
   const groups = useMemo(() => groupItems(items, filter), [items, filter]);
 
@@ -284,7 +288,10 @@ export function WaitingInbox({ queue: givenQueue, project: givenProject }: Waiti
 
   if (base === undefined) return <PageHeader title="Unknown queue" />;
 
-  const filterOptions = FILTERS.map((f) => ({ value: f.value, label: `${f.label} ${countFor(items, f.value)}` }));
+  const filterOptions: { value: InboxFilter | "auto"; label: string }[] = [
+    ...FILTERS.map((f) => ({ value: f.value, label: `${f.label} ${countFor(items, f.value)}` })),
+    { value: "auto", label: "Fechadas automaticamente" },
+  ];
   const total = items.length;
 
   const detail = current ? (
@@ -324,23 +331,32 @@ export function WaitingInbox({ queue: givenQueue, project: givenProject }: Waiti
         reserveHeadline
         headline={total === 0 ? undefined : `${total} waiting`}
         actions={
-          total === 0 ? undefined : (
-            <div className="wp-head-tools">
-              <Segmented<InboxFilter>
-                label="Filter"
-                value={filter}
-                options={filterOptions}
-                onChange={(f) => setPicked({ queue, filter: f })}
-              />
+          <div className="wp-head-tools">
+            <Segmented<InboxFilter | "auto">
+              label="Filter"
+              value={auto ? "auto" : filter}
+              options={filterOptions}
+              onChange={(f) => {
+                if (f === "auto") {
+                  setAuto(true);
+                  return;
+                }
+                setAuto(false);
+                setPicked({ queue, filter: f });
+              }}
+            />
+            {total > 0 && !auto && (
               <Button variant="ghost" onClick={startReview}>
                 {filter === "all" || filtered.length === 0 ? "Review all" : `Review ${filtered.length}`} <Kbd>V</Kbd>
               </Button>
-            </div>
-          )
+            )}
+          </div>
         }
       />
       <WaitingProto project={project} />
-      {total === 0 ? (
+      {auto ? (
+        <AutoClosed />
+      ) : total === 0 ? (
         <Empty handled={handledList} onReopen={(h) => reopen.commit({ id: h.id, title: h.title })} />
       ) : (
         <div className="wp-inbox">

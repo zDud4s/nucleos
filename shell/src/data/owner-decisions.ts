@@ -157,6 +157,24 @@ export function useAutoHandledDecisions() {
   });
 }
 
+/** The rule whose closures the "Fechadas automaticamente" filter lists. */
+export const ANSWERED_IN_SPEC = "rule:answered_in_spec";
+
+/** Spec questions closed by the answered-in-spec rule, newest closure first. No new endpoint. */
+export function useAutoClosedDecisions() {
+  return useQuery({
+    queryKey: keys.ownerDecisions.autoClosed,
+    queryFn: async () => {
+      const rows = await apiFetch<WireDecision[]>(`/decisions?closed_by=${ANSWERED_IN_SPEC}`);
+      return rows
+        .map(parseOwnerDecision)
+        .filter((d) => d.closed_by === ANSWERED_IN_SPEC)
+        .sort((a, b) => (b.closed_at ?? b.at).localeCompare(a.closed_at ?? a.at));
+    },
+    refetchInterval: POLL.queue,
+  });
+}
+
 /** Put a closed or auto-answered decision back to open. Not retried. */
 export function useReopenOwnerDecision() {
   const queryClient = useQueryClient();
@@ -169,6 +187,8 @@ export function useReopenOwnerDecision() {
     retry: false,
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: keys.ownerDecisions.all });
+      // The reopened question is an item of the Waiting list again.
+      void queryClient.invalidateQueries({ queryKey: keys.waiting.all });
     },
   });
 }

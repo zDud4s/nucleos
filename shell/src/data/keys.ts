@@ -755,7 +755,9 @@ export const keys = {
     open: ["owner-decisions", "open"] as const,
     /** Closed by a rule or answered by triage: the "Auto-handled" list. */
     handled: ["owner-decisions", "handled"] as const,
-    /** Prefix of both, for invalidating them together. */
+    /** Closed by the answered-in-spec rule: the "Fechadas automaticamente" filter. */
+    autoClosed: ["owner-decisions", "auto-closed"] as const,
+    /** Prefix of all of them, for invalidating them together. */
     all: ["owner-decisions"] as const,
   },
 

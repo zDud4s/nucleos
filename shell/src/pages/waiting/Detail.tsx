@@ -4,6 +4,7 @@ import { Ban, CircleHelp, CircleX, FolderTree, GitMerge, Hourglass, LogIn, Mail,
 import { RelativeTime } from "../../ui";
 import type { WaitingItem, WaitingItemType, WaitingLink, WaitingLinkTarget } from "../../data/waiting-items";
 import { Evidence, fmt } from "./Evidence";
+import { SupersededMark } from "./SupersededMark";
 import "./waiting-detail.css";
 
 const ICON: Partial<Record<WaitingItemType, LucideIcon>> = {
@@ -123,6 +124,7 @@ export function Detail({ item, diffSums, now, children }: DetailProps) {
       </p>
       <h2 className="wp-title" id={titleId}>
         <span>{fmt(item.question)}</span>
+        <SupersededMark item={item} />
       </h2>
       {item.cause !== "" && <p className="wp-cause">{fmt(item.cause)}</p>}
       {item.impact && (
