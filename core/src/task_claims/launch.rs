@@ -403,6 +403,12 @@ fn goal_of(task: &TaskRow, block: &str, kind: LaunchKind) -> String {
         goal.push_str("\nKeep it to one branch, no sub-nodes.\n");
     }
     goal.push_str(&format!(
+        "\nWrite every commit message as `<type>(<scope>): <imperative lowercase summary>` \
+         (English, no trailing period, at most 72 characters), with a `Ticket: #{}` trailer in the \
+         body.\n",
+        task.id
+    ));
+    goal.push_str(&format!(
         "\nClaim `{}` with task_claim before working.\n",
         task.key.as_str()
     ));
@@ -451,22 +457,61 @@ impl TicketLauncher for DaemonTicketLauncher {
     }
 }
 
+/// The tree title, which becomes the landing subject: `fix(<scope>): <lowercased summary>`. The scope
+/// comes from a leading `scope:` or `(scope)` of the ticket title; the summary loses its trailing
+/// period. Capped at 72 characters and `LAUNCH_TITLE_MAX`.
+fn conventional_title(task: &TaskRow) -> String {
+    let name = task.title.trim();
+    let (scope, rest) = split_scope(name);
+    let summary = rest.trim().trim_end_matches('.').trim_end().to_lowercase();
+    let summary = if summary.is_empty() {
+        format!("ticket {}", task.id)
+    } else {
+        summary
+    };
+    let head = match scope {
+        Some(scope) => format!("fix({scope}): "),
+        None => "fix: ".to_owned(),
+    };
+    let cap = 72.min(crate::tree_job::http::LAUNCH_TITLE_MAX);
+    let room = cap.saturating_sub(head.chars().count());
+    let summary: String = summary.chars().take(room).collect();
+    format!("{head}{}", summary.trim_end())
+}
+
+/// A leading `scope:` or `(scope)` of a ticket title, and the rest. A scope is one short token of
+/// letters, digits, `-`, `_`, `/` or `.`.
+fn split_scope(name: &str) -> (Option<&str>, &str) {
+    let token_ok = |s: &str| {
+        !s.is_empty()
+            && s.chars().count() <= 24
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'))
+    };
+    if let Some(inner) = name.strip_prefix('(')
+        && let Some((scope, rest)) = inner.split_once(')')
+        && token_ok(scope)
+    {
+        return (Some(scope), rest.trim_start_matches(':'));
+    }
+    if let Some((scope, rest)) = name.split_once(':')
+        && token_ok(scope)
+        && rest.starts_with(' ')
+    {
+        return (Some(scope), rest);
+    }
+    (None, name)
+}
+
 /// The `POST /trees` body of a ticket's tree. `land: integration` makes a finished tree land
 /// `fix/ticket-N` on the integration branch; without it the tree defaults to `hold`, finishes held,
 /// and the ticket is reopened with the fix never landed (ticket #280).
 fn tree_body(task: &TaskRow, id: &str, goal: String, root: &str) -> Value {
-    let name = task.title.trim();
-    let title: String = if name.is_empty() {
-        format!("Fix ticket {}", task.id)
-    } else {
-        format!("Fix ticket {}: {name}", task.id)
-    }
-    .chars()
-    .take(crate::tree_job::http::LAUNCH_TITLE_MAX)
-    .collect();
+    let title = conventional_title(task);
     let purpose: String = format!(
-        "Fixes ticket {} and lands the fix on the integration branch.",
-        task.id
+        "Fixes ticket {} and lands the fix on the integration branch. Write every commit as \
+         `<type>(<scope>): <imperative lowercase summary>` with a `Ticket: #{}` trailer in the body.",
+        task.id, task.id
     )
     .chars()
     .take(crate::tree_job::http::LAUNCH_PURPOSE_MAX)
@@ -559,6 +604,31 @@ mod tests {
         let body = tree_body(&ticket, "ticket-7-1", "goal".to_owned(), "/root");
         assert_eq!(body["land"], "integration", "{body}");
         assert_eq!(body["feature_branch"], "fix/ticket-7", "{body}");
+    }
+
+    #[test]
+    fn a_ticket_tree_title_is_a_conventional_subject() {
+        let title_of = |title: &str| {
+            let mut ticket = testing::row("file:core/a.rs", 7);
+            ticket.title = title.to_owned();
+            conventional_title(&ticket)
+        };
+        assert_eq!(
+            title_of("Gate hangs on the unit step."),
+            "fix: gate hangs on the unit step"
+        );
+        assert_eq!(
+            title_of("tree_job: Stop the Hang"),
+            "fix(tree_job): stop the hang"
+        );
+        assert_eq!(title_of("(core) Stop the hang"), "fix(core): stop the hang");
+        assert_eq!(title_of("  "), "fix: ticket 7");
+        let long = title_of(&"word ".repeat(40));
+        assert!(long.chars().count() <= 72, "{long}");
+        assert!(long.starts_with("fix: word word"), "{long}");
+        let ticket = testing::row("file:core/a.rs", 7);
+        let body = tree_body(&ticket, "ticket-7-1", "goal".to_owned(), "/root");
+        assert!(body["purpose"].as_str().unwrap().contains("Ticket: #7"));
     }
 
     fn t0() -> DateTime<Utc> {

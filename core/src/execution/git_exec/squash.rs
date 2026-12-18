@@ -259,7 +259,7 @@ mod tests {
         assert_eq!(parents(&repo, &sha), [old]);
         assert_eq!(git_text(&repo, &["rev-parse", "master"]), sha);
         let message = git_text(&repo, &["log", "-1", "--format=%B", &sha]);
-        assert!(message.starts_with("add a (+1 more)\n"), "{message}");
+        assert!(message.starts_with("feat: add a (+1 more)\n"), "{message}");
         assert!(message.contains("- add a\n- add b\n"), "{message}");
         assert!(message.contains("Landed-Branch: feat/x\n"), "{message}");
         assert!(message.contains(&format!("Landed-Tip: {tip}")), "{message}");

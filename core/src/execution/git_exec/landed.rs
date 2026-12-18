@@ -122,6 +122,7 @@ pub fn landing_message(subject: &str, work_subjects: &[String], branch: &str, ti
         .filter(|line| {
             !line.is_empty()
                 && !line.starts_with("merge ")
+                && !line.starts_with("chore: merge ")
                 && !matches!(
                     *line,
                     "nucleos: autoformat" | "nucleos: autoformat resolution"
@@ -135,6 +136,15 @@ pub fn landing_message(subject: &str, work_subjects: &[String], branch: &str, ti
     if !work.is_empty() {
         message.push_str(&work.concat());
         message.push('\n');
+    }
+    // The ticket the work answered, when a work subject or the subject names one (`Fix ticket #N`).
+    let ticket = work_subjects
+        .iter()
+        .map(String::as_str)
+        .chain([subject])
+        .find_map(super::squash_subject::ticket_number);
+    if let Some(number) = ticket {
+        message.push_str(&format!("Ticket: #{number}\n"));
     }
     message.push_str(&format!(
         "{LANDED_BRANCH_TRAILER}: {branch}\n{LANDED_TIP_TRAILER}: {tip}\n"
@@ -473,6 +483,11 @@ mod tests {
         assert_eq!(
             landing_message("subject", &[], "b", "t"),
             "subject\n\nLanded-Branch: b\nLanded-Tip: t\n"
+        );
+        let ticketed = ["nucleos(9): slug: Fix ticket #1044: merge it".to_owned()];
+        assert_eq!(
+            landing_message("fix: merge it", &ticketed, "b", "t"),
+            "fix: merge it\n\n- nucleos(9): slug: Fix ticket #1044: merge it\n\nTicket: #1044\nLanded-Branch: b\nLanded-Tip: t\n"
         );
     }
 }

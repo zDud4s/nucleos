@@ -13,6 +13,10 @@ const PORTUGUESE_LETTERS: &str = concat!(
     "\u{e3}\u{f5}\u{e7}\u{e1}\u{e9}\u{ed}\u{f3}\u{fa}\u{e2}\u{ea}\u{f4}\u{e0}",
     "\u{c3}\u{d5}\u{c7}\u{c1}\u{c9}\u{cd}\u{d3}\u{da}\u{c2}\u{ca}\u{d4}\u{c0}",
 );
+/// The commit types a subject may carry.
+const TYPES: [&str; 10] = [
+    "feat", "fix", "docs", "chore", "refactor", "test", "perf", "build", "ci", "security",
+];
 /// What a truncated checkpoint title ends with.
 const ELLIPSIS: char = '\u{2026}';
 
@@ -90,7 +94,87 @@ fn english(text: &str, suffix: &str) -> Option<String> {
         return None;
     }
     let room = SUBJECT_CAP.saturating_sub(suffix.chars().count());
-    Some(format!("{}{suffix}", cut(text, room)))
+    let conventional = conventional(text);
+    let mut short = cut(&conventional, room);
+    let hard: String;
+    if !is_conventional(short) {
+        // A word boundary left only the type: cut by characters instead.
+        hard = conventional.chars().take(room).collect();
+        short = &hard;
+    }
+    Some(format!("{}{suffix}", short.trim_end_matches(['.', ' '])))
+}
+
+/// The `N` of a `ticket #N` mention in `text`, wherever it stands in the line.
+pub(super) fn ticket_number(text: &str) -> Option<u64> {
+    let lower = text.to_ascii_lowercase();
+    let at = lower.find("ticket #")? + "ticket #".len();
+    let digits: String = lower[at..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
+/// Whether `text` already reads `<type>(<scope>)?!?: <summary>` with a known type.
+fn is_conventional(text: &str) -> bool {
+    let Some((head, summary)) = text.split_once(": ") else {
+        return false;
+    };
+    let head = head.strip_suffix('!').unwrap_or(head);
+    let (kind, scope_ok) = match head.split_once('(') {
+        Some((kind, scope)) => (
+            kind,
+            scope
+                .strip_suffix(')')
+                .is_some_and(|scope| !scope.is_empty() && !scope.contains(char::is_whitespace)),
+        ),
+        None => (head, true),
+    };
+    scope_ok && TYPES.contains(&kind) && !summary.trim().is_empty()
+}
+
+/// The type a leading verb suggests; `chore` when it suggests none.
+fn type_of_verb(verb: &str) -> &'static str {
+    match verb.to_ascii_lowercase().as_str() {
+        "fix" | "fixes" | "fixed" | "repair" | "resolve" | "correct" | "stop" | "prevent" => "fix",
+        "add" | "let" | "allow" | "support" | "introduce" | "implement" | "enable" | "create"
+        | "teach" | "show" => "feat",
+        "remove" | "drop" | "delete" | "rename" | "move" | "rework" | "extract" | "split"
+        | "simplify" | "refactor" | "replace" | "unify" => "refactor",
+        "document" | "doc" | "docs" => "docs",
+        "test" | "tests" => "test",
+        "speed" | "optimize" | "optimise" => "perf",
+        _ => "chore",
+    }
+}
+
+/// `text` lower-cased on its first word, unless that word has capitals past its first letter
+/// (`API`, `SQLite`), which are names.
+fn lower_first_word(text: &str) -> String {
+    let word_end = text.find(char::is_whitespace).unwrap_or(text.len());
+    let word = &text[..word_end];
+    if word.chars().skip(1).any(char::is_uppercase) {
+        return text.to_owned();
+    }
+    format!("{}{}", word.to_lowercase(), &text[word_end..])
+}
+
+/// `text` as a conventional subject: kept when it already is one, else typed from its leading verb.
+/// A `Fix ticket #N:` prefix is dropped and the subject becomes `fix: ...`.
+fn conventional(text: &str) -> String {
+    let text = text.trim().trim_end_matches('.').trim_end();
+    if is_conventional(text) {
+        return text.to_owned();
+    }
+    if text.to_ascii_lowercase().starts_with("fix ticket #")
+        && let Some((_, rest)) = text.split_once(':')
+        && !rest.trim().is_empty()
+    {
+        return format!("fix: {}", lower_first_word(rest.trim()));
+    }
+    let verb = text.split_whitespace().next().unwrap_or_default();
+    format!("{}: {}", type_of_verb(verb), lower_first_word(text))
 }
 
 /// At most `room` characters of `text`, ending on a word boundary when there is one.
@@ -111,7 +195,20 @@ fn cut(text: &str, room: usize) -> &str {
 /// The last resort, taken whatever the branch is called. A branch name is one word, so it is cut by
 /// characters: a word boundary would leave only `Land`.
 fn fallback(branch: &str) -> String {
-    format!("Land {branch}").chars().take(SUBJECT_CAP).collect()
+    let slug: String = branch
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("chore: land {}", slug.trim_matches('-'))
+        .chars()
+        .take(SUBJECT_CAP)
+        .collect()
 }
 
 /// The first `feat`/`fix` work subject, else the first one, counting the others.
@@ -158,7 +255,8 @@ fn clean(line: &str) -> Option<&str> {
             | "checkpoint"
             | "wip"
             | "fmt"
-    ) || lower.starts_with("merge ");
+    ) || lower.starts_with("merge ")
+        || lower.starts_with("chore: merge ");
     (!fixup).then_some(text)
 }
 
@@ -205,7 +303,7 @@ mod tests {
             landing_subject(Some(&pool), "alpha", "feat/x", &work(&["feat: add a"])).await;
         assert_eq!(subject, "feat: add a");
         let empty = landing_subject(Some(&pool), "alpha", "feat/x", &work(&["wip"])).await;
-        assert_eq!(empty, "Tree title");
+        assert_eq!(empty, "chore: tree title");
     }
 
     #[tokio::test]
@@ -214,7 +312,7 @@ mod tests {
         tree(&pool, "Name landings in English\nsecond line").await;
         let subject =
             landing_subject(Some(&pool), "alpha", "feat/x", &work(&["feat: add a"])).await;
-        assert_eq!(subject, "Name landings in English");
+        assert_eq!(subject, "chore: name landings in English");
     }
 
     #[test]
@@ -253,25 +351,79 @@ mod tests {
         let accented = "\u{cd}ndice novo";
         assert_eq!(
             choose(Some(portuguese()), "fix/x", &work(&["add a"])),
-            "add a"
+            "feat: add a"
         );
         assert_eq!(
             choose(Some(portuguese()), "fix/x", &work(&[accented])),
-            "Name the landing"
+            "chore: name the landing"
         );
-        assert_eq!(choose(None, "fix/x", &work(&[accented])), "Land fix/x");
+        assert_eq!(
+            choose(None, "fix/x", &work(&[accented])),
+            "chore: land fix-x"
+        );
     }
 
     #[test]
     fn the_subject_is_capped_on_a_word_boundary_keeping_the_count() {
         let long = "word ".repeat(30);
         let subject = choose(None, "fix/x", &work(&[&long, "other"]));
-        assert_eq!(subject, format!("{} (+1 more)", ["word"; 12].join(" ")));
+        assert_eq!(
+            subject,
+            format!("chore: {} (+1 more)", ["word"; 11].join(" "))
+        );
         assert!(subject.chars().count() <= SUBJECT_CAP);
-        // Characters, not bytes.
+        // Characters, not bytes, and a single long word is cut by characters.
         let dashes = "\u{2014}".repeat(SUBJECT_CAP);
-        assert_eq!(choose(None, "fix/x", &work(&[&dashes])), dashes);
+        let cut_dashes = choose(None, "fix/x", &work(&[&dashes]));
+        assert_eq!(cut_dashes, format!("chore: {}", "\u{2014}".repeat(65)));
         let branch = "a".repeat(100);
         assert_eq!(choose(None, &branch, &[]).chars().count(), SUBJECT_CAP);
+    }
+
+    #[test]
+    fn a_ticket_title_becomes_a_fix_subject_and_names_its_number() {
+        let line = "Fix ticket #1044: merge master into fix/gate-unit-hang conflicts and the resolver gave up.";
+        let subject = choose(None, "fix/x", &work(&[line]));
+        assert_eq!(
+            subject,
+            "fix: merge master into fix/gate-unit-hang conflicts and the resolver"
+        );
+        assert_eq!(ticket_number(line), Some(1044));
+        assert_eq!(ticket_number("no mention"), None);
+    }
+
+    #[test]
+    fn a_non_conventional_candidate_is_typed_from_its_leading_verb() {
+        for (text, want) in [
+            ("Fix the parser.", "fix: fix the parser"),
+            ("Add a retry", "feat: add a retry"),
+            ("Cap MODULE_MAP rows", "chore: cap MODULE_MAP rows"),
+            ("Remove the old path", "refactor: remove the old path"),
+            ("Let the leaf close", "feat: let the leaf close"),
+            ("Fix ticket #7: Cap rows.", "fix: cap rows"),
+            ("feat(core): add a", "feat(core): add a"),
+            ("fix!: drop it.", "fix!: drop it"),
+            ("Feature: x", "chore: feature: x"),
+            ("API cleanup", "chore: API cleanup"),
+        ] {
+            assert_eq!(conventional(text), want, "{text}");
+        }
+        assert!(is_conventional("security(core): close a hole"));
+        assert!(!is_conventional("nucleos(9): fix: a"));
+        assert!(!is_conventional("fix:"));
+    }
+
+    #[test]
+    fn every_chosen_subject_is_conventional_and_capped() {
+        for line in [
+            "Fix ticket #1044: merge master into a branch whose conflicts the resolver gave up on entirely",
+            "Rework Waiting into one item queue with diff, answer and review routes",
+            "tidy",
+        ] {
+            let subject = choose(None, "tree/a/b", &work(&[line, "second"]));
+            assert!(is_conventional(&subject), "{subject}");
+            assert!(subject.chars().count() <= SUBJECT_CAP, "{subject}");
+            assert!(!subject.ends_with('.'), "{subject}");
+        }
     }
 }

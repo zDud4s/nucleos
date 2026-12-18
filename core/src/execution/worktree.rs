@@ -1143,7 +1143,7 @@ pub async fn merge_branch(worktree_path: &Path, branch: &str) -> io::Result<bool
         merge
             .arg("--no-ff")
             .arg("-m")
-            .arg(format!("merge {branch}"));
+            .arg(format!("chore: merge {branch}"));
     }
     let merged = merge.arg(branch).output().await?;
     if merged.status.success() {

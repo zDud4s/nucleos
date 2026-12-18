@@ -232,7 +232,7 @@ pub(super) fn merge_args_with(
                 "merge",
                 "--no-ff",
                 "-m",
-                &format!("merge {source} into {target}"),
+                &format!("chore: merge {source} into {target}"),
                 merge_ref,
             ]
             .map(str::to_owned),

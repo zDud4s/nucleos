@@ -6,7 +6,8 @@
 //! - the ticket in the tree id `ticket-<n>-<anything>`: the launcher (`task_claims::launch`) starts
 //!   `ticket-<n>-<attempt>` on `fix/ticket-<n>`, and retries by hand take suffixes such as `r1`;
 //! - every `Fix ticket #<n>` in the tree's goal (hand-launched trees);
-//! - every `Fix ticket #<n>` in the subjects or trailers of the commits it landed.
+//! - every `Fix ticket #<n>` or `Ticket: #<n>` trailer in the subjects or bodies of the commits it
+//!   landed.
 //!
 //! Only live tickets of the tree's own project close.
 //!
@@ -43,14 +44,17 @@ fn ticket_id_of(tree_id: &str) -> Option<i64> {
     id.parse().ok()
 }
 
-/// Every `<n>` that `text` names as `Fix ticket #<n>`, in any letter case.
+/// Every `<n>` that `text` names as `Fix ticket #<n>` or as a `Ticket: #<n>` trailer, in any
+/// letter case.
 pub fn tickets_named(text: &str) -> BTreeSet<i64> {
-    const PHRASE: &str = "fix ticket #";
+    const PHRASES: [&str; 2] = ["fix ticket #", "ticket: #"];
     let text = text.to_ascii_lowercase();
     let in_word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-    text.match_indices(PHRASE)
-        .filter_map(|(at, _)| {
-            let rest = &text[at + PHRASE.len()..];
+    PHRASES
+        .iter()
+        .flat_map(|phrase| text.match_indices(phrase).map(|(at, _)| (at, phrase.len())))
+        .filter_map(|(at, len)| {
+            let rest = &text[at + len..];
             let end = rest
                 .find(|c: char| !c.is_ascii_digit())
                 .unwrap_or(rest.len());
@@ -390,6 +394,25 @@ mod tests {
         assert_eq!(named, BTreeSet::from([7, 8, 9]));
         let other = "prefix ticket #7, Fix ticket #8a, see #9, Fix ticket #";
         assert!(tickets_named(other).is_empty());
+    }
+
+    #[test]
+    fn a_ticket_trailer_names_a_ticket() {
+        let body = "fix(core): stop the hang\n\nTicket: #12\nticket: #13, TICKET: #14.";
+        assert_eq!(tickets_named(body), BTreeSet::from([12, 13, 14]));
+        let other = "subticket: #7, Ticket: #8a, Ticket: 9, Ticket: #";
+        assert!(tickets_named(other).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_landed_ticket_trailer_closes_the_ticket() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = open_ticket(&pool, "file:core/a.rs").await;
+        let repo = merged_repo(&format!("fix(core): stop the hang\n\nTicket: #{id}"));
+        let job = job("hand-tree", "goal", repo.path().to_str().unwrap());
+        let ranges = [merged_range("HEAD")];
+        close_named(&pool, &job, &ranges, "master", "master", Utc::now()).await;
+        assert_eq!(row(&pool, id).await.0, "done");
     }
 
     #[tokio::test]

@@ -112,7 +112,7 @@ HOOK_EOF
 cat > "$target/commit-msg" <<'HOOK_EOF'
 #!/bin/sh
 # Reject commit messages that carry a Co-Authored-By trailer, name a local path, contain Portuguese
-# prose, or have a subject that does not say what changed. Covered by scripts/test-commit-msg.py.
+# prose, or have a subject that is not a conventional commit title. Covered by scripts/test-commit-msg.py.
 # This repo's convention is no co-authors on commits, from any agent or tool.
 msg_file="$1"
 
@@ -155,6 +155,31 @@ subject="$(printf '%s\n' "$body" | LC_ALL=C grep -av '^$' | head -n 1)"
 if printf '%s\n' "$subject" | LC_ALL=C grep -aqE \
   '^[a-z0-9._-]+/[A-Za-z0-9._/-]+$|^merge .+ into master$|^Merge branch .* into master'; then
   echo "commit blocked: the subject has to say what changed, not only name a branch or a merge ($subject)." >&2
+  exit 1
+fi
+
+# Conventional subject: type(scope)!: lowercase summary, no trailing period, at most 72 chars.
+# Git-generated subjects (merge, revert, fixup!, squash!) pass on any branch but master, where the
+# queue's own commits are the only merges and every subject has to match.
+branch="$(git symbolic-ref --short HEAD 2>/dev/null || true)"
+if [ "$branch" != "master" ] && printf '%s\n' "$subject" | LC_ALL=C grep -aqE \
+  '^(Merge branch |Merge remote-tracking branch |Revert "|fixup! |squash! )'; then
+  exit 0
+fi
+conv_re='^(feat|fix|docs|chore|refactor|test|perf|build|ci|security)(\([a-z0-9._/-]+\))?!?: [^ ].*$'
+conv_ok=1
+printf '%s\n' "$subject" | LC_ALL=C grep -aqE "$conv_re" || conv_ok=""
+case "$subject" in *.) conv_ok="" ;; esac
+[ "${#subject}" -le 72 ] || conv_ok=""
+if [ -n "$conv_ok" ]; then
+  summary="${subject#*: }"
+  case "$summary" in [A-Z]*) conv_ok="" ;; esac
+fi
+if [ -z "$conv_ok" ]; then
+  echo "commit blocked: the subject must be a conventional commit title ($subject)." >&2
+  echo "  shape:   type(scope): lowercase summary   (scope optional, no trailing period, max 72 chars)" >&2
+  echo "  types:   feat fix docs chore refactor test perf build ci security" >&2
+  echo "  example: fix(core): stop repeated tree notifications flooding channels" >&2
   exit 1
 fi
 HOOK_EOF

@@ -30,8 +30,9 @@ REFUSED = [
     "in /home/someone/code/x",
     "cache C:/nucleos-dev/scratch/x.txt",
     "under AppData",
-    "subject\n\nbody cites (C:/Projects/nucleos/core/x.rs)",
+    "fix: subject\n\nbody cites (C:/Projects/nucleos/core/x.rs)",
     "Co-Authored-By: someone",
+    "fix: ok\n\nCo-Authored-By: someone",
     # Portuguese prose, lowercase and uppercase
     "fix: correção do parser",
     "fix: parser\n\nAgora não falha",
@@ -45,33 +46,57 @@ REFUSED = [
     "merge fix/x into master",
     "merge fix/x into master\r",
     "Merge branch 'x' into master",
+    # not a conventional commit title
+    "Fix ticket 1044: merge master into fix/gate-unit-hang and the resolver gave up",
+    "Cap MODULE_MAP rows at 300 characters and trim the long ones",
+    "fix(core): stop the flood.",
+    "fix(core): Stop the flood",
+    "wip(core): stop the flood",
+    "fix(core): " + "x" * 70,
+    "fix:no space",
+    "fix(Core): bad scope case",
 ]
 ACCEPTED = [
     "fix: parser edge case",
-    "touch core/src/execution/worktree.rs and scripts/install-hooks.sh",
-    "see https://github.com/org/repo/blob/master/README.md",
-    "subject\n\n# C:/Users/someone is a comment line git strips",
+    "fix(core): stop repeated tree notifications flooding channels",
+    "feat(scripts)!: drop the old installer",
+    "chore: touch core/src/execution/worktree.rs and scripts/install-hooks.sh",
+    "docs: see https://github.com/org/repo/blob/master/README.md",
+    "fix: subject\n\n# C:/Users/someone is a comment line git strips",
     # non-ASCII that is not Portuguese: em dash, curly quotes, ellipsis, i diaeresis, n tilde
-    "fix: parser \u2014 handle \u201ccurly\u201d and \u2018single\u2019 quotes\u2026 na\u00efve \u00f1 \u00fc",
+    "fix: parser \u2014 \u201ccurly\u201d \u2018single\u2019\u2026 na\u00efve \u00f1 \u00fc",
     "fix: match the `n\u00e3o` literal",
     "fix: parser\n\n> n\u00e3o funciona",
     "fix: parser\n\n# n\u00e3o is in a comment",
     "fix: parser\n\n# ------------------------ >8 ------------------------\n+n\u00e3o",
     "fix: parser\r\n\r\n> n\u00e3o\r",
-    "merge master into fix/x",
-    "Merge branch 'master' into fix/x",
+    "chore: merge master into fix/x",
     "fix: stop core/src/x.rs from panicking",
 ]
 
 
-def run_hook(sh, hook, msg):
+def run_hook(sh, hook, msg, cwd=None):
     return subprocess.run(
-        [sh, str(hook), str(msg)], capture_output=True, encoding="utf-8", errors="replace"
+        [sh, str(hook), str(msg)], capture_output=True, encoding="utf-8", errors="replace", cwd=cwd
     )
+
+
+# Git-generated subjects: allowed off master, held to the conventional pattern on master.
+GENERATED = [
+    "Merge branch 'master' into fix/x",
+    "Merge remote-tracking branch 'origin/master' into fix/x",
+    'Revert "fix: parser edge case"',
+    "fixup! fix: parser edge case",
+    "squash! fix: parser edge case",
+]
 
 
 failures = []
 with tempfile.TemporaryDirectory() as tmp:
+    # The hook asks git for the current branch, so run it inside a scratch repo.
+    repo = Path(tmp) / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "feature/x", str(repo)], check=True)
     hook = Path(tmp) / "commit-msg"
     hook.write_text(hook_text(), encoding="utf-8", newline="\n")
     sh = "C:/Program Files/Git/bin/sh.exe" if sys.platform == "win32" else "sh"
@@ -79,13 +104,22 @@ with tempfile.TemporaryDirectory() as tmp:
         for i, text in enumerate(messages):
             msg = Path(tmp) / f"msg{int(expect_fail)}{i}"
             msg.write_text(text + "\n", encoding="utf-8", newline="\n")
-            code = run_hook(sh, hook, msg).returncode
+            code = run_hook(sh, hook, msg, repo).returncode
             if (code != 0) != expect_fail:
                 failures.append(f"{'refused' if expect_fail else 'accepted'} expected: {text!r} (exit {code})")
+    for branch, expect_fail in (("feature/x", False), ("master", True)):
+        subprocess.run(["git", "symbolic-ref", "HEAD", f"refs/heads/{branch}"], cwd=repo, check=True)
+        for i, text in enumerate(GENERATED):
+            msg = Path(tmp) / f"gen-{branch[:3]}{i}"
+            msg.write_text(text + "\n", encoding="utf-8", newline="\n")
+            code = run_hook(sh, hook, msg, repo).returncode
+            if (code != 0) != expect_fail:
+                failures.append(f"{'refused' if expect_fail else 'accepted'} expected on {branch}: {text!r} (exit {code})")
+    subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/feature/x"], cwd=repo, check=True)
     # The refusal names the whole offending word.
     msg = Path(tmp) / "msg-word"
     msg.write_text("fix: a correção\n", encoding="utf-8", newline="\n")
-    stderr = run_hook(sh, hook, msg).stderr
+    stderr = run_hook(sh, hook, msg, repo).stderr
     if "(found 'correção')" not in stderr:
         failures.append(f"offending word not named: {stderr!r}")
 
