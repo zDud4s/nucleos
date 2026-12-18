@@ -945,7 +945,7 @@ class WaitingTreeTests(unittest.TestCase):
                          ["done", "done", "dropped", "running"])
         self.assertEqual(T.leaf_stats(t, nodes), (2, 3))
         self.assertEqual(T.tree_word(t, nodes)[0], "")
-        self.assertFalse(T.tree_problem(t, nodes, [], time.time()))
+        self.assertFalse(T.tree_problem(t, nodes, [], NOW))
 
     def test_a_failed_node_of_a_live_branch_still_fails(self):
         t = tree("t1", branches=("building",))
