@@ -4,7 +4,10 @@
 //! branch (`budget::check_admission`). A refusal of that kind is the one a freed disk undoes by
 //! itself, so it only defers the start (spec A5, criterion 20: low disk defers, never parks): the
 //! sweep retries it with the watchdog's backoff for as long as it takes, and the owner is never
-//! asked nor the root parked for it. Another error keeps the generic allowance of tries.
+//! asked nor the root parked for it. A cap refusal (`max_live_branches_global`, `max_live_vip`, ...:
+//! no slot is free) is deferred the same way: the root stays `root_pending` with its reason and
+//! starts when a slot opens (spec A2, criterion 20). Another error keeps the generic allowance of
+//! tries.
 
 /// Refused starts of a root, for a disk refusal, before the owner is asked: never.
 pub(super) const DISK_START_CAP: u64 = u64::MAX;
@@ -39,14 +42,26 @@ pub(super) fn parse_disk_refusal(error: &str) -> Option<DiskRefusal> {
     })
 }
 
+/// Whether a start's error text is an admission refusal by a live-leaf cap
+/// (`the branch is not admitted: max_live_...: N leaves are live in the project, the limit is M`),
+/// whether it is the only reason or one of several joined with `; `.
+pub(super) fn is_cap_refusal(error: &str) -> bool {
+    let Some(at) = error.find("not admitted: ") else {
+        return false;
+    };
+    error[at + "not admitted: ".len()..]
+        .split("; ")
+        .any(|reason| reason.trim_start().starts_with("max_live"))
+}
+
 /// Failed starts allowed before the owner is asked, for this last error.
 pub(super) fn start_cap(error: &str, default_cap: u64) -> u64 {
     // A spawn that Windows refuses (`os error 206`/`267`) fails the same way on every try: ask at
     // the first failure instead of repeating it every sweep.
     if super::retry::is_permanent_spawn_error(error) {
         1
-    } else if parse_disk_refusal(error).is_some() {
-        // Deferred, not capped: the disk frees by itself and the start then goes on.
+    } else if parse_disk_refusal(error).is_some() || is_cap_refusal(error) {
+        // Deferred, not capped: the disk frees, or a slot opens, by itself and the start goes on.
         DISK_START_CAP
     } else {
         default_cap
@@ -107,6 +122,32 @@ mod tests {
             assert_eq!(start_cap(REFUSAL, default_cap), u64::MAX, "never exhausted");
         }
         assert_eq!(start_cap("no such repository", 5), 5);
+    }
+
+    #[test]
+    fn a_cap_refusal_never_asks_the_owner() {
+        let texts = [
+            "the branch is not admitted: max_live_branches_global: 9 leaves are live in the \
+             project, the limit is 8",
+            "the branch is not admitted: max_live_vip: 9 leaves are live in the project, the \
+             limit is 8",
+            "the branch is not admitted: disk: 1.0 GB free minus 8.0 GB cost is below the 15.0 GB \
+             floor; max_live_branches: 4 branches are live, the limit is 4",
+        ];
+        for text in texts {
+            assert!(is_cap_refusal(text), "{text}");
+            for default_cap in [1, 5] {
+                assert_eq!(start_cap(text, default_cap), DISK_START_CAP, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn another_error_keeps_the_default_cap() {
+        assert!(!is_cap_refusal("the branch is not admitted: units 8/8"));
+        assert!(!is_cap_refusal("max_live_vip: 9 leaves are live"));
+        assert_eq!(start_cap("git failed: not a repository", 5), 5);
+        assert_eq!(start_cap("the branch is not admitted: units 8/8", 5), 5);
     }
 
     #[test]

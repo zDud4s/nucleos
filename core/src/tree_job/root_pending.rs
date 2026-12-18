@@ -275,6 +275,19 @@ mod tests {
     }
 
     #[test]
+    fn a_capped_root_backs_off_and_is_never_exhausted() {
+        let at = "2026-11-22T10:00:00+00:00";
+        let cap = "the branch is not admitted: max_live_vip: 9 leaves are live in the project, \
+                   the limit is 8";
+        let job = job_marked(cap, at);
+        assert!(admission_backoff_active(
+            &job,
+            at_time(at) + chrono::Duration::seconds(5)
+        ));
+        assert!(40 < super::super::root_disk::start_cap(cap, 5));
+    }
+
+    #[test]
     fn another_refusal_is_not_backed_off() {
         let at = "2026-11-22T10:00:00+00:00";
         let job = job_marked("git failed", at);
