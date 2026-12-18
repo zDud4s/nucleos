@@ -1196,9 +1196,18 @@ def _disk_sample(hc, directory: Path, force: bool = False) -> dict | None:
     except OSError:
         pass
     try:
-        return hc.disk_probe(directory, [_td_root(), Path.cwd()])
+        sample = hc.disk_probe(directory, [_td_root(), Path.cwd()])
     except Exception:
         return None
+    # Linux has no PDH: heavy_disk reads /proc/diskstats. Either way the queue-depth rule (limit
+    # proportional to the host) is folded in. Fail-open: any error keeps the probe's own answer.
+    try:
+        hd = _sibling_mod("heavy_disk")
+        if hd is not None:
+            return hd.admission_sample(sample, directory, hc.disk_threshold())
+    except Exception:
+        pass
+    return sample
 
 
 def _queued_line(position: int, hold: float | str | None) -> str:

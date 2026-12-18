@@ -1032,6 +1032,15 @@ async fn run_retention_sweeps(
                 .step_if_due(&state.pool, now, &mut last_consolidated)
                 .await;
         }
+        // Moves a few batches of old finished runs and trees into the archive file (docs/db-archive.md),
+        // backing off whenever the write path is busy. Before the vacuum, which returns their pages.
+        match crate::archive::run_pass(&state.pool).await {
+            Ok(report) if report.runs + report.trees > 0 => {
+                tracing::info!(?report, "archive: moved finished rows")
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "archive: pass failed"),
+        }
         // Hands back a slice of the freelist (G12) when the pool is idle; a no-op until a requested
         // compaction has switched the file to incremental auto-vacuum. Before the checkpoint, so
         // its pages are folded in with the rest.

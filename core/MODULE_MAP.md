@@ -62,6 +62,9 @@ the contract, not a snapshot.
 | `analytics_pipeline/sampler.rs` | The slot sampler: records house and per-project slot samples every minute, rolls them up daily and prunes old rows. A failed tick is logged and skipped. |
 | `analytics_pipeline/stats.rs` | PURE arithmetic shared by the pipeline blocks: nearest-rank `percentile`/`dist` (p95 omitted under five values), `ratio` (`None`, never 0 or NaN, on an empty denominator), `parse_at`/`secs_between` (RFC 3339 and SQLite `CURRENT_TIMESTAMP` spellings) and `day_of`. |
 | `app.rs` | Root of the `nucleos-app` crate (sources stay in `core/src`): the top modules nothing in `nucleos-core` reads. It depends on `nucleos-core`; the daemon binary depends on both. |
+| `archive.rs` | TODO: say what this file is responsible for. |
+| `archive/read.rs` | TODO: say what this file is responsible for. |
+| `archive/tests.rs` | TODO: say what this file is responsible for. |
 | `area.rs` | Areas: the registry of fields of work an agent can belong to, and the principles learnt per area (scope `area:<slug>` in `knowledge`). The registry API; the study, exam and prompt-block parts live in `area/`. |
 | `area/admission.rs` | The mechanical filter a candidate area principle passes before the judge sees it: length, generality, actionability, tombstones, duplicates and contradictions. No agent runs here. |
 | `area/admission/tests.rs` | The admission filter's tests. |
@@ -393,6 +396,7 @@ the contract, not a snapshot.
 | `crates/nucleos-base/src/wake.rs` | Process-wide change hints per topic over `watch` channels. A hint carries no data and may be spurious; the database stays the source of truth. |
 | `crates/nucleos-base/src/warm.rs` | Per-worktree and per-project warm state for verification units under `<root>/warm/`; nothing touches a path outside it. |
 | `crates/nucleos-base/src/web_client.rs` | Typed HTTP client for the web sidecar's loopback API, used by handlers and (later) by pillars, so `web.rs` never learns that the sidecar speaks HTTP. This is the núcleo's whole relationship with the internet: the daemon itself opens no connection off this machine. |
+| `crates/nucleos-base/src/write_latency.rs` | Rolling percentile of SQLite write latencies, the adaptive write-queue wait derived from it (config-driven min/max bounds) and the `congested()`/`backoff()` hints periodic writers use to skip a tick. |
 | `daemon_client.rs` | Parent of `daemon_client/`. Typed HTTP client for the local daemon API, used by the MCP stdio process. The one place that answers the daemon's port and URL; derive addresses from here. |
 | `daemon_client/backlog.rs` | The spec-backlog verbs: `spec_backlog` (with its `status`/`spec_id`/`full` filters) and `spec_finish_cancel`. |
 | `daemon_client/browser.rs` | The browser agent verbs (`browser_open`, snapshot, act, look, handoff, close). |
@@ -741,6 +745,7 @@ the contract, not a snapshot.
 | `http/agents.rs` | Agents, loadouts, presets and model routing (`/agents`, `/loadout/*`, `/presets`, `/models`, `/route`). |
 | `http/analytics.rs` | The analytics routes (`/analytics*`, `/projects/{id}/analytics`, development-time findings and prices, and the automatic-action shadow, verdict and promote routes): validate `days` (7/30/90, else 400), 404 a project off the roster, and hand the window to `analytics.rs`/`analytics/devtime.rs`. |
 | `http/analytics_pipeline.rs` | The pipeline routes (`/analytics/pipeline`, `/projects/{id}/analytics/pipeline`): `/analytics`' `days` rules (400 outside 7/30/90) and 404, then `analytics_pipeline::build`, whose blocks carry their own errors. |
+| `http/archive.rs` | TODO: say what this file is responsible for. |
 | `http/areas.rs` | Areas (`/areas`, `/agents/{id}/area`). Owner routes: in no `auth.rs` table, so default-deny leaves them to Control/Admin, like `/knowledge`. |
 | `http/brain_folders.rs` | The owner's brain folders: `/brain/folders*` (tree, create, rename/move, delete, visibility, text, events) and the note and lesson folder moves, control token and Admin key only, plus the `brain_*` tools' reads for the assistant scope. |
 | `http/brain_folders/tests.rs` | The folder routes' tests, in process: each route, every error code's status, the item moves and that no non-owner scope reaches them. |

@@ -39,6 +39,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "get_backups",
     },
     RouteEntry {
+        method: "GET",
+        path: "/backups/archive/{kind}/{id}",
+        purpose: "Get archived.",
+        body: Body::None,
+        handler: "get_archived",
+    },
+    RouteEntry {
         method: "POST",
         path: "/backups/{name}/restore",
         purpose: "Post backup restore.",

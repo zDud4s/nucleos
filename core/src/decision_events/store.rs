@@ -19,6 +19,9 @@ pub const RETAIN_DAYS: i64 = 30;
 pub const KEEP_MIN: i64 = 5000;
 /// The detector's own watermark; not a subscriber.
 pub const DETECTOR_CURSOR: &str = "detector";
+/// The detector's scan floor: every `decision.created` event at or below it is settled (its
+/// decision is answered, obsolete or gone), so a pass only looks above it.
+pub const DETECTOR_SCAN_CURSOR: &str = "detector_scan";
 
 /// One logged event, as the JSON line of the payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
@@ -258,9 +261,11 @@ pub(super) async fn set_cursor(
 pub async fn prune(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<u64> {
     let cutoff = stamp(now - chrono::Duration::days(RETAIN_DAYS));
     let min_cursor: Option<i64> = sqlx::query_scalar(
-        "SELECT MIN(seq) FROM decision_event_cursors WHERE name != ? AND updated_at >= ?",
+        "SELECT MIN(seq) FROM decision_event_cursors
+         WHERE name != ? AND name != ? AND updated_at >= ?",
     )
     .bind(DETECTOR_CURSOR)
+    .bind(DETECTOR_SCAN_CURSOR)
     .bind(&cutoff)
     .fetch_one(pool)
     .await?;

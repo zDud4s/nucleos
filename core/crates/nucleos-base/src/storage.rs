@@ -210,7 +210,9 @@ pub async fn open_with_layout(
         db_path,
         OpenSpec {
             acquire_timeout: POOL_ACQUIRE_TIMEOUT,
-            write_acquire_timeout: WRITE_ACQUIRE_TIMEOUT,
+            // The pool's own bound is the ceiling; the wait a caller actually gets is adaptive
+            // (`write_latency::acquire_timeout`, applied in `begin_write`).
+            write_acquire_timeout: crate::write_latency::global().config().max_wait,
             keep_warm: true,
             layout,
         },
@@ -735,9 +737,23 @@ pub(crate) async fn begin_write_at(
             ),
             None => None,
         };
-        target.begin_with("BEGIN IMMEDIATE").await
+        let begin = target.begin_with("BEGIN IMMEDIATE");
+        if dedicated.is_some() {
+            // The write queue's wait follows the observed write latency instead of a fixed 10 s:
+            // under a stall a request keeps waiting (up to the configured ceiling) rather than
+            // failing at the old bound. Dropping `begin` on expiry just leaves the queue.
+            let wait = crate::write_latency::acquire_timeout();
+            tokio::time::timeout(wait, begin)
+                .await
+                .unwrap_or(Err(sqlx::Error::PoolTimedOut))
+        } else {
+            begin.await
+        }
     })
     .await;
+    if dedicated.is_some() {
+        crate::write_latency::record(waiting.elapsed());
+    }
     if dedicated.is_some() && matches!(&result, Err(sqlx::Error::PoolTimedOut)) {
         tracing::error!(
             caller = %load::site_key(site),

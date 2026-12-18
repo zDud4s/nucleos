@@ -6,8 +6,11 @@
 //! - `decision.answered`: an `answered` row whose last event is `decision.created`.
 //! - `obsolete`, deleted, and answered-before-ever-seen rows: no event.
 //!
-//! A pass is one transaction and is idempotent. Events of one pass are ordered by `decisions.at`,
-//! then `rowid`.
+//! A pass reads without the write lock, then appends in one short transaction; it is idempotent.
+//! Events of one pass are ordered by `decisions.at`, then `rowid`.
+//!
+//! The read is incremental: open decisions come from the `decisions_status` index, answered ones
+//! from the `decision.created` events above a persisted floor (`detector_scan` cursor).
 
 use std::time::Duration;
 
@@ -24,7 +27,7 @@ pub const DEFAULT_SWEEP_SECS: u64 = 5;
 pub const SWEEP_ENV: &str = "NUCLEOS_DECISION_EVENTS_SWEEP_SECS";
 
 #[derive(sqlx::FromRow)]
-struct Candidate {
+pub(super) struct Candidate {
     id: String,
     tree_id: Option<String>,
     node_id: Option<String>,
@@ -33,26 +36,97 @@ struct Candidate {
     origin: Option<String>,
     status: String,
     last_event: Option<String>,
+    /// Seq of the `decision.created` event when it is the decision's last event, else 0.
+    created_seq: i64,
+    at: String,
+    row: i64,
 }
 
-/// One detection pass. Returns the events appended.
-pub async fn run_once(pool: &SqlitePool) -> sqlx::Result<usize> {
-    let mut tx = crate::storage::begin_write(pool).await?;
-    let rows: Vec<Candidate> = sqlx::query_as(
-        "SELECT d.id, d.tree_id, d.node_id, d.question, d.answer, d.origin, d.status,
-                e.event AS last_event
-         FROM decisions d
-         LEFT JOIN decision_events e
-           ON e.seq = (SELECT MAX(seq) FROM decision_events WHERE decision_id = d.id)
-         WHERE (d.status = 'open' AND (e.event IS NULL OR e.event = 'decision.answered'))
-            OR (d.status = 'answered' AND e.event = 'decision.created')
-         ORDER BY d.at, d.rowid",
-    )
-    .fetch_all(&mut *tx)
+/// What the read phase found: the work, and where the scan floor may move to.
+pub(super) struct Scan {
+    pub(super) rows: Vec<Candidate>,
+    pub(super) floor: i64,
+    pub(super) new_floor: i64,
+}
+
+const COLUMNS: &str = "d.id, d.tree_id, d.node_id, d.question, d.answer, d.origin, d.status,
+                d.at, d.rowid AS row";
+
+/// The read phase: no write lock. Finds the decisions that need an event.
+/// - open ones whose last event is absent or `decision.answered`;
+/// - answered ones whose last event is `decision.created`, found by scanning the created events
+///   above the persisted floor (partial index `decision_events_created`).
+///
+/// The floor then moves up to just below the oldest created event whose decision is still open.
+pub(super) async fn scan(pool: &SqlitePool) -> sqlx::Result<Scan> {
+    let floor = store::cursor(pool, store::DETECTOR_SCAN_CURSOR).await?;
+    let latest = store::latest_seq(pool).await?;
+    let open: Vec<Candidate> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS}, 0 AS created_seq,
+                (SELECT event FROM decision_events WHERE decision_id = d.id
+                 ORDER BY seq DESC LIMIT 1) AS last_event
+         FROM decisions d WHERE d.status = 'open'"
+    )))
+    .fetch_all(pool)
     .await?;
+    let created: Vec<Candidate> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS}, e.seq AS created_seq, e.event AS last_event
+         FROM decision_events e JOIN decisions d ON d.id = e.decision_id
+         WHERE e.event = 'decision.created' AND e.seq > ? AND e.seq <= ?
+           AND e.seq = (SELECT MAX(seq) FROM decision_events WHERE decision_id = e.decision_id)"
+    )))
+    .bind(floor)
+    .bind(latest)
+    .fetch_all(pool)
+    .await?;
+    let held = created
+        .iter()
+        .filter(|c| c.status == "open")
+        .map(|c| c.created_seq)
+        .min();
+    let new_floor = held.map_or(latest, |s| s - 1).max(floor);
+    let mut rows: Vec<Candidate> = open
+        .into_iter()
+        .filter(|c| c.last_event.as_deref() != Some(CREATED))
+        .chain(created.into_iter().filter(|c| c.status == "answered"))
+        .collect();
+    rows.sort_by(|a, b| (&a.at, a.row).cmp(&(&b.at, b.row)));
+    Ok(Scan {
+        rows,
+        floor,
+        new_floor,
+    })
+}
+
+/// One detection pass. Returns the events appended. The read happens before the write lock is
+/// taken; the transaction covers only the inserts (each re-checked against its decision's last
+/// event, so a concurrent pass cannot double-append).
+pub async fn run_once(pool: &SqlitePool) -> sqlx::Result<usize> {
+    let Scan {
+        rows,
+        floor,
+        new_floor,
+    } = scan(pool).await?;
+    if rows.is_empty() {
+        if new_floor > floor {
+            store::advance(pool, store::DETECTOR_SCAN_CURSOR, new_floor).await?;
+        }
+        return Ok(0);
+    }
+    let mut tx = crate::storage::begin_write(pool).await?;
     let now = Utc::now();
     let mut last = None;
+    let mut done = 0;
     for row in &rows {
+        let current: Option<String> = sqlx::query_scalar(
+            "SELECT event FROM decision_events WHERE decision_id = ? ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(&row.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if current != row.last_event {
+            continue;
+        }
         let kind = decision_kind::kind_of(&row.question);
         let head = store::question_head(&row.question);
         let (event, owner_bound, reopened) = if row.status == "open" {
@@ -85,15 +159,17 @@ pub async fn run_once(pool: &SqlitePool) -> sqlx::Result<usize> {
         )
         .await?;
         last = Some(seq);
+        done += 1;
     }
     if let Some(seq) = last {
         store::set_cursor(&mut tx, store::DETECTOR_CURSOR, seq).await?;
     }
+    store::set_cursor(&mut tx, store::DETECTOR_SCAN_CURSOR, new_floor).await?;
     tx.commit().await?;
     if last.is_some() {
         kick::publish(store::latest_seq(pool).await?);
     }
-    Ok(rows.len())
+    Ok(done)
 }
 
 /// The sweep period: [`SWEEP_ENV`] seconds when set to a positive number, else the default.

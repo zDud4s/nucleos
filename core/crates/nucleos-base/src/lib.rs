@@ -55,3 +55,4 @@ pub mod verify_sched;
 pub mod wake;
 pub mod warm;
 pub mod web_client;
+pub mod write_latency;

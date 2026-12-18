@@ -485,6 +485,7 @@ pub(crate) async fn measured_write<T>(
     let result = fut.await;
     let held = started.elapsed();
     let over = held > threshold;
+    crate::write_latency::record(held);
     let metrics = global();
     metrics.record_write(AUTOCOMMIT_POOL, now_minute());
     metrics.record_hold(&site_key(site), held, over);
@@ -520,6 +521,7 @@ fn finish_hold(
     }
     let held = started.elapsed();
     let over = held > threshold;
+    crate::write_latency::record(held);
     global().record_hold(&site_key(site), held, over);
     if over {
         tracing::warn!(

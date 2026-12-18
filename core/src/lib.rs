@@ -44,6 +44,7 @@ pub mod channels;
 pub mod chats;
 pub use nucleos_base::command_reader;
 pub use nucleos_base::commands;
+pub mod archive;
 pub mod conductor;
 pub mod config;
 pub mod context_fit;

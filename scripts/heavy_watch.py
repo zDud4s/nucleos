@@ -464,18 +464,36 @@ def clip(line: str, cols: int) -> str:
 
 # ------------------------------------------------------------------ history
 
-# The broker log only grows; re-parse it when its size changes, not every frame.
+# The broker log only grows: parse only the bytes appended since the last frame (an offset) and
+# start over only when the file shrank. A frame never re-reads the whole log.
 _history_cache: dict = {"size": -1, "rows": []}
 
 
 def history() -> list[dict]:
+    path = heavy.state_dir() / "log.jsonl"
     try:
-        size = (heavy.state_dir() / "log.jsonl").stat().st_size
+        size = path.stat().st_size
     except OSError:
         return []
-    if size != _history_cache["size"]:
-        _history_cache["size"], _history_cache["rows"] = size, heavy._read_log(None)
-    return _history_cache["rows"]
+    cache = _history_cache
+    if size == cache["size"]:
+        return cache["rows"]
+    start = cache["size"] if 0 <= cache["size"] < size else 0
+    rows = cache["rows"] if start else []
+    try:
+        with open(path, "rb") as f:
+            f.seek(start)
+            chunk = f.read(size - start)
+    except OSError:
+        return rows
+    cut = chunk.rfind(b"\n") + 1  # a half-written last line waits for the next frame
+    for line in chunk[:cut].splitlines():
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            continue
+    cache["size"], cache["rows"] = start + cut, rows
+    return rows
 
 
 def _past_runs(rec: dict, field: str) -> tuple[list[dict], str]:
@@ -538,12 +556,28 @@ def _first_prompt(head: list[bytes]) -> str | None:
     return None
 
 
+_paths: dict[str, Path] = {}
+
+
+def _transcripts(sid: str) -> list[Path]:
+    """A session's transcript: the path found once is reused, so the project dirs are globbed
+    once per session rather than at every refresh."""
+    known = _paths.get(sid)
+    if known is not None and known.exists():
+        return [known]
+    found = list(_claude_projects().glob(f"*/{sid}.jsonl"))
+    if found:
+        _paths[sid] = found[0]
+    return found
+
+
 def session_title(sid: str) -> str | None:
     hit = _titles.get(sid)
-    if hit and time.time() - hit[0] < 30:
+    # A found title is kept for minutes (it changes only on /rename); a miss is retried sooner.
+    if hit and time.time() - hit[0] < (300 if hit[1] else 30):
         return hit[1] or None
     title = None
-    for path in _claude_projects().glob(f"*/{sid}.jsonl"):
+    for path in _transcripts(sid):
         try:
             with open(path, "rb") as f:
                 size = f.seek(0, 2)

@@ -1026,12 +1026,18 @@ pub async fn job_tick(state: &AppState, now: DateTime<Utc>) {
 
     // Before the pass, so a slot freed here is available to the very jobs about to be driven. Runs
     // derive their slots from liveness (no single funnel releases them), so this sweep keeps the table honest.
-    match crate::execution::concurrency::reconcile_orphaned_slots(&state.pool).await {
-        Ok(freed) if freed > 0 => {
-            tracing::warn!("freed {freed} concurrency slot(s) whose owner was no longer live");
+    // Skipped for this tick while the write path is congested: the sweep is housekeeping and the
+    // next tick repeats it, whereas queueing another write behind a stall deepens it.
+    if nucleos_base::write_latency::congested() {
+        tracing::debug!("concurrency sweep skipped: the write path is congested");
+    } else {
+        match crate::execution::concurrency::reconcile_orphaned_slots(&state.pool).await {
+            Ok(freed) if freed > 0 => {
+                tracing::warn!("freed {freed} concurrency slot(s) whose owner was no longer live");
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "could not sweep orphaned concurrency slots"),
         }
-        Ok(_) => {}
-        Err(error) => tracing::warn!(%error, "could not sweep orphaned concurrency slots"),
     }
 
     // The interval's first tick is the startup pass, so this heals a crash between a final verdict

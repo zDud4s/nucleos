@@ -62,6 +62,15 @@ tests:
         - scripts/gate_threads.py
         - scripts/tests/test_gate_threads.py
       command: python scripts/tests/test_gate_threads.py
+    heavy_disk_io:
+      paths:
+        - scripts/heavy_disk.py
+        - scripts/tests/test_heavy_disk_io.py
+      reads:
+        - scripts/heavy_disk.py
+        - scripts/heavy_watch.py
+        - scripts/tests/test_heavy_disk_io.py
+      command: python scripts/tests/test_heavy_disk_io.py
     pwa_icons:
       paths: [scripts/gen-pwa-icons.mjs]
       reads: [scripts/gen-pwa-icons.mjs]

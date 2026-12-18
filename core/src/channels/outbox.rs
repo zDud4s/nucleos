@@ -667,7 +667,13 @@ pub async fn release_all(pool: &SqlitePool, channel: &str) -> sqlx::Result<u64> 
 }
 
 /// done/failed rows settled more than 7 days ago. Open rows are never touched.
+///
+/// Skipped (answers 0) while the write path is congested: it is housekeeping, and the next pass
+/// removes the same rows.
 pub async fn prune(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<u64> {
+    if nucleos_base::write_latency::congested() {
+        return Ok(0);
+    }
     let pruned = sqlx::query(
         "DELETE FROM channel_outbox WHERE state IN ('done', 'failed') AND settled_at < ?",
     )

@@ -540,15 +540,21 @@ pub fn spawn_listener(state: AppState) -> JoinHandle<()> {
             let changed = store::JOB_CHANGED.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if let Err(error) = scan(&state.pool, Utc::now()).await {
-                tracing::warn!(%error, "could not scan for tree events to wake sessions about");
+            // A congested write path skips the pass (the facts are durable and the next pass finds
+            // them) and lengthens the gaps, so this poller does not add to a stall.
+            if nucleos_base::write_latency::congested() {
+                tracing::debug!("session wake scan skipped: the write path is congested");
+            } else {
+                if let Err(error) = scan(&state.pool, Utc::now()).await {
+                    tracing::warn!(%error, "could not scan for tree events to wake sessions about");
+                }
+                deliver_pending(&state).await;
             }
-            deliver_pending(&state).await;
-            tokio::time::sleep(MIN_GAP).await;
+            tokio::time::sleep(nucleos_base::write_latency::backoff(MIN_GAP)).await;
             tokio::select! {
                 _ = &mut changed => {}
                 _ = KICK.notified() => {}
-                _ = tokio::time::sleep(SCAN_EVERY) => {}
+                _ = tokio::time::sleep(nucleos_base::write_latency::backoff(SCAN_EVERY)) => {}
             }
         }
     })

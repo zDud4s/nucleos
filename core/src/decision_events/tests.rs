@@ -331,3 +331,85 @@ async fn truncated_is_reported_when_since_fell_off_the_log() {
         .unwrap();
     assert!(!fine.truncated);
 }
+
+#[tokio::test]
+async fn scan_floor_follows_settled_events_and_holds_for_open_decisions() {
+    let pool = pool().await;
+    put(&pool, "d1", "Plain question", "open", None).await;
+    run_once(&pool).await.unwrap();
+    // Still open: its created event (seq 1) stays scannable.
+    assert_eq!(
+        store::cursor(&pool, store::DETECTOR_SCAN_CURSOR)
+            .await
+            .unwrap(),
+        0
+    );
+    set_status(&pool, "d1", "answered", Some("ok")).await;
+    assert_eq!(run_once(&pool).await.unwrap(), 1);
+    // The answered event is appended; the next pass settles the floor at the log's end.
+    assert_eq!(run_once(&pool).await.unwrap(), 0);
+    let latest = store::latest_seq(&pool).await.unwrap();
+    assert_eq!(
+        store::cursor(&pool, store::DETECTOR_SCAN_CURSOR)
+            .await
+            .unwrap(),
+        latest
+    );
+    // Nothing is re-announced after the floor moved.
+    assert_eq!(run_once(&pool).await.unwrap(), 0);
+    assert_eq!(all(&pool).await.len(), 2);
+}
+
+#[tokio::test]
+async fn incremental_pass_only_reads_events_above_the_floor() {
+    let pool = pool().await;
+    put(&pool, "old", "Plain question", "open", None).await;
+    run_once(&pool).await.unwrap();
+    set_status(&pool, "old", "answered", Some("ok")).await;
+    run_once(&pool).await.unwrap();
+    run_once(&pool).await.unwrap();
+    put(&pool, "new", "Another question", "open", None).await;
+    let scan = super::detector::scan(&pool).await.unwrap();
+    assert_eq!(scan.rows.len(), 1, "only the new decision is a candidate");
+    assert!(scan.floor > 0);
+    assert_eq!(run_once(&pool).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn the_read_phase_does_not_need_the_write_lock() {
+    // Several connections: `pool()` has one, which the held writer would occupy.
+    let pool = crate::testdb::fresh_shared_pool().await;
+    put(&pool, "d1", "Plain question", "open", None).await;
+    // A writer holds the write lock: the read phase still completes.
+    let tx = crate::storage::begin_write(&pool).await.unwrap();
+    let scanned = tokio::time::timeout(Duration::from_secs(5), super::detector::scan(&pool))
+        .await
+        .expect("the read phase must not wait for the write lock")
+        .unwrap();
+    assert_eq!(scanned.rows.len(), 1);
+    drop(tx);
+    assert_eq!(run_once(&pool).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_writer_is_not_blocked_while_the_detector_reads() {
+    let pool = crate::testdb::fresh_shared_pool().await;
+    for n in 0..20 {
+        put(&pool, &format!("d{n}"), "Plain question", "open", None).await;
+    }
+    // Run the whole pass and a concurrent writer: neither starves the other.
+    let writer = async {
+        let mut tx = crate::storage::begin_write(&pool).await.unwrap();
+        sqlx::query("UPDATE decisions SET answer = 'x' WHERE id = 'd0'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    };
+    let (done, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(run_once(&pool), writer)
+    })
+    .await
+    .expect("no deadlock between the detector and a writer");
+    assert_eq!(done.unwrap(), 20);
+}
