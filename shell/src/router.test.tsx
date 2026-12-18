@@ -164,6 +164,15 @@ describe("the app router", () => {
     expect(DETAIL_ROUTES.filter((detail) => detail.tab).map((detail) => detail.path)).toEqual(["/system/$view"]);
   });
 
+  it("builds without throwing and shares no route id between the nav and the detail routes", () => {
+    // `createAppRouter` throws "Duplicate routes found with id" when a path is declared twice,
+    // as `/operation` once was in both tables.
+    expect(() => createAppRouter()).not.toThrow();
+    const detailPaths = DETAIL_ROUTES.map((detail) => detail.path);
+    expect(detailPaths.filter((path) => NAV_PATHS.includes(path))).toEqual([]);
+    expect(new Set(NAV_PATHS).size).toBe(NAV_PATHS.length);
+  });
+
   /**
    * The bench is its own component, and the console is not it.
    *
