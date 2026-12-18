@@ -1135,9 +1135,25 @@ def cpu_share(logical, suites_held) -> int:
     return max(2, int(logical) // max(1, int(suites_held or 0)))
 
 
-def derived_target_slots(logical) -> int:
-    """Default broker target slots: max(4, 2 * max(2, logical // 8))."""
-    return max(4, 2 * max(2, int(logical) // 8))
+def disk_used_pct(root=None):
+    """Percent used of the drive holding `root`: NUCLEOS_HEAVY_FAKE_DISK_PCT (test hook) wins,
+    else shutil.disk_usage. None when it cannot be measured; never raises."""
+    try:
+        fake = os.environ.get("NUCLEOS_HEAVY_FAKE_DISK_PCT")
+        if fake:
+            return float(fake)
+        import shutil
+        u = shutil.disk_usage(str(root) if root else ".")
+        return 100.0 * u.used / u.total if u.total else None
+    except Exception:
+        return None
+
+
+def derived_target_slots(logical=None, root=None) -> int:
+    """Default broker target slots: 6 while the pool drive (the drive holding `root`) is under
+    90% used, else 5. An unmeasurable disk answers 6. `logical` is kept for callers and unused."""
+    pct = disk_used_pct(root)
+    return 5 if pct is not None and pct >= 90.0 else 6
 
 
 def suite_cap(p=None) -> int:

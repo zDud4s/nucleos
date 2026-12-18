@@ -192,8 +192,14 @@ class CpuShare(Base):
         self.assertEqual(hc.cpu_share(1, 1), 2)
 
     def test_derived_target_slots(self):
-        for logical, want in ((32, 8), (64, 16), (16, 4), (8, 4), (4, 4), (24, 6)):
-            self.assertEqual(hc.derived_target_slots(logical), want, logical)
+        import os
+        from unittest import mock
+        for pct, want in (("0", 6), ("89.9", 6), ("90", 5), ("99", 5)):
+            with mock.patch.dict(os.environ, {"NUCLEOS_HEAVY_FAKE_DISK_PCT": pct}):
+                for logical in (4, 32, 64):
+                    self.assertEqual(hc.derived_target_slots(logical), want, (pct, logical))
+        with mock.patch.dict(os.environ, {"NUCLEOS_HEAVY_FAKE_DISK_PCT": "junk"}):
+            self.assertEqual(hc.derived_target_slots(32), 6)
 
     def test_logical_of_reads_the_probe(self):
         self.assertEqual(hc.logical_of(probe(24)), 24)

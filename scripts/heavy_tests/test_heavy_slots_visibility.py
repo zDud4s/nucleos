@@ -59,6 +59,13 @@ class SlotsVisibilityTests(unittest.TestCase):
         # The default is derived from the machine (heavy_cost.derived_target_slots), not a fixed 4.
         self.assertRegex(out, r"target slots: \d+ \(source: derived\)")
 
+    def test_default_slots_follow_pool_disk(self) -> None:
+        heavy = load_heavy()
+        for pct, want in (("50", 6), ("90", 5)):
+            with mock.patch.dict(os.environ, {"NUCLEOS_HEAVY_FAKE_DISK_PCT": pct}):
+                os.environ.pop("NUCLEOS_HEAVY_TARGET_SLOTS", None)
+                self.assertEqual(heavy.target_slots_fixed(), want, pct)
+
     def test_status_says_env_source(self) -> None:
         heavy = load_heavy()
         with mock.patch.dict(os.environ, {"NUCLEOS_HEAVY_TARGET_SLOTS": "2"}):

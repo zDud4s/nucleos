@@ -4599,9 +4599,9 @@ def injected_target_dir(argv: list[str], root: str, cwd: str | None = None) -> s
 
 def _derived_slots() -> int:
     try:
-        return int(_cost_mod().derived_target_slots(os.cpu_count() or 1))
+        return int(_cost_mod().derived_target_slots(os.cpu_count() or 1, _td_root()))
     except Exception:
-        return 4
+        return 6
 
 
 def _auto_value(name: str, fixed: int) -> tuple[int, dict | None]:
@@ -4631,7 +4631,7 @@ def target_slots() -> int:
 
 
 def target_slots_source() -> str:
-    """Where `target_slots()` read its value: `derived` (from the CPU count) or
+    """Where `target_slots()` read its value: `derived` (6, or 5 when the pool drive is >= 90% used) or
     `env NUCLEOS_HEAVY_TARGET_SLOTS=<raw>`."""
     raw = os.environ.get("NUCLEOS_HEAVY_TARGET_SLOTS")
     if raw:

@@ -236,16 +236,16 @@ class ChildEnv(Base):
 
 class TargetSlots(Base):
     def test_default_derived_and_env_override(self):
+        os.environ["NUCLEOS_HEAVY_FAKE_DISK_PCT"] = "50"
         with mock.patch.object(heavy.os, "cpu_count", return_value=32):
-            self.assertEqual(heavy.target_slots(), 8)  # max(4, 2 * max(2, 32 // 8))
+            self.assertEqual(heavy.target_slots(), 6)  # pool drive under 90% used
             self.assertIn("derived", heavy.target_slots_source())
             self.assertNotIn("env", heavy.target_slots_source())
-        with mock.patch.object(heavy.os, "cpu_count", return_value=16):
-            self.assertEqual(heavy.target_slots(), 4)
-        with mock.patch.object(heavy.os, "cpu_count", return_value=64):
-            self.assertEqual(heavy.target_slots(), 16)
         with mock.patch.object(heavy.os, "cpu_count", return_value=4):
-            self.assertEqual(heavy.target_slots(), 4)  # floor
+            self.assertEqual(heavy.target_slots(), 6)  # independent of the CPU count
+        os.environ["NUCLEOS_HEAVY_FAKE_DISK_PCT"] = "90"
+        with mock.patch.object(heavy.os, "cpu_count", return_value=64):
+            self.assertEqual(heavy.target_slots(), 5)  # pool drive 90% or more used
         os.environ["NUCLEOS_HEAVY_TARGET_SLOTS"] = "3"
         with mock.patch.object(heavy.os, "cpu_count", return_value=32):
             self.assertEqual(heavy.target_slots(), 3)
