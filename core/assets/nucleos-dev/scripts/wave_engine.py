@@ -974,7 +974,7 @@ def commit_unit(worktree: Path, wave_id: int, unit_id: str) -> None:
     if not paths:
         return
     git(worktree, "add", "--", *paths)
-    git(worktree, "commit", "-q", "-m", f"wave {wave_id}: unit {unit_id}")
+    git(worktree, "commit", "-q", "-m", f"chore(wave): wave {wave_id} unit {unit_id}")
 
 
 def finish_unit(*, worktree: Path, base: str, owned: list[str], packet: Path, wave_id: int,
