@@ -54,6 +54,14 @@ tests:
         - scripts/context_fit_measure.py
         - scripts/tests/test_devtime_tick_bench.py
       command: python scripts/tests/test_devtime_tick_bench.py
+    gate-threads:
+      paths:
+        - scripts/gate_threads.py
+        - scripts/tests/test_gate_threads.py
+      reads:
+        - scripts/gate_threads.py
+        - scripts/tests/test_gate_threads.py
+      command: python scripts/tests/test_gate_threads.py
     pwa_icons:
       paths: [scripts/gen-pwa-icons.mjs]
       reads: [scripts/gen-pwa-icons.mjs]

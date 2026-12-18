@@ -13,7 +13,8 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 # Print each failure's panic text again just before the Summary, so it lands in the tail the gate
 # and the daemon keep (about 1 MB of inline output otherwise pushes it out).
 failure-output = "immediate-final"
-final-status-level = "fail"
+# `slow` also keeps the final status of every test slower than the 60 s period, so slow tests show.
+final-status-level = "slow"
 
 # The wake-signal and wake-guard tests share the process-wide wake channel, so they run one at a time.
 [test-groups.wake]

@@ -300,6 +300,7 @@ run() {
     ( cd "$dir" && NUCLEOS_HEAVY_FULL=1 && export NUCLEOS_HEAVY_FULL && "$@" ) 2>&1 | tee "$capture" "$live"
     status="${PIPESTATUS[0]}"
   fi
+  slow_tests "$label" "$capture"
   save_log "$label" "$capture" "$status"
   if [ "$status" -eq 0 ]; then
     printf 'ok   %s\n' "$label"
@@ -408,12 +409,34 @@ gate_tauri_target() {
 gate_threads() {
   # gate_threads <nextest|libtest>
   gate_tt=()
-  [ -z "${NUCLEOS_GATE_TEST_THREADS:-}" ] && return 0
-  if [ "$1" = nextest ]; then
-    gate_tt=(--test-threads "$NUCLEOS_GATE_TEST_THREADS")
-  else
-    gate_tt=(-- --test-threads "$NUCLEOS_GATE_TEST_THREADS")
+  local n="${NUCLEOS_GATE_TEST_THREADS:-}"
+  # Unset: this suite's share of the machine (cpus // broker suite cap, floor 2), so the suites
+  # the broker admits together do not each start one test process per CPU. Empty on any failure.
+  if [ -z "$n" ] && [ "$1" = nextest ]; then
+    n="$(python "$(dirname "${BASH_SOURCE[0]}")/gate_threads.py" 2>/dev/null || true)"
+    case "$n" in ''|*[!0-9]*) n="" ;; esac
   fi
+  [ -z "$n" ] && return 0
+  if [ "$1" = nextest ]; then
+    gate_tt=(--test-threads "$n")
+  else
+    gate_tt=(-- --test-threads "$n")
+  fi
+}
+
+slow_tests() {
+  # slow_tests <label> <capture>: the SLOW lines of the core test step go to a file next to the
+  # gate logs and the first few are printed, so they reach the kept tail. Never changes a status.
+  local logs path slow
+  [ "$1" = "core: test" ] || return 0
+  [ -s "$2" ] || return 0
+  slow="$(grep -E '^ *SLOW ' "$2" 2>/dev/null | sort -u)" || true
+  [ -n "$slow" ] || return 0
+  log_path "" "$1 slow"
+  path="${path%.log}.txt"
+  { mkdir -p "$logs" && printf '%s\n' "$slow" > "$path"; } 2>/dev/null || path="(not saved)"
+  printf 'slow tests (over the slow-timeout period), %s in all, full list %s:\n' "$(printf '%s\n' "$slow" | wc -l)" "$path"
+  printf '%s\n' "$slow" | head -n 15
 }
 
 kept_lines() {
