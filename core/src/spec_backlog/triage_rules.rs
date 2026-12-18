@@ -889,6 +889,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn equal_questions_of_different_specs_are_never_collapsed() {
+        let pool = crate::testdb::fresh_pool().await;
+        let a = spec(&pool, "a.md").await;
+        let b = spec(&pool, "b.md").await;
+        raw_question(&pool, "sq-1", &a, "Which db?", "2026-10-01T00:00:00+00:00").await;
+        raw_question(&pool, "sq-2", &b, "which db?", "2026-10-02T00:00:00+00:00").await;
+        let report = run_rules(&pool, false).await.unwrap();
+        assert_eq!(report.closed.get("duplicate"), None);
+        assert_eq!(status_of(&pool, "spec_questions", "sq-1").await, "open");
+        assert_eq!(status_of(&pool, "spec_questions", "sq-2").await, "open");
+    }
+
+    #[tokio::test]
+    async fn duplicate_question_close_is_by_rule_idempotent_and_reopen_restores() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = spec(&pool, "a.md").await;
+        raw_question(&pool, "sq-1", &id, "Which db?", "2026-10-01T00:00:00+00:00").await;
+        raw_question(
+            &pool,
+            "sq-2",
+            &id,
+            "WHICH  db??",
+            "2026-10-02T00:00:00+00:00",
+        )
+        .await;
+        let first = run_rules(&pool, false).await.unwrap();
+        assert_eq!(first.closed.get("duplicate"), Some(&1));
+        let by: Option<String> =
+            sqlx::query_scalar("SELECT closed_by FROM spec_questions WHERE id = 'sq-2'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(by.as_deref(), Some("rule:duplicate"));
+        assert_eq!(run_rules(&pool, false).await.unwrap().total_closed(), 0);
+        assert_eq!(status_of(&pool, "spec_questions", "sq-1").await, "open");
+        reopen(&pool, "sq-2", "owner").await.unwrap();
+        assert_eq!(status_of(&pool, "spec_questions", "sq-2").await, "open");
+        let dup: Option<String> =
+            sqlx::query_scalar("SELECT duplicate_of FROM spec_questions WHERE id = 'sq-2'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(dup.is_none());
+        assert_eq!(run_rules(&pool, false).await.unwrap().total_closed(), 0);
+        assert_eq!(status_of(&pool, "spec_questions", "sq-2").await, "open");
+    }
+
+    #[tokio::test]
     async fn add_question_returns_the_open_twin_instead_of_a_second_row() {
         let pool = crate::testdb::fresh_pool().await;
         let id = spec(&pool, "a.md").await;
