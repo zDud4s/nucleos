@@ -2,7 +2,7 @@
 /* The page owns its scrolling: the list and the detail pane scroll, the window does not. */
 .app-main:has(.wp-root) { overflow: hidden; }
 .app-page:has(.wp-root) { padding-bottom: 0; }
-.wp-root { position: relative; display: flex; flex-direction: column; height: calc(100vh - 1.5rem); min-height: 0; }
+.wp-root { position: relative; display: flex; flex-direction: column; height: calc(100vh - 1.5rem); height: calc(100dvh - 1.5rem); min-height: 0; }
 /* The undo toast floats over the empty lower right: it must not take height from the page. */
 .wp-root > .ui-undo-toast { position: absolute; right: 16px; bottom: 92px; z-index: 5; }
 /* The vertical rule is the only divider. */
