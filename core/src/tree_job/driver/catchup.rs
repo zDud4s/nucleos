@@ -213,6 +213,109 @@ pub(super) async fn follow_integration(
     catch_up_feature(state, job, name).await
 }
 
+/// The integration sha a blocked leaf was last caught up against (one catch-up per node per sha).
+const BLOCKED_SHA_KEY: &str = "blocked_catchup_sha";
+/// Set while a catch-up for a blocked leaf runs: when it ends the node is started again.
+const BLOCKED_RELAUNCH_KEY: &str = "blocked_catchup_relaunch";
+/// The launch key prefix of the relaunch after a catch-up.
+const BLOCKED_KEY_PREFIX: &str = "base-catchup-";
+const BLOCKED_SUFFIX: &str = "\n\nThe daemon merged the integration branch into your branch: the base is current now. Carry on with your task.";
+
+/// A node whose run ended `blocked` on a stale base: decided from git state, never from the handoff.
+/// The integration branch ahead of the feature branch, or the leaf behind it, is caught up through
+/// the queue, and the node starts again with no rescue spent and no decision opened. At most one
+/// catch-up per integration sha. `Ok(true)` = the tick is spent; `Ok(false)` = take the normal path.
+pub(super) async fn on_blocked(
+    state: &AppState,
+    job: &mut TreeJob,
+    name: &str,
+    node: &str,
+    run: &str,
+    parks: &mut Vec<Park>,
+) -> Result<bool, String> {
+    // The root tops the branch and has no leaf branch of its own to catch up.
+    if node == job.root_node_id {
+        return Ok(false);
+    }
+    let Some(branch) = job.manifest.branches.get(name) else {
+        return Ok(false);
+    };
+    let pending = stored_request_id(branch, REQUEST_KEY).is_some()
+        || stored_request_id(branch, BASE_REQUEST_KEY).is_some();
+    let relaunch_due = branch.extra.contains_key(BLOCKED_RELAUNCH_KEY);
+    if !pending && relaunch_due {
+        return relaunch_after(state, job, name, node, run).await;
+    }
+    if !pending {
+        let root = job.manifest.project_root.clone();
+        let (base, _) = crate::tree_job::open::project_tree_config(&root).await;
+        let Ok(tip) = git(&root, &["rev-parse", "--verify", &git_ref(&base)]).await else {
+            return Ok(false);
+        };
+        let tip = json!(tip.trim());
+        if branch.extra.get(BLOCKED_SHA_KEY) == Some(&tip) {
+            return Ok(false);
+        }
+        if base_ahead_of_feature(job).await.is_none() && !behind_feature(job, branch).await {
+            return Ok(false);
+        }
+        set_extra(job, name, BLOCKED_SHA_KEY, Some(tip));
+        // A fresh sha is a fresh allowance for the merges `catch_up` counts.
+        set_extra(job, name, ATTEMPTS_KEY, None);
+        set_extra(job, name, BASE_ATTEMPTS_KEY, None);
+    }
+    let conflict_before = job.manifest.branches[name]
+        .extra
+        .get("conflict_request_id")
+        .cloned();
+    let parked_before = parks.len();
+    let outcome = catch_up(state, job, name, node, parks).await?;
+    let conflicted =
+        job.manifest.branches[name].extra.get("conflict_request_id") != conflict_before.as_ref();
+    match outcome {
+        // A conflict is the resolver's (or the owner's): the node is not started over it.
+        Outcome::Handled if conflicted || parks.len() > parked_before => {
+            set_extra(job, name, BLOCKED_RELAUNCH_KEY, None);
+            persist(&state.pool, job).await?;
+            Ok(true)
+        }
+        Outcome::Handled => {
+            set_extra(job, name, BLOCKED_RELAUNCH_KEY, Some(json!(true)));
+            persist(&state.pool, job).await?;
+            Ok(true)
+        }
+        // Nothing (more) to merge: a catch-up that ran to its end starts the node again.
+        Outcome::Proceed if relaunch_due || pending => {
+            relaunch_after(state, job, name, node, run).await
+        }
+        Outcome::Proceed => Ok(false),
+    }
+}
+
+async fn relaunch_after(
+    state: &AppState,
+    job: &mut TreeJob,
+    name: &str,
+    node: &str,
+    run: &str,
+) -> Result<bool, String> {
+    let key = format!("{BLOCKED_KEY_PREFIX}{run}");
+    match crate::tree_job::open::relaunch_node(state, node, run, &key, Some(BLOCKED_SUFFIX)).await {
+        Ok(_) => {}
+        // The exec cap refused: nothing started, so the relaunch stays due for a later sweep.
+        Err(error) if crate::tree_job::rescue::is_exec_refusal(&error) => return Ok(true),
+        Err(error) => {
+            tracing::warn!(job = %job.id, node, %error, "could not start the node after its catch-up: the normal path takes over");
+            set_extra(job, name, BLOCKED_RELAUNCH_KEY, None);
+            persist(&state.pool, job).await?;
+            return Ok(false);
+        }
+    }
+    set_extra(job, name, BLOCKED_RELAUNCH_KEY, None);
+    persist(&state.pool, job).await?;
+    Ok(true)
+}
+
 /// Settles a queued catch-up, or queues one when the branch is behind. See the module doc.
 pub(super) async fn catch_up(
     state: &AppState,
@@ -314,7 +417,10 @@ async fn settle(
                 .branches
                 .get_mut(name)
                 .ok_or("branch vanished")?;
-            apply_transition(held, "fixing").map_err(|e| e.to_string())?;
+            // A blocked leaf (`on_blocked`) is caught up in its working state, which stays.
+            if held.state == "red" {
+                apply_transition(held, "fixing").map_err(|e| e.to_string())?;
+            }
             persist(pool, job).await?;
             Ok(Outcome::Handled)
         }

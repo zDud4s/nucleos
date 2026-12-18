@@ -80,7 +80,8 @@ do nothing more. If it answers with a list of problems, fix the file and call it
 If your context is nearly full before you finish, write the same file with Status `handoff` and \
 Outcome `handoff`, put what is left in `## Open items / next step`, and call the `handoff` tool: a \
 new agent continues from your report. If you cannot proceed, report Status `blocked` and Outcome \
-`blocked` with the cause under `## Blocked reason`.";
+`blocked` with the cause under `## Blocked reason`. A stale base is not a blocker to escalate: \
+report `blocked` and the daemon merges the base, or use the `own_merge` grant.";
 
 /// The prompt of the root run: the goal, then the protocol, then the ids the report header needs.
 fn root_prompt(job: &TreeJob) -> String {

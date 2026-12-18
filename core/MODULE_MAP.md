@@ -1155,6 +1155,7 @@ the contract, not a snapshot.
 | `tree_job/decisions_view.rs` | The open decisions of a tree as `GET /trees/{id}` shows them: each parked branch's question (and last run) put into the manifest, and the open decisions listed. |
 | `tree_job/docs_paths.rs` | The rules of a docs branch: the paths it may write under the state dir's specs, spikes, plans and notes folders and the states it may end in. No database. |
 | `tree_job/driver.rs` | The tree-job driver tick: advances every unfinished job one step per pass (gate a reported branch, fix a red one, queue or settle a merge, close finished nodes, land). |
+| `tree_job/driver/blocked_base_tests.rs` | TODO: say what this file is responsible for. |
 | `tree_job/driver/catchup.rs` | A red branch catches up before it is fixed: when the feature head is not an ancestor, `red()` merges it in through the VCS queue (no fix counted). Also parks when the same tests fail twice outside the fix's diff. |
 | `tree_job/driver/catchup_tests.rs` | Test-only: the catch-up merge answering a red branch behind the feature branch (fix counter unchanged), and the repeated-red park, over a real repository and queue. |
 | `tree_job/driver/conflict.rs` | Conflict bookkeeping of a branch merge: `conflict_attempts`, `note_unclaimed_conflict` (the grace stamp) and `park_if_unclaimed` (resolve in the tree after `RESOLVER_GRACE`, else park for the owner). |

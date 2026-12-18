@@ -136,7 +136,7 @@ async fn a_feature_branch_with_no_ref_is_not_behind() {
 
 /// Makes `master` the tree's integration branch and commits on it after the tree opened, leaving the
 /// main checkout on `feat/tree`.
-fn move_master(fx: &Fixture) {
+pub(super) fn move_master(fx: &Fixture) {
     // The main checkout stands on `feat/tree`, which would read as the integration branch.
     let workflow = fx.repo.join(".nucleos/workflow");
     std::fs::create_dir_all(&workflow).unwrap();

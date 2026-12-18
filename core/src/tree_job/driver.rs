@@ -59,6 +59,8 @@ mod catchup;
 mod conflict;
 use conflict::{conflict_attempts, park_if_unclaimed};
 #[cfg(test)]
+mod blocked_base_tests;
+#[cfg(test)]
 mod catchup_tests;
 mod gate_task;
 pub(super) mod resync;
@@ -575,6 +577,15 @@ async fn at_work(
             if !formatted
                 && outcome == "blocked"
                 && super::waits_for::try_wait(state, job, name, handoff.as_deref()).await?
+            {
+                return Ok(());
+            }
+            // A leaf blocked on a stale base is caught up from git state, then started again: no
+            // rescue is spent and no decision opens.
+            if !formatted
+                && outcome == "blocked"
+                && let Some(run) = &report.run_id
+                && catchup::on_blocked(state, job, name, &node, run, parks).await?
             {
                 return Ok(());
             }
