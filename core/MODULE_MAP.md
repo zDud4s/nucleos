@@ -1207,6 +1207,7 @@ the contract, not a snapshot.
 | `tree_job/open.rs` | Opening a branch: `open_branch` (worktree, links, admission), `bind_branch` (node to branch), `routes()` for `/open` and `/bind`, the stored launches (`tree_launches`) and the relaunches `relaunch_resumed` and `answer_and_relaunch`. |
 | `tree_job/open/self_check_dirs.rs` | The directories a tree leaf's self-check through `scripts/heavy.py` has to write to. |
 | `tree_job/open/tree_config.rs` | The project's `tree.base_branch` and `tree.links`: from `<state_dir>/project.yaml`, else from `speed.yaml`. |
+| `tree_job/orphan_dead_run_tests.rs` | Tests of the watchdog's dead-run net: a leaf, a top with and without a final report, the grace, once per run, and a node bound to no job. |
 | `tree_job/owner_notice.rs` | Tells the owner a tree is waiting: `announce_park` writes a `tree_needs_owner` notice straight to the feed (summary cut to 300 chars); errors are logged, never returned. Called by `driver::advance` once per new decision. |
 | `tree_job/park_heal.rs` | Parks nobody can answer: `heal_orphans` resumes to `green` a branch parked from green whose decision is no longer open, and `surface_stale` opens one ownerless `stale-park-<job>` decision when all unfinished branches are parked for 24h. `sweep` runs both, fail-open. |
 | `tree_job/partition.rs` | The leaf-or-orchestrator rule (`classify` against `leaf_budget`) and the 25% fold of tiny pieces; pure, no database. |

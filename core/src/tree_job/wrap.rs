@@ -458,7 +458,7 @@ async fn relaunch_after_backoff(
 
 /// When `run_id` ended: its completion time, else its creation, else long ago (nothing holds a
 /// relaunch back for a time that cannot be read).
-async fn run_ended_at(pool: &sqlx::SqlitePool, run_id: &str) -> DateTime<Utc> {
+pub(super) async fn run_ended_at(pool: &sqlx::SqlitePool, run_id: &str) -> DateTime<Utc> {
     let Ok(number) = run_id.parse::<i64>() else {
         return DateTime::<Utc>::default();
     };

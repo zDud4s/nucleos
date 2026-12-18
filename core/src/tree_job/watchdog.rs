@@ -308,6 +308,7 @@ pub async fn sweep(state: &AppState) {
     // A park the driver can settle itself (a locked database, a stale base) is answered before
     // the owner would see it; the node it relaunches is then looked at below.
     super::retry::resolve_all_open_parks(state).await;
+    adopt_unbound(&state.pool).await;
     let rows: Result<Vec<(String, String)>, _> = sqlx::query_as(
         "SELECT n.id, n.tree_job_id FROM work_nodes n JOIN tree_jobs j ON j.id = n.tree_job_id \
          WHERE n.status = 'running' AND j.state <> ? ORDER BY n.created_at, n.id",
@@ -388,7 +389,8 @@ async fn check_node(state: &AppState, node_id: &str, job_id: &str) -> Result<(),
                 .await
                 .map_err(|e| e.to_string())?
             {
-                return Ok(()); // a dead run is `wrap`'s
+                // `wrap` goes first; what it left standing past the grace is settled here.
+                return settle_dead_run(state, &job, node_id, &run_id, branch).await;
             }
             let ttl = lease_ttl(&job.manifest.project_root);
             let expired = last_beat(pool, node_id, &run_id)
@@ -476,11 +478,185 @@ async fn opened_within(pool: &SqlitePool, node_id: &str, secs: i64) -> bool {
 /// Ends a leaf that cannot be started: there is no branch to park, so the node itself fails with
 /// the reason, and the sweep's feed announces it.
 async fn fail_leaf(pool: &SqlitePool, node_id: &str, reason: &str) -> Result<(), String> {
+    fail_dead(
+        pool,
+        node_id,
+        &format!("Watchdog: the leaf has no run and could not be started: {reason}"),
+    )
+    .await
+}
+
+// ----- a running node whose run ended and that nothing closed -----
+
+/// Extra wait for a top node: `wrap` and the driver own its dead run first, and `wrap`'s longest
+/// transient backoff is half an hour.
+const TOP_EXTRA_GRACE_SECS: i64 = 30 * 60;
+
+/// Acts, once per dead run, on a running node whose `run_id` ended and that nothing closed:
+///
+/// - a root or branch top with no final report and a stored launch is started again under
+///   `orphan-dead-{run}` (the budget gate is honoured);
+/// - a branch top whose final report nothing consumed, or whose relaunch left it dead again, is
+///   parked with a question for the owner;
+/// - a leaf, or a node with no stored launch, fails and the owner is asked why.
+async fn settle_dead_run(
+    state: &AppState,
+    job: &super::store::TreeJob,
+    node_id: &str,
+    run_id: &str,
+    branch: Option<&super::model::Branch>,
+) -> Result<(), String> {
+    let pool = &state.pool;
+    let top = branch.is_some() || job.root_node_id == node_id;
+    let grace = ORPHAN_GRACE_SECS + if top { TOP_EXTRA_GRACE_SECS } else { 0 };
+    if Utc::now() < super::wrap::run_ended_at(pool, run_id).await + Duration::seconds(grace) {
+        return Ok(());
+    }
+    if !top {
+        let why = format!("its run {run_id} ended and the leaf was never closed");
+        return end_and_ask(pool, job, node_id, &why, true).await;
+    }
+    let report: Option<String> = sqlx::query_scalar(
+        "SELECT result FROM tree_transitions WHERE node_id = ? AND transition = 'report' AND key = ?",
+    )
+    .bind(node_id)
+    .bind(run_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let final_report = matches!(report.as_deref(), Some("done" | "blocked" | "failed"))
+        || super::driver::has_standing_done_report(pool, node_id).await?;
+    if final_report {
+        // The root stays running after its report until the driver lands the job.
+        if branch.is_none() {
+            return Ok(());
+        }
+        let why = format!(
+            "its run {run_id} ended with a final report that nothing acted on, and the node was never closed"
+        );
+        return end_and_ask(pool, job, node_id, &why, false).await;
+    }
+    // What `wrap` deliberately waits out is left to it.
+    if branch.is_some_and(|b| super::split_wait::waits_for_children(&job.manifest, &b.name)) {
+        return Ok(());
+    }
+    if super::wrap::quota_resume_at(pool, run_id)
+        .await?
+        .is_some_and(|resume| Utc::now() < resume)
+    {
+        return Ok(());
+    }
+    // A link `wrap` recorded lately (a quota or backoff chain it spaces out) means it is still
+    // working on this node: leave the next link to it.
+    let newest_link: Option<String> = sqlx::query_scalar(
+        "SELECT created_at FROM tree_launches WHERE node_id = ? ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(node_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let hold = Duration::seconds(TOP_EXTRA_GRACE_SECS);
+    if newest_link
+        .and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
+        .is_some_and(|at| Utc::now() < at.with_timezone(&Utc) + hold)
+    {
+        return Ok(());
+    }
+    let key = format!("orphan-dead-{run_id}");
+    let tried: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tree_transitions WHERE node_id = ? AND transition = 'launch' AND key = ?",
+    )
+    .bind(node_id)
+    .bind(&key)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    if tried > 0 {
+        let why = format!("its run {run_id} ended and the relaunch did not keep it alive");
+        return end_and_ask(pool, job, node_id, &why, false).await;
+    }
+    match budget_gate(pool, node_id).await {
+        BudgetGate::Open => {}
+        BudgetGate::Refused(reason) => {
+            let question = refusal_question(node_id, &reason);
+            decisions::park_or_ask(pool, &job.id, node_id, &question)
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        BudgetGate::Unreadable => return Ok(()),
+    }
+    if latest_launch(pool, node_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
+        let why = format!("its run {run_id} ended and no launch was stored to start it again");
+        return end_and_ask(pool, job, node_id, &why, true).await;
+    }
+    match relaunch_node(state, node_id, run_id, &key, None).await {
+        Ok(_) => Ok(()),
+        Err(error) => record_failure(pool, &job.id, node_id, &error).await,
+    }
+}
+
+/// Asks the owner, then (when `fail`) fails the node. A leaf cannot be parked, so the question goes
+/// to the nearest ancestor that tops a branch of the job, else the root.
+async fn end_and_ask(
+    pool: &SqlitePool,
+    job: &super::store::TreeJob,
+    node_id: &str,
+    why: &str,
+    fail: bool,
+) -> Result<(), String> {
+    let tops = |id: &str| {
+        id == job.root_node_id
+            || job
+                .manifest
+                .branches
+                .values()
+                .any(|b| b.node_id.as_deref() == Some(id))
+    };
+    let mut asked = node_id.to_owned();
+    for _ in 0..32 {
+        if tops(&asked) {
+            break;
+        }
+        let parent: Option<Option<String>> =
+            sqlx::query_scalar("SELECT parent_id FROM work_nodes WHERE id = ?")
+                .bind(&asked)
+                .fetch_optional(pool)
+                .await
+                .ok()
+                .flatten();
+        match parent.flatten() {
+            Some(parent) => asked = parent,
+            None => {
+                asked.clone_from(&job.root_node_id);
+                break;
+            }
+        }
+    }
+    let question = format!(
+        "Node {node_id} was still running but {why}. The watchdog {} it; decide how to continue.",
+        if fail { "failed" } else { "left" }
+    );
+    decisions::park_or_ask(pool, &job.id, &asked, &question)
+        .await
+        .map_err(|e| e.to_string())?;
+    if fail {
+        fail_dead(pool, node_id, &format!("Watchdog: {why}")).await?;
+    }
+    Ok(())
+}
+
+async fn fail_dead(pool: &SqlitePool, node_id: &str, summary: &str) -> Result<(), String> {
     let now = Utc::now().to_rfc3339();
     let changed = sqlx::query(
-        "UPDATE work_nodes SET status = 'failed', summary = ?, closed_at = ?, updated_at = ? WHERE id = ? AND status = 'running'",
+        "UPDATE work_nodes SET status = 'failed', summary = ?, closed_at = ?, updated_at = ? \
+         WHERE id = ? AND status = 'running'",
     )
-    .bind(format!("Watchdog: the leaf has no run and could not be started: {reason}"))
+    .bind(summary)
     .bind(&now)
     .bind(&now)
     .bind(node_id)
@@ -492,6 +668,57 @@ async fn fail_leaf(pool: &SqlitePool, node_id: &str, reason: &str) -> Result<(),
         crate::work_nodes::journal_daemon_close(pool, node_id).await;
     }
     Ok(())
+}
+
+/// Running nodes bound to no tree job whose run is dead: bound to the job of their root (the sweep
+/// then settles them), or failed when their root has no unfinished job.
+async fn adopt_unbound(pool: &SqlitePool) {
+    let rows: Result<Vec<(String, String, String)>, _> = sqlx::query_as(
+        "SELECT id, root_id, run_id FROM work_nodes \
+         WHERE status = 'running' AND tree_job_id IS NULL AND run_id IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await;
+    let Ok(rows) = rows else {
+        return;
+    };
+    for (node_id, root_id, run_id) in rows {
+        if run_is_live(pool, &run_id).await.unwrap_or(true) {
+            continue;
+        }
+        let ended = super::wrap::run_ended_at(pool, &run_id).await;
+        if Utc::now() < ended + Duration::seconds(ORPHAN_GRACE_SECS) {
+            continue;
+        }
+        let job: Option<(String, String)> = sqlx::query_as(
+            "SELECT id, state FROM tree_jobs WHERE root_node_id = ? ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(&root_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+        let outcome = match job {
+            Some((job_id, job_state)) if job_state != JOB_TERMINAL_STATE => sqlx::query(
+                "UPDATE work_nodes SET tree_job_id = ? WHERE id = ? AND status = 'running'",
+            )
+            .bind(&job_id)
+            .bind(&node_id)
+            .execute(pool)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+            _ => {
+                let why = format!(
+                    "Watchdog: run {run_id} ended and the node, bound to no live tree job, was never closed"
+                );
+                fail_dead(pool, &node_id, &why).await
+            }
+        };
+        if let Err(error) = outcome {
+            tracing::warn!(node = %node_id, %error, "watchdog could not settle an unbound node");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -69,6 +69,8 @@ mod no_change;
 pub mod node_run;
 pub mod obsolete;
 pub mod open;
+#[cfg(test)]
+mod orphan_dead_run_tests;
 mod owner_notice;
 mod park_heal;
 pub mod partition;
