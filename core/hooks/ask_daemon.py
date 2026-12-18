@@ -207,6 +207,42 @@ def claimed_land_override(payload: dict) -> bool:
     return _CLAIMED_LAND_SETTING.search(stripped) is not None
 
 
+# The nucleos push command's allowance: `git push origin <src>:master`, and nothing else.
+#
+# Marker (both halves must hold, or the push stays governed exactly as before):
+#   1. The hook PROCESS environment carries `NUCLEOS_PUSH_ALLOW=<src>:master`. The daemon sets it
+#      only on the process it spawns for the push command, naming the one refspec it will push. An
+#      agent cannot forge it: the hook inherits its environment from the CLI that launched it, and
+#      a `NUCLEOS_PUSH_ALLOW=... git push` typed inside a command only sets it for git, never for
+#      this hook.
+#   2. The command is exactly `git [-C <dir>] push origin <src>:master` with the SAME `<src>` the
+#      marker names, a full-match of a closed pattern: no other flag (so no --force,
+#      --force-with-lease, --delete, --mirror, --all, --tags), no `+` refspec, no extra word, no
+#      shell metacharacter, destination `master` only. Fast-forward-only is git's default for a
+#      non-`+` refspec, so a non-fast-forward push is rejected by the remote, not by this hook.
+# Every other push is untouched and falls through to the daemon's decision as before.
+PUSH_ALLOW_ENV = "NUCLEOS_PUSH_ALLOW"
+_PUSH_SRC = r"[A-Za-z0-9_][A-Za-z0-9._/-]{0,200}"  # a sha or a ref name; never `+`, `-x` or `:`
+_PUSH_COMMAND = re.compile(
+    r"git(?:\.exe)?(?: -C [A-Za-z0-9_:./\\-]+)? push origin (" + _PUSH_SRC + r"):master"
+)
+
+
+def push_permission(command, environ=None) -> bool:
+    """Whether `command` is the nucleos push command's own `git push origin <src>:master`."""
+    environ = os.environ if environ is None else environ
+    marker = environ.get(PUSH_ALLOW_ENV)
+    if not isinstance(command, str) or not marker or not marker.endswith(":master"):
+        return False
+    match = _PUSH_COMMAND.fullmatch(command.strip())
+    if match is None:
+        return False
+    source = match.group(1)
+    if ".." in source or source.endswith((".", "/", ".lock")) or source.startswith("-"):
+        return False
+    return marker == f"{source}:master"
+
+
 def _verb_in_command(command: str) -> str:
     """One reading of `governed_git_verb`: separators, then quote-aware and plain tokens."""
     normalized = command
@@ -2594,6 +2630,8 @@ def interactive_session(payload: dict) -> None:
         # only thing rewritten is the caller's own identity.
         approve("nodes: node_open records the calling agent", stamped, claims or None)
     command = (payload.get("tool_input") or {}).get("command")
+    if payload.get("tool_name") in ("Bash", "PowerShell") and push_permission(command):
+        approve("nucleos push command: fast-forward push of the named ref to origin master", None, claims or None)
     if (
         payload.get("tool_name") not in ("Bash", "PowerShell")
         or not isinstance(command, str)

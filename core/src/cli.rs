@@ -999,6 +999,9 @@ pub(super) async fn run_subcommand() -> bool {
         land().await;
         return true;
     }
+    if crate::push_cli::run_if_push(&args).await {
+        return true;
+    }
     if restart().await {
         return true;
     }

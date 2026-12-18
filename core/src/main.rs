@@ -1,6 +1,8 @@
 mod background;
 mod cli;
 mod http;
+mod push;
+mod push_cli;
 // Only `http` reads `route_index`.
 mod route_index;
 mod startup;

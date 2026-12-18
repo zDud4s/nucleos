@@ -75,6 +75,17 @@ tests:
       paths: [scripts/gen-pwa-icons.mjs]
       reads: [scripts/gen-pwa-icons.mjs]
       command: node --check scripts/gen-pwa-icons.mjs
+    push_gates:
+      paths:
+        - scripts/push_gates.py
+        - scripts/tests/test_push_gates.py
+      reads:
+        - scripts/push_gates.py
+        - scripts/tests/test_push_gates.py
+        - scripts/gates.sh
+        - scripts/gate-diff.sh
+        - .github/workflows/ci.yml
+      command: python scripts/tests/test_push_gates.py
     sidecars:
       paths: [sidecars/, scripts/build-sidecars.sh]
       reads: [sidecars/, scripts/build-sidecars.sh]
