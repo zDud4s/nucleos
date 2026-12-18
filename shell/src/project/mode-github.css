@@ -473,6 +473,14 @@
   white-space: pre;
 }
 
+/* Phone: the text scrolls sideways inside the page instead of widening it. */
+@media (max-width: 40rem) {
+  .ws-gh {
+    overflow-x: auto;
+    max-width: 100%;
+  }
+}
+
 /* The one quiet line for operations this build does not allow. */
 .ws-outside {
   margin: 0;

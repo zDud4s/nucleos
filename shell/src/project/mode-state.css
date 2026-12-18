@@ -435,3 +435,15 @@
   min-height: 2.75rem;
   column-gap: var(--space-2);
 }
+
+/* Phone: one reading per row; code blocks scroll sideways inside the page. */
+@media (max-width: 40rem) {
+  .ws-state .ws-metrics {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .ws-state pre {
+    overflow-x: auto;
+    max-width: 100%;
+  }
+}

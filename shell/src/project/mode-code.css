@@ -398,3 +398,11 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* Phone: code blocks scroll sideways inside the page instead of widening it. */
+@media (max-width: 40rem) {
+  .ws-code pre {
+    overflow-x: auto;
+    max-width: 100%;
+  }
+}
