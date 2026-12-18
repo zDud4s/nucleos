@@ -903,7 +903,8 @@ impl GitExecutor {
             Err(outcome) => return outcome,
         };
         let green = match crate::verify::postgate::load(pool, &request.project_id).await {
-            Ok(state) => state.is_some_and(|state| state.is_green(&sha)),
+            Ok(Some(state)) => green_descendant(&state, project_root, &sha, deadline).await,
+            Ok(None) => None,
             Err(error) => {
                 tracing::warn!(
                     vcs_request_id = request.id,
@@ -911,11 +912,11 @@ impl GitExecutor {
                     "could not read the post-land gate's state; parking the push of the \
                      integration branch until it can be"
                 );
-                false
+                None
             }
         };
-        if green {
-            return push_sha(project_root, remote, branch, sha, deadline).await;
+        if let Some(green) = green {
+            return push_sha(project_root, remote, branch, green, deadline).await;
         }
         Outcome::AwaitingGate {
             sha: sha.clone(),
@@ -925,6 +926,48 @@ impl GitExecutor {
             ),
         }
     }
+}
+
+/// The newest published green sha that is `sha` or contains it (`git merge-base --is-ancestor`).
+///
+/// A green on a sha that does not contain `sha` (older or unrelated) never frees it, and a red on
+/// `sha` alone does not matter when a green descendant exists. When both published greens
+/// (`last_green_sha`, `covered_sha`) qualify, the one that descends from the other wins.
+async fn green_descendant(
+    state: &crate::verify::postgate::State,
+    project_root: &Path,
+    sha: &str,
+    deadline: std::time::Instant,
+) -> Option<String> {
+    let mut best: Option<String> = None;
+    for green in [
+        state.last_green_sha.as_deref(),
+        state.covered_sha.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if best.as_deref() == Some(green) {
+            continue;
+        }
+        let contains_sha = green == sha
+            || is_ancestor(project_root, sha, green, deadline)
+                .await
+                .unwrap_or(false);
+        if !contains_sha {
+            continue;
+        }
+        let newer = match best.as_deref() {
+            None => true,
+            Some(current) => is_ancestor(project_root, current, green, deadline)
+                .await
+                .unwrap_or(false),
+        };
+        if newer {
+            best = Some(green.to_owned());
+        }
+    }
+    best
 }
 
 /// Measures the computed merge before it is published, when the project asked to be.

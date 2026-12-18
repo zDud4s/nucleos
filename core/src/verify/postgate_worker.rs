@@ -15,8 +15,10 @@
 //! not the target's, the sha counts green and nobody is told. Otherwise the first-parent commits of
 //! `(last green, red]` are bisected with `verify_bisect`, one full probe per step
 //! (`Caller::Bisect`), and the outcome goes to the owner as one `postgate_red` feed line. A probe
-//! left running is followed from its stored ticket, never submitted again, and while a red is being
-//! handled no new gate starts.
+//! left running is followed from its stored ticket, never submitted again. While a red is being
+//! handled the newest tip of the target keeps being gated, one gate beside the investigation
+//! (`side_gate`): the first tip that goes green is published like any green, even while the bisect
+//! still runs, and the bisect then only names the culprit.
 //!
 //! With the project's `revert_on_red` on, a culprit is also reverted: the report starts
 //! the revert in the same transaction, the next ticks queue it as an `Op::Revert` and follow its
@@ -66,6 +68,9 @@ mod incident;
 mod promotion;
 mod repro;
 mod revert;
+mod side_gate;
+#[cfg(test)]
+mod side_gate_tests;
 pub(crate) mod watchdog;
 
 pub use self::correction::*;
@@ -311,21 +316,38 @@ async fn tick_project(
 
     // A gate is running: finish it from its ticket, never start another. This needs neither the
     // target nor its tip, so a gate left by a restart is settled even if the branch moved on.
+    // Beside an open red it is the tip gate (`side_gate`): its verdict is only news when it ends,
+    // and until then the investigation goes on.
     if let Some(state) = state.as_ref()
         && let Some(sha) = state.running_sha.as_deref()
     {
-        let Some(request) = state.running_request_id else {
-            // Started but never submitted (a crash between the two): submit it now.
-            return launch(executor, project_id, project_root, sha, deadline).await;
-        };
-        return follow(pool, project_id, sha, request).await;
+        if state.red_phase.is_some() {
+            if let Some(step) =
+                side_gate::follow(executor, project_id, project_root, state, sha, deadline).await
+            {
+                return step;
+            }
+        } else {
+            let Some(request) = state.running_request_id else {
+                // Started but never submitted (a crash between the two): submit it now.
+                return launch(executor, project_id, project_root, sha, deadline, false).await;
+            };
+            return follow(pool, project_id, sha, request).await;
+        }
     }
 
-    // A red is being handled: see it through before looking at the tip, so a merge that lands
-    // meanwhile starts no gate and joins the next batch.
+    // A red is being handled: see it through. Batches wait for it, but the newest tip of the
+    // target does not: one tip gate runs beside the investigation (`side_gate`), so a fix that
+    // lands meanwhile can turn the target green before the bisect is done.
     if let Some(state) = state.as_ref()
         && state.red_phase.is_some()
     {
+        if state.running_sha.is_none()
+            && let Some(step) =
+                side_gate::start(executor, project_id, project_root, state, rules, deadline).await
+        {
+            return step;
+        }
         return handle_red(executor, project_id, project_root, state).await;
     }
 
@@ -362,33 +384,12 @@ async fn tick_project(
     // A new tip is covered when a daemon `verify` passed on its exact tree over a base the
     // gate holds green or covered. Only asked for a tip the gate has not seen, and any error means
     // no proof: the worst outcome is one more gate, never a false green.
-    let mut evidence: Option<verify::Evidence> = None;
-    if let Some(stored) = stored
-        && stored.last_green_sha.as_deref() != Some(tip.as_str())
-        && stored.last_attempted_sha.as_deref() != Some(tip.as_str())
-    {
-        let bases: Vec<&str> = [
-            stored.last_green_sha.as_deref(),
-            stored.covered_sha.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        if !bases.is_empty() {
-            let found = match verify::tree_of(project_root, &tip, deadline).await {
-                Ok(tree) => verify::covering_request(pool, project_id, &tree, &bases)
-                    .await
-                    .map_err(|error| error.to_string()),
-                Err(error) => Err(error),
-            };
-            match found {
-                Ok(found) => evidence = found,
-                Err(error) => {
-                    tracing::warn!(project = project_id, %error, "postgate: no covering proof");
-                }
-            }
+    let evidence = match stored {
+        Some(stored) => {
+            cover_evidence(pool, project_id, project_root, stored, &tip, deadline).await
         }
-    }
+        None => None,
+    };
     // The range `(last_green, tip]` is later work; the tip stands alone, covered only by a proof.
     let since_green = [Commit {
         sha: tip.clone(),
@@ -461,10 +462,61 @@ async fn tick_project(
             }
             match verify_postgate::start(pool, project_id, target.as_str(), &batch.tip, None).await
             {
-                Ok(true) => launch(executor, project_id, project_root, &batch.tip, deadline).await,
+                Ok(true) => {
+                    launch(
+                        executor,
+                        project_id,
+                        project_root,
+                        &batch.tip,
+                        deadline,
+                        false,
+                    )
+                    .await
+                }
                 Ok(false) => Step::Idle(verify_batch::Idle::Running),
                 Err(error) => Step::Failed(format!("cannot start the gate: {error}")),
             }
+        }
+    }
+}
+
+/// Whether a daemon `verify` that passed on `tip`'s exact tree covers it, over a base the gate
+/// holds green or covered. Only asked for a tip the gate has not seen, and any error means no
+/// proof: the worst outcome is one more gate, never a false green.
+async fn cover_evidence(
+    pool: &sqlx::SqlitePool,
+    project_id: &str,
+    project_root: &Path,
+    stored: &State,
+    tip: &str,
+    deadline: Instant,
+) -> Option<verify::Evidence> {
+    if stored.last_green_sha.as_deref() == Some(tip)
+        || stored.last_attempted_sha.as_deref() == Some(tip)
+    {
+        return None;
+    }
+    let bases: Vec<&str> = [
+        stored.last_green_sha.as_deref(),
+        stored.covered_sha.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if bases.is_empty() {
+        return None;
+    }
+    let found = match verify::tree_of(project_root, tip, deadline).await {
+        Ok(tree) => verify::covering_request(pool, project_id, &tree, &bases)
+            .await
+            .map_err(|error| error.to_string()),
+        Err(error) => Err(error),
+    };
+    match found {
+        Ok(found) => found,
+        Err(error) => {
+            tracing::warn!(project = project_id, %error, "postgate: no covering proof");
+            None
         }
     }
 }
@@ -660,13 +712,15 @@ async fn follow(pool: &sqlx::SqlitePool, project_id: &str, sha: &str, request: i
 }
 
 /// Prepares the postgate worktree at `sha`, submits the full gate and stores the ticket id.
-/// Any failure to launch abandons the gate: nothing was measured, so it is not red.
+/// Any failure to launch abandons the gate: nothing was measured, so it is not red. `beside_red`
+/// is the tip gate that runs next to an open investigation: it gets a tree of its own.
 async fn launch(
     executor: &Arc<Executor>,
     project_id: &str,
     project_root: &Path,
     sha: &str,
     deadline: Instant,
+    beside_red: bool,
 ) -> Step {
     let pool = &executor.pool;
     let request = match submit_full(
@@ -676,6 +730,7 @@ async fn launch(
         project_root,
         sha,
         deadline,
+        beside_red,
     )
     .await
     {
@@ -707,6 +762,7 @@ async fn submit_full(
     project_root: &Path,
     sha: &str,
     deadline: Instant,
+    beside_red: bool,
 ) -> Result<i64, String> {
     match verify_postgate::orphaned_request(&executor.pool, project_id).await {
         Ok(Some(request)) => {
@@ -729,7 +785,11 @@ async fn submit_full(
             );
         }
     }
-    let tree = git_exec::prepare_postgate_worktree(project_root, sha, deadline).await?;
+    let tree = if beside_red {
+        side_gate::prepare_tip_tree(project_root, sha, deadline).await?
+    } else {
+        git_exec::prepare_postgate_worktree(project_root, sha, deadline).await?
+    };
     let args = VerifyArgs {
         kind: Kind::Test,
         scope: ScopeArg::Full,
@@ -794,6 +854,7 @@ async fn handle_red(
         let status = ticket.verdict.as_deref().unwrap_or("");
         if matches!(phase, RedPhase::FlakeCheck)
             && verify_flaky::rerun_verdict(status) != Rerun::Flaky
+            && !state.red_superseded()
         {
             // Confirmed: open the incident now, with what the failing units
             // named. A crash before `begin_bisect` repeats this on the next pass: the ticket is
@@ -845,7 +906,16 @@ async fn launch_probe(
         RedPhase::FlakeCheck => Caller::FlakeCheck,
         RedPhase::Bisect => Caller::Bisect,
     };
-    let request = match submit_full(executor, project_id, caller, project_root, sha, deadline).await
+    let request = match submit_full(
+        executor,
+        project_id,
+        caller,
+        project_root,
+        sha,
+        deadline,
+        false,
+    )
+    .await
     {
         Ok(id) => id,
         Err(reason) => {
@@ -935,8 +1005,9 @@ async fn bisect_step(
     deadline: Instant,
 ) -> Step {
     let pool = &executor.pool;
-    if let Err(reason) =
-        incident::ensure_incident(pool, project_id, project_root, state, None).await
+    if !state.red_superseded()
+        && let Err(reason) =
+            incident::ensure_incident(pool, project_id, project_root, state, None).await
     {
         tracing::warn!(project = project_id, %reason, "postgate: cannot open the incident");
     }
@@ -1022,23 +1093,30 @@ async fn report_red(
     let tainted = watchdog::gate_tainted(project_id);
     watchdog::clear_gate_taint(project_id);
     let (verdict, unattributed) = unattribute(verdict, state, tainted);
-    let incident_row = match incident::ensure_incident(pool, project_id, project_root, state, None)
-        .await
-    {
-        Ok(row) => {
-            let row = incident::record_verdict(pool, row, project_root, &verdict, deadline).await;
-            Some(match unattributed {
-                Some(reason) => incident::record_unattributed(pool, row, reason).await,
-                None => row,
-            })
-        }
-        Err(reason) => {
-            tracing::warn!(project = project_id, %reason, "postgate: cannot update the incident");
-            None
+    // A later green already ended this red's blocking effect: the incident is closed and stays so,
+    // and nothing is reverted. Only the culprit is reported.
+    let superseded = state.red_superseded();
+    let incident_row = if superseded {
+        None
+    } else {
+        match incident::ensure_incident(pool, project_id, project_root, state, None).await {
+            Ok(row) => {
+                let row =
+                    incident::record_verdict(pool, row, project_root, &verdict, deadline).await;
+                Some(match unattributed {
+                    Some(reason) => incident::record_unattributed(pool, row, reason).await,
+                    None => row,
+                })
+            }
+            Err(reason) => {
+                tracing::warn!(project = project_id, %reason, "postgate: cannot update the incident");
+                None
+            }
         }
     };
     let base = state.red_base_sha.as_deref();
-    let reverting = matches!(verdict, Verdict::Culprit { .. })
+    let reverting = !superseded
+        && matches!(verdict, Verdict::Culprit { .. })
         && crate::project::rules::autopilot(project_id).is_ok_and(|rules| rules.revert_on_red);
     // A culprit always comes with a base (no base reports inconclusive); the check keeps the line
     // and the state in step should that ever change.
@@ -1067,7 +1145,14 @@ async fn report_red(
         }
         _ => red_summary(&state.target, red_sha, base, &verdict),
     };
-    if let Some(reason) = unattributed {
+    if superseded {
+        let green = state.last_green_sha.as_deref().unwrap_or("unknown");
+        summary.push_str(&format!(
+            " A later gate already went green at {}, so the target is not blocked by this red \
+             and nothing is reverted: this only names the culprit.",
+            short(green)
+        ));
+    } else if let Some(reason) = unattributed {
         let rerun = verify_postgate::schedule_rerun(pool, project_id, red_sha)
             .await
             .unwrap_or(false);
@@ -1300,7 +1385,7 @@ mod tests {
     const WAIT_CAP: Duration = Duration::from_secs(300);
 
     /// Runs git in `dir`, asserts it succeeded, and returns its trimmed stdout.
-    fn git_in(dir: &Path, args: &[&str]) -> String {
+    pub(super) fn git_in(dir: &Path, args: &[&str]) -> String {
         let output = std::process::Command::new("git")
             .arg("-C")
             .arg(dir)
@@ -1328,7 +1413,7 @@ mod tests {
 
     pub(super) struct Fixture {
         pub(super) pool: sqlx::SqlitePool,
-        ex: Arc<Executor>,
+        pub(super) ex: Arc<Executor>,
         pub(super) root: PathBuf,
         /// The tip of `main`.
         pub(super) tip: String,
@@ -1404,7 +1489,7 @@ mod tests {
     }
 
     /// The step `tick` reported for `alpha`, if it reported one.
-    async fn step_of(f: &Fixture) -> Option<Step> {
+    pub(super) async fn step_of(f: &Fixture) -> Option<Step> {
         tick(&f.ex)
             .await
             .into_iter()
@@ -1425,7 +1510,7 @@ mod tests {
     /// Ticks until `alpha`'s step satisfies `want`, and returns it. Panics when the gate has shown
     /// no progress (a new step, a unit changing status) for `WAIT`, or after `WAIT_CAP` in all: a
     /// loaded machine slows the gate down but does not stop it, so the wait follows the gate.
-    async fn tick_until(f: &Fixture, want: impl Fn(&Step) -> bool) -> Step {
+    pub(super) async fn tick_until(f: &Fixture, want: impl Fn(&Step) -> bool) -> Step {
         let mut patience = crate::testdb::Patience::new(WAIT, WAIT_CAP);
         loop {
             let step = step_of(f).await;
@@ -1445,7 +1530,7 @@ mod tests {
         }
     }
 
-    async fn count(pool: &sqlx::SqlitePool, table: &str) -> i64 {
+    pub(super) async fn count(pool: &sqlx::SqlitePool, table: &str) -> i64 {
         sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
             .fetch_one(pool)
             .await
@@ -1827,7 +1912,7 @@ mod tests {
     }
 
     /// Commits `content` into `file` on `main` and returns the new sha.
-    fn commit_file(root: &Path, file: &str, content: &str, message: &str) -> String {
+    pub(super) fn commit_file(root: &Path, file: &str, content: &str, message: &str) -> String {
         std::fs::write(root.join(file), content).unwrap();
         git_in(root, &["add", "-A"]);
         git_in(root, &["commit", "-q", "-m", message]);
@@ -2094,44 +2179,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn no_new_gate_starts_while_a_red_is_being_handled() {
-        let f = fixture(Some(GATE_ON)).await;
-        // A red on the current tip, waiting for its recheck. No executor: nothing finishes.
-        assert!(
-            verify_postgate::start(&f.pool, "alpha", "main", &f.tip, None)
-                .await
-                .unwrap()
-        );
-        assert!(
-            verify_postgate::finish_red(&f.pool, "alpha", &f.tip, &["gate_command".to_owned()])
-                .await
-                .unwrap()
-        );
-        // A merge lands meanwhile.
-        let newer = commit_file(&f.root, "b.txt", "b\n", "newer");
-        assert_ne!(newer, f.tip);
-
-        let step = step_of(&f).await.expect("a pass for alpha");
-        assert!(
-            matches!(&step, Step::Recheck { sha, .. } if *sha == f.tip),
-            "the red is rechecked at its own sha, not the new tip: {step:?}"
-        );
-
-        let s = verify_postgate::load(&f.pool, "alpha")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(s.running_sha, None, "no new gate was started");
-        assert_eq!(s.last_attempted_sha.as_deref(), Some(f.tip.as_str()));
-        assert_eq!(s.red_sha.as_deref(), Some(f.tip.as_str()));
-        assert_eq!(count(&f.pool, "verify_requests").await, 1);
-    }
-
     // --- the revert of a confirmed culprit ---
 
     /// The rules of the confirmed-culprit scenarios: the gate passes while `a.txt` says `good`.
-    const REVERT_OFF: &str = "gate_command: \"git grep -q good -- a.txt\"\ngate_after_land: true\n";
+    pub(super) const REVERT_OFF: &str =
+        "gate_command: \"git grep -q good -- a.txt\"\ngate_after_land: true\n";
     const REVERT_ON: &str = "gate_command: \"git grep -q good -- a.txt\"\ngate_after_land: true\n\
                              revert_on_red: true\n";
 
@@ -2162,13 +2214,13 @@ mod tests {
     }
 
     /// `master-red` of `alpha`, as the claims store sees it.
-    async fn incident(f: &Fixture) -> Option<crate::task_claims::TaskRow> {
+    pub(super) async fn incident(f: &Fixture) -> Option<crate::task_claims::TaskRow> {
         incident::live_master_red(&f.pool, "alpha").await
     }
 
     /// Drives `alpha` as `confirmed_culprit` does but stops as soon as the first bisection probe is
     /// submitted: the incident exists, the owner has not been told yet. Returns `(c3, c4)`.
-    async fn red_until_probe(f: &Fixture) -> (String, String) {
+    pub(super) async fn red_until_probe(f: &Fixture) -> (String, String) {
         let c1 = commit_file(&f.root, "a.txt", "good\n", "c1");
         tokio::spawn(verify_exec::run_executor(f.ex.clone()));
         tick_until(f, |s| matches!(s, Step::Green(sha) if *sha == c1)).await;

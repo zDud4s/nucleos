@@ -102,6 +102,7 @@ pub(super) async fn reproduce(
                 project_root,
                 merge_sha,
                 deadline,
+                false,
             )
             .await
             {

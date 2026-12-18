@@ -42,6 +42,14 @@ pub fn postgate_worktree(project_root: &Path) -> PathBuf {
         .join(format!("{POSTGATE_PREFIX}{project}"))
 }
 
+/// Where the tip gate that runs beside an open red investigation checks out its sha: a tree of
+/// its own, so it never moves the one the flake-check or bisect probe is running in.
+pub fn postgate_tip_worktree(project_root: &Path) -> PathBuf {
+    let mut path = postgate_worktree(project_root).into_os_string();
+    path.push(".tip");
+    PathBuf::from(path)
+}
+
 /// The feed kind of the owner-facing report of a confirmed red.
 pub const POSTGATE_RED_KIND: &str = "postgate_red";
 
@@ -203,6 +211,12 @@ impl State {
     /// A gate is running for this project.
     pub fn running(&self) -> bool {
         self.running_sha.is_some()
+    }
+
+    /// A red investigation is open but a later green already ended its blocking effect (the tip
+    /// gate beside it went green): the bisect only names the culprit now.
+    pub fn red_superseded(&self) -> bool {
+        self.red_phase.is_some() && self.red_groups.is_empty()
     }
 
     /// Which state of [`PostgateState`] this row is in. An open red outranks a running gate.
@@ -452,13 +466,37 @@ pub async fn load(pool: &SqlitePool, project_id: &str) -> sqlx::Result<Option<St
 }
 
 /// Records that a gate for `sha` started. Refused (`false`, nothing changed) while a gate is
-/// already running for the project, or while a red is still being handled: one gate per project.
+/// already running for the project, or while a red is still being handled: one batch gate per
+/// project.
 pub async fn start(
     pool: &SqlitePool,
     project_id: &str,
     target: &str,
     sha: &str,
     request_id: Option<i64>,
+) -> sqlx::Result<bool> {
+    start_slot(pool, project_id, target, sha, request_id, false).await
+}
+
+/// Like `start`, but for the one tip gate that runs BESIDE an open red investigation (flake-check
+/// or bisect): the running slot is free while the probe slot holds the investigation, so the two
+/// together are the most the project ever runs. Refused while the running slot is taken.
+pub async fn start_beside_red(
+    pool: &SqlitePool,
+    project_id: &str,
+    target: &str,
+    sha: &str,
+) -> sqlx::Result<bool> {
+    start_slot(pool, project_id, target, sha, None, true).await
+}
+
+async fn start_slot(
+    pool: &SqlitePool,
+    project_id: &str,
+    target: &str,
+    sha: &str,
+    request_id: Option<i64>,
+    beside_red: bool,
 ) -> sqlx::Result<bool> {
     let done = sqlx::query(
         "INSERT INTO postgate_state \
@@ -480,13 +518,15 @@ pub async fn start(
              running_targets = NULL, \
              held_note = NULL, \
              updated_at = CURRENT_TIMESTAMP \
-         WHERE postgate_state.running_sha IS NULL AND postgate_state.red_phase IS NULL",
+         WHERE postgate_state.running_sha IS NULL \
+           AND (? OR postgate_state.red_phase IS NULL)",
     )
     .bind(project_id)
     .bind(target)
     .bind(sha)
     .bind(sha)
     .bind(request_id)
+    .bind(beside_red)
     .execute(pool)
     .await?;
     Ok(done.rows_affected() > 0)
@@ -523,28 +563,43 @@ pub async fn finish_green(pool: &SqlitePool, project_id: &str, sha: &str) -> sql
     let mut tx = crate::storage::begin_write(pool).await?;
     let before = read_before(&mut tx, project_id).await?;
     let phase = phase_of(&mut tx, project_id).await?;
+    // A green that lands while a red investigation is open (the tip gate beside it) publishes like
+    // any green but leaves the investigation alone: the bisect goes on to name the culprit, and
+    // `report` never touches `last_green_sha`, so its result cannot take the green back. What the
+    // green does end is the red's blocking effect: `red_groups` and `red_since_sha` clear, so the
+    // incident closes and the diagram turns green.
+    let beside = phase.is_some();
     let done = sqlx::query(
         "UPDATE postgate_state SET \
-             last_green_sha = ?, \
+             last_green_sha = ?2, \
              running_sha = NULL, running_request_id = NULL, running_started_at = NULL, \
              red_groups = '[]', red_since_sha = NULL, \
-             red_phase = NULL, red_sha = NULL, red_base_sha = NULL, probe_sha = NULL, \
-             probe_request_id = NULL, probes = '[]', reported_sha = NULL, culprit_sha = NULL, \
-             candidates = '[]', also_suspect = '[]', \
+             red_phase = CASE WHEN ?1 THEN red_phase END, \
+             red_sha = CASE WHEN ?1 THEN red_sha END, \
+             red_base_sha = CASE WHEN ?1 THEN red_base_sha END, \
+             probe_sha = CASE WHEN ?1 THEN probe_sha END, \
+             probe_request_id = CASE WHEN ?1 THEN probe_request_id END, \
+             probes = CASE WHEN ?1 THEN probes ELSE '[]' END, \
+             reported_sha = NULL, \
+             culprit_sha = CASE WHEN ?1 THEN culprit_sha END, \
+             candidates = CASE WHEN ?1 THEN candidates ELSE '[]' END, \
+             also_suspect = CASE WHEN ?1 THEN also_suspect ELSE '[]' END, \
              green_targets = running_targets, running_targets = NULL, \
              updated_at = CURRENT_TIMESTAMP \
-         WHERE project_id = ? AND running_sha = ?",
+         WHERE project_id = ?3 AND running_sha = ?2",
     )
+    .bind(beside)
     .bind(sha)
     .bind(project_id)
-    .bind(sha)
     .execute(&mut *tx)
     .await?;
     if done.rows_affected() == 0 {
         // Dropping `tx` rolls back the (read-only) transaction.
         return Ok(false);
     }
-    record_phase(&mut tx, project_id, phase.as_deref(), "green", "gate_green").await?;
+    if !beside {
+        record_phase(&mut tx, project_id, phase.as_deref(), "green", "gate_green").await?;
+    }
     record_transition(
         &mut tx,
         project_id,
@@ -904,12 +959,16 @@ pub async fn seconds_since_last_start(
 /// everything about the red is cleared. Nobody is told. Refused (`false`) unless the
 /// project is in the flake-check phase for exactly that sha. Writes the `→ green` transition in
 /// the same transaction when the project was red.
+///
+/// A tip gate beside the flake-check may already have published a later green: `last_green_sha`
+/// then differs from the red's base and stays, so this never rolls a green back.
 pub async fn flake_green(pool: &SqlitePool, project_id: &str, red_sha: &str) -> sqlx::Result<bool> {
     let mut tx = crate::storage::begin_write(pool).await?;
     let before = read_before(&mut tx, project_id).await?;
     let done = sqlx::query(
         "UPDATE postgate_state SET \
-             last_green_sha = ?, \
+             last_green_sha = CASE \
+                 WHEN last_green_sha IS NOT red_base_sha THEN last_green_sha ELSE ? END, \
              red_groups = '[]', red_since_sha = NULL, \
              red_phase = NULL, red_sha = NULL, red_base_sha = NULL, probe_sha = NULL, \
              probe_request_id = NULL, probes = '[]', reported_sha = NULL, culprit_sha = NULL, \
@@ -1015,7 +1074,7 @@ pub async fn orphaned_request(pool: &SqlitePool, project_id: &str) -> sqlx::Resu
           WHERE v.project_id = ? AND v.caller = 'postgate' \
             AND v.kind = 'test' AND v.scope = 'full' \
             AND s.submit_floor IS NOT NULL AND v.id > s.submit_floor \
-            AND (s.running_sha IS NOT NULL OR s.probe_sha IS NOT NULL) \
+            AND (s.running_sha IS NOT NULL) <> (s.probe_sha IS NOT NULL) \
           ORDER BY v.id LIMIT 1",
     )
     .bind(project_id)
@@ -1126,6 +1185,9 @@ async fn report_inner(
     summary: &str,
     revert: bool,
 ) -> sqlx::Result<bool> {
+    // A red superseded by a later green (`red_groups` already cleared, see `finish_green`) is
+    // still reported: the culprit and the feed line stand. It leaves `reported_sha` unset, so the
+    // project stays green, and it never starts a revert.
     let mut tx = crate::storage::begin_write(pool).await?;
     let earlier: Option<(Option<String>, String)> = sqlx::query_as(
         "SELECT culprit_sha, red_phase FROM postgate_state \
@@ -1153,7 +1215,8 @@ async fn report_inner(
     let done = sqlx::query(
         "UPDATE postgate_state SET \
              red_phase = NULL, probe_sha = NULL, probe_request_id = NULL, \
-             reported_sha = ?, culprit_sha = ?, candidates = ?, also_suspect = ?, \
+             reported_sha = CASE WHEN red_groups = '[]' THEN NULL ELSE ? END, \
+             culprit_sha = ?, candidates = ?, also_suspect = ?, \
              updated_at = CURRENT_TIMESTAMP \
          WHERE project_id = ? AND red_phase IS NOT NULL AND red_sha = ?",
     )

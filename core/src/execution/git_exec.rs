@@ -4552,6 +4552,54 @@ integration_steps:
     }
 
     #[tokio::test]
+    async fn a_parked_push_goes_out_as_the_green_descendant_of_its_tip() {
+        let (_container, repo, remote, pool) = gated_push_fixture(GATED_RULES).await;
+        let tip = sha_of(&repo, "refs/heads/master");
+        git_stdout(&repo, &["branch", "ahead", &tip]);
+        commit_on(&repo, "ahead", &[("d.txt", "d\n")], "descendant");
+        let descendant = sha_of(&repo, "refs/heads/ahead");
+        crate::verify::postgate::mark_covered(&pool, "alpha", "master", &descendant)
+            .await
+            .expect("the gate judged the descendant green");
+
+        let outcome = execute_push(&repo, &pool, "master").await;
+
+        assert!(
+            matches!(&outcome, Outcome::Succeeded { sha: Some(sha), .. } if *sha == descendant),
+            "expected the green descendant to go out, got {outcome:?}"
+        );
+        assert_eq!(sha_of(&remote, "refs/heads/master"), descendant);
+    }
+
+    #[tokio::test]
+    async fn a_green_on_an_unrelated_or_older_sha_does_not_free_a_parked_push() {
+        let (_container, repo, remote, pool) = gated_push_fixture(GATED_RULES).await;
+        commit_on(&repo, "master", &[("old.txt", "old\n")], "older");
+        let older = sha_of(&repo, "refs/heads/master");
+        git_stdout(&repo, &["branch", "side", &older]);
+        commit_on(&repo, "side", &[("side.txt", "side\n")], "unrelated");
+        let unrelated = sha_of(&repo, "refs/heads/side");
+        commit_on(&repo, "master", &[("new.txt", "new\n")], "tip");
+
+        for green in [&older, &unrelated] {
+            crate::verify::postgate::mark_covered(&pool, "alpha", "master", green)
+                .await
+                .expect("a sha that does not contain the tip is green");
+
+            let outcome = execute_push(&repo, &pool, "master").await;
+
+            assert!(
+                matches!(outcome, Outcome::AwaitingGate { .. }),
+                "green {green} must not free the push, got {outcome:?}"
+            );
+            assert!(
+                !remote_has(&remote, "master"),
+                "nothing may reach the remote"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_push_with_no_gate_state_at_all_parks_too() {
         let (_container, repo, remote, pool) = gated_push_fixture(GATED_RULES).await;
 
