@@ -798,17 +798,7 @@ pub(super) async fn land_allowed(
         match status.as_deref() {
             Some(STATUS_OPEN) => {}
             Some(_) if super::decisions::owner_answered(pool, &asked).await? => {
-                job.manifest.extra.remove(LAND_ATTEMPTS_KEY);
-                job.manifest.extra.remove(LAND_GONE_FREE_KEY);
-                job.manifest
-                    .extra
-                    .remove(super::land_resolver::MASTER_MOVED_KEY);
-                // The answer is a fresh allowance for the fix of the integrated tip too.
-                job.manifest.extra.remove(FINAL_FIX_KEY);
-                // ... and for the grace of the next escalated landing: the grace of the answered
-                // park does not carry into the fresh allowance.
-                land_conflict::clear_grace(job);
-                persist(pool, job).await?;
+                reset_land_allowance(pool, job).await?;
                 return Ok(true);
             }
             // Closed by a rule because the root's branch was dropped: there is nothing left to
@@ -837,18 +827,69 @@ pub(super) async fn land_allowed(
         .and_then(|park| park.get("decision_id"))
         .and_then(Value::as_str)
         .map(str::to_owned);
-    if let Some(decision) = root_decision
-        && decision_status(pool, &decision).await?.as_deref() == Some(STATUS_OPEN)
-    {
-        record.insert("decision_id".to_owned(), json!(decision));
-        job.manifest
-            .extra
-            .insert(LAND_ATTEMPTS_KEY.to_owned(), Value::Object(record));
-        persist(pool, job).await?;
-        return Ok(false);
+    if let Some(decision) = root_decision {
+        match decision_status(pool, &decision).await?.as_deref() {
+            Some(STATUS_OPEN) => {
+                record.insert("decision_id".to_owned(), json!(decision));
+                job.manifest
+                    .extra
+                    .insert(LAND_ATTEMPTS_KEY.to_owned(), Value::Object(record));
+                persist(pool, job).await?;
+                return Ok(false);
+            }
+            // The owner answered the park the cap raised before any pass copied its id into the
+            // record: that answer is the fresh allowance. An older answered park (created before
+            // this count was reached) is not about this count and must not wipe it.
+            Some(_)
+                if super::decisions::owner_answered(pool, &decision).await?
+                    && decision_postdates(pool, &decision, record.get("at")).await? =>
+            {
+                reset_land_allowance(pool, job).await?;
+                return Ok(true);
+            }
+            _ => {}
+        }
     }
     parks.push((job.root_node_id.clone(), land_question(count, &reason)));
     Ok(false)
+}
+
+/// Drops the landing's counters: an owner answer is a fresh allowance.
+async fn reset_land_allowance(pool: &SqlitePool, job: &mut TreeJob) -> Result<(), String> {
+    job.manifest.extra.remove(LAND_ATTEMPTS_KEY);
+    job.manifest.extra.remove(LAND_GONE_FREE_KEY);
+    job.manifest
+        .extra
+        .remove(super::land_resolver::MASTER_MOVED_KEY);
+    // The answer is a fresh allowance for the fix of the integrated tip too.
+    job.manifest.extra.remove(FINAL_FIX_KEY);
+    // ... and for the grace of the next escalated landing: the grace of the answered
+    // park does not carry into the fresh allowance.
+    land_conflict::clear_grace(job);
+    persist(pool, job).await
+}
+
+/// Whether the decision `id` was created at or after `since` (the record's `at`, RFC 3339). An
+/// unreadable stamp on either side is "no": the safe answer keeps the count.
+async fn decision_postdates(
+    pool: &SqlitePool,
+    id: &str,
+    since: Option<&Value>,
+) -> Result<bool, String> {
+    let Some(since) = since
+        .and_then(Value::as_str)
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+    else {
+        return Ok(false);
+    };
+    let at: Option<String> = sqlx::query_scalar("SELECT at FROM decisions WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(at
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok())
+        .is_some_and(|at| at >= since))
 }
 
 /// Whether `since` (RFC 3339) lies further back than `grace`.
@@ -1614,6 +1655,47 @@ mod tests {
 
         assert!(parks.is_empty(), "no new question: {parks:?}");
         assert_eq!(job.state, JOB_TERMINAL_STATE);
+    }
+
+    /// The cap's park as `ask_root` leaves it: the id only in `root_park`, not yet in the record.
+    fn without_copied_id(job: &mut TreeJob, record_at: &str) {
+        let mut record = land_record(job);
+        record.remove("decision_id");
+        record.insert("at".to_owned(), json!(record_at));
+        job.manifest
+            .extra
+            .insert(LAND_ATTEMPTS_KEY.to_owned(), Value::Object(record));
+        job.manifest
+            .extra
+            .insert(ROOT_PARK_KEY.to_owned(), json!({ "decision_id": "d-land" }));
+    }
+
+    #[tokio::test]
+    async fn an_owner_answer_before_the_first_driver_tick_resets_the_land_allowance() {
+        let pool = crate::testdb::fresh_pool().await;
+        let mut job = spent_land_job(&pool, Some(("answered", "owner"))).await;
+        without_copied_id(&mut job, AT);
+        let mut parks = Vec::new();
+
+        assert!(land_allowed(&pool, &mut job, &mut parks).await.unwrap());
+
+        assert!(!job.manifest.extra.contains_key(LAND_ATTEMPTS_KEY));
+        assert!(!job.manifest.extra.contains_key(FINAL_FIX_KEY));
+        assert!(parks.is_empty(), "no duplicate question: {parks:?}");
+    }
+
+    #[tokio::test]
+    async fn an_old_answered_root_park_does_not_reset_a_freshly_capped_count() {
+        let pool = crate::testdb::fresh_pool().await;
+        let mut job = spent_land_job(&pool, Some(("answered", "owner"))).await;
+        // The count was reached after that park was answered.
+        without_copied_id(&mut job, "2026-11-25T10:00:00+00:00");
+        let mut parks = Vec::new();
+
+        assert!(!land_allowed(&pool, &mut job, &mut parks).await.unwrap());
+
+        assert_eq!(land_record(&job)["count"], json!(LAND_ATTEMPTS));
+        assert_eq!(parks.len(), 1);
     }
 
     #[tokio::test]
