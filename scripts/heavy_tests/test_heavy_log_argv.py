@@ -69,6 +69,7 @@ class LogArgvTests(unittest.TestCase):
             "spec = importlib.util.spec_from_file_location('heavy_w', sys.argv[1])\n"
             "mod = importlib.util.module_from_spec(spec)\n"
             "spec.loader.exec_module(mod)\n"
+            "os.environ['NUCLEOS_HEAVY_LOG_MAX_BYTES'] = str(1 << 40)  # no rotation here\n"
             "start = float(sys.argv[3])\n"
             "while time.time() < start:\n"
             "    pass\n"

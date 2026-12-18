@@ -192,7 +192,9 @@ class TimeoutLogTests(unittest.TestCase):
         with mock.patch.dict(os.environ, env),                 mock.patch.object(heavy, "acquire_token", boom),                 mock.patch.object(heavy, "run_child", fake_run_child):
             for k in ("NUCLEOS_HEAVY", "NUCLEOS_HEAVY_TOKEN", "NUCLEOS_HEAVY_HELD"):
                 os.environ.pop(k, None)
-            code = heavy._broker_attempt(["--kind", "node", "--", "npm", "test"])
+            # An explicit --wait-max: without one a busy mutex means a dead broker, not exit 75.
+            code = heavy._broker_attempt(
+                ["--wait-max", "900", "--kind", "node", "--", "npm", "test"])
         return code, started
 
     def test_a_busy_mutex_in_admission_returns_75_and_never_runs_the_child(self) -> None:

@@ -2,11 +2,17 @@
 """Heavy-command broker: runs one build/test command under a per-machine admission
 scheme and appends one telemetry line per run.
 
-    heavy.py [--prio -1|0|1|2] [--agent ID] [--kind auto|cargo|node|go] [--] argv...
+    heavy.py [--prio -1|0|1|2] [--agent ID] [--kind auto|cargo|node|go] [--wait-max S] [--] argv...
     heavy.py status
     heavy.py report [--since YYYY-MM-DD]
     heavy.py hold-worktree [--prio N] [--] argv...
     heavy.py warm [--cwd PATH] [-- argv...]
+
+Waiting has no deadline: a request waits until it is admitted, silently except for one stderr line
+when it enters the queue and one when it is admitted (`status` shows each waiter's position and
+reason). Only `--wait-max S` or NUCLEOS_HEAVY_WAIT_MAX sets a deadline, and only then can a wait
+end in exit 75 (queue timeout) or give up early on a worktree a gate holds. Exit 69: the broker is
+dead (its mutex stayed unreachable for NUCLEOS_HEAVY_BROKER_DEAD_S, default 300); nothing ran.
 
 Admission is a machine token queue: every request has a weight (heavy_classify) and a
 priority; the head of the queue (priority, then arrival) is admitted by the admission mode
@@ -16,27 +22,27 @@ a settle window since the last admission when that room is close to the floors),
 or nothing is held; and at most NUCLEOS_HEAVY_SUITE_CAP (default 3, 0 = off, never above the
 held-jobs ceiling) full test suites (unfiltered `cargo nextest`/`cargo test` over several crates
 or the workspace) are held, counted for their whole run, test phase included (rule `suite_cap`,
-shown on the 30 s stderr line and in `status`): they are process/git/disk bound, so the idle-CPU
+shown on the queued line and in `status`): they are process/git/disk bound, so the idle-CPU
 probe cannot see them; an unreadable probe falls back to `static`, the held weights plus its own
 fitting the capacity (`NUCLEOS_HEAVY_CAPACITY`, default 4; setting it forces `static`);
 `shadow` decides as static and only logs the cost model's opinion. Underneath it sits the
 runtime: process liveness (pid + creation time), the directory mutex, running the child
 inside a Windows Job object (so a hard-killed broker takes its child with it),
 `NUCLEOS_HEAVY=0`, and fail-open. A bug in the broker must run the command, never block it;
-a busy mutex is contention, not a bug, and is answered with exit 75.
+a busy mutex is contention, not a bug: it is waited out (exit 75 under a deadline, else 69).
 Exit 76: the command's process tree used no CPU for NUCLEOS_HEAVY_STALL_SECS (default 600, 0 = off),
 so it deadlocked or waited on something and was killed: do not re-run it blindly, read the thread
 dump named on stderr.
 Per-kind cap: at most NUCLEOS_HEAVY_CAP_MAX (default 2, 0 = off) concurrent brokers whose
 `--agent` starts with NUCLEOS_HEAVY_CAP_PREFIX (default `leaf-`, empty = off) are in flight at
 once, so leaf self-checks never take every target slot and one stays free for the gate. A capped
-request waits for a place BEFORE it queues for a token (so it cannot block the queue head), within
-the usual wait cap, and then exits 75 like any queue timeout. Places are `cap/<pid>` records in
+request waits for a place BEFORE it queues for a token (so it cannot block the queue head), and
+under a deadline exits 75 like any queue timeout. Places are `cap/<pid>` records in
 the state dir, reaped when their owner dies; fail-open. Nested calls take no second place.
 Disk pressure (dynamic mode only, Windows only via PDH; elsewhere there is no signal and no
 gating): while something is held and a physical disk of the target dir or cwd is at least
 NUCLEOS_HEAVY_DISK_BUSY_PCT busy (default 90, 0 = off), the head of the queue waits (rule
-`disk`, shown on the 30 s stderr line and as `disk:` in `status`). Optionally also needs a queue
+`disk`, shown on the queued line and as `disk:` in `status`). Optionally also needs a queue
 length of NUCLEOS_HEAVY_DISK_QUEUE (default off). A sample takes NUCLEOS_HEAVY_DISK_WINDOW_S
 (default 1.0) and is cached NUCLEOS_HEAVY_DISK_CACHE_S (default 3) in `disk.json`. The head is
 still admitted when nothing is held; the light lane is not gated. NUCLEOS_HEAVY_FAKE_DISK is a
@@ -138,7 +144,11 @@ DEFAULT_CAPACITY = 4
 BIG_MEM_MB = float("inf")
 AGENT_WAIT_MAX_S = 540.0
 CALLER_WAIT_MAX_S = 3600.0
-EXIT_QUEUE_TIMEOUT = 75
+EXIT_QUEUE_TIMEOUT = 75  # only a caller that set --wait-max / NUCLEOS_HEAVY_WAIT_MAX queue-times out
+EXIT_BROKER_DEAD = 69  # sysexits EX_UNAVAILABLE: an open-ended wait on a broker that stopped answering
+# How long the broker mutex may stay unreachable before a waiter with no deadline calls the broker
+# dead (NUCLEOS_HEAVY_BROKER_DEAD_S overrides it). A live holder keeps it for milliseconds.
+DEFAULT_BROKER_DEAD_S = 300.0
 EXIT_STALLED = 76
 EXIT_SPAWN_FAILED = 71  # sysexits EX_OSERR; core/src/verify/exec.rs reads it
 SPAWN_FAILED_MARKER = "heavy: spawn failed: "
@@ -312,6 +322,50 @@ class MutexUnwritable(Exception):
     contention. Deliberately not a TimeoutError, so callers fail open instead of reporting busy."""
 
 
+class BrokerDead(Exception):
+    """The broker mutex stayed unreachable for so long that waiting on it is pointless. Not a
+    MutexBusy (an open-ended wait has no timeout to report) and never a reason to run the
+    command unbrokered."""
+
+
+def _patiently(fn, wait_cap: float):
+    """Run `fn`, which takes the broker mutex, on behalf of a request that is waiting. With an
+    explicit `wait_cap` a busy mutex raises as it always did (exit 75). With none, keep trying:
+    contention passes, and only NUCLEOS_HEAVY_BROKER_DEAD_S of it means the broker is dead."""
+    t0 = time.time()
+    while True:
+        try:
+            return fn()
+        except MutexBusy as busy:
+            if wait_cap != float("inf"):
+                raise
+            limit = _env_float("NUCLEOS_HEAVY_BROKER_DEAD_S", DEFAULT_BROKER_DEAD_S)
+            if time.time() - t0 >= limit:
+                raise BrokerDead(f"{busy} for {int(time.time() - t0)}s") from busy
+            time.sleep(MUTEX_POLL_S)
+
+
+class _WaitMutex:
+    """`with Mutex(directory)` for a waiter: entered through `_patiently`."""
+
+    def __init__(self, directory: Path, wait_cap: float) -> None:
+        self.directory = directory
+        self.wait_cap = wait_cap
+        self._mutex = None
+
+    def __enter__(self):
+        def take():
+            mutex = Mutex(self.directory)
+            entered = mutex.__enter__()
+            self._mutex = mutex
+            return entered
+
+        return _patiently(take, self.wait_cap)
+
+    def __exit__(self, *exc):
+        return self._mutex.__exit__(*exc)
+
+
 # Consecutive PermissionErrors with no mutex path before the dir counts as unwritable. A pending
 # delete (Windows) clears within a few polls; a read-only dir never does.
 MUTEX_UNWRITABLE_AFTER = 5
@@ -346,6 +400,20 @@ def _dir_writable(directory: Path) -> bool:
     return True
 
 
+_SLOW_SAMPLER = None
+
+
+def _slow_keep(reason: str) -> bool:
+    """Whether this `slow` Mutex event is logged (1 in N per reason; fail-open: log it)."""
+    global _SLOW_SAMPLER
+    try:
+        if _SLOW_SAMPLER is None:
+            _SLOW_SAMPLER = _logs_mod().SlowSampler()
+        return _SLOW_SAMPLER.keep(reason)
+    except Exception:
+        return True
+
+
 class Mutex:
     """`mkdir $DIR/.mutex` plus an `owner` file. Stale when the owner is dead (or unreadable
     for over 5 s; age alone never condemns a live owner), or when the owner is this very process and it does not hold it; a stale one is
@@ -377,8 +445,8 @@ class Mutex:
             row = dict(row, v=LOG_VERSION, ts=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                        site=self.site, pid=os.getpid(), waited_s=round(self.waited, 3),
                        n_exists=self.n_exists, n_perm=self.n_perm)
-            with open(self.path.parent / "mutex.jsonl", "a", encoding="utf-8") as f:
-                f.write(json.dumps(row) + "\n")
+            _append_bytes(self.path.parent / "mutex.jsonl",
+                          (json.dumps(row) + "\n").encode("utf-8"))
         except Exception:
             pass
 
@@ -529,10 +597,15 @@ class Mutex:
                     hw.restore(self._boost)
                 self._boost = None
             if held >= MUTEX_TRACE_S or self.waited >= MUTEX_TRACE_S:
-                row = {"event": "slow", "held_s": round(held, 3), "boosted": self.boosted}
-                if self.steps is not None:
-                    row["steps"] = dict(self.steps.data)
-                self._trace(row)
+                # Sampled 1 in N per reason (held / waited): the log must not feed the convoy.
+                reason = "held" if held >= MUTEX_TRACE_S else "waited"
+                # A threshold lowered below the default is a debugging setup: keep every event.
+                if MUTEX_TRACE_S < 1.0 or _slow_keep(reason):
+                    row = {"event": "slow", "reason": reason, "held_s": round(held, 3),
+                           "boosted": self.boosted}
+                    if self.steps is not None:
+                        row["steps"] = dict(self.steps.data)
+                    self._trace(row)
 
     def _remove(self) -> None:
         # Windows refuses to delete `owner` while a waiter's _stale() has it open, and a dir
@@ -1128,14 +1201,42 @@ def _disk_sample(hc, directory: Path, force: bool = False) -> dict | None:
         return None
 
 
-def _wait_line(waited_s: float, position: int, hold: float | str | None) -> str:
-    """The 30 s stderr line of a queued request; `hold` is the disk busy % while the head is
-    held by the disk rule, or the text of the suite-cap rule, else None."""
+def _queued_line(position: int, hold: float | str | None) -> str:
+    """The one stderr line of a request entering the token queue; `hold` is the disk busy % while
+    the head is held by the disk rule, or the text of the suite-cap rule, else None."""
     if isinstance(hold, str):
         why = f"; {hold}"
     else:
         why = f"; disk busy {hold:.0f}%" if hold is not None else ""
-    return f"heavy: waiting {int(waited_s)}s, position {position} in the queue{why}\n"
+    return f"heavy: queued, position {position} in the queue{why} (see `heavy.py status`)\n"
+
+
+class WaitNotice:
+    """A request that has to wait says so once, and once more when it is admitted: nothing in
+    between, since every progress line wakes a waiting agent for no news. One request passes
+    several waits (cap, worktree lock, token, target slot); they share the two lines."""
+
+    def __init__(self) -> None:
+        self.since = None
+
+    def reset(self) -> None:
+        self.since = None
+
+    def queued(self, line: str) -> None:
+        if self.since is None:
+            self.since = time.time()
+            sys.stderr.write(line)
+
+    def admitted(self) -> None:
+        """Silent for a request that never had to wait."""
+        if self.since is None:
+            return
+        waited = time.time() - self.since
+        self.since = None
+        sys.stderr.write(f"heavy: admitted after {int(waited)}s in the queue\n")
+
+
+NOTICE = WaitNotice()
 
 
 def _probe_ttl() -> float:
@@ -1805,7 +1906,6 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
     t0 = time.time()
     qfile = queue_dir / f"{_prio_tag(rec['prio'])}-{arrival_ns or time.time_ns()}-{me}"
     queued = False
-    last_report = t0
     denials = DenialLog(directory)
     shadow = None
     dyn = False
@@ -1828,7 +1928,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
     own_torn = 0  # consecutive lock-free polls on which my own queue file did not parse
     last_why = None  # the refusal reasons last written into my queue entry
     try:
-        with Mutex(directory):
+        with _WaitMutex(directory, wait_cap):
             queue_dir.mkdir(parents=True, exist_ok=True)
             held_dir.mkdir(parents=True, exist_ok=True)
             _sweep_held_tmp(directory)
@@ -1916,7 +2016,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                   if probed or (fast and hc is not None) else None)
             if probed and pr is not None:
                 _auto_snapshot(hc, directory, pr, dk)
-            with (Mutex(directory) if need else _NoMutex()) as mx:
+            with (_WaitMutex(directory, wait_cap) if need else _NoMutex()) as mx:
               if need:
                 q_ents = _entries(queue_dir, alive=_alive_c)
                 all_held = _entries(held_dir, alive=_alive_c)
@@ -2025,7 +2125,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                                     adm["head_reserve_s"] = round(_head_waited_s(order))
                         except Exception:
                             fit, adm = (False, None) if bypass_pos else (static_fit, None)
-                        # Why the head is waiting, for the 30 s stderr line below.
+                        # Why the head is waiting, for the queued line below.
                         hold = None
                         if not fit and adm and adm.get("rule") == "disk":
                             hold = adm.get("disk_busy_pct")
@@ -2144,9 +2244,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                     f"test failure): in queue for {int(now - t0)}s (position {position}); nothing was "
                     "compiled - try again, re-run with the Bash tool timeout set to 600000\n")
                 return False, now - t0
-            if now - last_report >= 30:
-                last_report = now
-                sys.stderr.write(_wait_line(now - t0, position, hold))
+            NOTICE.queued(_queued_line(position, hold))
             time.sleep(bo.next(head=position <= 1 or cand or fast) if bo is not None else poll)
     finally:
         if queued:
@@ -2413,8 +2511,10 @@ def acquire_lock(directory: Path, h: str, rec: dict, wait_cap: float,
     `fail_on_hold` gives up at once when the holder is a `hold-worktree` session (a gate):
     it keeps the tree for its whole run, 30-50 min here, so an agent capped at 540 s can
     only wait nine minutes and leave with nothing (52 such exits in four days, 2026-10-06).
+    It applies only to a finite `wait_cap`: with no deadline the gate is simply waited out.
 
     `why`, when given, receives `waited_on` on a refusal: gate | estimate | lock."""
+    fail_fast = fail_on_hold and wait_cap != float("inf")
     lock, wdir = _lock_paths(directory, h)
     me = os.getpid()
     poll = _env_float("NUCLEOS_HEAVY_POLL_S", 0.5)
@@ -2425,7 +2525,6 @@ def acquire_lock(directory: Path, h: str, rec: dict, wait_cap: float,
     mine = (int(rec["prio"]), arrival)
     queued = False
     queued_reaped = False
-    last_report = t0
     last_holder = None
     est = None
     est_key = None
@@ -2461,7 +2560,7 @@ def acquire_lock(directory: Path, h: str, rec: dict, wait_cap: float,
                         torn = 0
                         if _alive_c(peek.get("pid"), peek.get("ctime")) and peek.get("pid") != me:
                             need = not wfile.exists()
-                            if fail_on_hold and not need:
+                            if fail_fast and not need:
                                 rem = wait_cap - (time.time() - t0)
                                 e = est_for(peek)
                                 need = bool(peek.get("hold")) or bool(
@@ -2474,7 +2573,7 @@ def acquire_lock(directory: Path, h: str, rec: dict, wait_cap: float,
                         need = False
                 except Exception:
                     need = True
-            with (Mutex(directory) if need else _NoMutex()) as mx:
+            with (_WaitMutex(directory, wait_cap) if need else _NoMutex()) as mx:
                 if need:
                     wdir.mkdir(parents=True, exist_ok=True)
                     if not queued_reaped:
@@ -2501,7 +2600,7 @@ def acquire_lock(directory: Path, h: str, rec: dict, wait_cap: float,
                         return True, time.time() - t0, arrival
                     if holder is not None:
                         last_holder = holder
-                    if holder is not None and holder.get("hold") and fail_on_hold:
+                    if holder is not None and holder.get("hold") and fail_fast:
                         sys.stderr.write(
                             f"heavy: this worktree is held by a gate run "
                             f"({_holder_line(holder, est_for(holder))}); nothing was compiled. A gate keeps its "
@@ -2513,7 +2612,7 @@ def acquire_lock(directory: Path, h: str, rec: dict, wait_cap: float,
                             why["waited_on"] = "gate"
                         return False, time.time() - t0, arrival
                     remaining = wait_cap - (time.time() - t0)
-                    if (fail_on_hold and holder is not None
+                    if (fail_fast and holder is not None
                             and not (holder.get("warm") or holder.get("agent") == "warm")
                             and est_for(holder) is not None and est_for(holder) > remaining):
                         # The log says the holder outlasts this call's whole wait: waiting only
@@ -2569,9 +2668,11 @@ def acquire_lock(directory: Path, h: str, rec: dict, wait_cap: float,
                 if why is not None:
                     why["waited_on"] = "lock"
                 return False, now - t0, arrival
-            if now - last_report >= 30:
-                last_report = now
-                sys.stderr.write(f"heavy: waiting {int(now - t0)}s for the worktree lock\n")
+            NOTICE.queued(
+                "heavy: queued, waiting for the worktree lock"
+                + (f" (held by {_holder_line(last_holder, est_for(last_holder))})"
+                   if last_holder else "")
+                + "\n")
             time.sleep(bo.next() if bo is not None else poll)
     finally:
         if queued:
@@ -4693,9 +4794,9 @@ def lease_slot_wait(directory: Path, worktree: str, cap: float, session: int | N
     """Blocking lease (for callers that hold no token): poll until a slot is free or `cap`
     seconds pass. Returns the lease, or None on timeout."""
     poll = _env_float("NUCLEOS_HEAVY_POLL_S", 0.5)
-    t0 = last = time.time()
+    t0 = time.time()
     while True:
-        got = try_lease_slot(directory, worktree, session=session)
+        got = _patiently(lambda: try_lease_slot(directory, worktree, session=session), cap)
         if got is not None:
             return got
         now = time.time()
@@ -4704,9 +4805,7 @@ def lease_slot_wait(directory: Path, worktree: str, cap: float, session: int | N
                              "nothing was compiled - try again, re-run with the Bash tool "
                              "timeout set to 600000\n")
             return None
-        if now - last >= 30:
-            last = now
-            sys.stderr.write(f"heavy: waiting {int(now - t0)}s for a free cargo target slot\n")
+        NOTICE.queued("heavy: queued, waiting for a free cargo target slot\n")
         time.sleep(poll)
 
 
@@ -5309,6 +5408,51 @@ def _cost_mod():
         return None
 
 
+def _admission_snapshot(directory: Path, rec: dict) -> dict | None:
+    """Queue depth and jobs already running at the instant the token was granted, for the
+    job's metric line. Two plain listdirs, no lock, never raises: None when unreadable."""
+    try:
+        adm = rec.get("adm") or {}
+        held_n = adm.get("held_n")
+        if not isinstance(held_n, int):
+            held_n = max(0, len(os.listdir(directory / "held")) - 1)  # minus this job
+        return {"queue_depth": len(os.listdir(directory / "queue")), "held_n": held_n}
+    except Exception:
+        return None
+
+
+def _logs_mod():
+    """Log rotation, slow-event sampling and the job metric line (scripts/heavy_logs.py), or
+    None: it must never stop a run."""
+    try:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import heavy_logs  # type: ignore
+
+        return heavy_logs
+    except Exception:
+        return None
+
+
+def _append_bytes(path: Path, data: bytes, *cap_env: str) -> None:
+    """One whole-line append to a state log, rotated by size first (>8 MiB: `.1`, keep 3)."""
+    def _write(p: Path, d: bytes) -> bool:
+        return os.name == "nt" and _append_whole_nt(p, d)
+
+    hl = _logs_mod()
+    if hl is not None:
+        hl.append_rotating(path, data, writer=_write, cap=hl.max_bytes(*cap_env))
+        return
+    if not _write(path, data):
+        fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT
+                     | getattr(os, "O_BINARY", 0), 0o666)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+
+
 def _anomaly_trigger(directory: Path, row: dict) -> None:
     """Spawn a detached `dev_anomalies.py tick` at most once per machine per ~15 minutes.
     Hot path is one stat of anomalies/last_tick. The lock is never released here: the spawned
@@ -5397,14 +5541,7 @@ def append_log(row: dict, directory: Path) -> None:
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / "log.jsonl"
         data = (json.dumps(row) + "\n").encode("utf-8")
-        if os.name == "nt" and _append_whole_nt(path, data):
-            return
-        fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT
-                     | getattr(os, "O_BINARY", 0), 0o666)
-        try:
-            os.write(fd, data)
-        finally:
-            os.close(fd)
+        _append_bytes(path, data)
     except Exception as exc:
         sys.stderr.write(f"heavy: could not write the log: {exc}\n")
 
@@ -5419,18 +5556,6 @@ class DenialLog:
         self._last_why = None
         self._last_ts = None
 
-    @staticmethod
-    def _rotate(path: Path) -> None:
-        """Keep one generation: at or over the cap (`NUCLEOS_HEAVY_DENIALS_MAX_BYTES`, default
-        1 MiB), `denials.jsonl` replaces `denials.jsonl.1`. Fails open: another broker may have
-        rotated first or hold the file open, and the append goes ahead either way."""
-        try:
-            cap = _env_float("NUCLEOS_HEAVY_DENIALS_MAX_BYTES", 1048576.0)
-            if path.stat().st_size >= cap:
-                os.replace(str(path), str(path) + ".1")
-        except OSError:
-            pass
-
     def note(self, cls, adm: dict, now: float | None = None) -> bool:
         try:
             now = time.time() if now is None else now
@@ -5442,14 +5567,8 @@ class DenialLog:
             self.directory.mkdir(parents=True, exist_ok=True)
             path = self.directory / "denials.jsonl"
             data = (json.dumps(row) + "\n").encode("utf-8")
-            self._rotate(path)
-            if not (os.name == "nt" and _append_whole_nt(path, data)):
-                fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT
-                             | getattr(os, "O_BINARY", 0), 0o666)
-                try:
-                    os.write(fd, data)
-                finally:
-                    os.close(fd)
+            # Rotated by size (8 MiB, keep 3; the env cap still overrides) before the append.
+            _append_bytes(path, data, "NUCLEOS_HEAVY_DENIALS_MAX_BYTES")
             self._last_why = why
             self._last_ts = now
             return True
@@ -5592,7 +5711,7 @@ def acquire_cap(directory: Path, agent: str, wait_cap: float) -> tuple[bool, flo
     poll = _env_float("NUCLEOS_HEAVY_POLL_S", 0.5)
     t0 = time.time()
     while True:
-        with Mutex(directory):
+        with _WaitMutex(directory, wait_cap):
             cap_dir.mkdir(parents=True, exist_ok=True)
             mine = [r for _, r in _entries(cap_dir)
                     if str(r.get("agent") or "").startswith(cap_prefix())]
@@ -5602,6 +5721,8 @@ def acquire_cap(directory: Path, agent: str, wait_cap: float) -> tuple[bool, flo
                 return True, time.time() - t0
         if time.time() - t0 >= wait_cap:
             return False, time.time() - t0
+        NOTICE.queued(f"heavy: queued, waiting for one of {cap_max()} in-flight places for "
+                      f"agents named {cap_prefix()}*\n")
         time.sleep(poll)
 
 
@@ -5610,6 +5731,16 @@ def release_cap(directory: Path) -> None:
         _unlink(directory / "cap" / str(os.getpid()))
     except OSError:
         pass
+
+
+def _broker_dead(exc: Exception) -> int:
+    """Say that the broker, not a deadline, ended the wait. The command never runs: outside the
+    budget is exactly where it must not go while the broker cannot count it."""
+    sys.stderr.write(
+        f"heavy: BROKER DEAD (exit {EXIT_BROKER_DEAD}, infra, not a build or test failure): "
+        f"{exc}; nothing was compiled. Check `heavy.py status` and the `.mutex` entry in the "
+        "broker state dir.\n")
+    return EXIT_BROKER_DEAD
 
 
 def leaf_run(args: list[str]) -> int:
@@ -5632,6 +5763,7 @@ def broker_run(args: list[str], held: bool = False) -> int:
     Fail-open: a cap that cannot be read or written never blocks the command. A nested call
     (under a token or a held worktree) takes no second place; its parent has one."""
     directory = None
+    NOTICE.reset()
     try:
         opts, argv = parse_args(args)
         agent = opts["agent"] or os.environ.get("NUCLEOS_HEAVY_AGENT")
@@ -5649,6 +5781,8 @@ def broker_run(args: list[str], held: bool = False) -> int:
                     f"agents named {cap_prefix()}*; nothing was compiled - try again, re-run "
                     "with the Bash tool timeout set to 600000\n")
                 return EXIT_QUEUE_TIMEOUT
+    except BrokerDead as exc:
+        return _broker_dead(exc)
     except Exception:
         directory = None
     try:
@@ -5796,6 +5930,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
     hit = False
     light = False  # admitted through the light lane (light/<pid>, no token)
     lease = None  # (k, slot dir, previous owner) of a leased target-dir pool slot
+    adm_snap = None  # queue depth and held count at the moment the token was granted
     root = None
     mark_seen(held)
     try:
@@ -5956,6 +6091,8 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                                      waited_on=why.get("waited_on", "lock"))
                         return EXIT_QUEUE_TIMEOUT
                     hit = registry_hit(directory, tdir, fp[2], root)
+            except BrokerDead:
+                raise
             except Exception as exc:
                 fp = None
                 hit = False
@@ -6069,6 +6206,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                 holding = True
                 if rec.get("lock"):
                     lock_hash = rec["lock"]["h"]  # taken by the admission
+                adm_snap = _admission_snapshot(directory, rec)
                 if not pool:
                     break
                 try:
@@ -6096,6 +6234,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                                      wait_token=max(0.0, time.time() - t_q - lock_waited),
                                      wait_slot=wait_slot + time.time() - t_sw)
                         return EXIT_QUEUE_TIMEOUT
+                    NOTICE.queued("heavy: queued, waiting for a free cargo target slot\n")
                     time.sleep(poll)
                 wait_slot += time.time() - t_sw
             wait_token = max(0.0, time.time() - t_q - lock_waited)
@@ -6113,6 +6252,8 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             t_s = time.time()
             try:
                 lease = lease_slot_wait(directory, wt, cap, held_session())
+            except BrokerDead:
+                raise
             except Exception as exc:
                 lease = None
                 pool = False
@@ -6213,13 +6354,22 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             row["session"] = session
         if eff_td:
             row["target_dir"] = _norm_td(eff_td)
+    except BrokerDead as exc:
+        _release_all(directory, lock_hash, holding, lease)
+        _drop_queued_entries(directory)  # a stale own entry would be a "twin" for the next request
+        return _broker_dead(exc)
     except MutexBusy as exc:
         # Contention on the broker's own mutex is not a broker bug: running the command here
         # would put it outside the budget exactly when the machine is loaded (2026-10-22).
         if lease is not None and env is not None:
             env.pop("CARGO_TARGET_DIR", None)
         _release_all(directory, lock_hash, holding, lease)
+        _drop_queued_entries(directory)
         waited = time.time() - t_start
+        if wait_max_s(opts["wait-max"], opts["agent"]) == float("inf"):
+            # No deadline to report: a mutex busy past its own wait, outside the queue loops
+            # that retry it, is a broker that stopped answering.
+            return _broker_dead(exc)
         sys.stderr.write(
             f"heavy: broker mutex busy for {int(waited)}s ({exc}); nothing was compiled - "
             "try again, re-run with the Bash tool timeout set to 600000\n")
@@ -6260,6 +6410,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         append_log(fallback_row, _safe_state_dir())
         return code
 
+    NOTICE.admitted()
     stop = mark_started(held)  # admitted: the unit's warm dir is in use from here on
     if stop is not None:
         _release_all(directory, lock_hash, holding, lease)
@@ -6368,6 +6519,14 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
     except Exception as exc:  # a full disk must never change the job's exit code
         sys.stderr.write(f"heavy: could not record the fingerprint: {exc}\n")
     _tail_save(tail, directory, row)
+    if holding and adm_snap is not None and not (nested or held or light):
+        try:  # the per-job metric line (spec 2026-12-06 3.5); observation only
+            _logs_mod().complete_metric(row, {
+                **adm_snap, "slot": lease[0] if lease else None,
+                "affinity_hit": (cand is not None and lease is not None and lease[0] == cand)
+                if pool else None})
+        except Exception:
+            pass
     append_log(row, directory)
     _anomaly_trigger(directory, row)
     if rec.get("dedup_key") and not (stalled or preempted or pressure):
@@ -6802,8 +6961,13 @@ def cmd_status() -> int:
     print(f"state: {d}  capacity: {capacity()}")
     order = _queue_order(_entries(d / "queue", reap=False), d)
     print(f"queue: {len(order)}")
-    for f, rec in order:
-        print(_line(rec, f"{_prio_label(_int_prio(rec.get('prio')))} age={_age(f)}"))
+    for pos, (f, rec) in enumerate(order, 1):
+        # `wait_why` is what the waiter last wrote about its own refusal; a waiter behind the
+        # head may never have evaluated one.
+        why = ",".join(str(w) for w in rec.get("wait_why") or []) or (
+            "behind_head" if pos > 1 else "capacity")
+        print(_line(rec, f"{_prio_label(_int_prio(rec.get('prio')))} pos={pos} why={why} "
+                         f"age={_age(f)}"))
     held = _entries(d / "held", reap=False)
     print(f"held: {len(held)}  weight: {sum(int(r.get('weight') or 1) for _, r in held)}")
     for f, rec in held:
@@ -6880,8 +7044,9 @@ def cmd_status() -> int:
         waiting = sorted(_entries(wdir, reap=False), key=lambda it: _wkey(it[0]))
         lock_lines.append(_line(rec, f"lock={lock.name[: -len('.lock')]} age={_age(lock, rec)} "
                                      f"waiters={len(waiting)} state={'live' if alive else 'dead'}"))
-        for f, wrec in waiting:
-            lock_lines.append(_line(wrec, f"  waiting {_prio_label(_wkey(f)[0])} age={_age(f)}"))
+        for pos, (f, wrec) in enumerate(waiting, 1):
+            lock_lines.append(_line(wrec, f"  waiting {_prio_label(_wkey(f)[0])} pos={pos} "
+                                          f"why=worktree_lock age={_age(f)}"))
     print(f"worktree locks: {len(locks)} (dead: {dead})")
     if reaped:
         print(f"reaped dead locks: {len(reaped)} ({', '.join(reaped)})")

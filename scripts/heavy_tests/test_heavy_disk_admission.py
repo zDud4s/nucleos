@@ -331,11 +331,12 @@ class HeavyHelpers(unittest.TestCase):
             self.assertIsNone(self.h._disk_sample(hc, tmp))
             hc.disk_probe.assert_called_once()
 
-    def test_wait_line_disk_suffix(self) -> None:
-        self.assertEqual(self.h._wait_line(35.4, 1, 97.2),
-                         "heavy: waiting 35s, position 1 in the queue; disk busy 97%\n")
-        line = self.h._wait_line(35, 2, None)
-        self.assertEqual(line, "heavy: waiting 35s, position 2 in the queue\n")
+    def test_queued_line_disk_suffix(self) -> None:
+        self.assertEqual(
+            self.h._queued_line(1, 97.2),
+            "heavy: queued, position 1 in the queue; disk busy 97% (see `heavy.py status`)\n")
+        line = self.h._queued_line(2, None)
+        self.assertEqual(line, "heavy: queued, position 2 in the queue (see `heavy.py status`)\n")
         self.assertNotIn("disk busy", line)
 
 

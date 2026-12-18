@@ -264,6 +264,9 @@ tests:
         - scripts/heavy_loadtest.py
         - scripts/heavy_loadtest_fastlane.py
         - scripts/heavy_dedup.py
+        - scripts/heavy_logs.py
+        - scripts/tests/test_heavy_logs.py
+        - scripts/tests/test_heavy_loadtest.py
         - scripts/tree_view.py
         - scripts/broker_view.py
         - scripts/dev_anomalies.py
@@ -290,6 +293,9 @@ tests:
         - scripts/heavy_loadtest.py
         - scripts/heavy_loadtest_fastlane.py
         - scripts/heavy_dedup.py
+        - scripts/heavy_logs.py
+        - scripts/tests/test_heavy_logs.py
+        - scripts/tests/test_heavy_loadtest.py
         - scripts/tree_view.py
         - scripts/broker_view.py
         - scripts/dev_anomalies.py
