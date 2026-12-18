@@ -75,4 +75,14 @@ describe("sumWaitingCount", () => {
   it("sums what was counted and treats a failed list as nothing", () => {
     expect(sumWaitingCount({ ...none, approvals: 2, git: 1, merges: 0 })).toBe(3);
   });
+
+  it("takes the daemon's de-duplicated total, never the overlapping legacy fields", () => {
+    // `git` already holds the owner merges and `approvals` the parked run's proposal.
+    expect(sumWaitingCount({ ...none, approvals: 2, git: 3, merges: 1, total: 4 })).toBe(4);
+    expect(sumWaitingCount({ ...none, git: 2, total: 0 })).toBe(0);
+  });
+
+  it("is no answer when the daemon could not total (a partial sum would lie)", () => {
+    expect(sumWaitingCount({ ...none, approvals: 2, total: null })).toBeUndefined();
+  });
 });

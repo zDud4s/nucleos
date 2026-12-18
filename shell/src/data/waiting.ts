@@ -211,16 +211,24 @@ export interface WaitingCountRead {
   merges: number | null;
   exclusions: number | null;
   git: number | null;
+  /** Counted by family with nothing twice (`git` holds the owner merges): the badge. `null` when a family failed. */
+  total?: number | null;
+  families?: Record<string, number | null>;
 }
 
 /**
- * The daemon's per-list counts summed the way `countWaitingDecisions` sums the lists.
+ * The badge number: the daemon's `total` when it sends one.
  *
- * A failed list is `null` and counts as nothing, as an `undefined` list does there; every list
- * failing is `undefined`, the same "no answer yet" that function returns.
+ * The legacy lists overlap (`git` includes owner merges, a parked run has its proposal), so summing
+ * them double-counts and the badge stops matching the items shown. `total: null` means a family
+ * failed to read, and a partial sum would lie, so that is "no answer". Without a `total` (an older
+ * daemon) the legacy lists are summed the way `countWaitingDecisions` sums the lists: a failed list
+ * counts as nothing and all failing is `undefined`.
  */
 export function sumWaitingCount(read: WaitingCountRead): number | undefined {
-  const values = Object.values(read);
+  if (read.total !== undefined) return read.total ?? undefined;
+  const { total: _total, families: _families, ...lists } = read;
+  const values = Object.values(lists);
   if (values.every((value) => value === null)) return undefined;
   return values.reduce<number>((sum, value) => sum + (value ?? 0), 0);
 }

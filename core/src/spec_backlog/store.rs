@@ -295,6 +295,7 @@ pub async fn set_extraction_result(
     if result.rows_affected() == 0 {
         return Err(StoreError::NotFound(format!("spec {spec_id}")));
     }
+    super::triage_rules::close_questions_of_spec(pool, spec_id, status).await?;
     Ok(())
 }
 
@@ -454,6 +455,7 @@ pub async fn set_audit_result(
             None => StoreError::NotFound(format!("spec {spec_id}")),
         });
     }
+    super::triage_rules::close_questions_of_spec(pool, spec_id, status).await?;
     Ok(())
 }
 

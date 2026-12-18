@@ -1,5 +1,5 @@
 //! What waits on a person, read once for `GET /waiting/*` and for the `waiting` stage of
-//! `GET /ops/snapshot`: five families, each thing counted once.
+//! `GET /ops/snapshot`: six families, each thing counted once.
 
 use std::collections::HashMap;
 
@@ -31,6 +31,18 @@ pub async fn count_owner_merges(pool: &sqlx::SqlitePool) -> sqlx::Result<usize> 
     Ok(count as usize)
 }
 
+/// Git requests an agent could not finish (`escalated`/`blocked`, unsettled). Owner merges are their
+/// own family, so a row is never in both: `/waiting/count`'s `git` field is the sum of the two.
+pub async fn count_vcs_escalations(pool: &sqlx::SqlitePool) -> sqlx::Result<usize> {
+    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM vcs_requests WHERE {}",
+        crate::execution::vcs::WANTS_A_PERSON_SQL
+    )))
+    .fetch_one(pool)
+    .await?;
+    Ok(count as usize)
+}
+
 /// An open tree decision: id, tree, node, question, when it was asked.
 type OpenDecision = (String, Option<String>, Option<String>, String, String);
 
@@ -46,13 +58,18 @@ async fn open_tree_decisions(
     )))
     .fetch_all(pool)
     .await?;
-    let open: Vec<OpenDecision> = sqlx::query_as(
-        "SELECT id, tree_id, node_id, question, at FROM decisions
-          WHERE status = ? ORDER BY at, id",
+    // The owner's one list (`/waiting/items` reads it too): open tree decisions AND open spec
+    // questions, so the badge cannot count fewer rows than the page shows.
+    let mut open: Vec<OpenDecision> = crate::spec_backlog::store::list_owner_decisions_by_status(
+        pool,
+        Some(crate::tree_job::decisions::STATUS_OPEN),
     )
-    .bind(crate::tree_job::decisions::STATUS_OPEN)
-    .fetch_all(pool)
-    .await?;
+    .await
+    .map_err(|error| sqlx::Error::Protocol(error.to_string()))?
+    .into_iter()
+    .map(|row| (row.id, row.tree_id, row.node_id, row.question, row.at))
+    .collect();
+    open.sort_by(|a, b| (&a.4, &a.0).cmp(&(&b.4, &b.0)));
     let mut own = Vec::new();
     let mut merged: HashMap<i64, Vec<String>> = HashMap::new();
     for decision in open {
@@ -94,7 +111,7 @@ pub struct WaitingItem {
     pub decision_ids: Vec<String>,
 }
 
-/// Every waiting thing of the five families, each once: what `/waiting/count` counts, listed.
+/// Every waiting thing of the six families, each once: what `/waiting/count` counts, listed.
 pub async fn list_waiting_items(pool: &sqlx::SqlitePool) -> sqlx::Result<Vec<WaitingItem>> {
     let mut items = Vec::new();
 
@@ -209,6 +226,30 @@ pub async fn list_waiting_items(pool: &sqlx::SqlitePool) -> sqlx::Result<Vec<Wai
             since,
             project_id: Some(project_id),
             decision_ids: merged.remove(&id).unwrap_or_default(),
+            ..Default::default()
+        });
+    }
+
+    let escalations: Vec<MergeRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id, project_id, json_extract(args, '$.source'), json_extract(args, '$.target'),
+                created_at
+           FROM vcs_requests WHERE {} ORDER BY id",
+        crate::execution::vcs::WANTS_A_PERSON_SQL
+    )))
+    .fetch_all(pool)
+    .await?;
+    for (id, project_id, source, target, since) in escalations {
+        items.push(WaitingItem {
+            family: "vcs_escalations",
+            id: id.to_string(),
+            title: format!(
+                "git request needs a person: {} into {}",
+                source.unwrap_or_default(),
+                target.unwrap_or_default()
+            ),
+            blocks: "nothing",
+            since,
+            project_id: Some(project_id),
             ..Default::default()
         });
     }

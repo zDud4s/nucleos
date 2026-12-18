@@ -31,6 +31,7 @@ use crate::tree_job::branch_dropped;
 pub enum Reason {
     SpecDone,
     SpecAbandoned,
+    SpecGone,
     Duplicate,
     StalePark,
     QueueLandConflict,
@@ -47,6 +48,7 @@ impl Reason {
         match self {
             Reason::SpecDone => "spec_done",
             Reason::SpecAbandoned => "spec_abandoned",
+            Reason::SpecGone => "spec_gone",
             Reason::Duplicate => "duplicate",
             Reason::StalePark => "stale_park",
             Reason::QueueLandConflict => "queue_land_conflict",
@@ -322,6 +324,21 @@ async fn close_questions_of_finished_specs(
         };
         if close_question(pool, &report.run_id, &id, reason, None).await? {
             report.closed(reason);
+        }
+    }
+    // A question whose spec row is missing (deleted, never rekeyed) can never be settled by a
+    // transition, so it would wait for ever.
+    let orphans: Vec<String> = sqlx::query_scalar(
+        "SELECT q.id FROM spec_questions q \
+         WHERE q.status = 'open' AND q.reopened_at IS NULL AND q.id LIKE 'sq-%' \
+         AND NOT EXISTS (SELECT 1 FROM specs s WHERE s.id = q.spec_id) \
+         ORDER BY q.created_at, q.id",
+    )
+    .fetch_all(pool)
+    .await?;
+    for id in orphans {
+        if close_question(pool, &report.run_id, &id, Reason::SpecGone, None).await? {
+            report.closed(Reason::SpecGone);
         }
     }
     Ok(())
@@ -751,6 +768,56 @@ mod tests {
         let listed = list_owner_decisions(&pool).await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, q_live);
+    }
+
+    #[tokio::test]
+    async fn an_audit_or_extraction_that_finishes_a_spec_closes_its_questions() {
+        let pool = crate::testdb::fresh_pool().await;
+        let audited = spec(&pool, "a.md").await;
+        let extracted = spec(&pool, "b.md").await;
+        let q_audited = add_question(&pool, &audited, "Q1?").await.unwrap();
+        let q_extracted = add_question(&pool, &extracted, "Q2?").await.unwrap();
+        let sha: String = sqlx::query_scalar("SELECT content_sha FROM specs WHERE id = ?")
+            .bind(&audited)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        store::set_audit_result(&pool, &audited, SpecStatus::Done, None, &sha)
+            .await
+            .unwrap();
+        store::set_extraction_result(
+            &pool,
+            &extracted,
+            crate::spec_backlog::model::SpecKind::Spec,
+            SpecStatus::Abandoned,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            status_of(&pool, "spec_questions", &q_audited).await,
+            "closed"
+        );
+        assert_eq!(
+            status_of(&pool, "spec_questions", &q_extracted).await,
+            "closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_question_whose_spec_row_is_gone_is_swept_once() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = spec(&pool, "a.md").await;
+        let q = add_question(&pool, &id, "Q?").await.unwrap();
+        sqlx::query("DELETE FROM specs WHERE id = ?")
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let first = run_rules(&pool, false).await.unwrap();
+        assert_eq!(first.closed.get("spec_gone"), Some(&1));
+        assert_eq!(status_of(&pool, "spec_questions", &q).await, "closed");
+        assert_eq!(run_rules(&pool, false).await.unwrap().total_closed(), 0);
     }
 
     #[tokio::test]

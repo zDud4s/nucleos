@@ -21096,6 +21096,65 @@ mod tests {
         crate::hooks::forget_asks_for_chat(chat);
     }
 
+    /// The badge and the pages share one source: an open spec-session question (`sq-*`) is listed by
+    /// `/waiting/items` and `/waiting/blocking`, so `/waiting/count` counts it, and an unsettled
+    /// escalated git row is in `total` as well as in the legacy `git` field.
+    #[tokio::test]
+    async fn the_waiting_count_equals_the_listing_per_family() {
+        let state = test_state().await;
+        let pool = state.pool.clone();
+        for (id, status) in [
+            ("sq-open-1", "open"),
+            ("sq-open-2", "open"),
+            ("sq-done", "answered"),
+            ("sq-closed", "closed"),
+        ] {
+            sqlx::query(
+                "INSERT INTO spec_questions (id, spec_id, question, status, created_at)
+                 VALUES (?, 'spec-a', 'Which?', ?, '2026-12-14T10:00:00Z')",
+            )
+            .bind(id)
+            .bind(status)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        decision_row(&pool, "d-open", "open").await;
+        vcs_row_in(&pool, "feat/a", "escalated").await;
+        vcs_row_in(&pool, "feat/b", "blocked").await;
+        vcs_row_in(&pool, "feat/c", "awaiting_owner").await;
+
+        let (_, counted) = waiting_call(&state, "GET", "/waiting/count").await;
+        let (_, blocking) = waiting_call(&state, "GET", "/waiting/blocking").await;
+        let (_, items) = waiting_call(&state, "GET", "/waiting/items").await;
+        let listed = blocking["items"].as_array().expect("items");
+        let in_family = |family: &str| listed.iter().filter(|i| i["family"] == family).count();
+
+        assert_eq!(counted["families"]["tree_decisions"], 3, "2 sq + 1 d-");
+        for family in [
+            "asks",
+            "proposals",
+            "runs_awaiting_approval",
+            "tree_decisions",
+            "vcs_owner_merges",
+            "vcs_escalations",
+        ] {
+            assert_eq!(
+                counted["families"][family].as_u64().unwrap() as usize,
+                in_family(family),
+                "{family}: count equals list"
+            );
+        }
+        assert_eq!(counted["total"].as_u64().unwrap() as usize, listed.len());
+        assert_eq!(counted["git"], 3);
+        assert_eq!(counted["families"]["vcs_escalations"], 2);
+        // The inbox shows the same rows the badge counts: 3 decisions + 3 git.
+        assert_eq!(
+            items["items"].as_array().expect("inbox items").len() as u64,
+            counted["total"].as_u64().unwrap()
+        );
+    }
+
     /// A pending ask written before a restart is counted again after the memory is lost and the
     /// rows are reloaded, and answering it stops the count.
     #[tokio::test]

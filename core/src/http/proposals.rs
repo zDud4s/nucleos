@@ -3,7 +3,7 @@
 use super::*;
 use crate::ops::waiting::{
     WaitingItem, count_owner_merges, count_runs_awaiting_approval, count_tree_decisions,
-    list_waiting_items,
+    count_vcs_escalations, list_waiting_items,
 };
 
 pub(super) fn routes() -> Router<AppState> {
@@ -132,6 +132,9 @@ pub(super) struct WaitingFamilies {
     pub(super) tree_decisions: Option<usize>,
     /// Merges in `awaiting_owner`.
     pub(super) vcs_owner_merges: Option<usize>,
+    /// Git requests left `escalated`/`blocked` and not settled. With `vcs_owner_merges` this is the
+    /// legacy `git` field, so every git row the page shows is inside `total`.
+    pub(super) vcs_escalations: Option<usize>,
 }
 
 /// A question a machine answered in a person's place.
@@ -237,12 +240,20 @@ async fn count_all_proposals(pool: &sqlx::SqlitePool) -> sqlx::Result<usize> {
 /// Only the number; the lists stay on the pages that draw them.
 pub(super) async fn get_waiting_count(State(state): State<AppState>) -> Json<WaitingCount> {
     let pool = &state.pool;
-    let (asks, proposals, runs_awaiting_approval, tree_decisions, vcs_owner_merges) = tokio::join!(
+    let (
+        asks,
+        proposals,
+        runs_awaiting_approval,
+        tree_decisions,
+        vcs_owner_merges,
+        vcs_escalations,
+    ) = tokio::join!(
         crate::hooks::count_pending_asks(pool),
         count_all_proposals(pool),
         count_runs_awaiting_approval(pool),
         count_tree_decisions(pool),
         count_owner_merges(pool),
+        count_vcs_escalations(pool),
     );
     let families = WaitingFamilies {
         asks: asks.ok(),
@@ -250,6 +261,7 @@ pub(super) async fn get_waiting_count(State(state): State<AppState>) -> Json<Wai
         runs_awaiting_approval: runs_awaiting_approval.ok(),
         tree_decisions: tree_decisions.ok(),
         vcs_owner_merges: vcs_owner_merges.ok(),
+        vcs_escalations: vcs_escalations.ok(),
     };
     let total = [
         families.asks,
@@ -257,6 +269,7 @@ pub(super) async fn get_waiting_count(State(state): State<AppState>) -> Json<Wai
         families.runs_awaiting_approval,
         families.tree_decisions,
         families.vcs_owner_merges,
+        families.vcs_escalations,
     ]
     .into_iter()
     .sum::<Option<usize>>();
