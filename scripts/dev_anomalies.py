@@ -300,21 +300,33 @@ def _fmt_rate(rate) -> str:
 def _drift(state, out, signal, label, metric, row, key, ts, entries):
     value = row.get(metric)
     samples = _baseline(entries, ts)
-    sig = state["signals"].get(f"{signal}|{key}")
+    spoke = _drift_step(state, out, signal, label, metric, row, ts, samples, value, key)
+    wt = row.get("worktree")
+    if isinstance(wt, str) and wt:
+        # Same baseline, but the streak is also counted per (series, worktree): one slow worktree
+        # fires while the series' fast runs elsewhere keep the series-wide streak at zero. When the
+        # series streak spoke on this very run the worktree one stays silent (one alert, not two).
+        _drift_step(state, out, signal, label, metric, row, ts, samples, value, f"{key}@{wt}",
+                    quiet_out=spoke)
+    if isinstance(value, (int, float)):
+        _push(entries, ts, value)
+
+
+def _drift_step(state, out, signal, label, metric, row, ts, samples, value, skey, quiet_out=False):
+    sig = state["signals"].get(f"{signal}|{skey}")
     verdict, reason, th = judge(value, samples, bool(sig and sig["firing"]))
     if th and th["median"] < DRIFT_MIN_MEDIAN_S:
         # near-zero baseline (runs that did no work, e.g. warm cache-hit): a ratio against it is noise
         verdict, reason = Verdict.Undecidable, f"baseline median {th['median']:.0f}s (< {DRIFT_MIN_MEDIAN_S:.0f}s)"
-    sig, speaks = _step(state, signal, key, verdict, reason, ts, STREAK, th or None,
+    sig, speaks = _step(state, signal, skey, verdict, reason, ts, STREAK, th or None,
                         src=row.get("src_state"))
-    if speaks:
+    if speaks and not quiet_out:
         first = (sig.get("since") or {}).get("src_state") or "?"
-        out.append(_alert(ts, signal, key,
+        out.append(_alert(ts, signal, skey,
                           f"{label} {metric} {value:.0f}s vs median {th['median']:.0f}s "
                           f"(x{value / max(th['median'], 1e-9):.1f}); sccache hit rate "
                           f"{_fmt_rate(_rate(row))}; first fired at src_state {str(first)[:10]}"))
-    if isinstance(value, (int, float)):
-        _push(entries, ts, value)
+    return speaks
 
 
 def _d2(state, out, row, key, ts, entries):
@@ -562,6 +574,68 @@ def _d9(state, out, now, extras):
         out.append(_alert(now, "disk", "volume", "dev disk: " + "; ".join(why)))
 
 
+INFLIGHT_MEDIAN_X = 3.0         # slow_inflight: elapsed above this many medians ...
+INFLIGHT_P90_X = 2.0            # ... and above this many p90s of the series
+
+
+def _inflight_limit(samples: list[float]) -> float | None:
+    """The line a running job must cross to be slow, or None when the baseline cannot say."""
+    if len(samples) < MIN_SAMPLES:
+        return None
+    th = thresholds(samples)
+    if th["median"] <= 0:
+        return None
+    return max(INFLIGHT_MEDIAN_X * th["median"], INFLIGHT_P90_X * th["p90"])
+
+
+def _inflight_job(state, out, job, now, live):
+    argv = job.get("argv")
+    start = job.get("start")
+    if not isinstance(argv, list) or not isinstance(start, (int, float)):
+        return
+    key = series_key({"kind": job.get("kind"), "argv": argv, "full": job.get("full")})
+    if key is None:
+        return
+    ser = state["series"].get(key) or {}
+    wt = str(job.get("worktree") or "?")
+    skey = f"{key}@{wt}#{job.get('pid')}"
+    live.add(skey)
+    elapsed = now - start
+    why = None
+    limit = _inflight_limit(_baseline(ser.get("run_s", []), now))
+    if limit is not None and elapsed > limit:
+        why = f"running {elapsed:.0f}s, limit {limit:.0f}s (3x median, 2x p90 of the series)"
+    prog = job.get("progress") if isinstance(job.get("progress"), dict) else {}
+    cs, td = prog.get("cpu_s"), prog.get("tests_done")
+    if why is None and isinstance(cs, (int, float)) and isinstance(td, int) and td > 0:
+        cl = _inflight_limit(_baseline(ser.get("cpu_per_test", []), now))
+        if cl is not None and cs / td > cl:
+            why = f"cpu_s {cs:.0f}s over {td} tests = {cs / td:.2f} s/test, limit {cl:.2f}"
+    verdict = Verdict.Firing if why else Verdict.Quiet
+    _, speaks = _step(state, "slow_inflight", skey, verdict, why or "within baseline", now, need=1)
+    if speaks:
+        out.append(_alert(now, "slow_inflight", skey,
+                          f"in-flight job `{_argv_text(argv)}` in worktree {wt} (pid {job.get('pid')}): {why}"))
+
+
+def _d10(state, out, now, extras):
+    """In-flight: a job still running far past its series' baseline. Observe only. A signal
+    resolves when its job leaves the broker's held set."""
+    jobs = (extras or {}).get("running")
+    if jobs is None:
+        return  # no reading of the broker: leave signals as they are
+    live: set = set()
+    for job in jobs:
+        try:
+            if isinstance(job, dict):
+                _inflight_job(state, out, job, now, live)
+        except Exception:
+            state["errors"] = state.get("errors", 0) + 1
+    for sig in state["signals"].values():
+        if sig["signal"] == "slow_inflight" and sig["firing"] and sig["series"] not in live:
+            sig.update(firing=False, streak=0, verdict=Verdict.Quiet.value, reason="job ended")
+
+
 def _process_row(state, out, row):
     ts = parse_ts(row.get("ts"))
     if ts is None:
@@ -578,6 +652,10 @@ def _process_row(state, out, row):
         return
     ser = state["series"].setdefault(key, {"cpu_s": [], "build_s": [], "test_s": [], "hit": [], "last": 0.0})
     ser["last"] = ts
+    _push(ser.setdefault("run_s", []), ts, row["run_s"])
+    td, cs = row.get("tests_done"), row.get("cpu_s")
+    if isinstance(td, int) and td > 0 and isinstance(cs, (int, float)) and cs > 0:
+        _push(ser.setdefault("cpu_per_test", []), ts, cs / td)
     # A script runner (the gate) is one long, mixed series: D7 covers the gate. The rest is split by
     # whether the run compiled, since a compiling run and a no-op one are different populations.
     if _tool_name(str(row.get("argv0") or (row.get("argv") or ["-"])[0])) not in _SHELLS:
@@ -629,7 +707,8 @@ def evaluate(rows: list[dict], state: dict | None, now: float | None = None,
         st["errors"] = st.get("errors", 0) + 1
     st["win"] = [w for w in st["win"] if w.get("ts", 0) >= now_t - WIN_KEEP_S]
     for det in (lambda: _d7(st, out, now_t), lambda: _d8(st, out, now_t, extras),
-                lambda: _d9(st, out, now_t, extras)):
+                lambda: _d9(st, out, now_t, extras),
+                lambda: _d10(st, out, now_t, extras)):
         try:
             det()
         except Exception:
@@ -779,8 +858,40 @@ def _default_db() -> str:
         os.environ.get("LOCALAPPDATA", ""), "nucleos", "NucleOS", "data", "nucleos.db")
 
 
-def _window_extras(now: float) -> dict:
+def read_running(base: Path) -> list[dict] | None:
+    """Jobs the broker holds now: `held/<pid>` (argv, worktree, kind; start = file mtime unless
+    `acquired`) plus `progress/<pid>` (cpu_s, tests_done). Read-only; None when unreadable."""
+    try:
+        files = list((base / "held").iterdir())
+    except OSError:
+        return None
+    jobs = []
+    for f in files:
+        try:
+            rec = json.loads(f.read_text(encoding="utf-8"))
+            if not isinstance(rec, dict) or not isinstance(rec.get("argv"), list):
+                continue
+            acq = rec.get("acquired")
+            start = acq if isinstance(acq, (int, float)) else f.stat().st_mtime
+            prog = {}
+            try:
+                p = json.loads((base / "progress" / f.name).read_text(encoding="utf-8"))
+                prog = p if isinstance(p, dict) else {}
+            except (OSError, ValueError):
+                pass
+            jobs.append({"pid": rec.get("pid"), "argv": rec["argv"], "kind": rec.get("kind"),
+                         "worktree": rec.get("worktree"), "start": start, "progress": prog})
+        except (OSError, ValueError):
+            continue
+    return jobs
+
+
+def _window_extras(now: float, base: Path | None = None) -> dict:
     extras: dict = {}
+    try:
+        extras["running"] = read_running(base or heavy_dir())
+    except Exception:
+        extras["running"] = None
     try:
         extras["tree_nodes"] = read_tree_nodes(_default_db(), now)
     except Exception:
@@ -802,7 +913,7 @@ def tick(base: Path | None = None, now: float | None = None) -> list[dict]:
         rows, cursor = read_new_rows(base / "log.jsonl", state["cursor"])
         if state["cursor"] == 0:  # first tick: only the baseline window matters
             rows = [r for r in rows if (parse_ts(r.get("ts")) or 0) >= now - BASELINE_MAX_AGE_S]
-        extras = {"denial_reasons": _denial_reasons(base, now - 3600), **_window_extras(now)}
+        extras = {"denial_reasons": _denial_reasons(base, now - 3600), **_window_extras(now, base)}
         new, alerts = evaluate(rows, state, now, emit_after=now - 86400, extras=extras)
         new["cursor"] = cursor
         save_state(adir, new)
@@ -833,7 +944,7 @@ def replay(base: Path | None, since_s: float, now: float | None = None) -> list[
     now = time.time() if now is None else now
     rows, _ = read_new_rows(base / "log.jsonl", 0)
     rows = [r for r in rows if (parse_ts(r.get("ts")) or 0) >= now - since_s - BASELINE_MAX_AGE_S]
-    _, alerts = evaluate(rows, None, now, emit_after=now - since_s, extras=_window_extras(now))
+    _, alerts = evaluate(rows, None, now, emit_after=now - since_s, extras={**_window_extras(now), "running": None})
     return alerts
 
 

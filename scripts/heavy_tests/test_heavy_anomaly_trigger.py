@@ -214,6 +214,64 @@ class AnomalyTriggerTests(unittest.TestCase):
         after = src[start:tail if tail != -1 else len(src)]
         self.assertIn("_anomaly_trigger(", after, "no trigger call after append_log in " + body[:60])
 
+    def test_missing_detector_is_reported_once_not_silently(self) -> None:
+        self.adir.mkdir(parents=True)
+        with mock.patch.object(Path, "is_file", lambda p: p.name != "dev_anomalies.py"), \
+                mock.patch.object(self.heavy.subprocess, "Popen") as popen:
+            self.heavy._anomaly_trigger(self.dir, {"exit": 0})
+            status = self.adir / "trigger.status"
+            self.assertTrue(status.is_file() or status.exists())
+            first = status.read_text(encoding="utf-8").splitlines()
+            self.lock.unlink(missing_ok=True)
+            self.heavy._anomaly_trigger(self.dir, {"exit": 0})
+        popen.assert_not_called()
+        self.assertEqual(len(first), 1)
+        self.assertIn("dev_anomalies.py", first[0])
+        self.assertEqual(status.read_text(encoding="utf-8").splitlines(), first)
+        self.assertFalse(self.lock.exists())
+
+    def test_spawn_error_is_reported_once(self) -> None:
+        self.adir.mkdir(parents=True)
+        with mock.patch.object(self.heavy.subprocess, "Popen", side_effect=OSError("boom")):
+            self.heavy._anomaly_trigger(self.dir, {"exit": 0})
+            self.heavy._anomaly_trigger(self.dir, {"exit": 0})
+        lines = (self.adir / "trigger.status").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("boom", lines[0])
+
+    def test_held_peak_loop_runs_the_trigger_during_a_job(self) -> None:
+        import threading
+
+        stop = threading.Event()
+        with mock.patch.object(self.heavy, "_anomaly_trigger") as trig, \
+                mock.patch.object(self.heavy, "_update_own_held", return_value=True):
+            stop.set()
+            self.heavy._watch_held_peak(self.dir, None, stop)
+        trig.assert_called_once()
+
+
+class StagedBrokerTests(unittest.TestCase):
+    def test_staged_broker_includes_dev_anomalies_and_its_imports(self) -> None:
+        import ast
+
+        heavy = load_module("heavy_staging_under_test", HEAVY)
+        self.addCleanup(sys.modules.pop, "heavy_staging_under_test", None)
+        staged = {p.name for p in SCRIPTS.glob("heavy*.py")} | set(heavy.STAGED_EXTRA)
+        self.assertIn("dev_anomalies.py", staged)
+        local = {p.stem for p in SCRIPTS.glob("*.py")}
+        for name in sorted(staged):
+            tree = ast.parse((SCRIPTS / name).read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    mods = [a.name.split(".")[0] for a in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    mods = [node.module.split(".")[0]]
+                else:
+                    continue
+                for mod in mods:
+                    if mod in local:
+                        self.assertIn(mod + ".py", staged, f"{name} imports {mod}, not staged")
+
 
 class TickReleasesLockTests(unittest.TestCase):
     def test_tick_removes_the_tick_lock(self) -> None:

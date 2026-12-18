@@ -3735,6 +3735,7 @@ def _watch_held_peak(directory: Path, job, stop: threading.Event, extra: dict | 
             pass
         if guard is not None:
             guard.tick()  # never raises
+        _anomaly_trigger(directory, {})  # a pass can run while a long job runs; one stat when fresh
         if stop.wait(interval):
             return
 
@@ -5462,6 +5463,26 @@ def _append_bytes(path: Path, data: bytes, *cap_env: str) -> None:
             os.close(fd)
 
 
+ANOMALY_REPORT_EVERY_S = 3600.0
+
+
+def _anomaly_report(adir: Path, message: str) -> None:
+    """Leave one line in `anomalies/trigger.status` when the detector cannot run (file missing or
+    spawn refused), at most once per ANOMALY_REPORT_EVERY_S (the file's mtime is the rate limit).
+    Observation only: never raises and never prints."""
+    try:
+        path = adir / "trigger.status"
+        try:
+            if time.time() - path.stat().st_mtime < ANOMALY_REPORT_EVERY_S:
+                return
+        except FileNotFoundError:
+            pass
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
+        path.write_text(f"{stamp} {message}\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
 def _anomaly_trigger(directory: Path, row: dict) -> None:
     """Spawn a detached `dev_anomalies.py tick` at most once per machine per ~15 minutes.
     Hot path is one stat of anomalies/last_tick. The lock is never released here: the spawned
@@ -5512,6 +5533,18 @@ def _anomaly_trigger(directory: Path, row: dict) -> None:
                     "stderr": errf if errf is not None else subprocess.DEVNULL, "close_fds": True}
         script = Path(__file__).resolve().parent / "dev_anomalies.py"
         argv = [sys.executable, str(script), "tick"]
+        if not script.is_file():
+            _anomaly_report(adir, f"detector missing: {script}")
+            try:
+                lock.unlink()
+            except Exception:
+                pass
+            if errf is not None:
+                try:
+                    errf.close()
+                except Exception:
+                    pass
+            return
         try:
             if os.name == "nt":
                 # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW leave the parent's
@@ -5525,7 +5558,8 @@ def _anomaly_trigger(directory: Path, row: dict) -> None:
                     subprocess.Popen(argv, creationflags=base, **kw)
             else:
                 subprocess.Popen(argv, start_new_session=True, **kw)
-        except Exception:
+        except Exception as exc:
+            _anomaly_report(adir, f"detector spawn failed: {type(exc).__name__}: {exc}")
             try:
                 lock.unlink()
             except Exception:
@@ -7366,6 +7400,13 @@ def main(argv: list[str]) -> int:
 # Staged versions older than this, other than the current one, are pruned.
 STAGED_KEEP_S = 86400.0
 
+# Modules staged besides `heavy*.py`: the anomaly detector the broker spawns from its own directory
+# (`_anomaly_trigger`) and every local module those files import. A staged broker without them
+# runs with no detector at all. test_staged_broker_includes_dev_anomalies_and_its_imports keeps
+# this list closed over local imports.
+STAGED_EXTRA = ("dev_anomalies.py", "tree_autonomy_rate.py", "tree_view.py",
+                "broker_view.py")
+
 
 def _staged_broker() -> Path | None:
     """The master version of the broker, staged under `<dev home>/run/broker/<stamp>/`, or None to
@@ -7375,7 +7416,8 @@ def _staged_broker() -> Path | None:
     to run its own `scripts/heavy.py`, so a broker fix reached a session only once its branch
     merged master, and sessions on different versions shared one queue. Now every copy forwards
     to master's, staged from the git objects (never a checkout), so it is refreshed by the first
-    run after a land and needs no daemon. The staged files are master's `scripts/heavy*.py`, read
+    run after a land and needs no daemon. The staged files are master's `scripts/heavy*.py` plus
+    STAGED_EXTRA (the anomaly detector and its local imports), read
     from master itself, so a module master adds later is staged too. A version is a directory
     written once and renamed into place, so a refresh never touches a version already in use.
 
@@ -7400,8 +7442,8 @@ def _staged_broker() -> Path | None:
             meta, _, name = line.partition("	")
             parts = meta.split()
             base = name.rsplit("/", 1)[-1]
-            if (len(parts) == 3 and parts[1] == "blob" and base.startswith("heavy")
-                    and base.endswith(".py")):
+            if (len(parts) == 3 and parts[1] == "blob" and base.endswith(".py")
+                    and (base.startswith("heavy") or base in STAGED_EXTRA)):
                 blobs[base] = parts[2]
         if "heavy.py" not in blobs:
             return None
