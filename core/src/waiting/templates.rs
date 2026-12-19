@@ -154,10 +154,62 @@ pub fn fence_payload(question: &str, files: &[String], run_id: Option<u64>) -> O
     }))
 }
 
+/// Answer a "Try again" choice sends: the node runs again and its branch is merged anew.
+pub const RETRY_ANSWER: &str = "Try the merge again.";
+
+/// Choice id of "Drop branch": `choose` answers it through `decisions::answer_dropping`.
+pub const DROP_CHOICE: &str = "drop";
+
+/// Answer a "Drop branch" choice records on the decision.
+pub const DROP_ANSWER: &str = "drop the branch";
+
+/// Whether `question` is the park `merge_recovery::on_not_merged` writes for a merge that failed.
+pub fn is_merge_failed_park(question: &str) -> bool {
+    question.starts_with("The merge of branch ") && question.contains(" failed")
+}
+
+/// The payload of a merge-failed park: "Try again" and "Drop branch".
+pub fn merge_failed_payload(question: &str, run_id: Option<u64>) -> Option<Value> {
+    if !is_merge_failed_park(question) {
+        return None;
+    }
+    let choices = vec![
+        Choice {
+            id: "retry".to_owned(),
+            label: "Try again".to_owned(),
+            past: "Retrying".to_owned(),
+            consequence: "The merge is tried again.".to_owned(),
+            tone: Tone::Affirm,
+            is_proposal: false,
+            answer: Some(RETRY_ANSWER.to_owned()),
+        },
+        Choice {
+            id: DROP_CHOICE.to_owned(),
+            label: "Drop branch".to_owned(),
+            past: "Dropped".to_owned(),
+            consequence: "The branch is abandoned and nothing of it lands.".to_owned(),
+            tone: Tone::Neutral,
+            is_proposal: false,
+            answer: Some(DROP_ANSWER.to_owned()),
+        },
+    ];
+    Some(json!({
+        "cause": question,
+        "impact": Impact { text: "Parked until you answer".to_owned(), blocks: true },
+        "choices": choices,
+        "answerable": true,
+        "answer_consequence": "Give the leaf a different instruction.",
+        "links": run_links(run_id),
+    }))
+}
+
 /// The payload a known free-text template implies, for a decision stored without one (§S4.3 b).
-/// Today only the fence refusal has a template; the land-owner merge is fused with its queue request
-/// in `item_build::land_owner_item` and needs none.
+/// The fence refusal and the failed merge have a template; the land-owner merge is fused with its
+/// queue request in `item_build::land_owner_item` and needs none.
 pub fn recognise(question: &str, run_id: Option<u64>) -> Option<Value> {
+    if is_merge_failed_park(question) {
+        return merge_failed_payload(question, run_id);
+    }
     if !is_fence_park(question) {
         return None;
     }
@@ -177,6 +229,8 @@ pub fn restore_answers(choices: &mut [Choice]) {
         choice.answer = match choice.id.as_str() {
             "widen" => Some(WIDEN_ANSWER.to_owned()),
             "revert" => Some(REVERT_ANSWER.to_owned()),
+            "retry" => Some(RETRY_ANSWER.to_owned()),
+            DROP_CHOICE => Some(DROP_ANSWER.to_owned()),
             _ => None,
         };
     }
@@ -269,6 +323,22 @@ mod tests {
         restore_answers(&mut choices);
         assert_eq!(choices[0].answer.as_deref(), Some(WIDEN_ANSWER));
         assert_eq!(choices[1].answer.as_deref(), Some(REVERT_ANSWER));
+    }
+
+    #[test]
+    fn a_failed_merge_park_offers_try_again_and_drop_branch() {
+        let question = "The merge of branch api failed: Automatic merge failed";
+        assert!(is_merge_failed_park(question));
+        assert!(!is_merge_failed_park(REFUSAL));
+        let p = recognise(question, None).unwrap();
+        let mut choices: Vec<Choice> = serde_json::from_value(p["choices"].clone()).unwrap();
+        let labels: Vec<&str> = choices.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, ["Try again", "Drop branch"]);
+        choices.iter_mut().for_each(|c| c.answer = None);
+        restore_answers(&mut choices);
+        assert_eq!(choices[0].answer.as_deref(), Some(RETRY_ANSWER));
+        assert_eq!(choices[1].id, DROP_CHOICE);
+        assert_eq!(choices[1].answer.as_deref(), Some(DROP_ANSWER));
     }
 
     #[tokio::test]

@@ -140,6 +140,18 @@ pub async fn choose(state: &AppState, id: &str, choice_id: &str) -> Result<(), R
                 .answer
                 .as_deref()
                 .ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "this choice carries no answer"))?;
+            if choice.id == super::templates::DROP_CHOICE && raw.starts_with("d-") {
+                // "Drop branch": the existing drop path of `POST /decisions/{id}`, no relaunch.
+                return crate::tree_job::decisions::answer_dropping(
+                    &state.pool,
+                    raw,
+                    text,
+                    "shell",
+                )
+                .await
+                .map(|_| ())
+                .map_err(|error| Refusal::from(AnswerError::from(error)));
+            }
             answer_decision(state, raw, text).await
         }
         Target::Proposal(number) => choose_proposal(state, number, choice_id).await,
