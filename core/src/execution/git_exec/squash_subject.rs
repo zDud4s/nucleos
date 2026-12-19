@@ -76,9 +76,10 @@ fn choose(tree: Option<Tree>, branch: &str, work: &[String]) -> String {
     let tree = tree.unwrap_or_default();
     // Without a tree `title` is `None`, so only a real spec-less tree is named here.
     let own_title = tree.title.as_deref().filter(|_| !tree.has_spec);
-    own_title
-        .and_then(|title| english(title, ""))
-        .or_else(|| from_work(work))
+    // A feat/fix work subject beats a plain title: a ticket title is a sentence, often cut short.
+    from_work(work, true)
+        .or_else(|| own_title.and_then(|title| english(title, "")))
+        .or_else(|| from_work(work, false))
         .or_else(|| {
             [&tree.title, &tree.purpose]
                 .into_iter()
@@ -167,14 +168,28 @@ fn conventional(text: &str) -> String {
     if is_conventional(text) {
         return text.to_owned();
     }
-    if text.to_ascii_lowercase().starts_with("fix ticket #")
-        && let Some((_, rest)) = text.split_once(':')
+    if let Some(rest) = ticket_prefix_rest(text)
         && !rest.trim().is_empty()
     {
         return format!("fix: {}", lower_first_word(rest.trim()));
     }
     let verb = text.split_whitespace().next().unwrap_or_default();
     format!("{}: {}", type_of_verb(verb), lower_first_word(text))
+}
+
+/// What follows a `Fix ticket [#]N:` prefix (the `#` and spaces optional), or `None` without one.
+fn ticket_prefix_rest(text: &str) -> Option<&str> {
+    let head = text.get(.."fix ticket".len())?;
+    if !head.eq_ignore_ascii_case("fix ticket") {
+        return None;
+    }
+    let after = text["fix ticket".len()..].trim_start();
+    let after = after.strip_prefix('#').unwrap_or(after).trim_start();
+    let digits = after.chars().take_while(char::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    after[digits..].trim_start().strip_prefix(':')
 }
 
 /// At most `room` characters of `text`, ending on a word boundary when there is one.
@@ -211,8 +226,8 @@ fn fallback(branch: &str) -> String {
         .collect()
 }
 
-/// The first `feat`/`fix` work subject, else the first one, counting the others.
-fn from_work(work: &[String]) -> Option<String> {
+/// The first `feat`/`fix` work subject, else (unless `typed_only`) the first one, counting the others.
+fn from_work(work: &[String], typed_only: bool) -> Option<String> {
     let mut seen = HashSet::new();
     let lines: Vec<&str> = work
         .iter()
@@ -226,7 +241,7 @@ fn from_work(work: &[String]) -> Option<String> {
                 .iter()
                 .any(|kind| line.starts_with(kind))
         })
-        .or_else(|| lines.first())?;
+        .or_else(|| lines.first().filter(|_| !typed_only))?;
     let suffix = match lines.len() - 1 {
         0 => String::new(),
         more => format!(" (+{more} more)"),
@@ -310,9 +325,60 @@ mod tests {
     async fn a_tree_without_a_spec_uses_its_title() {
         let pool = crate::testdb::fresh_pool().await;
         tree(&pool, "Name landings in English\nsecond line").await;
-        let subject =
-            landing_subject(Some(&pool), "alpha", "feat/x", &work(&["feat: add a"])).await;
+        let subject = landing_subject(Some(&pool), "alpha", "feat/x", &work(&["wip"])).await;
         assert_eq!(subject, "chore: name landings in English");
+        // A feat/fix work subject outranks the title.
+        let typed = landing_subject(Some(&pool), "alpha", "feat/x", &work(&["feat: add a"])).await;
+        assert_eq!(typed, "feat: add a");
+    }
+
+    #[test]
+    fn a_fix_ticket_prefix_without_hash_is_dropped() {
+        for (text, want) in [
+            (
+                "Fix ticket 1074: test_real_hooks: commit blocked by conventional-commit",
+                "fix: test_real_hooks: commit blocked by conventional-commit",
+            ),
+            (
+                "Fix ticket 1060: Slot-count test still expects 4; phase 4 makes the",
+                "fix: slot-count test still expects 4; phase 4 makes the",
+            ),
+            ("Fix ticket # 7 : Cap rows.", "fix: cap rows"),
+            ("fix ticket #7: Cap rows", "fix: cap rows"),
+        ] {
+            assert_eq!(conventional(text), want, "{text}");
+        }
+        assert_eq!(conventional("Fix ticketing"), "fix: fix ticketing");
+    }
+
+    #[test]
+    fn a_conventional_work_subject_beats_a_plain_goal_title() {
+        let titled = |title: &str| Tree {
+            title: Some(title.to_owned()),
+            purpose: None,
+            has_spec: false,
+        };
+        let fixed = work(&["fix(shell): drop the duplicate /operation detail route"]);
+        for title in [
+            "Make master green again (ticket 906)",
+            "Fix ticket 1060: Slot-count test still expects 4; phase 4 makes the",
+            "Fix ticket 1074: test_real_hooks: commit blocked by conventional-commit",
+        ] {
+            assert_eq!(
+                choose(Some(titled(title)), "fix/x", &fixed),
+                "fix(shell): drop the duplicate /operation detail route",
+                "{title}"
+            );
+        }
+        // Without a typed work subject the title still names the commit.
+        assert_eq!(
+            choose(
+                Some(titled("Make master green again (ticket 906)")),
+                "fix/x",
+                &work(&["tidy"])
+            ),
+            "chore: make master green again (ticket 906)"
+        );
     }
 
     #[test]
