@@ -428,6 +428,31 @@ class LockTests(unittest.TestCase):
         self.assertEqual(self.finish(hp)[0], 7)
         self.assertTrue(wait_for(lambda: not self.lock_files()), "lock left behind")
 
+    def test_hold_worktree_keeps_a_vip_env_priority(self) -> None:
+        # The daemon exports VIP for postgate/bisect units; the held session keeps it.
+        hv = self.hold("hv", self.repo_a, NUCLEOS_HEAVY_PRIO="-1")
+        self.assert_started("hv")
+        self.assertEqual(self.read("hv.prio_env"), "-1")
+        self.stop("hv")
+        self.assertEqual(self.finish(hv)[0], 0)
+        self.assertTrue(wait_for(lambda: not self.lock_files()), "lock left behind")
+
+    def test_hold_worktree_explicit_prio_beats_a_vip_env_priority(self) -> None:
+        hx = self.hold("hx", self.repo_a, prio=2, NUCLEOS_HEAVY_PRIO="-1")
+        self.assert_started("hx")
+        self.assertEqual(self.read("hx.prio_env"), "2")
+        self.stop("hx")
+        self.assertEqual(self.finish(hx)[0], 0)
+        self.assertTrue(wait_for(lambda: not self.lock_files()), "lock left behind")
+
+    def test_hold_worktree_ignores_a_non_vip_env_priority(self) -> None:
+        hn = self.hold("hn", self.repo_a, NUCLEOS_HEAVY_PRIO="2")
+        self.assert_started("hn")
+        self.assertEqual(self.read("hn.prio_env"), "0")
+        self.stop("hn")
+        self.assertEqual(self.finish(hn)[0], 0)
+        self.assertTrue(wait_for(lambda: not self.lock_files()), "lock left behind")
+
     def test_an_agent_behind_a_gate_hold_fails_fast(self) -> None:
         # A gate (`hold-worktree`) keeps its worktree for its whole run, 30-50 min on this
         # repo; an agent's call is capped at 540 s, so waiting behind one can only end in exit

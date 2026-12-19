@@ -3,8 +3,10 @@
 //! A unit is **stalled** when, for a whole window, its process tree used next to no CPU and wrote no
 //! output. Time spent queued is not counted, neither for the window nor for the ceiling: the heavy
 //! broker and `gates.sh`'s build slot say they are waiting, and each such line excuses the time
-//! until the next one is due. A compile may run outside the tree (an sccache server), so a unit
-//! whose last line is cargo's build progress gets a longer window.
+//! until the next one is due. The broker's one-off `heavy: queued` line excuses until the next
+//! line of any kind (`heavy: admitted ...` ends it), but for at most `QUEUE_EXCUSE_MAX`, so a
+//! wedged broker cannot hold a unit forever. A compile may run outside the tree (an sccache
+//! server), so a unit whose last line is cargo's build progress gets a longer window.
 
 use std::io::Write;
 use std::path::Path;
@@ -26,6 +28,10 @@ const BUILD_STRETCH: u32 = 3;
 const WAIT_CREDIT: Duration = Duration::from_secs(90);
 /// Printed once, then nothing until the other run's result: excused until the next line.
 const FOLLOWING: &str = "heavy: waiting for the result of queued run";
+/// Printed once on entering the queue, then silent until `heavy: admitted`: excused like FOLLOWING.
+const QUEUED: &str = "heavy: queued";
+/// Heavy's queue waits indefinitely without `--wait-max`; this bounds the excuse for a wedged broker.
+const QUEUE_EXCUSE_MAX: Duration = Duration::from_secs(4 * 60 * 60);
 const WAITING: [&str; 2] = ["heavy: waiting", "build-slot: waiting"];
 const BUILDING: [&str; 4] = ["Compiling", "Building", "Checking", "Blocking waiting"];
 /// A tree using less than 1/200 of one core over the window is idle.
@@ -73,6 +79,8 @@ struct State {
     cpu: Duration,
     waiting_until: Option<Instant>,
     following: bool,
+    /// When the current `heavy: queued` line was read; any other line clears it.
+    queued_since: Option<Instant>,
     queued: Duration,
     line: Vec<u8>,
     building: bool,
@@ -92,6 +100,7 @@ impl State {
         let text = text.trim();
         if !text.is_empty() {
             self.following = text.starts_with(FOLLOWING);
+            self.queued_since = text.starts_with(QUEUED).then_some(now);
             self.waiting_until = WAITING
                 .iter()
                 .any(|prefix| text.starts_with(prefix))
@@ -132,6 +141,7 @@ impl StallWatch {
                 cpu: Duration::ZERO,
                 waiting_until: None,
                 following: false,
+                queued_since: None,
                 queued: Duration::ZERO,
                 line: Vec::new(),
                 building: false,
@@ -177,7 +187,10 @@ impl StallWatch {
         if let Some(cpu) = cpu {
             state.cpu = cpu;
         }
-        if state.following || state.waiting_until.is_some_and(|until| now < until) {
+        let queued_line = state
+            .queued_since
+            .is_some_and(|since| now.saturating_duration_since(since) < QUEUE_EXCUSE_MAX);
+        if state.following || queued_line || state.waiting_until.is_some_and(|until| now < until) {
             state.queued += since_last;
             state.alive(now);
             return false;
@@ -357,6 +370,49 @@ mod tests {
             start,
         );
         assert_eq!(idle_until_killed(&watch, start, 10, 3000), None);
+    }
+
+    #[test]
+    fn a_queued_line_excuses_the_ceiling_until_admitted() {
+        let start = Instant::now();
+        let watch = watch(60, 300, start);
+        watch.output_at(b"heavy: queued, position 3 in the queue\n", start);
+        // Far past the ceiling and the window, with no further line: never killed.
+        assert_eq!(idle_until_killed(&watch, start, 10, 3000), None);
+        watch.output_at(
+            b"heavy: admitted after 3000s in the queue\n",
+            start + SECOND * 3000,
+        );
+        // Admitted: the window applies again.
+        let killed = idle_until_killed(&watch, start, 3010, 3200);
+        assert!(killed.is_some_and(|second| second <= 3000 + 60 + 10));
+    }
+
+    #[test]
+    fn a_queued_line_excuse_ends_at_the_cap() {
+        let start = Instant::now();
+        let watch = watch(60, 300, start);
+        watch.output_at(b"heavy: queued, position 3 in the queue\n", start);
+        let cap = QUEUE_EXCUSE_MAX.as_secs();
+        assert_eq!(idle_until_killed(&watch, start, 10, cap - 10), None);
+        let killed = idle_until_killed(&watch, start, cap, cap + 300);
+        assert!(killed.is_some_and(|second| (cap..=cap + 60 + 10).contains(&second)));
+    }
+
+    #[test]
+    fn a_new_queued_line_after_admission_excuses_again() {
+        let start = Instant::now();
+        let watch = watch(60, 300, start);
+        watch.output_at(b"heavy: queued, position 1 in the queue\n", start);
+        watch.output_at(
+            b"heavy: admitted after 5s in the queue\n",
+            start + SECOND * 5,
+        );
+        watch.output_at(
+            b"heavy: queued, waiting for a build slot\n",
+            start + SECOND * 10,
+        );
+        assert_eq!(idle_until_killed(&watch, start, 20, 3000), None);
     }
 
     #[test]

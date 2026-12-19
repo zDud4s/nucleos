@@ -5978,8 +5978,11 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
     mark_seen(held)
     try:
         if held:
-            # hold-worktree: the session's priority is --prio, default 0 (never the env's).
-            prio = _int_prio(opts["prio"], 0)
+            # hold-worktree: the session's priority is --prio, default 0. The env's priority is
+            # ignored except VIP: the daemon sets it for postgate/bisect units, whose gate is
+            # held through `hold-worktree` without a --prio, and must not wait behind the queue.
+            env_prio = _int_prio(os.environ.get("NUCLEOS_HEAVY_PRIO"), 0)
+            prio = _int_prio(opts["prio"], env_prio if env_prio == VIP_PRIO else 0)
         else:
             prio = _int_prio(opts["prio"] or os.environ.get("NUCLEOS_HEAVY_PRIO"), 1)
         weight, kind = 1, opts["kind"] or "auto"
