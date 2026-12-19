@@ -29,12 +29,19 @@ pub(super) const GATE_ATTEMPTS: i64 = ladder::retry_cap(Kind::Gate) + 1;
 pub(super) const GATE_FAILURES: &str = "gate_failures";
 /// Landings of one job that may fail in the queue or be refused before the owner is asked: the
 /// first, and the ladder's retries of it. The landing queue paces its own retries, and there is no
-/// per-job "not before" for them, so this kind has no backoff of its own.
-/// `final_verify` and `superseded` (outside this change) still use it as the default.
+/// per-job "not before" for them, so this kind has no backoff of its own. The code here reads the
+/// project's value ([`land_cap`]); `superseded` still counts with this default.
 pub(super) const LAND_ATTEMPTS: i64 = ladder::retry_cap(Kind::Land) + 1;
-/// The landings the project allows (`land_attempts` of its `speed.yaml`), read per call.
+
+/// The landings the project allows (`land_attempts` of its `speed.yaml`, else the spec's default),
+/// read per call: landings of one job that may fail before the diagnose run and the owner.
 pub(super) fn land_cap(job: &TreeJob) -> i64 {
     AutonomyLimits::load(&job.manifest.project_root).land_attempts
+}
+
+/// The same value as [`land_cap`], under the name the final verify and its tests use.
+pub(super) fn land_limit(job: &TreeJob) -> i64 {
+    land_cap(job)
 }
 /// The key of `Manifest.extra` that counts them: `{count, at, reason, decision_id?}`.
 pub(super) const LAND_ATTEMPTS_KEY: &str = "land_attempts";
@@ -117,6 +124,8 @@ pub(super) fn is_load_reason(reason: &str) -> bool {
         "pool timed out",
         "broker is full",
         "broker full",
+        "queue full",
+        "queue is full",
         "disk pressure",
         "disk-pressure",
         "failed to spawn",
@@ -245,28 +254,6 @@ pub(crate) fn infrastructure_failure(output: &str) -> Option<String> {
     )
 }
 
-/// The key of `Branch.extra` counting the gates in a row whose units the heavy broker never measured
-/// (exit 75 queue timeout or 76 stall, after the executor's own requeues).
-pub(super) const GATE_INFRA_RETRIES: &str = "gate_infra_retries";
-/// How long a gate waits before it is re-submitted after the 1st, 2nd and 3rd such answer; the 4th
-/// parks. Short and growing: the broker's own queue wait (up to an hour) has already been spent.
-pub(super) const INFRA_RETRY_DELAYS_SECS: [u64; 3] = [60, 180, 540];
-
-/// The wait before the next gate after `retries` earlier broker-unmeasured answers; `None` once the
-/// allowance is spent and the answer is a park.
-pub(super) fn infra_delay(retries: i64) -> Option<Duration> {
-    usize::try_from(retries)
-        .ok()
-        .and_then(|at| INFRA_RETRY_DELAYS_SECS.get(at))
-        .map(|secs| Duration::from_secs(*secs))
-}
-
-/// Whether a reason for an unmeasured gate is the heavy broker giving up on a unit
-/// (`verify::scope_gate::scope_outcome` on an `infra` unit), as opposed to load in general.
-pub(super) fn is_broker_unmeasured(reason: &str) -> bool {
-    reason.starts_with(crate::verify::runs::INFRA_MARKER) && reason.contains("heavy broker")
-}
-
 /// Whether the findings of a gate recorded as red say the machine, not the code, ended it: a
 /// broker that gave up (exit 75) or killed a stalled command (exit 76), a pool timeout, or cargo
 /// failing with no diagnostic. A finding that names a compiler error, a panic or a failed test is
@@ -365,7 +352,6 @@ pub(super) fn infra_red_step(
 }
 
 fn clear_load_wait(extra: &mut BTreeMap<String, Value>) {
-    extra.remove(GATE_INFRA_RETRIES);
     extra.remove(GATE_LOAD_WAITS);
     extra.remove(GATE_BACKOFF_UNTIL);
     extra.remove(GATE_LOAD_REASON);
@@ -380,7 +366,8 @@ fn clear_load_wait(extra: &mut BTreeMap<String, Value>) {
 pub(super) enum LoadStep {
     /// Wait this long, then gate again.
     Wait(Duration),
-    /// The accumulated wait would pass [`GATE_LOAD_CAP_SECS`]: ask the owner.
+    /// The accumulated wait would pass [`GATE_LOAD_CAP_SECS`]: stop waiting (the gate's counted
+    /// ladder for an unmeasured gate, the park for an infrastructure red or a time ceiling).
     CapReached,
 }
 
@@ -395,6 +382,13 @@ pub(super) fn load_step(waits: i64, waited_secs: i64) -> LoadStep {
         // No agent can diagnose a starved gate, so the rung after the retries is the park.
         Step::Diagnose | Step::Park => LoadStep::CapReached,
     }
+}
+
+/// Whether a starved gate has used up its 6 h of waiting, so `reason` now counts as an attempt.
+fn past_load_cap(extra: &BTreeMap<String, Value>, reason: &str) -> bool {
+    let get = |key: &str| extra.get(key).and_then(Value::as_i64).unwrap_or(0);
+    crate::verify::parse_time_ceiling(reason).is_none()
+        && load_step(get(GATE_LOAD_WAITS), get(GATE_LOAD_WAITED_SECS)) == LoadStep::CapReached
 }
 
 /// Whether the branch's gate is still inside a load backoff.
@@ -469,58 +463,12 @@ pub(super) async fn apply_gate_answer(
     }
     let mut park = None;
     match answer {
-        // The heavy broker never measured a unit (exit 75/76, requeues spent): wait with a growing
-        // backoff and gate again, spending no fix, no rescue and no attempt, but only a few times;
-        // then park with an explicit infrastructure reason, not "failed after N automatic fixes".
-        Err(NotMeasured::Failed(reason)) if is_broker_unmeasured(&reason) => {
-            let retries = held
-                .extra
-                .get(GATE_INFRA_RETRIES)
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            match infra_delay(retries) {
-                Some(delay) => {
-                    let until = Utc::now()
-                        + chrono::Duration::from_std(delay)
-                            .unwrap_or_else(|_| chrono::Duration::minutes(10));
-                    held.extra
-                        .insert(GATE_INFRA_RETRIES.to_owned(), json!(retries + 1));
-                    // Reads as "waiting on load" for the capacity accounting: no ticket of this
-                    // gate is queued or running while it backs off.
-                    let load_waits = held
-                        .extra
-                        .get(GATE_LOAD_WAITS)
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0)
-                        .max(1);
-                    held.extra
-                        .insert(GATE_LOAD_WAITS.to_owned(), json!(load_waits));
-                    held.extra.insert(
-                        GATE_BACKOFF_UNTIL.to_owned(),
-                        json!(until.to_rfc3339_opts(SecondsFormat::Secs, false)),
-                    );
-                    held.extra
-                        .insert(GATE_LOAD_REASON.to_owned(), json!(reason));
-                }
-                None => {
-                    // The owner's answer is a fresh allowance, so the count starts again.
-                    clear_load_wait(&mut held.extra);
-                    if let Some(node) = held.node_id.clone() {
-                        park = Some((
-                            node,
-                            format!(
-                                "The gate of branch {branch} could not be measured: the heavy broker gave up \
-                                 (queue timeout or stall) {} times in a row. This is infrastructure, not a \
-                                 failure of the branch, and no fix was spent; last reason: {reason}",
-                                retries + 1
-                            ),
-                        ));
-                    }
-                }
-            }
-        }
-        // The machine was too busy to measure: wait with backoff, spend nothing, ask nobody.
-        Err(NotMeasured::Failed(reason)) if is_load_reason(&reason) => {
+        // The machine was too busy to measure (infrastructure included): wait with backoff, spend
+        // nothing, ask nobody. Past the 6 h cap the answer falls to the counted ladder below; a
+        // time-ceiling answer stays here, because it is never an attempt.
+        Err(NotMeasured::Failed(reason))
+            if is_load_reason(&reason) && !past_load_cap(&held.extra, &reason) =>
+        {
             let waits = held
                 .extra
                 .get(GATE_LOAD_WAITS)
@@ -577,7 +525,11 @@ pub(super) async fn apply_gate_answer(
             }
         }
         Err(NotMeasured::Failed(reason)) => {
-            clear_load_wait(&mut held.extra);
+            // Past the load cap the wait totals stay, so the next starved answer is counted too.
+            let starved = is_load_reason(&reason);
+            if !starved {
+                clear_load_wait(&mut held.extra);
+            }
             let count = held
                 .extra
                 .get(GATE_FAILURES)
@@ -608,11 +560,20 @@ pub(super) async fn apply_gate_answer(
                 Step::Diagnose | Step::Park => {
                     // The owner's answer is a fresh allowance, so the count starts again.
                     held.extra.remove(GATE_FAILURES);
+                    let waited = if starved {
+                        format!(
+                            " (after the {} h cap of waiting on infrastructure)",
+                            GATE_LOAD_CAP_SECS / 3600
+                        )
+                    } else {
+                        String::new()
+                    };
+                    clear_load_wait(&mut held.extra);
                     if let Some(node) = held.node_id.clone() {
                         park = Some((
                             node,
                             format!(
-                                "The gate of branch {branch} ended {count} times in a row without measuring anything; last reason: {reason}"
+                                "The gate of branch {branch} ended {count} times in a row without measuring anything{waited}; last reason: {reason}"
                             ),
                         ));
                     }
@@ -683,7 +644,7 @@ Fix the integrated branch, then answer to let the landing try again."
 }
 
 /// Counts one landing that failed in the queue or was refused, persists it, and past
-/// [`LAND_ATTEMPTS`] asks the owner on the root.
+/// [`land_limit`] asks the owner on the root.
 pub(super) async fn count_land_attempt(
     pool: &SqlitePool,
     job: &mut TreeJob,
@@ -728,18 +689,31 @@ pub(super) async fn count_land_attempt(
     {
         return persist(pool, job).await;
     }
+    // A landing that failed on load or infrastructure is waited out, not counted.
+    if super::final_verify::wait_out_unmeasured(job, reason) {
+        return persist(pool, job).await;
+    }
     let mut count = land_record(job)
         .get("count")
         .and_then(Value::as_i64)
         .unwrap_or(0)
         + 1;
+    let cap = land_limit(job);
     // The owner said no: submitting again would only ask the same thing, so the root asks now.
     if reason.contains(crate::execution::vcs::OWNER_REFUSED_REASON) {
-        count = count.max(land_cap(job));
+        count = count.max(cap);
+    }
+    // A final verify that never measured gets a diagnose run before the owner is asked.
+    let unmeasured = reason.contains("could not be measured") || is_load_reason(reason);
+    if unmeasured && count >= cap && super::final_verify::request_diagnosis(job, reason) {
+        return persist(pool, job).await;
     }
     set_land_record(job, count, reason);
+    if unmeasured && count < cap {
+        super::final_verify::delay_next_landing(job, count);
+    }
     persist(pool, job).await?;
-    if count >= land_cap(job) {
+    if count >= cap {
         parks.push((job.root_node_id.clone(), land_question(count, reason)));
     }
     Ok(())
@@ -782,7 +756,7 @@ pub(super) async fn land_allowed(
     let mut record = land_record(job);
     let count = record.get("count").and_then(Value::as_i64).unwrap_or(0);
     if count < land_cap(job) {
-        return Ok(true);
+        return Ok(!super::final_verify::land_backing_off(job));
     }
     let reason = record
         .get("reason")
@@ -863,6 +837,9 @@ async fn reset_land_allowance(pool: &SqlitePool, job: &mut TreeJob) -> Result<()
         .remove(super::land_resolver::MASTER_MOVED_KEY);
     // The answer is a fresh allowance for the fix of the integrated tip too.
     job.manifest.extra.remove(FINAL_FIX_KEY);
+    job.manifest
+        .extra
+        .remove(super::final_verify::LAND_INFRA_KEY);
     // ... and for the grace of the next escalated landing: the grace of the answered
     // park does not carry into the fresh allowance.
     land_conflict::clear_grace(job);
@@ -1201,6 +1178,37 @@ mod tests {
     use super::*;
 
     const BROKER_RED: &str = "the broker gave up its queue wait (exit 75)";
+
+    /// B1 migration: the project's `speed.yaml` sets the landing allowance the code here uses, and
+    /// the old value (5) gives the old limit back.
+    #[test]
+    fn the_land_limit_follows_the_projects_speed_yaml() {
+        let root = std::env::temp_dir().join(format!("land-limit-{}", std::process::id()));
+        let workflow = root.join(".nucleos/workflow");
+        std::fs::create_dir_all(&workflow).unwrap();
+        let root_str = root.to_str().unwrap();
+        let manifest = super::super::model::Manifest::new("j", "feat/x", "goal", root_str, &[]);
+        let job = TreeJob {
+            id: "j".to_owned(),
+            root_node_id: "r".to_owned(),
+            project_id: None,
+            feature_branch: Some("feat/x".to_owned()),
+            goal: "goal".to_owned(),
+            state: "open".to_owned(),
+            manifest,
+            contract: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert_eq!(land_limit(&job), LAND_ATTEMPTS);
+        std::fs::write(
+            workflow.join("speed.yaml"),
+            "autonomy:\n  land_attempts: 5\n",
+        )
+        .unwrap();
+        assert_eq!(land_limit(&job), 5);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn broker_and_pool_findings_are_infrastructure() {

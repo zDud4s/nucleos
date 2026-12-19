@@ -341,7 +341,7 @@ async fn retry_pending_start(
         Ok(body) => body,
         // A request the route will refuse however often it is replayed (an absolute owned path,
         // a bad field) is failed now and its caller told, instead of waiting for ever.
-        Err((status, reason)) if refused_for_good(status) => {
+        Err((status, reason)) if fails_for_good(status, &reason) => {
             let reason = format!("the start was refused ({status}): {reason}");
             fail_pending_start(state, job, name, record, &reason).await?;
             tell_caller(state, job, &caller_node, name, record, &reason).await;
@@ -679,6 +679,13 @@ fn refused_for_good(status: StatusCode) -> bool {
             | StatusCode::NOT_FOUND
             | StatusCode::UNPROCESSABLE_ENTITY
     )
+}
+
+/// PURE: whether a refused replay is failed now, not retried: the request can never pass
+/// ([`refused_for_good`]), or the refusal names a spawn error Windows repeats on every try (os
+/// error 206/267, a name or command line too long), whatever its status.
+fn fails_for_good(status: StatusCode, reason: &str) -> bool {
+    refused_for_good(status) || super::retry::is_permanent_spawn_error(reason)
 }
 
 /// The decision id that tells the owner a start of `name` was refused for good, fixed by job, name
@@ -1069,6 +1076,22 @@ mod tests {
         ] {
             assert!(!refused_for_good(status), "{status}");
         }
+    }
+
+    #[test]
+    fn a_permanent_spawn_error_fails_the_start_whatever_its_status() {
+        let long = "failed to spawn claude: The filename or extension is too long. (os error 206)";
+        let bad_dir = "failed to spawn claude: The directory name is invalid. (os error 267)";
+        for reason in [long, bad_dir] {
+            for status in [StatusCode::INTERNAL_SERVER_ERROR, StatusCode::CONFLICT] {
+                assert!(fails_for_good(status, reason), "{status}: {reason}");
+            }
+        }
+        assert!(!fails_for_good(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "database is locked"
+        ));
+        assert!(fails_for_good(StatusCode::BAD_REQUEST, "bad field"));
     }
 
     #[test]

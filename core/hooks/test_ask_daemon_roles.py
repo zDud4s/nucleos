@@ -108,5 +108,31 @@ class RunPathIdentity(unittest.TestCase):
         self.assertEqual(output, {"decision": "block", "reason": "no"})
 
 
+class AgentTypeProbe(unittest.TestCase):
+    """D10 probe: `NUCLEOS_HOOK_PROBE` lists the keys of each PreToolUse input, so a run of a real
+    Claude Code version shows whether `agent_type` reaches the hook. This pins the probe itself."""
+
+    def probed_keys(self, payload):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "probe.jsonl")
+            with mock.patch.dict(os.environ, {hook.HOOK_PROBE_ENV: path}):
+                hook._conductor_probe(payload)
+            with open(path, encoding="utf-8") as handle:
+                return json.loads(handle.readline())
+
+    def test_the_probe_lists_agent_type_when_the_input_carries_it(self):
+        payload = node_open_payload({"title": "t"}, agent_id="a1", agent_type="wf-leaf")
+        keys = self.probed_keys(payload)
+        self.assertIn("agent_type", keys)
+        self.assertIn("agent_id", keys)
+
+    def test_the_probe_shows_a_top_level_call_without_either_key(self):
+        keys = self.probed_keys(node_open_payload({"title": "t"}))
+        self.assertNotIn("agent_type", keys)
+        self.assertNotIn("agent_id", keys)
+
+
 if __name__ == "__main__":
     unittest.main()

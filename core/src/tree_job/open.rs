@@ -3242,7 +3242,9 @@ mod tests {
             stored_result(pool, NODE, "launch", KEY).await,
             Some(run_id.to_string())
         );
-        assert_eq!(run_prompt(pool, run_id).await, PROMPT);
+        let prompt = run_prompt(pool, run_id).await;
+        assert!(prompt.starts_with(crate::tree_job::node_run::HEADLESS_PREAMBLE));
+        assert!(prompt.ends_with(&format!("\n\n{PROMPT}")));
     }
 
     #[tokio::test]
@@ -3295,7 +3297,9 @@ mod tests {
         assert_eq!(node, NODE);
         assert_ne!(run_id, DEAD_RUN);
         assert_eq!(node_run_id(pool, NODE).await, Some(run_id.to_string()));
-        assert_eq!(run_prompt(pool, run_id).await, PROMPT);
+        let prompt = run_prompt(pool, run_id).await;
+        assert!(prompt.starts_with(crate::tree_job::node_run::HEADLESS_PREAMBLE));
+        assert!(prompt.ends_with(&format!("\n\n{PROMPT}")));
     }
 
     #[tokio::test]

@@ -85,7 +85,9 @@ pub(super) enum GateVerdict {
     },
     /// The test map selects no unit for the branch's diff: nothing ran, so nothing could fail.
     NothingRan,
-    /// Red, but passed: quarantined flakes, or the tests the node declared `red_expected`.
+    /// Red, but not the branch's failure, as `note` says, so no fix is spent on it: every failed
+    /// test is already red on the base under a master incident (`verify::inherit::inherited_red`),
+    /// or the failed tests are exactly the ones the node declared `red_expected` (`gate`).
     Inherited {
         note: String,
     },
@@ -342,10 +344,11 @@ async fn pass(
     landing_step(state, &mut job, parks).await
 }
 
-/// A root whose run is over and reported `blocked` or `failed` gets the one rescue run a branch gets;
-/// only when that is spent too is the owner asked, on the root itself. `park_or_ask` asks
-/// once while the decision is open, and the job stays unfinished and unlanded because the root is
-/// not `done`.
+/// A root whose run is over and reported `blocked` or `failed` gets the project's rescue runs
+/// (`AutonomyLimits::rescues`); only when they are spent too is the owner asked, on the root itself.
+/// A root which tops a branch keeps the branch's allowance, so `at_work` and this step never
+/// disagree on whether it is spent. `park_or_ask` asks once while the decision is open, and the job
+/// stays unfinished and unlanded because the root is not `done`.
 async fn root_step(state: &AppState, job: &TreeJob, parks: &mut Vec<Park>) -> Result<(), String> {
     let pool = &state.pool;
     let root = &job.root_node_id;
@@ -363,12 +366,28 @@ async fn root_step(state: &AppState, job: &TreeJob, parks: &mut Vec<Park>) -> Re
             let handoff = rescue::handoff_text(pool, root).await;
             let suffix = rescue::stopped_suffix(outcome, handoff.as_deref());
             // A rescue that cannot start (no stored launch, say) is a rescue spent: ask the owner.
-            match rescue::attempt(state, root, run, &suffix).await {
+            let tops_a_branch = job
+                .manifest
+                .branches
+                .values()
+                .any(|branch| branch.node_id.as_deref() == Some(root.as_str()));
+            let attempted = if tops_a_branch {
+                rescue::attempt(state, root, run, &suffix).await
+            } else {
+                let limits = super::ladder::AutonomyLimits::load(&job.manifest.project_root);
+                rescue::attempt_within(state, &limits, root, run, &suffix).await
+            };
+            match attempted {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
                 // The budget could not be read: nothing started and nothing was spent, so the
                 // root waits for a later tick instead of asking the owner.
                 Err(error) if error == BUDGET_UNREADABLE => return Ok(()),
+                // The exec cap or a pause refused the run: same, it is retried on a later sweep.
+                Err(error) if rescue::is_exec_refusal(&error) => {
+                    tracing::info!(job = %job.id, %error, "exec cap refused the root rescue: retried on a later sweep");
+                    return Ok(());
+                }
                 Err(error) => {
                     tracing::warn!(job = %job.id, %error, "tree driver could not rescue the root");
                 }
@@ -2115,7 +2134,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_gate_starved_past_the_six_hour_cap_parks_and_asks_once() {
+    async fn a_gate_starved_past_the_six_hour_cap_enters_the_ladder_then_asks_once() {
         const JOB: &str = "drv-load-cap";
         const NODE: &str = "api-node";
         let fx = Fixture::new().await;
@@ -2124,6 +2143,10 @@ pub(crate) mod tests {
             "gate_load_waited_secs".to_owned(),
             json!(crate::tree_job::retry::GATE_LOAD_CAP_SECS - 1),
         );
+        // All but the last of the counted attempts are already spent.
+        branch
+            .extra
+            .insert(GATE_FAILURES.to_owned(), json!(GATE_ATTEMPTS - 1));
         fx.seed_job(JOB, vec![branch], None).await;
         fx.add_node(JOB, NODE, "orchestrator").await;
         fx.run_ended(NODE, Some("done")).await;
@@ -2145,7 +2168,7 @@ pub(crate) mod tests {
         let parked = fx.branch(JOB, "api").await;
         assert!(
             !parked.extra.contains_key(GATE_FAILURES),
-            "no attempt was spent"
+            "an answer starts a fresh count"
         );
         assert!(!parked.extra.contains_key("gate_load_waited_secs"));
     }
@@ -2234,12 +2257,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_broker_unmeasured_gate_is_retry_later_and_a_real_red_is_still_a_red() {
-        use super::super::retry::{is_broker_unmeasured, is_load_reason};
+        use super::super::retry::is_load_reason;
         match verdict_of(ScopeVerdict::Measured(GateOutcome::Errored {
             reason: BROKER_GAVE_UP.to_owned(),
         })) {
             Err(NotMeasured::Failed(reason)) => {
-                assert!(is_broker_unmeasured(&reason), "{reason}");
                 assert!(is_load_reason(&reason), "{reason}");
             }
             other => panic!("expected an unmeasured gate, got {other:?}"),
@@ -2261,38 +2283,34 @@ pub(crate) mod tests {
                 "exit {exit_code}: {verdict:?}"
             );
         }
-        // A generic load reason is not the broker's: it keeps its own (time-capped) track.
-        assert!(!is_broker_unmeasured("database is locked"));
-        assert!(!is_broker_unmeasured(SCCACHE_CRASH));
     }
 
     #[tokio::test]
-    async fn a_gate_the_broker_never_measured_retries_a_few_times_then_parks_as_infrastructure() {
-        use crate::tree_job::retry::{GATE_INFRA_RETRIES, INFRA_RETRY_DELAYS_SECS};
+    async fn a_gate_the_broker_never_measured_is_waited_out_without_an_attempt_or_a_question() {
         const JOB: &str = "drv-broker-infra";
         const NODE: &str = "api-node";
         let fx = Fixture::new().await;
         gated_job(&fx, JOB, NODE).await;
-        let retries = INFRA_RETRY_DELAYS_SECS.len();
+        let repeats = GATE_ATTEMPTS as usize + 1;
         let gate = FakeGate::scripted(
-            (0..=retries)
+            (0..repeats)
                 .map(|_| Err(NotMeasured::Failed(BROKER_GAVE_UP.to_owned())))
                 .collect(),
         );
 
-        for attempt in 1..=retries {
+        for attempt in 1..=repeats {
             fx.tick(JOB, &gate).await;
             wait_calls(&gate, attempt).await;
             let mut held = fx.branch(JOB, "api").await;
             for _ in 0..300 {
                 held = fx.branch(JOB, "api").await;
-                if held.extra.get(GATE_INFRA_RETRIES) == Some(&json!(attempt)) {
+                if held.extra.get("gate_load_waits") == Some(&json!(attempt)) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            assert_eq!(held.extra[GATE_INFRA_RETRIES], json!(attempt));
-            assert_eq!(held.state, "building", "no fix, no rescue, no park yet");
+            assert_eq!(held.extra["gate_load_waits"], json!(attempt));
+            assert_eq!(held.state, "building", "no fix, no rescue, no park");
             assert!(
                 !held.extra.contains_key(GATE_FAILURES),
                 "an unmeasured gate spends no attempt"
@@ -2301,25 +2319,6 @@ pub(crate) mod tests {
             assert!(fx.open_questions(JOB, NODE).await.is_empty());
             skip_gate_backoff(&fx, JOB, "api").await;
         }
-        fx.tick(JOB, &gate).await;
-        wait_calls(&gate, retries + 1).await;
-        fx.wait_branch_state(JOB, "api", "parked").await;
-
-        let questions = fx.open_questions(JOB, NODE).await;
-        assert_eq!(questions.len(), 1, "{questions:?}");
-        assert!(
-            questions[0].contains("infrastructure"),
-            "{:?}",
-            questions[0]
-        );
-        assert!(
-            !questions[0].contains("automatic fixes"),
-            "{:?}",
-            questions[0]
-        );
-        let parked = fx.branch(JOB, "api").await;
-        assert!(!parked.extra.contains_key(GATE_INFRA_RETRIES));
-        assert!(!parked.extra.contains_key(GATE_FAILURES));
     }
 
     #[test]
@@ -2329,6 +2328,9 @@ pub(crate) mod tests {
             "pool timed out while waiting for an open connection"
         ));
         assert!(is_load_reason("the heavy broker is full"));
+        assert!(is_load_reason("the verify queue is full"));
+        assert!(is_load_reason("scope verification ended errored"));
+        assert!(is_load_reason("scope verification ended without a verdict"));
         assert!(is_load_reason("held: disk pressure"));
         assert!(is_load_reason("failed to spawn cargo"));
         assert!(!is_load_reason(
@@ -4667,9 +4669,36 @@ pub(crate) mod tests {
         assert_eq!(rows, 1, "the old report asked nothing a second time");
     }
 
-    /// The root gets the one rescue run a branch gets before the owner is asked.
+    /// The exec gate refusing the root's rescue is a wait, not a question: nothing is spent, and
+    /// the next sweep after the pause tries again.
     #[tokio::test]
-    async fn a_blocked_root_gets_one_rescue_run_before_the_owner_is_asked() {
+    async fn a_root_rescue_the_exec_cap_refuses_waits_instead_of_asking() {
+        const JOB: &str = "drv-root-rescue-capped";
+        let fx = Fixture::new().await;
+        fx.seed_job(JOB, vec![merged_branch("api", None)], Some("integration"))
+            .await;
+        let root = root_node_of(JOB);
+        fx.save_launch(&root).await;
+        fx.run_ended(&root, Some("failed")).await;
+        crate::execution::runs::limit_brake::record_pause(
+            &fx.state.pool,
+            Utc::now() + chrono::Duration::minutes(30),
+        )
+        .await
+        .unwrap();
+        let gate = FakeGate::answering(vec![]);
+
+        fx.tick(JOB, &gate).await;
+        fx.tick(JOB, &gate).await;
+
+        assert_eq!(fx.launches(&root, "rescue-").await, 0, "nothing spent");
+        assert!(fx.open_questions(JOB, &root).await.is_empty());
+        fx.assert_not_landing(JOB).await;
+    }
+
+    /// The root gets the project's rescue runs (two by default) before the owner is asked.
+    #[tokio::test]
+    async fn a_blocked_root_gets_its_rescue_runs_before_the_owner_is_asked() {
         const JOB: &str = "drv-root-rescue";
         let fx = Fixture::new().await;
         fx.seed_job(JOB, vec![merged_branch("api", None)], Some("integration"))
@@ -4686,12 +4715,18 @@ pub(crate) mod tests {
         let prompt = fx.prompt_of(fx.current_run(&root).await).await;
         assert!(prompt.contains("ended blocked"), "{prompt:?}");
 
-        // The rescue ends failed too: the owner is asked, once, and no second rescue starts.
+        // The rescue ends failed too: the second one starts, still without a question.
+        fx.relaunched_run_reports(&root, "failed").await;
+        fx.tick(JOB, &gate).await;
+        assert_eq!(fx.launches(&root, "rescue-").await, 2);
+        assert!(fx.open_questions(JOB, &root).await.is_empty());
+
+        // And that one too: the owner is asked, once, and no third rescue starts.
         fx.relaunched_run_reports(&root, "failed").await;
         for _ in 0..3 {
             fx.tick(JOB, &gate).await;
         }
-        assert_eq!(fx.launches(&root, "rescue-").await, 1);
+        assert_eq!(fx.launches(&root, "rescue-").await, 2);
         assert_eq!(fx.open_questions(JOB, &root).await.len(), 1);
         fx.assert_not_landing(JOB).await;
     }
@@ -4706,8 +4741,9 @@ pub(crate) mod tests {
             .await;
         let root = root_node_of(JOB);
         fx.save_launch(&root).await;
-        // The root's one rescue is already spent, so it asks.
+        // The root's rescues are already spent, so it asks.
         fx.save_launch_keyed(&root, "rescue-0").await;
+        fx.save_launch_keyed(&root, "rescue-00").await;
         let dead = fx.run_ended(&root, Some("blocked")).await;
         let gate = FakeGate::answering(vec![]);
         fx.tick(JOB, &gate).await;

@@ -465,7 +465,23 @@ mod tests {
         let fx = Fixture::new().await;
         let gate = FakeGate::answering(vec![]);
         let root = root_node_of(JOB);
-        fx.save_launch(&root).await;
+        // A real node packet opens with the headless preamble; the fixture's stand-in does not.
+        crate::tree_job::open::save_launch(
+            &fx.state.pool,
+            &crate::tree_job::open::StoredLaunch {
+                node_id: root.clone(),
+                key: "initial".to_owned(),
+                prompt: format!(
+                    "{}\n\nbuild the api",
+                    crate::tree_job::node_run::HEADLESS_PREAMBLE
+                ),
+                project_id: None,
+                cwd: None,
+                mode: "shadow".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
         let id = escalated(&fx, JOB, &gate).await;
         age_the_grace(&fx, JOB, id).await;
 
@@ -480,6 +496,11 @@ mod tests {
         );
         assert_eq!(fx.launches(&root, RESOLVE_PREFIX).await, 1);
         let prompt = fx.prompt_of(fx.current_run(&root).await).await;
+        assert!(
+            prompt.starts_with(crate::tree_job::node_run::HEADLESS_PREAMBLE),
+            "{prompt}"
+        );
+        assert!(!prompt.to_ascii_lowercase().contains("wait for a ticket"));
         assert!(prompt.contains("resolve-conflict"), "{prompt}");
         assert!(
             prompt.contains("merge `master` into your branch"),

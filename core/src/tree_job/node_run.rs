@@ -161,6 +161,16 @@ You are the agent for NucleOS tree node {node_id}.{job_line} {size_rule} Finish 
     )
 }
 
+/// The short message a resumed node session is given, opened by [`HEADLESS_PREAMBLE`] like every
+/// other tree prompt; a message that already opens with it is returned as it is.
+pub(super) fn with_headless_preamble(message: &str) -> String {
+    if message.starts_with(HEADLESS_PREAMBLE) {
+        message.to_owned()
+    } else {
+        format!("{HEADLESS_PREAMBLE}\n\n{message}")
+    }
+}
+
 /// The report a node writes (to `report_file`, else `.nucleos-report.md` in its worktree): the shape `report::parse_report` reads and
 /// `report::report_problems` checks, with this node's id and its tree's root id filled in.
 fn report_format(node_id: &str, root_id: &str, report_file: Option<&Path>) -> String {
@@ -657,7 +667,9 @@ pub async fn launch_resuming(
                 spec_path.as_deref(),
             )
         }
-        None => prompt,
+        // No worktree: no node protocol to add, but still a headless tree run, so the one thing
+        // every tree prompt shares (idempotently) is its opening line.
+        None => with_headless_preamble(&prompt),
     };
     // A "worktree" launch with a cwd is a tree run: the cwd is the tree's own worktree, so it is
     // created as such (no second checkout, no gate, the project's classifier hook inherited from
@@ -677,7 +689,9 @@ pub async fn launch_resuming(
     let created = match tree_run {
         Some((project_id, project_root, tree)) => {
             let (prompt, session) = match resume {
-                Some((session, continuation)) => (continuation, Some(session)),
+                Some((session, continuation)) => {
+                    (with_headless_preamble(&continuation), Some(session))
+                }
                 None => (prompt, None),
             };
             // Handed to the run itself: the node's `run_id` is written below, after the run has
@@ -1448,7 +1462,10 @@ mod tests {
                 .fetch_one(&state.pool)
                 .await
                 .unwrap();
-        assert_eq!(prompt, "do it");
+        // A launch with no worktree still opens with the headless preamble, once.
+        assert!(prompt.starts_with(HEADLESS_PREAMBLE), "{prompt}");
+        assert!(prompt.ends_with("do it"), "{prompt}");
+        assert_eq!(prompt.matches(HEADLESS_PREAMBLE).count(), 1, "{prompt}");
         assert_eq!(mode, "shadow");
         let session = session.expect("create_run_with gives every run a session id");
         let (_, _, node_run_id, node_session, ..) = node_row(&state.pool, "node-1").await;
@@ -1931,6 +1948,43 @@ mod tests {
             assert!(prompt.contains("wait_advice"), "{kind}");
             assert_eq!(prompt.matches(HEADLESS_PREAMBLE).count(), 1, "{kind}");
         }
+    }
+
+    #[test]
+    fn a_resume_continuation_opens_with_the_preamble_once() {
+        let once = with_headless_preamble("Continue where you stopped.");
+        assert!(once.starts_with(HEADLESS_PREAMBLE), "{once}");
+        assert!(once.ends_with("Continue where you stopped."), "{once}");
+        assert_eq!(with_headless_preamble(&once), once);
+    }
+
+    #[test]
+    fn no_node_prompt_tells_anyone_to_read_the_big_files_or_wait_for_a_ticket() {
+        for kind in ["leaf", "orchestrator"] {
+            let prompt = node_prompt("node-abc-123", "root-9", "job-1", kind, "Task.", None);
+            for bad in [
+                "read core/AGENTS.md",
+                "Read core/AGENTS.md",
+                "read core/MODULE_MAP.md",
+                "wait for the ticket",
+            ] {
+                assert!(!prompt.contains(bad), "{kind}: {bad}");
+            }
+            assert!(prompt.contains("never read it whole"), "{kind}");
+            assert!(
+                prompt.contains("never open core/AGENTS.md")
+                    || prompt.contains("Never open core/AGENTS.md"),
+                "{kind}"
+            );
+        }
+        let leaf = node_prompt("node-abc-123", "root-9", "job-1", "leaf", "Task.", None);
+        assert!(leaf.contains("MODULE_MAP_SUMMARY.md"), "{leaf}");
+        assert!(leaf.contains("record it under `## Decisions`"), "{leaf}");
+        let orchestrator = node_prompt("n", "r", "j", "orchestrator", "Task.", None);
+        assert!(
+            orchestrator.contains("One controller per node"),
+            "{orchestrator}"
+        );
     }
 
     #[test]

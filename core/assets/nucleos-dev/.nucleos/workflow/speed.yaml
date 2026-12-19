@@ -50,6 +50,12 @@ autonomy:
   transient_cap: 16
   # Waits between failure retries, in minutes; the last value repeats.
   backoff_minutes: [1, 5, 15, 30, 60]
+  # B8: a non-terminal tree with no live run, no open decision and no change for this long is
+  # stalled (tree_job/stalled.rs): a feed line, then the ladder.
+  stalled_minutes: 30
+  # B7: handoff continuations a node may chain; the next handoff parks with a question whose
+  # default is to split the rest into new nodes.
+  max_handoffs: 3
 # Node trees (hierarchical orchestration). The daemon enforces depth, width and summary size;
 # the budgets are planning targets for the decomposition. subtree_verify: see workflow.md.
 nodes:

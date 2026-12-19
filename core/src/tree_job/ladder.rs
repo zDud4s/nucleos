@@ -135,6 +135,11 @@ pub(super) struct AutonomyLimits {
     pub transient_cap: i64,
     /// The wait schedule of `Died`, `Gate` and `Merge`, in minutes; the last value repeats.
     pub backoff_minutes: Vec<u64>,
+    /// Minutes a tree may stand still (nothing runs, nobody is asked) before it counts as stalled
+    /// (B8): `stalled.rs`.
+    pub stalled_minutes: i64,
+    /// Handoff continuations a node may chain before its next handoff parks with a question (B7).
+    pub max_handoffs: i64,
 }
 
 impl Default for AutonomyLimits {
@@ -150,6 +155,8 @@ impl Default for AutonomyLimits {
             rescues: 2,
             transient_cap: 16,
             backoff_minutes: DEFAULT_BACKOFF_MINUTES.to_vec(),
+            stalled_minutes: 30,
+            max_handoffs: 3,
         }
     }
 }
@@ -195,6 +202,8 @@ impl AutonomyLimits {
             rescues: number("rescues", 0, defaults.rescues),
             transient_cap: number("transient_cap", 0, defaults.transient_cap),
             backoff_minutes,
+            stalled_minutes: number("stalled_minutes", 1, defaults.stalled_minutes),
+            max_handoffs: number("max_handoffs", 1, defaults.max_handoffs),
         }
     }
 
@@ -569,6 +578,44 @@ autonomy:
             AutonomyLimits::default()
         );
         assert!(shipped.contains("fix_cap:"), "the keys are written out");
+        assert!(shipped.contains("stalled_minutes: 30"));
+        assert!(shipped.contains("max_handoffs: 3"));
+    }
+
+    #[test]
+    fn the_stall_and_handoff_keys_are_read_and_floored() {
+        let limits =
+            AutonomyLimits::from_yaml("autonomy:\n  stalled_minutes: 10\n  max_handoffs: 5\n");
+        assert_eq!((limits.stalled_minutes, limits.max_handoffs), (10, 5));
+        let floored =
+            AutonomyLimits::from_yaml("autonomy:\n  stalled_minutes: 0\n  max_handoffs: x\n");
+        assert_eq!((floored.stalled_minutes, floored.max_handoffs), (30, 3));
+    }
+
+    /// The repo's own `speed.yaml` and the shipped asset copy carry the same `autonomy:` section,
+    /// and both read back as the defaults (limits and default-answer knobs alike).
+    #[test]
+    fn both_speed_yaml_copies_agree_on_the_autonomy_section() {
+        let shipped = include_str!("../../assets/nucleos-dev/.nucleos/workflow/speed.yaml");
+        let repo = include_str!("../../../.nucleos/workflow/speed.yaml");
+        let section = |text: &str| {
+            let doc: serde_yaml::Value = serde_yaml::from_str(text).expect("speed.yaml parses");
+            doc.get("autonomy").cloned()
+        };
+        // The shipped copy always carries the section; the repo's may omit it (an absent section
+        // reads back as the defaults, asserted below), but when present it must be the same.
+        assert!(
+            section(shipped).is_some(),
+            "shipped copy has an autonomy: section"
+        );
+        if let Some(repo_section) = section(repo) {
+            assert_eq!(Some(repo_section), section(shipped));
+        }
+        assert_eq!(AutonomyLimits::from_yaml(repo), AutonomyLimits::default());
+        assert_eq!(
+            super::super::auto_default::Config::from_yaml(repo),
+            super::super::auto_default::Config::default()
+        );
     }
 
     /// Spec "Migração": the old values in `speed.yaml` give back the old limits.

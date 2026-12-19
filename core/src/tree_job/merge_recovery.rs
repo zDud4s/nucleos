@@ -245,6 +245,7 @@ pub(super) async fn resolve_in_tree(
 mod tests {
     use super::*;
     use crate::tree_job::driver::tests::{Fixture, code_branch};
+    use crate::tree_job::ladder;
 
     const JOB: &str = "job-merge";
     const NODE: &str = "merge-api";
@@ -372,11 +373,126 @@ mod tests {
     }
 
     #[test]
+    fn a_transient_refusal_backs_off_one_five_then_the_ladder_ends() {
+        let mut waits = Vec::new();
+        for retries in 0..20 {
+            match ladder::next_step(
+                Kind::Merge,
+                Spent {
+                    retries,
+                    ..Spent::default()
+                },
+            ) {
+                Step::Retry { after } => waits.push(after.as_secs() / 60),
+                Step::Diagnose | Step::Park => break,
+            }
+        }
+        assert!(waits.len() < 20, "the backoff is capped: {waits:?}");
+        assert_eq!(waits.first(), Some(&1), "{waits:?}");
+        assert_eq!(waits.get(1), Some(&5), "{waits:?}");
+        assert!(waits.windows(2).all(|w| w[0] <= w[1]), "{waits:?}");
+    }
+
+    #[test]
+    fn the_resolve_conflict_run_is_capped_by_the_conflict_attempts() {
+        let step = |retries| {
+            ladder::next_step(
+                Kind::Conflict,
+                Spent {
+                    retries,
+                    ..Spent::default()
+                },
+            )
+        };
+        assert!(matches!(step(0), Step::Retry { .. }));
+        assert!(matches!(step(2), Step::Retry { .. }));
+        assert!(!matches!(step(4), Step::Retry { .. }));
+    }
+
+    #[test]
+    fn the_resolve_suffix_never_tells_the_node_to_wait_for_a_ticket() {
+        let suffix = resolve_suffix("feat/tree", "CONFLICT in a.rs").to_ascii_lowercase();
+        assert!(!suffix.contains("ticket"), "{suffix}");
+        assert!(!suffix.contains("wait for"), "{suffix}");
+    }
+
+    #[test]
     fn the_resolve_suffix_forbids_chaining_the_merge() {
         let suffix = resolve_suffix("feat/tree", "CONFLICT in a.rs");
         assert!(
             suffix.contains("each as its own command, never chained"),
             "{suffix}"
         );
+    }
+
+    /// Stores a real-shaped launch (it opens with the headless preamble) and ends the node's run.
+    async fn resolvable_node(fx: &Fixture, attempts: i64) {
+        fx.add_node(JOB, NODE, "orchestrator").await;
+        fx.run_ended(NODE, Some("done")).await;
+        crate::tree_job::open::save_launch(
+            &fx.state.pool,
+            &crate::tree_job::open::StoredLaunch {
+                node_id: NODE.to_owned(),
+                key: "initial".to_owned(),
+                prompt: format!(
+                    "{}
+
+build the api",
+                    crate::tree_job::node_run::HEADLESS_PREAMBLE
+                ),
+                project_id: None,
+                cwd: None,
+                mode: "shadow".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        let mut job = fx.job(JOB).await;
+        let branch = job.manifest.branches.get_mut("api").unwrap();
+        branch
+            .extra
+            .insert("conflict_attempts".to_owned(), json!(attempts));
+        persist(&fx.state.pool, &mut job).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_resolve_conflict_prompt_opens_with_the_headless_preamble_and_waits_for_no_ticket()
+    {
+        let fx = green_branch().await;
+        resolvable_node(&fx, 1).await;
+        let mut job = fx.job(JOB).await;
+
+        let started = resolve_in_tree(&fx.state, &mut job, "api", NODE, "CONFLICT in a.rs")
+            .await
+            .unwrap();
+
+        assert!(started);
+        assert_eq!(fx.branch(JOB, "api").await.state, "fixing");
+        assert_eq!(fx.launches(NODE, RESOLVE_PREFIX).await, 1);
+        let prompt = fx.prompt_of(fx.current_run(NODE).await).await;
+        assert!(
+            prompt.starts_with(crate::tree_job::node_run::HEADLESS_PREAMBLE),
+            "{prompt}"
+        );
+        assert!(prompt.contains("resolve-conflict"), "{prompt}");
+        let lower = prompt.to_ascii_lowercase();
+        assert!(!lower.contains("wait for a ticket"), "{prompt}");
+        assert!(fx.open_questions(JOB, NODE).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_resolve_conflict_run_starts_once_the_conflict_attempts_are_spent() {
+        let fx = green_branch().await;
+        let spent = ladder::AutonomyLimits::default().conflict_attempts + 1;
+        resolvable_node(&fx, spent).await;
+        let mut job = fx.job(JOB).await;
+
+        let started = resolve_in_tree(&fx.state, &mut job, "api", NODE, "CONFLICT in a.rs")
+            .await
+            .unwrap();
+
+        assert!(!started, "the owner is asked instead");
+        assert_eq!(fx.launches(NODE, RESOLVE_PREFIX).await, 0);
+        assert_eq!(fx.branch(JOB, "api").await.state, "green");
     }
 }

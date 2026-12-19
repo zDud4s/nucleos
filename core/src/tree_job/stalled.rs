@@ -29,7 +29,9 @@ use super::rescue;
 use super::store::{self, TreeJob};
 use crate::state::AppState;
 
-/// A job that does not change for this long, with nothing running and nobody asked, is stalled.
+/// The default quiet time (`autonomy.stalled_minutes`: 30) after which a job, with nothing running
+/// and nobody asked, is stalled. The detector reads the yaml; this is what the tests step by.
+#[cfg(test)]
 pub(super) const STALL_SECS: i64 = 30 * 60;
 /// The record of the rungs spent, on `manifest.extra`: `{"nudges": n, "at": <updated_at it wrote>}`.
 const RECORD_KEY: &str = "stalled";
@@ -154,10 +156,19 @@ async fn last_decision_note(state: &AppState, job: &TreeJob) -> Option<String> {
     Some(format!("last decision ({status}): {short}"))
 }
 
-/// Whether the job has been quiet for [`STALL_SECS`] at `now`.
+/// The quiet time that makes a job stalled, in seconds: `autonomy.stalled_minutes` of the project's
+/// `speed.yaml` (default [`STALL_SECS`]).
+fn stall_secs(job: &TreeJob) -> i64 {
+    ladder::AutonomyLimits::load(&job.manifest.project_root)
+        .stalled_minutes
+        .saturating_mul(60)
+}
+
+/// Whether the job has been quiet for the stall time at `now`.
 fn quiet(job: &TreeJob, now: DateTime<Utc>) -> bool {
+    let secs = stall_secs(job);
     DateTime::parse_from_rfc3339(&job.updated_at)
-        .is_ok_and(|at| now - at.with_timezone(&Utc) >= chrono::Duration::seconds(STALL_SECS))
+        .is_ok_and(|at| now - at.with_timezone(&Utc) >= chrono::Duration::seconds(secs))
 }
 
 /// Whether the tree only waits to be admitted: a branch start is queued for room, or the root run
@@ -450,7 +461,7 @@ pub(super) async fn check(
         }
         let spent = nudges_spent(&job);
         let node = subject_node(&job);
-        let minutes = STALL_SECS / 60;
+        let minutes = stall_secs(&job) / 60;
         // The owner is asked once per stall episode, then again only after a growing back-off.
         let signature = blocker_signature(&job, &progress);
         let mut asks = 0;

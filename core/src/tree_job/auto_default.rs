@@ -205,6 +205,11 @@ pub async fn attach(
         return Ok(false);
     };
     let config = Config::load(&job.manifest.project_root);
+    // `auto_default: false`: no default is stored and none is announced, so the feed never
+    // promises an action the sweep would refuse to take.
+    if !config.enabled {
+        return Ok(false);
+    }
     let due = stamp(Utc::now() + Duration::seconds(config.deadline_secs));
     let updated = sqlx::query(
         "UPDATE decisions SET default_action = ?, default_due = ?, default_evidence = ?
@@ -1669,6 +1674,53 @@ mod tests {
 
         assert_eq!(status_of(&state.pool, "d-1").await.0, "open");
         assert!(auto_default_lines(&state.pool).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_kill_switch_in_speed_yaml_attaches_and_announces_no_default() {
+        let pool = crate::testdb::fresh_pool().await;
+        let root = tempfile::tempdir().unwrap();
+        let workflow = root.path().join(".nucleos/workflow");
+        std::fs::create_dir_all(&workflow).unwrap();
+        std::fs::write(
+            workflow.join("speed.yaml"),
+            "autonomy:\n  auto_default: false\n",
+        )
+        .unwrap();
+        let manifest = Manifest::new(
+            TREE,
+            "feat/ad",
+            "Default it",
+            &root.path().to_string_lossy(),
+            &[],
+        );
+        let job = TreeJob {
+            id: TREE.to_owned(),
+            root_node_id: "ad-root".to_owned(),
+            project_id: None,
+            feature_branch: None,
+            goal: "Default it".to_owned(),
+            state: "open".to_owned(),
+            manifest,
+            contract: None,
+            created_at: OLD.to_owned(),
+            updated_at: OLD.to_owned(),
+        };
+        store::save(&pool, &job).await.unwrap();
+        seed_open(&pool, "d-1", NODE, None, RELAUNCH).await;
+
+        let attached = attach(&pool, "d-1", DefaultAction::RelaunchFreshWithDiagnosis, "e")
+            .await
+            .unwrap();
+
+        assert!(!attached);
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT default_action FROM decisions WHERE id = 'd-1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, None, "no default is stored");
+        assert!(auto_default_lines(&pool).await.is_empty());
     }
 
     #[tokio::test]

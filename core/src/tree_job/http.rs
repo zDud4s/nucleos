@@ -5016,7 +5016,9 @@ mod tests {
                 .fetch_one(&state.pool)
                 .await
                 .unwrap();
-        assert_eq!(prompt, "do it");
+        // A tree node's run always opens with the headless preamble.
+        assert!(prompt.starts_with(crate::tree_job::node_run::HEADLESS_PREAMBLE));
+        assert!(prompt.ends_with("\n\ndo it"));
         assert_eq!(mode, "shadow");
     }
 
