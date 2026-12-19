@@ -4707,6 +4707,12 @@ def _same_wt(a, b) -> bool:
     return bool(a) and bool(b) and _real(a) == _real(b)
 
 
+def _lease_affinity_hit(lease, wt) -> bool:
+    """True when the leased slot's previous owner (lease[2]) is this run's worktree. Decided
+    from the lease, not from `cand`, which the lock path wipes."""
+    return lease is not None and _same_wt(lease[2], wt)
+
+
 def affinity_slot(directory: Path, worktree: str) -> int | None:
     """The slot this worktree used last (busy or not), or None: the only slot whose
     registry entry can be a fingerprint hit for it."""
@@ -6569,8 +6575,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         try:  # the per-job metric line (spec 2026-12-06 3.5); observation only
             _logs_mod().complete_metric(row, {
                 **adm_snap, "slot": lease[0] if lease else None,
-                "affinity_hit": (cand is not None and lease is not None and lease[0] == cand)
-                if pool else None})
+                "affinity_hit": _lease_affinity_hit(lease, wt) if pool else None})
         except Exception:
             pass
     append_log(row, directory)
