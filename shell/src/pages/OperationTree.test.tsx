@@ -111,7 +111,7 @@ function serve(trees: Tree[]) {
   daemon.apiFetch.mockImplementation(async (path: string) => {
     if (path === "/journal/trees") return { trees };
     if (path === "/journal/briefing") return { snapshot_id: 7, briefing };
-    if (path === "/journal/seen" || path.startsWith("/decisions/") || path.endsWith("/abandon")) return undefined;
+    if (path === "/journal/seen" || path.startsWith("/decisions/") || path.endsWith("/abandon") || path.endsWith("/queue_move")) return undefined;
     throw new Error(`unexpected ${path}`);
   });
 }
@@ -230,6 +230,24 @@ describe("Operation tree layer", () => {
     await waitFor(() =>
       expect(daemon.apiFetch).toHaveBeenCalledWith("/decisions/d1", post({ answer: "Leave those files alone" })),
     );
+  });
+
+  it("moves a queued tree to the front, and offers it for no running tree", async () => {
+    const queued = tree();
+    queued.state = "queued";
+    queued.branches[0] = { ...queued.branches[0], state: "queued" };
+    serve([queued]);
+    await openTree();
+    fireEvent.click(await screen.findByRole("button", { name: "Move to front" }));
+    await waitFor(() =>
+      expect(daemon.apiFetch).toHaveBeenCalledWith("/trees/t1/queue_move", post({ to: "front" })),
+    );
+    cleanup();
+
+    serve([tree()]);
+    await openTree();
+    await screen.findByTestId("tree-state-t1");
+    expect(screen.queryByRole("button", { name: "Move to front" })).toBeNull();
   });
 
   it("opens the branch diff from View diff", async () => {

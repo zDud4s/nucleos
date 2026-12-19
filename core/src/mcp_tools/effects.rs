@@ -322,6 +322,10 @@ pub(super) const TOOL_EFFECTS: &[(&str, ToolEffect)] = &[
     ("tree_pending_rebase", ToolEffect::Acts),
     // `Acts`: it queues a merge of the base into the caller's tree branch.
     ("tree_merge_base", ToolEffect::Acts),
+    // `ReadsOwn`: the pending queue is rows of this machine's own database.
+    ("tree_queue", ToolEffect::ReadsOwn),
+    // `Acts`: it changes which waiting tree starts first, so a paid root run opens sooner or later.
+    ("tree_queue_move", ToolEffect::Acts),
     ("tree_status", ToolEffect::ReadsOwn),
     ("triage_email", ToolEffect::Acts),
     // `Acts`: it deletes a branch and its worktree from the repository (a snapshot ref is kept).

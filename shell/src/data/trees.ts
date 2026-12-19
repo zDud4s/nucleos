@@ -174,6 +174,32 @@ export function useAbandonTree() {
   });
 }
 
+/** A tree waiting for a slot to start: it says so, or every branch is still queued. Never a running one. */
+export function isQueuedTree(tree: Tree): boolean {
+  if (tree.state === "queued") return true;
+  return tree.state !== "running" && tree.branches.length > 0 && tree.branches.every((b) => b.state === "queued");
+}
+
+/** Puts a queued tree first in the start queue. */
+export function moveTreeToFront(id: string): Promise<unknown> {
+  return apiFetch(`/trees/${encodeURIComponent(id)}/queue_move`, {
+    method: "POST",
+    body: JSON.stringify({ to: "front" }),
+  });
+}
+
+/** `moveTreeToFront` as a mutation: the trees refresh after it succeeds. */
+export function useMoveTreeToFront() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: moveTreeToFront,
+    retry: false,
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: keys.trees.all });
+    },
+  });
+}
+
 /** Mark the briefing as seen: the global last visit moves to the snapshot's window end. */
 export function useMarkSeen() {
   const queryClient = useQueryClient();

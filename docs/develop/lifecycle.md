@@ -263,3 +263,13 @@ quarantined as a flake.
 **Red CI.** A pushed sha whose CI fails opens or grows one `ci-red:<branch>` incident per branch, and a
 later green closes it (`core/src/automations/ci_incident.rs`). The failed log is untrusted text and
 goes only into a bounded excerpt, never into the title.
+
+## The reorderable pending queue
+
+Trees that wait for a start slot form one pending queue. Inside a lane, `rank` sorts before
+`created_at`; the VIP lane (`priority: true`) starts before the normal lane. Only waiting work is
+queued and movable: a move never preempts a running tree. The owner reads and changes it through
+`GET /trees/queue` (`[{id, lane, rank, reason}]` in start order) and
+`POST /trees/{id}/queue_move` (`{"to": "front" | "back" | <index>}`), which the MCP tools `tree_queue`
+and `tree_queue_move` wrap. `tree_launch` takes an optional `front: true` to enter at the front of its
+lane. `tree_queue_move` is owner-level: it is refused from a run of a tree job.

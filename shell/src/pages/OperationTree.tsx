@@ -6,7 +6,9 @@ import { fenceParkFiles, useAnswerOwnerDecision } from "../data/owner-decisions"
 import {
   composeCost,
   composeWaiting,
+  isQueuedTree,
   useAbandonTree,
+  useMoveTreeToFront,
   type JournalEntry,
   type Tree,
   type TreeBranch,
@@ -48,6 +50,7 @@ export function TreeDetail({
         </div>
       </header>
 
+      {isQueuedTree(tree) ? <MoveToFront treeId={tree.id} /> : null}
       {tree.state === "finished" ? null : <Abandon treeId={tree.id} />}
       {tree.waiting === null ? null : (
         <Parked
@@ -73,6 +76,20 @@ export function TreeDetail({
           </li>
         ))}
       </ul>
+    </div>
+  );
+}
+
+function MoveToFront({ treeId }: { treeId: string }) {
+  const move = useMoveTreeToFront();
+  return (
+    <div data-own className="flex flex-col gap-2">
+      <div>
+        <Button disabled={move.isPending} onClick={() => move.mutate(treeId)}>
+          Move to front
+        </Button>
+      </div>
+      {move.isError ? <ErrorNote>The tree could not be moved.</ErrorNote> : null}
     </div>
   );
 }

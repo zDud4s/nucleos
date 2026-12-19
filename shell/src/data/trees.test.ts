@@ -1,5 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+const daemon = vi.hoisted(() => ({ apiFetch: vi.fn() }));
+vi.mock("./client", async (original) => ({
+  ...(await original<typeof import("./client")>()),
+  ...daemon,
+}));
+
 import {
+  isQueuedTree,
+  moveTreeToFront,
+  type Tree,
   composeBrakes,
   composeBriefing,
   composeCost,
@@ -18,6 +28,40 @@ const empty: Briefing = {
   brakes: { plan_limit: 0, breaker: 0, hourly_cap: 0, daily_cap: 0, other: 0, total: 0 },
   spend: { usd: 0, runs: 0, unmeasured_runs: 0 },
 };
+
+describe("moving a queued tree to the front", () => {
+  const base: Tree = {
+    id: "t1",
+    title: "T",
+    has_title: true,
+    purpose: null,
+    state: "running",
+    created_at: "2026-11-27T00:00:00Z",
+    waiting: null,
+    cost: { runs: 0, usd: 0, unmeasured_runs: 0 },
+    branches: [],
+  };
+  const branch = (state: string) => ({
+    name: "a", state, node_id: null, purpose: null, what_it_did: null, what_changes_for_you: null,
+    journal: [], gates: [],
+  });
+
+  it("posts the front move to the tree's queue_move", async () => {
+    daemon.apiFetch.mockResolvedValue(undefined);
+    await moveTreeToFront("t/1");
+    expect(daemon.apiFetch).toHaveBeenCalledWith("/trees/t%2F1/queue_move", {
+      method: "POST",
+      body: JSON.stringify({ to: "front" }),
+    });
+  });
+
+  it("calls a tree queued when its state or all its branches say so, never a running one", () => {
+    expect(isQueuedTree({ ...base, state: "queued" })).toBe(true);
+    expect(isQueuedTree({ ...base, state: "open", branches: [branch("queued")] })).toBe(true);
+    expect(isQueuedTree({ ...base, branches: [branch("queued")] })).toBe(false);
+    expect(isQueuedTree({ ...base, state: "open", branches: [branch("queued"), branch("green")] })).toBe(false);
+  });
+});
 
 describe("composing the sentences", () => {
   it("prices a tree and counts the runs it could not price apart", () => {

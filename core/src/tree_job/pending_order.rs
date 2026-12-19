@@ -28,20 +28,23 @@ const YIELD_LIMIT_SECS: i64 = 5 * 60;
 /// The record key saying since when the start has been yielding to older ones.
 const YIELDING_SINCE: &str = "yielding_since";
 /// The reason of a start that yields to older ones.
-const ORDER_REASON: &str = "cross-tree order: pending starts of older trees go first";
+const ORDER_REASON: &str = "cross-tree order: pending starts of trees ahead in the queue (VIP lane first, then owner rank, then older) go first";
 /// Starts the reason of a start there is no room for.
 const CAPACITY_PREFIX: &str = "capacity:";
 /// The most characters kept of what refused a start.
 const MAX_DETAIL_CHARS: usize = 400;
 
 /// The place of a record in the project-wide queue, see [`queue_key`].
-type QueueKey<'a> = (bool, &'a str, &'a str, u64, &'a str, &'a str);
+type QueueKey<'a> = (bool, i64, &'a str, &'a str, u64, &'a str, &'a str);
 
 /// PURE: the place of a record in the project-wide queue: VIP trees first (`!vip` sorts them
-/// ahead), then the tree's launch time (`created_at`, so an older tree is served whole before a
-/// younger one), then `queued_at` (absent is oldest), `queue_seq`, tree id and branch name.
-fn queue_key<'a>(
+/// ahead), then the owner rank of the tree (`rank`, lower first; an unranked tree sorts after every
+/// ordinary rank, and a rank only reorders inside a lane), then the tree's launch time
+/// (`created_at`, so an older tree is served whole before a younger one), then `queued_at` (absent
+/// is oldest), `queue_seq`, tree id and branch name.
+pub(super) fn queue_key<'a>(
     vip: bool,
+    rank: i64,
     launched_at: &'a str,
     tree: &'a str,
     name: &'a str,
@@ -49,6 +52,7 @@ fn queue_key<'a>(
 ) -> QueueKey<'a> {
     (
         !vip,
+        rank,
         launched_at,
         record["queued_at"].as_str().unwrap_or(""),
         record["queue_seq"].as_u64().unwrap_or(0),
@@ -87,7 +91,8 @@ pub(super) async fn older_takes_the_slot(
     let root = &job.manifest.project_root;
     let normalized = super::slots::normalize_root(root);
     let vip = super::slots::is_vip(&job.manifest);
-    let mine = queue_key(vip, &job.created_at, &job.id, name, record);
+    let rank = super::queue_order::sort_rank(&job.manifest);
+    let mine = queue_key(vip, rank, &job.created_at, &job.id, name, record);
     let mut older = 0;
     for other in &jobs {
         if other.id != job.id
@@ -120,6 +125,7 @@ pub(super) async fn older_takes_the_slot(
 /// admitted like any other, since opening it asks the same.
 async fn eligible_older(pool: &SqlitePool, job: &TreeJob, mine: QueueKey<'_>) -> usize {
     let vip = super::slots::is_vip(&job.manifest);
+    let rank = super::queue_order::sort_rank(&job.manifest);
     let manifest = &job.manifest;
     let Some(pending) = manifest
         .extra
@@ -130,7 +136,7 @@ async fn eligible_older(pool: &SqlitePool, job: &TreeJob, mine: QueueKey<'_>) ->
     };
     let mut count = 0;
     for (name, record) in fifo_order(pending) {
-        if queue_key(vip, &job.created_at, &job.id, name, record) >= mine {
+        if queue_key(vip, rank, &job.created_at, &job.id, name, record) >= mine {
             break;
         }
         if !is_due(record) {
@@ -458,9 +464,9 @@ mod tests {
         let old = json!({"queued_at": "2026-01-01T10:00:00+00:00", "queue_seq": 1});
         let young = json!({"queued_at": "2026-01-02T10:00:00+00:00", "queue_seq": 9});
 
-        let plain_old = queue_key(false, "2026-01-01", "tree-a", "first", &old);
-        let vip_young = queue_key(true, "2026-01-02", "tree-b", "second", &young);
-        let vip_older = queue_key(true, "2026-01-01", "tree-c", "third", &old);
+        let plain_old = queue_key(false, 0, "2026-01-01", "tree-a", "first", &old);
+        let vip_young = queue_key(true, 0, "2026-01-02", "tree-b", "second", &young);
+        let vip_older = queue_key(true, 0, "2026-01-01", "tree-c", "third", &old);
 
         assert!(vip_young < plain_old);
         assert!(vip_older < vip_young);

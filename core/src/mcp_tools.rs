@@ -1161,6 +1161,8 @@ mod tests {
                 "tree_launch",
                 "tree_merge_base",
                 "tree_pending_rebase",
+                "tree_queue",
+                "tree_queue_move",
                 "tree_status",
                 "triage_email",
                 "vcs_discard",
@@ -2974,6 +2976,8 @@ mod tests {
                 "tree_launch",
                 "tree_merge_base",
                 "tree_pending_rebase",
+                "tree_queue",
+                "tree_queue_move",
                 "tree_status",
                 "verify",
                 "verify_status",
@@ -3212,6 +3216,7 @@ mod tests {
                 "tree_launch",
                 "tree_merge_base",
                 "tree_pending_rebase",
+                "tree_queue_move",
             ]
             .contains(&name);
             assert!(
@@ -3257,6 +3262,8 @@ mod tests {
                 "tree_launch",
                 "tree_merge_base",
                 "tree_pending_rebase",
+                "tree_queue",
+                "tree_queue_move",
                 "tree_status",
                 "verify",
                 "verify_status",
@@ -3394,6 +3401,47 @@ mod tests {
         args.as_object_mut().unwrap().remove("priority");
         let params: TreeLaunchParams = serde_json::from_value(args).unwrap();
         assert_eq!(params.into_body()["priority"], serde_json::json!(false));
+    }
+
+    /// `front` reaches the daemon body as a boolean: true when asked, false when left out.
+    #[test]
+    fn tree_launch_body_carries_front() {
+        let mut args = serde_json::json!({
+            "id": "tree-4",
+            "goal": "Ship it",
+            "title": "Ship it",
+            "purpose": "Gets the feature shipped so people can use it.",
+            "feature_branch": "feat/tree",
+            "project_root": "C:/repo",
+            "front": true,
+        });
+        let params: TreeLaunchParams = serde_json::from_value(args.clone()).unwrap();
+        assert_eq!(params.into_body()["front"], serde_json::json!(true));
+        args.as_object_mut().unwrap().remove("front");
+        let params: TreeLaunchParams = serde_json::from_value(args).unwrap();
+        assert_eq!(params.into_body()["front"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn tree_queue_move_params_take_a_word_or_an_index() {
+        let word: TreeQueueMoveParams =
+            serde_json::from_value(serde_json::json!({"id": "t1", "to": "front"})).unwrap();
+        assert_eq!(word.to, serde_json::json!("front"));
+        let index: TreeQueueMoveParams =
+            serde_json::from_value(serde_json::json!({"id": "t1", "to": 2})).unwrap();
+        assert_eq!(index.to, serde_json::json!(2));
+        assert!(
+            serde_json::from_value::<TreeQueueMoveParams>(serde_json::json!({"id": "t1"})).is_err()
+        );
+    }
+
+    #[test]
+    fn tree_queue_tools_are_graded_and_served_in_the_worktree_box() {
+        assert_eq!(tool_effect("tree_queue"), ToolEffect::ReadsOwn);
+        assert_eq!(tool_effect("tree_queue_move"), ToolEffect::Acts);
+        for name in ["tree_queue", "tree_queue_move"] {
+            assert!(WORKTREE_BOX_TOOLS.contains(&name), "{name}");
+        }
     }
 
     /// `after` is forwarded as the JSON key `after` when given, and is null when left out.

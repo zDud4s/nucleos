@@ -765,7 +765,9 @@ impl NucleosTools {
                        object pins per role (`root`, `orchestrator`, `leaf`, `all`); a pin has no \
                        fallback, so a node whose engine cannot take its run fails with the \
                        reason. `priority` is optional: owner VIP lane: start now, ahead of every \
-                       queue. Returns {id, \
+                       queue. `front` is optional: start at the front of the pending queue \
+                       (ahead of the waiting trees of its lane; never preempts running trees). \
+                       Returns {id, \
                        root_node_id, state, replayed} plus `reason` when `state` is \
                        \"root_pending\": the root run did NOT start (the reason says why, e.g. \
                        the disk floor) and the daemon retries it on its own each sweep; \
@@ -853,6 +855,34 @@ impl NucleosTools {
                     &id,
                     &serde_json::json!({ "reason": reason, "force": force }),
                 )
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "List the pending tree queue in start order: [{id, lane, rank, reason}]. \
+                       Only waiting trees are listed; the VIP lane comes first, and inside a lane \
+                       rank sorts before creation time."
+    )]
+    pub(super) async fn tree_queue(&self) -> String {
+        json_result(self.client.tree_queue().await)
+    }
+
+    #[tool(
+        description = "Move a waiting tree in the pending queue: `to` is \"front\", \"back\" or a \
+                       0-based position. It reorders waiting work only and never preempts a running \
+                       tree. Owner-level: refused from a run of a tree job."
+    )]
+    pub(super) async fn tree_queue_move(
+        &self,
+        Parameters(TreeQueueMoveParams { id, to }): Parameters<TreeQueueMoveParams>,
+    ) -> String {
+        if let Some(refusal) = tree_run_queue_refusal(&self.served) {
+            return json_result::<serde_json::Value>(Err(refusal));
+        }
+        json_result(
+            self.client
+                .tree_queue_move(&id, &serde_json::json!({ "to": to }))
                 .await,
         )
     }

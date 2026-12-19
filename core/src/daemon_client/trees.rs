@@ -84,6 +84,28 @@ impl DaemonClient {
         json_or_refusal(response, "listing tree decisions").await
     }
 
+    /// `GET /trees/queue`: the pending queue, `[{id, lane, rank, reason}]` in start order.
+    pub async fn tree_queue(&self) -> Result<Value, String> {
+        let response = self
+            .request(reqwest::Method::GET, "/trees/queue")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        json_or_refusal(response, "reading the pending tree queue").await
+    }
+
+    /// `POST /trees/{id}/queue_move`: body is `{to}` (`"front"`, `"back"` or an index).
+    pub async fn tree_queue_move(&self, id: &str, body: &Value) -> Result<Value, String> {
+        let path = format!("/trees/{}/queue_move", super::nodes::encode_segment(id));
+        let response = self
+            .request(reqwest::Method::POST, &path)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        json_or_refusal(response, &format!("moving tree job {id} in the queue")).await
+    }
+
     /// `POST /trees/{id}/pending-rebase`: body is `{branch, base, reason}`.
     pub async fn tree_pending_rebase(&self, id: &str, body: &Value) -> Result<Value, String> {
         let path = format!("/trees/{}/pending-rebase", super::nodes::encode_segment(id));

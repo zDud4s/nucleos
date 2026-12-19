@@ -52,6 +52,9 @@ pub(super) struct TreeLaunchParams {
     /// Owner VIP lane: start now, ahead of every queue.
     #[serde(default)]
     pub(super) priority: Option<bool>,
+    /// Start at the front of the pending queue (rank ahead of the waiting trees of its lane).
+    #[serde(default)]
+    pub(super) front: Option<bool>,
     /// Filled in by the NucleOS hook. Leave empty.
     pub(super) session_id: Option<String>,
 }
@@ -82,9 +85,19 @@ impl TreeLaunchParams {
             "after": self.after,
             "engine": self.engine,
             "priority": self.priority.unwrap_or(false),
+            "front": self.front.unwrap_or(false),
             "launching_session_id": self.session_id,
         })
     }
+}
+
+/// `tree_queue_move`: the waiting tree and where it goes in the pending queue.
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct TreeQueueMoveParams {
+    /// The waiting tree job to move.
+    pub(super) id: String,
+    /// `"front"`, `"back"` or a 0-based position in the queue (an integer).
+    pub(super) to: serde_json::Value,
 }
 
 /// `tree_status`: the tree job, how much to answer, and optionally one node.

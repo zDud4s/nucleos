@@ -306,6 +306,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "GET",
+        path: "/trees/queue",
+        purpose: "Get queue.",
+        body: Body::None,
+        handler: "get_queue",
+    },
+    RouteEntry {
+        method: "GET",
         path: "/trees/{id}",
         purpose: "Get tree.",
         body: Body::None,
@@ -408,6 +415,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Post pending rebase.",
         body: Body::Shapeless("RebaseBody"),
         handler: "post_pending_rebase",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/trees/{id}/queue_move",
+        purpose: "Post queue move.",
+        body: Body::Shapeless("MoveBody"),
+        handler: "post_queue_move",
     },
     RouteEntry {
         method: "GET",

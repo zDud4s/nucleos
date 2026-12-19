@@ -47,6 +47,7 @@ pub fn routes() -> Router<AppState> {
         .merge(super::branch_start::routes())
         .merge(super::pending_rebase::routes())
         .merge(super::merge_base::routes())
+        .merge(super::queue_order::routes())
 }
 
 pub(super) type Refusal = (StatusCode, Json<Value>);
@@ -205,6 +206,10 @@ struct TreeBody {
     /// `tree.max_live_vip`. Stored in the manifest (`extra["priority"]`).
     #[serde(default)]
     priority: bool,
+    /// Owner queue: the tree goes ahead of the other waiting trees of its lane. Stored as a
+    /// manifest rank (`extra["queue_rank"]`).
+    #[serde(default)]
+    front: bool,
 }
 
 /// The manifest key the launch's engine map is stored under.
@@ -394,7 +399,7 @@ async fn post_tree(
             crate::tree_job::after::mark_value(pred_id, &now(), reason),
         );
     }
-    let job = TreeJob {
+    let mut job = TreeJob {
         id: id.clone(),
         root_node_id: opened.id.clone(),
         project_id: Some(project_id),
@@ -406,6 +411,7 @@ async fn post_tree(
         created_at: created.clone(),
         updated_at: created,
     };
+    super::queue_order::set_launch_rank(&state.pool, &mut job, body.front).await;
     store::save(&state.pool, &job)
         .await
         .map_err(store_refusal)?;

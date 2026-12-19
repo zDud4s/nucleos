@@ -1446,6 +1446,8 @@ mod tests {
             .route("/trees", post(|| async {}))
             .route("/trees/{id}/branch_start", post(|| async {}))
             .route("/trees/overview", get(|| async {}))
+            .route("/trees/queue", get(|| async {}))
+            .route("/trees/{id}/queue_move", post(|| async {}))
             .route("/trees/{id}", get(|| async {}))
             .route("/trees/{id}/cost", get(|| async {}))
             .route("/trees/{id}/diff", get(|| async {}))
@@ -3626,6 +3628,42 @@ mod tests {
                 status_with_json(&app, method, uri, &bound).await,
                 StatusCode::FORBIDDEN,
                 "{method} {uri} stays outside a tree run's reach"
+            );
+        }
+    }
+
+    /// The pending-queue routes are owner-level: a tree-run key, bound to its own tree or not, is
+    /// refused on the listing and on the mover, while the owner token passes.
+    #[tokio::test]
+    async fn the_queue_routes_refuse_a_tree_run_key_and_admit_the_owner() {
+        let state = test_state("owner-token").await;
+        let app = protected_router(state.clone());
+        seed_tree(&state, "tree-x", "root-x").await;
+        let bound = tree_run_key(&state, "leaf-x", "root-x", "tree-x").await;
+        let (_, unbound) = running_run_with_token(&state).await;
+
+        for key in [&bound, &unbound] {
+            for (method, uri) in [
+                ("GET", "/trees/queue"),
+                ("POST", "/trees/tree-x/queue_move"),
+                ("POST", "/trees/tree-other/queue_move"),
+            ] {
+                assert_eq!(
+                    status_with_json(&app, method, uri, key).await,
+                    StatusCode::FORBIDDEN,
+                    "{method} {uri} with a run key"
+                );
+            }
+        }
+
+        for (method, uri) in [
+            ("GET", "/trees/queue"),
+            ("POST", "/trees/tree-x/queue_move"),
+        ] {
+            assert_eq!(
+                status_with_json(&app, method, uri, "owner-token").await,
+                StatusCode::OK,
+                "{method} {uri} with the owner token"
             );
         }
     }

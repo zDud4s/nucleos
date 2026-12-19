@@ -234,6 +234,8 @@ pub const WORKTREE_BOX_TOOLS: &[&str] = &[
     "tree_launch",
     "tree_merge_base",
     "tree_pending_rebase",
+    "tree_queue",
+    "tree_queue_move",
     "tree_status",
     "verify",
     "verify_status",
@@ -481,6 +483,20 @@ pub fn tree_run_rebase_refusal(served: &McpBox) -> Option<String> {
     branch.starts_with(TREE_BRANCH_PREFIX).then(|| {
         "tree_pending_rebase is not available to a run of a tree job: changing what a start waits \
          for is the owner's act. Say what should change in your handoff and let the conductor do it."
+            .to_owned()
+    })
+}
+
+/// Why `tree_queue_move` is refused here, when it is: reordering the pending queue is the owner's
+/// act, so a tree run (a `tree/…` worktree) cannot move itself or a sibling tree ahead.
+pub fn tree_run_queue_refusal(served: &McpBox) -> Option<String> {
+    let McpBox::Worktree(own) = served else {
+        return None;
+    };
+    let branch = checked_out_branch(own)?;
+    branch.starts_with(TREE_BRANCH_PREFIX).then(|| {
+        "tree_queue_move is not available to a run of a tree job: reordering the pending queue \
+         is the owner's act. Say what should move in your handoff and let the conductor do it."
             .to_owned()
     })
 }
@@ -742,6 +758,19 @@ mod tests {
         let own = conductor.path().join("tree").to_string_lossy().into_owned();
         assert_eq!(tree_run_rebase_refusal(&McpBox::Worktree(own)), None);
         assert_eq!(tree_run_rebase_refusal(&McpBox::All), None);
+    }
+
+    #[test]
+    fn tree_queue_move_is_refused_to_a_tree_run_only() {
+        let dir = linked_worktree("ref: refs/heads/tree/job-1/api\n");
+        let own = dir.path().join("tree").to_string_lossy().into_owned();
+        let refusal = tree_run_queue_refusal(&McpBox::Worktree(own))
+            .expect("a tree branch worktree refuses tree_queue_move");
+        assert!(refusal.contains("owner"), "{refusal}");
+        let conductor = linked_worktree("ref: refs/heads/feat/thing\n");
+        let own = conductor.path().join("tree").to_string_lossy().into_owned();
+        assert_eq!(tree_run_queue_refusal(&McpBox::Worktree(own)), None);
+        assert_eq!(tree_run_queue_refusal(&McpBox::All), None);
     }
 
     #[test]
