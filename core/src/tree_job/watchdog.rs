@@ -1305,7 +1305,7 @@ mod tests {
         .unwrap();
         let mut job = store::load(&state.pool, JOB).await.unwrap().unwrap();
         job.manifest.branches.get_mut("branch").unwrap().state = branch_state.to_owned();
-        store::save(&state.pool, &job).await.unwrap();
+        store::update(&state.pool, &job).await.unwrap();
         if report {
             sqlx::query(
                 "INSERT INTO tree_transitions (node_id, transition, key, result, created_at) \
