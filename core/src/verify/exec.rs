@@ -780,7 +780,9 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
     env.extend(crate::verify::gate_crates::env(project_root.as_deref(), &claimed).await);
     // A unit of a VIP tree's branch queue-jumps in the broker: `--prio -1` on the default prefix,
     // and the env var for a unit that reaches `heavy.py` through `gates.sh`.
-    let vip = crate::tree_job::slots::worktree_is_vip(&executor.pool, &claimed.worktree).await;
+    // The post-merge gate runs in `postgate-nucleos`, no tree worktree, so it is VIP by caller.
+    let vip = verify_runs::is_postgate_family(&claimed.requested_by)
+        || crate::tree_job::slots::worktree_is_vip(&executor.pool, &claimed.worktree).await;
     if vip {
         env.push((
             crate::execution::runs::HEAVY_PRIO_ENV.to_owned(),
@@ -2992,6 +2994,49 @@ mod tests {
         store_postgate(&ex.pool, Some(&shas[1]), None).await;
         let claimed = claimed_in(repo.path(), "agent");
         assert!(ex.gate_env(&claimed).await.is_empty());
+    }
+
+    /// The default broker prefix of a cargo unit in a non-tree worktree, for a unit requested by
+    /// `requested_by` (the tree-VIP lookup is false there).
+    fn prefix_in_plain_worktree(requested_by: &str) -> Vec<String> {
+        let wt = tempfile::tempdir().unwrap();
+        std::fs::create_dir(wt.path().join("scripts")).unwrap();
+        std::fs::write(wt.path().join("scripts/heavy.py"), "").unwrap();
+        let unit = strings(&["cargo", "test", "-p", "nucleos-core"]);
+        let vip = verify_runs::is_postgate_family(requested_by);
+        let (argv, via) = unit_argv_for(&[], &unit, wt.path(), 7, vip);
+        assert!(via);
+        argv
+    }
+
+    #[test]
+    fn a_postgate_unit_runs_in_the_priority_lane() {
+        for caller in [
+            crate::verify::Caller::Postgate,
+            crate::verify::Caller::FlakeCheck,
+            crate::verify::Caller::Bisect,
+        ] {
+            assert!(caller.is_postgate_family());
+            let argv = prefix_in_plain_worktree(&caller.requested_by("full"));
+            assert!(
+                argv.windows(2).any(|w| w == ["--prio", "-1"]),
+                "{caller:?}: {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ordinary_unit_outside_a_vip_tree_keeps_normal_priority() {
+        for caller in [
+            crate::verify::Caller::Owner,
+            crate::verify::Caller::Run(1),
+            crate::verify::Caller::Job(1),
+            crate::verify::Caller::Probe,
+        ] {
+            assert!(!caller.is_postgate_family());
+            let argv = prefix_in_plain_worktree(&caller.requested_by("full"));
+            assert!(!argv.iter().any(|a| a == "--prio"), "{caller:?}: {argv:?}");
+        }
     }
 
     #[test]

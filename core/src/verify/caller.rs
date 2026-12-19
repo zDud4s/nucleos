@@ -82,6 +82,12 @@ impl Caller {
         }
     }
 
+    /// The post-merge gate and its rechecks: they run in `postgate-nucleos`, not a tree worktree,
+    /// so they get the broker's priority lane by caller rather than by worktree.
+    pub fn is_postgate_family(self) -> bool {
+        matches!(self, Caller::Postgate | Caller::FlakeCheck | Caller::Bisect)
+    }
+
     /// A person waiting at the keyboard goes ahead of an autonomous run.
     pub fn priority(self) -> i64 {
         match self {

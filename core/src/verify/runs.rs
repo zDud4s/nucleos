@@ -31,6 +31,14 @@ pub const REQUESTED_BY_BISECT: &str = "bisect";
 /// One unit of a master proof (`verify::Caller::Probe`).
 pub const REQUESTED_BY_PROBE: &str = "probe";
 
+/// Whether a unit's `requested_by` names the post-merge gate family (`Caller::is_postgate_family`).
+pub fn is_postgate_family(requested_by: &str) -> bool {
+    matches!(
+        requested_by,
+        REQUESTED_BY_POSTGATE | REQUESTED_BY_FLAKE_CHECK | REQUESTED_BY_BISECT
+    )
+}
+
 pub const STATUS_PASSED: &str = "passed";
 pub const STATUS_FAILED: &str = "failed";
 pub const STATUS_ERRORED: &str = "errored";
