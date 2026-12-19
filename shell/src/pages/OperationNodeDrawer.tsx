@@ -3,6 +3,7 @@
 import { Link } from "@tanstack/react-router";
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { useJob } from "../data/fleet";
+import { NodeControls } from "../diagrams/actions/NodeControls";
 import { elapsed, STATE_TEXT, tokens } from "../fleet/format";
 import { useFailedReconnects, useFleetStore, useLayoutVersion, useNodeEntry } from "../fleet/hooks";
 import { identityOf, useParentHarness } from "../fleet/identity";
@@ -138,6 +139,7 @@ function Details({ id, onOpen }: { id: string; onOpen(id: string): void }) {
         <NodeActions node={node} />
       </div>
       <TermBody lines={lines} label={node.label} card={false} />
+      <NodeControls node={node} metrics={metrics} />
       {parent !== undefined && (
         <p>
           Parent:{" "}

@@ -353,7 +353,88 @@ pub async fn reap_requests_of_ended_runs(
         super::tickets::wake_ticket_waiters();
     }
 
-    Ok(reaped.len() as u64)
+    // The parked pushes of ended runs too (the SQL above is `queued`/`awaiting_approval` only).
+    // Best-effort: this sweep's own count must not fail on a second, independent one.
+    let parked = match reap_awaiting_gate_of_ended_runs(pool).await {
+        Ok(count) => count,
+        Err(error) => {
+            tracing::warn!(%error, "vcs: could not close the parked pushes of ended runs");
+            0
+        }
+    };
+
+    Ok(reaped.len() as u64 + parked)
+}
+/// Closes the `awaiting_gate` requests (every repository) whose submitting run has ended or whose
+/// row is gone, and returns how many. [`reap_requests_of_ended_runs`] leaves them alone because
+/// it runs per repository before a claim; a parked push of a dead run otherwise waits for a gate
+/// nobody needs (live: requests 17 days old). Each close is a CAS followed by `record_on`, so a
+/// request released in between records nothing. A request no run owns (a human's) is never touched.
+pub async fn reap_awaiting_gate_of_ended_runs(pool: &sqlx::SqlitePool) -> sqlx::Result<u64> {
+    let placeholders = vec!["?"; crate::execution::runs::ENDED_RUN_STATUSES.len()].join(", ");
+    let select = format!(
+        "SELECT id, project_id, run_id FROM vcs_requests
+          WHERE status = 'awaiting_gate' AND approved_map_blob IS NULL AND run_id IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM runs
+                             WHERE runs.id = vcs_requests.run_id
+                               AND runs.status NOT IN ({placeholders}))"
+    );
+    // `AssertSqlSafe`: the only interpolation is `n` question marks from a constant's length.
+    let mut query = sqlx::query_as::<_, (i64, String, Option<i64>)>(sqlx::AssertSqlSafe(select));
+    for status in crate::execution::runs::ENDED_RUN_STATUSES {
+        query = query.bind(*status);
+    }
+    let candidates = query.fetch_all(pool).await?;
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+
+    let finished_at = chrono::Utc::now().to_rfc3339();
+    let mut closed = Vec::new();
+    let mut tx = crate::storage::begin_write(pool).await?;
+    for (id, project_id, run_id) in candidates {
+        let written = sqlx::query(
+            "UPDATE vcs_requests
+                SET status = 'cancelled', finished_at = ?,
+                    failure_reason = 'the run that asked for this ended while it waited for the post-land gate'
+              WHERE id = ? AND status = 'awaiting_gate'",
+        )
+        .bind(&finished_at)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        crate::transition::record_on(
+            &mut *tx,
+            &written,
+            queue::VCS_REQUEST,
+            id,
+            "awaiting_gate",
+            "cancelled",
+            "run_ended",
+            run_id,
+        )
+        .await?;
+        if written.rows_affected() == 1 {
+            closed.push((id, project_id, run_id));
+        }
+    }
+    tx.commit().await?;
+
+    for (id, project_id, run_id) in &closed {
+        let _ = crate::feed::append(
+            pool,
+            Some(project_id.as_str()),
+            "vcs_request_cancelled",
+            &format!("vcs request {id} cancelled: its run ended while it waited for the gate"),
+            *run_id,
+            Some(&crate::feed::Subject::Vcs(*id)),
+        )
+        .await;
+    }
+    if !closed.is_empty() {
+        super::tickets::wake_ticket_waiters();
+    }
+    Ok(closed.len() as u64)
 }
 /// How long a finished request keeps what git printed.
 pub const DEFAULT_OUTPUT_RETENTION_DAYS: i64 = 30;

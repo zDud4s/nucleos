@@ -319,6 +319,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "get_live",
     },
     RouteEntry {
+        method: "POST",
+        path: "/ops/queue/prioritize",
+        purpose: "Post prioritize.",
+        body: Body::Shapeless("PrioritizeArgs"),
+        handler: "post_prioritize",
+    },
+    RouteEntry {
         method: "GET",
         path: "/ops/snapshot",
         purpose: "Get snapshot.",

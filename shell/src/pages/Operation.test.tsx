@@ -1,7 +1,6 @@
 // §spec diagramas-vivos D1: the layers, the address that names them, and the ways up.
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { JourneyStripProps } from "../diagrams/journey/JourneyStrip";
 import { renderWithRouter } from "../test/harness";
 import { CapacitySlot, Operation } from "./Operation";
 import { layerAbove, validateOperationSearch } from "./operationSearch";
@@ -26,16 +25,7 @@ vi.mock("../diagrams/common/useOps", () => ({
   useOpsLive: () => ({ snapshot: null, recent: [], store: undefined, seq: 0 }),
   useOpsSnapshot: () => ({ snapshot: null }),
 }));
-// The strip and the tree map have their own tests; here only what the surface does with them.
-vi.mock("../diagrams/journey/JourneyStrip", () => ({
-  JourneyStrip: ({ onSelectStage, onOpenAwaiting }: JourneyStripProps) => (
-    <>
-      <button type="button" onClick={() => onSelectStage?.("work")}>work</button>
-      <button type="button" onClick={() => onSelectStage?.("gate")}>gate</button>
-      <button type="button" onClick={onOpenAwaiting}>awaiting</button>
-    </>
-  ),
-}));
+// The tree map has its own tests; here only what the surface does with it.
 vi.mock("../diagrams/capacity/Capacity", () => ({ Capacity: () => <span>queues</span> }));
 vi.mock("../diagrams/tree/TreeDiagram", () => ({
   TreeDiagram: ({ treeId }: { treeId: string }) => <div>map of {treeId}</div>,
@@ -47,11 +37,16 @@ const open = (initialPath = "/operation") => renderWithRouter(<Operation />, { i
 type Router = Awaited<ReturnType<typeof open>>["router"];
 const atSearch = (router: Router, search: object) =>
   waitFor(() => expect(router.state.location.search).toEqual(search));
+// The explorer repeats the circle names, so the scene's circle is found by its data attribute.
+const circle = async (container: HTMLElement, id: string) => {
+  await waitFor(() => expect(container.querySelector(`[data-node="${id}"]`)).not.toBeNull());
+  return container.querySelector(`[data-node="${id}"]`) as Element;
+};
 
 describe("Operation layers", () => {
   it("goes down by clicking, and each layer is in the address", async () => {
-    const { router } = await open();
-    fireEvent.click(await screen.findByRole("button", { name: "work" }));
+    const { router, container } = await open();
+    fireEvent.click(await circle(container, "build"));
     await atSearch(router, { layer: "trees" });
     fireEvent.click(await screen.findByRole("button", { name: /First tree/ }));
     await atSearch(router, { tree: "t1" });
@@ -59,8 +54,8 @@ describe("Operation layers", () => {
   });
 
   it("opens a layer straight from its address and follows browser back", async () => {
-    const { router } = await open();
-    fireEvent.click(await screen.findByRole("button", { name: "work" }));
+    const { router, container } = await open();
+    fireEvent.click(await circle(container, "build"));
     fireEvent.click(await screen.findByRole("button", { name: /First tree/ }));
     await screen.findByText("map of t1");
     // The harness types only `state`; the router behind it is the real one.
@@ -97,18 +92,41 @@ describe("Operation layers", () => {
     await atSearch(router, { layer: "trees" });
   });
 
-  it("leads to the states of a stage with nothing beneath, and to Waiting from the awaiting circle", async () => {
-    const { router } = await open();
-    fireEvent.click(await screen.findByRole("button", { name: "gate" }));
-    await waitFor(() => expect(router.state.location.pathname).toBe("/projects/nucleos/map"));
-    expect(router.state.location.search).toEqual({ view: "states", entity: "verify" });
-    fireEvent.click(screen.getByRole("button", { name: "awaiting" }));
-    await waitFor(() => expect(router.state.location.pathname).toBe("/waiting"));
+  it("shows the five stage circles and the Machine at the root, with the explorer and the pending list", async () => {
+    const { container } = await open();
+    for (const id of ["inbox", "build", "gate", "queue", "master", "machine"]) await circle(container, id);
+    expect(screen.getByRole("navigation", { name: "Explorer" })).toBeTruthy();
+    expect(screen.getByTestId("pending-count").textContent).toBe("0");
+    expect(screen.queryByRole("region", { name: "capacity" })).toBeNull();
   });
 
-  it("mounts the queues in the capacity slot, on the system layer", async () => {
-    await open();
+  it("opens a stage circle as its own layer, by click and by zoom", async () => {
+    const { router, container } = await open();
+    fireEvent.click(await circle(container, "gate"));
+    await atSearch(router, { layer: "stage", stage: "gate" });
+    expect(await screen.findByTestId("stage-empty")).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    await atSearch(router, {});
+    fireEvent.wheel(await circle(container, "queue"), { deltaY: -400 });
+    await atSearch(router, { layer: "stage", stage: "queue" });
+  });
+
+  it("opens the Machine circle as the capacity layer", async () => {
+    const { router, container } = await open();
+    fireEvent.click(await circle(container, "machine"));
+    await atSearch(router, { layer: "machine" });
     expect((await screen.findByRole("region", { name: "capacity" })).textContent).toBe("queues");
+    fireEvent.keyDown(window, { key: "Escape" });
+    await atSearch(router, {});
+  });
+
+  it("navigates from the explorer", async () => {
+    const { router } = await open();
+    const explorer = await screen.findByRole("navigation", { name: "Explorer" });
+    fireEvent.click(within(explorer).getByRole("button", { name: "Master" }));
+    await atSearch(router, { layer: "stage", stage: "master" });
+    fireEvent.click(within(await screen.findByRole("navigation", { name: "Explorer" })).getByRole("button", { name: "nucleos" }));
+    await atSearch(router, {});
   });
 
   it("holds a capacity slot another view can fill", async () => {
@@ -131,5 +149,13 @@ describe("Operation address", () => {
     expect(layerAbove({ tree: "t1" })).toEqual({ layer: "trees" });
     expect(layerAbove({ layer: "trees" })).toEqual({});
     expect(layerAbove({})).toBeNull();
+    expect(layerAbove({ layer: "stage", stage: "gate" })).toEqual({});
+    expect(layerAbove({ layer: "machine" })).toEqual({});
+  });
+
+  it("keeps the stage and machine layers", () => {
+    expect(validateOperationSearch({ layer: "stage", stage: "gate" })).toEqual({ layer: "stage", stage: "gate" });
+    expect(validateOperationSearch({ layer: "stage", stage: "" })).toEqual({});
+    expect(validateOperationSearch({ layer: "machine", stage: "gate" })).toEqual({ layer: "machine" });
   });
 });

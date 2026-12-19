@@ -31,6 +31,33 @@ pub struct Stage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oldest_age_s: Option<i64>,
     pub items: Vec<Item>,
+    /// Why the whole stage cannot be trusted (`heavy_unavailable`); set by the daemon.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale: Option<&'static str>,
+}
+
+/// Seconds past which an item is far older than normal. Decided here so the shell never holds a
+/// threshold: a gate unit or a merge request in flight, a parked merge request, anything else.
+const GATE_RUNNING_STALE_S: i64 = 3_600;
+const MERGE_INFLIGHT_STALE_S: i64 = 6 * 3_600;
+const PARKED_STALE_S: i64 = 24 * 3_600;
+const ANY_STALE_S: i64 = 7 * 24 * 3_600;
+
+/// The reason an item is `stale`, or `None` while it is within normal.
+fn stale_of(kind: &str, state: &str, age_s: Option<i64>) -> Option<&'static str> {
+    if kind == "heavy_slot" && state == "stuck" {
+        return Some("slot_holder_dead");
+    }
+    let age = age_s?;
+    let (limit, reason) = match (kind, state) {
+        ("verify_run", "running") => (GATE_RUNNING_STALE_S, "gate_running_too_long"),
+        ("verify_run", "queued") => (GATE_RUNNING_STALE_S, "gate_queued_too_long"),
+        ("vcs_request", "awaiting_gate") => (MERGE_INFLIGHT_STALE_S, "awaiting_gate_too_long"),
+        ("vcs_request", "queued" | "running") => (MERGE_INFLIGHT_STALE_S, "merge_stuck"),
+        (_, "held") => (PARKED_STALE_S, "parked_too_long"),
+        _ => (ANY_STALE_S, "older_than_normal"),
+    };
+    (age > limit).then_some(reason)
 }
 
 #[derive(Debug, Serialize)]
@@ -47,6 +74,9 @@ pub struct Item {
     /// Queue priority of a verify unit; smaller is more urgent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<i64>,
+    /// Why the daemon judges this item stale or stuck; absent while it is within normal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale: Option<&'static str>,
 }
 
 impl Snapshot {
@@ -56,7 +86,11 @@ impl Snapshot {
         let now_s = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |now| now.as_secs() as i64);
-        self.stages.push(stage("machine", machine(heavy, now_s)));
+        let mut machine = stage("machine", machine(heavy, now_s));
+        if heavy.is_none() {
+            machine.stale = Some("heavy_unavailable");
+        }
+        self.stages.push(machine);
         self
     }
 }
@@ -88,6 +122,7 @@ type Row = (String, String, Option<String>, Option<i64>);
 
 fn item(kind: &'static str, (id, state, label, age_s): Row) -> Item {
     let cause = cause_of(&state);
+    let stale = stale_of(kind, &state, age_s);
     Item {
         id,
         kind,
@@ -96,6 +131,7 @@ fn item(kind: &'static str, (id, state, label, age_s): Row) -> Item {
         label,
         cause,
         priority: None,
+        stale,
     }
 }
 
@@ -122,6 +158,7 @@ fn stage(stage: &'static str, items: Vec<Item>) -> Stage {
         count,
         oldest_age_s,
         items,
+        stale: None,
     }
 }
 
@@ -505,6 +542,31 @@ mod tests {
         assert_eq!(items[1].state, "stuck");
         assert_eq!(items[1].age_s, None);
         assert!(machine(None, 160).is_empty());
+    }
+
+    #[test]
+    fn the_daemon_marks_what_is_far_older_than_normal() {
+        let day = 24 * 3_600;
+        assert_eq!(
+            stale_of("vcs_request", "awaiting_gate", Some(17 * day)),
+            Some("awaiting_gate_too_long")
+        );
+        assert_eq!(stale_of("vcs_request", "awaiting_gate", Some(60)), None);
+        assert_eq!(
+            stale_of("verify_run", "running", Some(2 * 3_600)),
+            Some("gate_running_too_long")
+        );
+        assert_eq!(
+            stale_of("tree_branch", "held", Some(2 * day)),
+            Some("parked_too_long")
+        );
+        assert_eq!(stale_of("run", "running", None), None);
+        let unavailable = Snapshot {
+            seq: 0,
+            stages: vec![],
+        }
+        .with_machine(None);
+        assert_eq!(unavailable.stages[0].stale, Some("heavy_unavailable"));
     }
 
     #[test]

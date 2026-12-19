@@ -368,6 +368,12 @@ Remove-Item Env:NUCLEOS_HEAVY_TARGET_SLOTS -ErrorAction SilentlyContinue
 if ([string]::IsNullOrEmpty($env:NUCLEOS_WARM_HOME)) {
     $env:NUCLEOS_WARM_HOME = if ($env:NUCLEOS_DEV_HOME) { $env:NUCLEOS_DEV_HOME } else { Join-Path "$env:SystemDrive\" 'nucleos-dev' }
 }
+# The staged copy runs from $RunDir, which has no scripts/; the ops heavy probe finds heavy.py
+# through this (an explicit value is kept).
+if ([string]::IsNullOrEmpty($env:NUCLEOS_HEAVY_SCRIPT)) {
+    $heavyScript = Join-Path $RepoRoot 'scripts\heavy.py'
+    if (Test-Path -LiteralPath $heavyScript) { $env:NUCLEOS_HEAVY_SCRIPT = $heavyScript }
+}
 Push-Location $RepoRoot
 & (Join-Path $RunDir 'nucleos-core.exe') @DaemonArgs
 $code = $LASTEXITCODE

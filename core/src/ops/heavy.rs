@@ -36,16 +36,32 @@ impl HeavyCache {
     }
 }
 
-/// `NUCLEOS_HEAVY_SCRIPT`, else `scripts/heavy.py` of the working directory (as the capacity probe).
+/// In order: `NUCLEOS_HEAVY_SCRIPT`, `scripts/heavy.py` of the working directory (as the capacity
+/// probe), then the repo the running copy was built from, named by the `repo:` line of the
+/// `built-from.txt` that `run-daemon.ps1` writes beside the exe.
 fn script() -> Option<std::path::PathBuf> {
     if let Some(script) = std::env::var_os("NUCLEOS_HEAVY_SCRIPT").filter(|s| !s.is_empty()) {
         return Some(script.into());
     }
-    let script = std::env::current_dir()
-        .ok()?
-        .join("scripts")
-        .join("heavy.py");
-    script.is_file().then_some(script)
+    let in_repo = |root: &std::path::Path| {
+        let script = root.join("scripts").join("heavy.py");
+        script.is_file().then_some(script)
+    };
+    if let Some(found) = std::env::current_dir().ok().as_deref().and_then(in_repo) {
+        return Some(found);
+    }
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    // The staged copy (`<run dir>/nucleos-core.exe`) names its repo in the marker; a binary run
+    // straight from `<repo>/target/<profile>/` has the repo above it.
+    std::fs::read_to_string(dir.join("built-from.txt"))
+        .ok()
+        .and_then(|note| {
+            note.lines()
+                .find_map(|line| line.strip_prefix("repo:"))
+                .and_then(|repo| in_repo(std::path::Path::new(repo.trim())))
+        })
+        .or_else(|| dir.ancestors().skip(1).find_map(in_repo))
 }
 
 pub async fn status() -> Result<Value, String> {

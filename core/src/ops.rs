@@ -22,9 +22,12 @@
 //!
 //! **`GET /ops/heavy`** — the JSON of `heavy.py status --json` as it is, cached for
 //! [`heavy::TTL`]; 503 when `heavy.py` cannot answer.
+//!
+//! **`POST /ops/queue/prioritize`** — [`machine`]: moves one queued verify unit ahead or behind.
 
 pub mod heavy;
 pub mod hub;
+pub mod machine;
 mod route;
 pub mod snapshot;
 pub mod waiting;

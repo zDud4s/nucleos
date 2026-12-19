@@ -1,0 +1,92 @@
+/* Hue means state (spec §0); the selection cyan is only the focus ring. */
+.root-svg {
+  width: 100%;
+  max-height: 70vh;
+  display: block;
+}
+
+.root-circle {
+  fill: var(--surface, #14171c);
+}
+
+.root-node {
+  cursor: pointer;
+  color: var(--text, #e6e8eb);
+}
+
+.root-node:focus-visible .root-circle {
+  stroke: currentColor;
+  stroke-width: 3;
+}
+
+.root-label {
+  fill: var(--text-muted, #9aa1ac);
+}
+
+.root-rule {
+  stroke: var(--border, #2a2f37);
+  stroke-width: 1;
+}
+
+.root-room {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+}
+
+.root-main {
+  flex: 1;
+  min-width: 0;
+}
+
+@media (max-width: 720px) {
+  .root-room {
+    flex-direction: column;
+  }
+}
+
+.root-explorer {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+  min-width: 190px;
+  max-width: 240px;
+}
+
+.root-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  text-align: left;
+  background: transparent;
+  color: inherit;
+}
+
+.root-row:hover,
+.root-row[aria-current="true"] {
+  background: var(--surface-2, rgba(255, 255, 255, 0.06));
+}
+
+.root-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1.5px solid currentColor;
+  flex: none;
+}
+
+.root-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.root-count {
+  color: var(--text-faint, #6b717c);
+  font-size: 12px;
+}

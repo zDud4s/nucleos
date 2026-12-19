@@ -171,6 +171,7 @@ export function OuterArc({
           stroke={hue}
           strokeWidth={strokeWidth + 1}
           strokeLinecap="round"
+          style={{ transformBox: "view-box", transformOrigin: `${cx}px ${cy}px` }}
           data-segment="true"
         />
       ) : null}

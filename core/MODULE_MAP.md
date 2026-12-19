@@ -912,6 +912,7 @@ the contract, not a snapshot.
 | `ops.rs` | The operations view's read API and its JSON contract (module doc): `GET /ops/live` (NDJSON), `GET /ops/snapshot` and `GET /ops/heavy` (`heavy.py status --json`, 3 s cache). In no `auth.rs` scope table. A module of `nucleos-app` (`app.rs`), merged into `protected` by `http.rs`. |
 | `ops/heavy.rs` | `heavy.py status --json` run through `python` with a timeout, behind `HeavyCache` (3 s TTL, single-flight, failures cached too). Finds the script as the capacity probe does. |
 | `ops/hub.rs` | `OpsHub`: the single task behind `GET /ops/live`, started by the first subscriber and stopped by the last. It publishes `state_transitions` rows by `seq`; a new client replays from `since` or gets a snapshot, and one that fell behind gets a fresh snapshot. |
+| `ops/machine.rs` | TODO: say what this file is responsible for. |
 | `ops/route.rs` | `GET /ops/live[?since=]` (NDJSON pumped through an in-memory pipe, 15 s heartbeat), `GET /ops/snapshot`, `GET /ops/heavy` (503 when `heavy.py` cannot answer). The hub and the cache hang off the router as an `Extension`. Admin-only for remote devices. |
 | `ops/snapshot.rs` | The one-transaction aggregate for the journey diagram: count, oldest age and items per stage from runs, jobs, tree branches, vcs_requests, postgate_state and task_claims, with a one-word cause for stopped items. |
 | `ops/waiting.rs` | What waits on a person, the five families each counted once, listed for `GET /waiting/*` and the `waiting` stage of `GET /ops/snapshot`. |

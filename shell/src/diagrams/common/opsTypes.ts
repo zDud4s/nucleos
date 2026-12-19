@@ -11,6 +11,8 @@ export interface OpsItem {
   /** Seconds in the current state, when the daemon sends it. */
   age_s?: number;
   label?: string;
+  /** Why the daemon judges this item stale or stuck (a reason code); absent while within normal. The shell holds no threshold. */
+  stale?: string;
 }
 
 export interface OpsStage {
@@ -19,6 +21,8 @@ export interface OpsStage {
   /** Age in seconds of the oldest item in the stage. */
   oldest_age_s?: number;
   items: OpsItem[];
+  /** Why the daemon cannot trust the whole stage (`heavy_unavailable`). */
+  stale?: string;
 }
 
 export interface OpsSnapshot {

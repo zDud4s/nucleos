@@ -9,7 +9,9 @@
  * run (else its newest run). `node` wins when both are given.
  */
 export interface OperationSearch {
-  layer?: "trees" | "agents";
+  layer?: "trees" | "agents" | "stage" | "machine";
+  /** With `layer=stage`: the root circle opened (`inbox`, `gate`, `queue` or `master`; Build is `layer=trees`). */
+  stage?: string;
   tree?: string;
   project?: string;
   node?: string;
@@ -37,6 +39,9 @@ export function validateOperationSearch(search: Record<string, unknown>): Operat
   const drawer = node !== "" ? { node } : Number.isInteger(job) && job > 0 ? { job } : {};
   if (tree !== "") return { tree, ...filter, ...drawer };
   if (search.layer === "trees" || search.layer === "agents") return { layer: search.layer, ...filter, ...drawer };
+  if (search.layer === "machine") return { layer: "machine", ...drawer };
+  const stage = text(search.stage);
+  if (search.layer === "stage" && stage !== "") return { layer: "stage", stage, ...drawer };
   return drawer;
 }
 

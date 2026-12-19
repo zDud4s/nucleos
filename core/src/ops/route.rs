@@ -8,7 +8,7 @@ use axum::body::Body;
 use axum::extract::{Extension, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
@@ -31,6 +31,10 @@ pub fn routes() -> Router<AppState> {
         .route("/ops/live", get(get_live))
         .route("/ops/snapshot", get(get_snapshot))
         .route("/ops/heavy", get(get_heavy))
+        .route(
+            "/ops/queue/prioritize",
+            post(super::machine::post_prioritize),
+        )
         .layer(Extension(Arc::new(Shared::default())))
 }
 
@@ -96,7 +100,10 @@ async fn get_snapshot(
 async fn get_heavy(Extension(shared): Extension<Arc<Shared>>) -> Response {
     match shared.heavy.get(heavy::status).await {
         Ok(status) => Json(status).into_response(),
-        Err(error) => (StatusCode::SERVICE_UNAVAILABLE, error).into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "ops: heavy status unavailable");
+            (StatusCode::SERVICE_UNAVAILABLE, error).into_response()
+        }
     }
 }
 
