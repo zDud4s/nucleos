@@ -647,6 +647,14 @@ pub async fn run_queue_worker(pool: sqlx::SqlitePool, executor: std::sync::Arc<d
         // At start and on every tick: parked pushes survive a restart and a missed wake, and the
         // query below only sees `queued`. Before it, so a row released here drains in this pass.
         sweep_awaiting_gate(&pool).await;
+        // A merge of master into a tree is the queue's to carry: close the ones whose tree is
+        // over, and re-queue an escalated one while retries remain (back-off applies).
+        if let Err(error) = close_merges_of_dead_trees(&pool).await {
+            tracing::warn!(%error, "vcs: could not close the merges of dead trees");
+        }
+        if let Err(error) = retry_escalated_merges(&pool, chrono::Utc::now()).await {
+            tracing::warn!(%error, "vcs: could not retry escalated merges");
+        }
         // A `running` row whose drain is gone would otherwise hold its repository's only slot
         // until a restart.
         if let Err(error) =
@@ -690,5 +698,397 @@ async fn wait_for_wake(
     tokio::select! {
         _ = wake.changed() => {}
         () = tokio::time::sleep(fallback) => {}
+    }
+}
+
+// ---- Daemon-requested merges of master into a tree branch: automatic retry and self-closing ----
+
+/// How many automatic retries an escalated daemon merge still has. Reuses
+/// [`MOVED_TARGET_RETRY_CEILING`] and the same `attempts` column, so there is one cap and one
+/// retry path rather than a second counter. Pure: `attempts` is the row's own column.
+pub fn merge_retries_remaining(attempts: i64) -> i64 {
+    (MOVED_TARGET_RETRY_CEILING - attempts.max(0)).max(0)
+}
+/// True once no automatic retry is left: the escalation stays escalated until the owner presses
+/// "Try again" ([`retry_merge_now`]).
+pub fn merge_retries_exhausted(attempts: i64) -> bool {
+    merge_retries_remaining(attempts) == 0
+}
+/// The wait after an escalation before the next retry: back-off, so a conflict that needs master to
+/// move is not re-run in a tight loop. Indexed by attempts already spent.
+pub fn merge_retry_delay(attempts: i64) -> chrono::Duration {
+    const SECONDS: [i64; 3] = [30, 120, 600];
+    let index = usize::try_from(attempts.max(0)).unwrap_or(0);
+    chrono::Duration::seconds(SECONDS[index.min(SECONDS.len() - 1)])
+}
+/// A daemon merge into a tree branch: the target is `tree/…` and the source is not a tree branch
+/// (it is master, the integration branch).
+fn is_master_into_tree_merge(op: &Op) -> bool {
+    matches!(op, Op::Merge { source, target }
+        if target.as_str().starts_with("tree/") && !source.as_str().starts_with("tree/"))
+}
+/// Whether a tree job that has not finished owns `branch` as its feature branch.
+async fn tree_is_alive(
+    pool: &sqlx::SqlitePool,
+    project_id: &str,
+    branch: &str,
+) -> sqlx::Result<bool> {
+    let live: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tree_jobs WHERE project_id = ? AND feature_branch = ? AND state != ?",
+    )
+    .bind(project_id)
+    .bind(branch)
+    .bind(crate::tree_job::model::JOB_TERMINAL_STATE)
+    .fetch_one(pool)
+    .await?;
+    Ok(live > 0)
+}
+/// The `failure_reason` of a merge closed because its tree is over.
+pub const DEAD_TREE_REASON: &str =
+    "no longer relevant: the tree this merge was for has finished, been abandoned or is gone";
+type MergeRow = (
+    i64,
+    String,
+    String,
+    String,
+    String,
+    Option<i64>,
+    Option<String>,
+    i64,
+);
+
+async fn daemon_merge_rows(
+    pool: &sqlx::SqlitePool,
+    statuses: &[&str],
+) -> sqlx::Result<Vec<MergeRow>> {
+    let mut rows = Vec::new();
+    for status in statuses {
+        let part: Vec<MergeRow> = sqlx::query_as(
+            "SELECT id, project_id, op, args, status, run_id, finished_at, attempts \
+             FROM vcs_requests WHERE origin = 'daemon' AND op = 'merge' AND status = ?",
+        )
+        .bind(status)
+        .fetch_all(pool)
+        .await?;
+        rows.extend(part);
+    }
+    Ok(rows)
+}
+
+/// Closes (`cancelled`, the existing status) every open or escalated daemon merge whose target tree
+/// branch belongs to no live tree. Returns how many it closed.
+pub async fn close_merges_of_dead_trees(pool: &sqlx::SqlitePool) -> sqlx::Result<u64> {
+    let rows = daemon_merge_rows(pool, &["queued", "awaiting_approval", "escalated"]).await?;
+    let mut closed = 0;
+    for (id, project_id, op, args, status, run_id, _, _) in rows {
+        let Ok(op) = Op::from_stored(&op, &args) else {
+            continue;
+        };
+        let Op::Merge { target, .. } = &op else {
+            continue;
+        };
+        if !is_master_into_tree_merge(&op)
+            || tree_is_alive(pool, &project_id, target.as_str()).await?
+        {
+            continue;
+        }
+        let mut tx = crate::storage::begin_write(pool).await?;
+        let done = sqlx::query(
+            "UPDATE vcs_requests SET status = 'cancelled', finished_at = ?, failure_reason = ? \
+             WHERE id = ? AND status = ?",
+        )
+        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(DEAD_TREE_REASON)
+        .bind(id)
+        .bind(&status)
+        .execute(&mut *tx)
+        .await?;
+        if done.rows_affected() == 1 {
+            crate::transition::record(
+                &mut *tx,
+                queue::VCS_REQUEST,
+                id,
+                Some(&status),
+                "cancelled",
+                "dead_tree",
+                run_id,
+            )
+            .await?;
+            closed += 1;
+        }
+        tx.commit().await?;
+    }
+    Ok(closed)
+}
+
+/// Re-queues every escalated daemon merge that still has retries and whose back-off has elapsed.
+/// The merge is recomputed against current master when the queue next has a free slot. Counts the
+/// attempt in `attempts`. Returns how many rows it re-queued.
+pub async fn retry_escalated_merges(
+    pool: &sqlx::SqlitePool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> sqlx::Result<u64> {
+    let rows = daemon_merge_rows(pool, &["escalated"]).await?;
+    let mut requeued = 0;
+    for (id, _, op, args, _, run_id, finished_at, attempts) in rows {
+        let Ok(op) = Op::from_stored(&op, &args) else {
+            continue;
+        };
+        if !is_master_into_tree_merge(&op) || merge_retries_exhausted(attempts) {
+            continue;
+        }
+        let due = finished_at
+            .as_deref()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .is_none_or(|at| at.with_timezone(&chrono::Utc) + merge_retry_delay(attempts) <= now);
+        if !due {
+            continue;
+        }
+        if requeue_escalated(pool, id, run_id, false, "retry_escalated_merge").await? {
+            requeued += 1;
+        }
+    }
+    Ok(requeued)
+}
+
+async fn requeue_escalated(
+    pool: &sqlx::SqlitePool,
+    id: i64,
+    run_id: Option<i64>,
+    reset: bool,
+    cause: &str,
+) -> sqlx::Result<bool> {
+    let mut tx = crate::storage::begin_write(pool).await?;
+    let done = sqlx::query(
+        "UPDATE vcs_requests SET status = 'queued', started_at = NULL, finished_at = NULL, \
+                attempts = CASE WHEN ? THEN 0 ELSE attempts + 1 END \
+          WHERE id = ? AND status = 'escalated'",
+    )
+    .bind(reset)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    let changed = done.rows_affected() == 1;
+    if changed {
+        crate::transition::record(
+            &mut *tx,
+            queue::VCS_REQUEST,
+            id,
+            Some("escalated"),
+            "queued",
+            cause,
+            run_id,
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    if changed {
+        wake_worker();
+    }
+    Ok(changed)
+}
+
+/// The owner's "Try again": re-queues an escalated daemon merge (exhausted or not) with its
+/// attempts reset, to be recomputed against current master. `NotOpen` when it is not such a row.
+pub async fn retry_merge_now(pool: &sqlx::SqlitePool, id: i64) -> Result<(), DismissError> {
+    let row: Option<(String, String, String, String, Option<i64>)> =
+        sqlx::query_as("SELECT op, args, origin, status, run_id FROM vcs_requests WHERE id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    let Some((op, args, origin, status, run_id)) = row else {
+        return Err(DismissError::NotFound);
+    };
+    let is_merge = Op::from_stored(&op, &args).is_ok_and(|op| is_master_into_tree_merge(&op));
+    if status != "escalated" || origin != Origin::Daemon.as_str() || !is_merge {
+        return Err(DismissError::NotOpen);
+    }
+    if requeue_escalated(pool, id, run_id, true, "retry_now").await? {
+        Ok(())
+    } else {
+        Err(DismissError::NotOpen)
+    }
+}
+
+/// What the owner sees of an escalated merge: both sides and the files that conflict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeConflictView {
+    pub source: String,
+    pub target: String,
+    pub files: Vec<String>,
+    pub reason: Option<String>,
+    pub retries_remaining: i64,
+}
+/// The paths git named in `CONFLICT (…): Merge conflict in <path>` lines, in order, deduplicated.
+pub fn conflict_files_of(output_tail: &str) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    for line in output_tail.lines() {
+        if line.contains("CONFLICT")
+            && let Some((_, path)) = line.split_once("Merge conflict in ")
+        {
+            let path = path.trim().to_owned();
+            if !files.contains(&path) {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+/// Reads the conflict of request `id` from its recorded row; `None` when it is not a merge.
+pub async fn merge_conflict_view(
+    pool: &sqlx::SqlitePool,
+    id: i64,
+) -> sqlx::Result<Option<MergeConflictView>> {
+    type ConflictRow = (String, String, Option<String>, Option<String>, i64);
+    let row: Option<ConflictRow> = sqlx::query_as(
+        "SELECT op, args, failure_reason, output_tail, attempts FROM vcs_requests WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((op, args, reason, tail, attempts)) = row else {
+        return Ok(None);
+    };
+    Ok(match Op::from_stored(&op, &args) {
+        Ok(Op::Merge { source, target }) => Some(MergeConflictView {
+            source: source.as_str().to_owned(),
+            target: target.as_str().to_owned(),
+            files: conflict_files_of(tail.as_deref().unwrap_or_default()),
+            reason,
+            retries_remaining: merge_retries_remaining(attempts),
+        }),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+mod merge_retry_tests {
+    use super::*;
+
+    async fn merge_row(pool: &sqlx::SqlitePool, target: &str, status: &str, attempts: i64) -> i64 {
+        let repo = ResolvedRepo::synthetic("alpha", "C:/repo", "alpha");
+        let op = Op::Merge {
+            source: "master".into(),
+            target: target.into(),
+        };
+        let id = submit(pool, &repo, &op, Origin::Daemon).await.unwrap();
+        sqlx::query(
+            "UPDATE vcs_requests SET status = ?, attempts = ?, finished_at = ?, \
+             output_tail = 'CONFLICT (content): Merge conflict in a.rs\nCONFLICT (content): Merge conflict in b.rs' \
+             WHERE id = ?",
+        )
+        .bind(status)
+        .bind(attempts)
+        .bind("2026-01-01T00:00:00+00:00")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+    async fn tree(pool: &sqlx::SqlitePool, branch: &str, state: &str) {
+        sqlx::query(
+            "INSERT INTO tree_jobs (id, root_node_id, project_id, feature_branch, goal, state, manifest, created_at, updated_at) \
+             VALUES (?1, ?1, 'alpha', ?2, 'g', ?3, '{}', 'x', 'x')",
+        )
+        .bind(branch)
+        .bind(branch)
+        .bind(state)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    async fn status_of(pool: &sqlx::SqlitePool, id: i64) -> String {
+        sqlx::query_scalar("SELECT status FROM vcs_requests WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+    async fn attempts_of(pool: &sqlx::SqlitePool, id: i64) -> i64 {
+        sqlx::query_scalar("SELECT attempts FROM vcs_requests WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn retries_remaining_reuses_the_moved_target_ceiling() {
+        assert_eq!(merge_retries_remaining(0), MOVED_TARGET_RETRY_CEILING);
+        assert_eq!(merge_retries_remaining(MOVED_TARGET_RETRY_CEILING), 0);
+        assert!(merge_retries_exhausted(MOVED_TARGET_RETRY_CEILING + 5));
+    }
+
+    #[test]
+    fn the_waiting_predicate_hides_a_merge_only_while_the_ceiling_allows_a_retry() {
+        let hidden = format!("attempts < {MOVED_TARGET_RETRY_CEILING}");
+        assert!(super::super::WANTS_A_PERSON_SQL.contains(&hidden));
+    }
+
+    #[tokio::test]
+    async fn an_escalated_merge_is_retried_while_attempts_remain() {
+        let pool = crate::testdb::fresh_pool().await;
+        tree(&pool, "tree/t", "building").await;
+        let id = merge_row(&pool, "tree/t", "escalated", 1).await;
+        let now = chrono::Utc::now();
+        assert_eq!(retry_escalated_merges(&pool, now).await.unwrap(), 1);
+        assert_eq!(status_of(&pool, id).await, "queued");
+        assert_eq!(attempts_of(&pool, id).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_retry_waits_out_its_backoff() {
+        let pool = crate::testdb::fresh_pool().await;
+        tree(&pool, "tree/t", "building").await;
+        let id = merge_row(&pool, "tree/t", "escalated", 0).await;
+        let soon = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:05+00:00")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(retry_escalated_merges(&pool, soon).await.unwrap(), 0);
+        assert_eq!(status_of(&pool, id).await, "escalated");
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_merge_escalation_stays_escalated() {
+        let pool = crate::testdb::fresh_pool().await;
+        tree(&pool, "tree/t", "building").await;
+        let id = merge_row(&pool, "tree/t", "escalated", MOVED_TARGET_RETRY_CEILING).await;
+        let now = chrono::Utc::now();
+        assert_eq!(retry_escalated_merges(&pool, now).await.unwrap(), 0);
+        assert_eq!(status_of(&pool, id).await, "escalated");
+        // "Try again" re-queues it with the attempts reset.
+        retry_merge_now(&pool, id).await.unwrap();
+        assert_eq!(status_of(&pool, id).await, "queued");
+        assert_eq!(attempts_of(&pool, id).await, 0);
+        assert!(matches!(
+            retry_merge_now(&pool, id).await,
+            Err(DismissError::NotOpen)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_merge_request_for_a_dead_tree_closes_itself() {
+        let pool = crate::testdb::fresh_pool().await;
+        tree(&pool, "tree/done", "finished").await;
+        tree(&pool, "tree/live", "building").await;
+        let finished = merge_row(&pool, "tree/done", "escalated", 3).await;
+        let gone = merge_row(&pool, "tree/gone", "queued", 0).await;
+        let live = merge_row(&pool, "tree/live", "escalated", 3).await;
+        assert_eq!(close_merges_of_dead_trees(&pool).await.unwrap(), 2);
+        assert_eq!(status_of(&pool, finished).await, "cancelled");
+        assert_eq!(status_of(&pool, gone).await, "cancelled");
+        assert_eq!(status_of(&pool, live).await, "escalated");
+    }
+
+    #[tokio::test]
+    async fn the_conflict_files_and_both_sides_can_be_read() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = merge_row(&pool, "tree/t", "escalated", 1).await;
+        let view = merge_conflict_view(&pool, id).await.unwrap().unwrap();
+        assert_eq!(view.source, "master");
+        assert_eq!(view.target, "tree/t");
+        assert_eq!(view.files, vec!["a.rs", "b.rs"]);
+        assert_eq!(view.retries_remaining, MOVED_TARGET_RETRY_CEILING - 1);
     }
 }

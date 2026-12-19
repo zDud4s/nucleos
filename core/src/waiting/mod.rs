@@ -15,5 +15,6 @@ pub mod items_http;
 pub mod payload;
 pub mod rich;
 pub mod templates;
+pub mod vcs_item;
 
 pub use item::*;

@@ -187,9 +187,65 @@ async fn choose_proposal(state: &AppState, id: i64, choice_id: &str) -> Result<(
     }
 }
 
+/// "Drop branch" on an exhausted daemon merge: the tree owning the target branch is abandoned
+/// through the existing abandon path, never a raw git delete; the merge then closes as the merge
+/// of a dead tree.
+async fn drop_merge_tree(state: &AppState, id: i64) -> Result<(), Refusal> {
+    let row: Option<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT op, args, origin, status, project_id FROM vcs_requests WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| {
+        tracing::warn!(request_id = id, %error, "reading a git request to drop failed");
+        refuse(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not read the request",
+        )
+    })?;
+    let Some((op, args, origin, status, project_id)) = row else {
+        return Err(not_found(&format!("vcs:{id}")));
+    };
+    let target = match crate::execution::vcs::Op::from_stored(&op, &args) {
+        Ok(crate::execution::vcs::Op::Merge { source, target })
+            if origin == "daemon"
+                && status == "escalated"
+                && target.as_str().starts_with("tree/")
+                && !source.as_str().starts_with("tree/") =>
+        {
+            target.as_str().to_owned()
+        }
+        _ => return Err(refuse(StatusCode::CONFLICT, "this item is already decided")),
+    };
+    let tree: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM tree_jobs WHERE project_id = ? AND feature_branch = ? AND state != ?",
+    )
+    .bind(&project_id)
+    .bind(&target)
+    .bind(crate::tree_job::model::JOB_TERMINAL_STATE)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| {
+        tracing::warn!(request_id = id, %error, "finding the tree to drop failed");
+        refuse(StatusCode::INTERNAL_SERVER_ERROR, "could not find the tree")
+    })?;
+    if let Some(tree) = tree {
+        crate::tree_job::http::abandon_tree(state, &tree, "dropped from Waiting: merge conflict")
+            .await
+            .map_err(|(status, message)| refuse(status, message))?;
+    }
+    if let Err(error) = crate::execution::vcs::close_merges_of_dead_trees(&state.pool).await {
+        tracing::warn!(request_id = id, %error, "closing the dropped tree's merge failed");
+    }
+    Ok(())
+}
+
 async fn choose_vcs(state: &AppState, id: i64, choice_id: &str) -> Result<(), Refusal> {
     use crate::execution::vcs::{self, DismissError};
     let decided = match choice_id {
+        super::vcs_item::VCS_RETRY_CHOICE => vcs::retry_merge_now(&state.pool, id).await,
+        super::vcs_item::VCS_DROP_CHOICE => return drop_merge_tree(state, id).await,
         "approve" => vcs::approve_for_owner(&state.pool, id).await,
         "reject" => vcs::refuse_for_owner(&state.pool, id).await,
         "dismiss" => vcs::dismiss(&state.pool, id).await,

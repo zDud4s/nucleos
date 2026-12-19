@@ -544,6 +544,30 @@ struct AbandonBody {
     force: Option<bool>,
 }
 
+/// `POST /trees/{id}/abandon` for an in-process caller (the Waiting card's "Drop branch"): the
+/// same handler, so there is one abandon path. Not forced: a tree with a branch at work refuses.
+pub(crate) async fn abandon_tree(
+    state: &AppState,
+    id: &str,
+    reason: &str,
+) -> Result<(), (StatusCode, String)> {
+    let body = AbandonBody {
+        reason: Some(reason.to_owned()),
+        force: Some(false),
+    };
+    post_abandon(State(state.clone()), Path(id.to_owned()), Ok(Json(body)))
+        .await
+        .map(|_| ())
+        .map_err(|(status, Json(value))| {
+            let message = value
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("the tree could not be dropped")
+                .to_owned();
+            (status, message)
+        })
+}
+
 /// An opened branch that no node was ever bound to (a start refused after its open): nothing runs
 /// in it, so it is no live work and abandon drops it like a queued one.
 fn never_bound(branch: &Branch) -> bool {

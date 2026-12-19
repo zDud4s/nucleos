@@ -5352,6 +5352,39 @@ mod tests {
         );
     }
 
+    async fn daemon_merge_into_tree(pool: &sqlx::SqlitePool, target: &str, attempts: i64) -> i64 {
+        let op = Op::Merge {
+            source: "master".into(),
+            target: target.into(),
+        };
+        let id = submit(pool, &repo_for("alpha"), &op, Origin::Daemon)
+            .await
+            .expect("admit the merge");
+        sqlx::query("UPDATE vcs_requests SET status = 'escalated', attempts = ? WHERE id = ?")
+            .bind(attempts)
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("escalate it");
+        id
+    }
+
+    #[tokio::test]
+    async fn an_escalated_daemon_merge_is_not_in_waiting_while_retries_remain() {
+        let pool = test_pool().await;
+        let retrying = daemon_merge_into_tree(&pool, "tree/t", 1).await;
+        let exhausted =
+            daemon_merge_into_tree(&pool, "tree/t", drain::MOVED_TARGET_RETRY_CEILING).await;
+        let by_hand = row_in_status(&pool, "alpha", "feat/x", "escalated").await;
+
+        let waiting = waiting_on_a_person(&pool).await.expect("list the waiting");
+        let ids: Vec<i64> = waiting.iter().map(|r| r.id).collect();
+        assert!(!ids.contains(&retrying), "the queue is still retrying it");
+        assert!(ids.contains(&exhausted), "no retry left: it wants a person");
+        assert!(ids.contains(&by_hand), "other escalations are unchanged");
+        assert_eq!(count_waiting_on_a_person(&pool).await.unwrap(), ids.len());
+    }
+
     async fn map_blobs_of(pool: &sqlx::SqlitePool, id: i64) -> (Option<String>, Option<String>) {
         sqlx::query_as("SELECT pending_map_blob, approved_map_blob FROM vcs_requests WHERE id = ?")
             .bind(id)

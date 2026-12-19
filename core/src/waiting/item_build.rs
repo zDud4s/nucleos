@@ -25,11 +25,11 @@ pub use super::payload::{decision_item, decision_item_with};
 /// Shown in `project` for an item that belongs to no project.
 const NO_PROJECT: &str = "No project";
 /// The longest a one-line question or title runs before it is cut.
-const LINE_MAX: usize = 160;
+pub(super) const LINE_MAX: usize = 160;
 /// The longest the "Details" text of a fallback decision runs.
 const DETAILS_MAX: usize = 2000;
 /// The longest a payload field shown as a fact runs.
-const FACT_MAX: usize = 400;
+pub(super) const FACT_MAX: usize = 400;
 
 const PARKED: &str = "Parked until you answer";
 pub(super) const ANSWER_CONSEQUENCE: &str =
@@ -48,7 +48,7 @@ fn plain(text: &str) -> String {
 }
 
 /// `text` cut to `max` characters, with an ellipsis when something was left out.
-fn cut(text: &str, max: usize) -> String {
+pub(super) fn cut(text: &str, max: usize) -> String {
     let text = plain(text);
     if text.chars().count() <= max {
         return text;
@@ -73,7 +73,7 @@ fn after_first_line(text: &str) -> String {
 
 /// A stored timestamp as RFC 3339 UTC. SQLite's `datetime()` text (`YYYY-MM-DD HH:MM:SS`) is read
 /// as UTC; text that is neither becomes the epoch, so the field is always valid and sorts first.
-fn rfc3339(raw: &str) -> String {
+pub(super) fn rfc3339(raw: &str) -> String {
     let raw = raw.trim();
     if let Ok(parsed) = DateTime::parse_from_rfc3339(raw) {
         return parsed
@@ -107,7 +107,7 @@ fn field(value: &Value, key: &str) -> String {
 }
 
 /// A `facts` block of the rows whose value is not empty, or no block at all when none is left.
-fn facts(rows: Vec<(&str, String)>) -> Vec<Evidence> {
+pub(super) fn facts(rows: Vec<(&str, String)>) -> Vec<Evidence> {
     let rows: Vec<FactRow> = rows
         .into_iter()
         .filter(|(_, value)| !value.trim().is_empty())
@@ -123,7 +123,7 @@ fn facts(rows: Vec<(&str, String)>) -> Vec<Evidence> {
     }
 }
 
-fn choice(id: &str, label: &str, past: &str, consequence: &str, tone: Tone) -> Choice {
+pub(super) fn choice(id: &str, label: &str, past: &str, consequence: &str, tone: Tone) -> Choice {
     Choice {
         id: id.to_owned(),
         label: label.to_owned(),
@@ -135,7 +135,7 @@ fn choice(id: &str, label: &str, past: &str, consequence: &str, tone: Tone) -> C
     }
 }
 
-fn link(label: &str, route: &str, search: &[(&str, Value)]) -> Link {
+pub(super) fn link(label: &str, route: &str, search: &[(&str, Value)]) -> Link {
     let search = (!search.is_empty()).then(|| {
         search
             .iter()
@@ -155,7 +155,7 @@ fn run_link(run_id: i64) -> Link {
     link("Open the run", "/runs", &[("id", Value::from(run_id))])
 }
 
-fn run_ref(run_id: Option<i64>) -> Option<RunRef> {
+pub(super) fn run_ref(run_id: Option<i64>) -> Option<RunRef> {
     run_id
         .and_then(|id| u64::try_from(id).ok())
         .map(|id| RunRef { id })
@@ -274,7 +274,7 @@ impl Projects {
             .unwrap_or_else(|| project_id.to_owned())
     }
 
-    fn place(&self, item: &mut WaitingItem, project_id: Option<&str>) {
+    pub(super) fn place(&self, item: &mut WaitingItem, project_id: Option<&str>) {
         match project_id.map(str::trim).filter(|id| !id.is_empty()) {
             Some(id) => {
                 let label = self.label(id);
@@ -780,95 +780,8 @@ pub fn contact_merge_item(suggestion: &MergeSuggestion) -> WaitingItem {
 // Git (vcs)
 // ---------------------------------------------------------------------------------------------
 
-const STATUS_AWAITING_OWNER: &str = "awaiting_owner";
-
-/// A queue request that wants a person. `awaiting_owner` (it changes the test map) is a `merge`
-/// with `[Merge, Put away]`; a request that escalated or blocked is `other` with one choice,
-/// `dismiss` ("Put away"): what resolves it is done in the git page, but it can be put away here.
-pub fn vcs_item(request: &RequestSummary, projects: &Projects) -> WaitingItem {
-    let awaiting = request.status == STATUS_AWAITING_OWNER;
-    let mut item = if awaiting {
-        blank(
-            format!("vcs:{}", request.id),
-            ItemType::Merge,
-            "Merge",
-            Category::Approvals,
-            Queue::Git,
-        )
-    } else {
-        blank(
-            format!("vcs:{}", request.id),
-            ItemType::Other,
-            "Git",
-            Category::Other,
-            Queue::Git,
-        )
-    };
-    let source = request.source.clone().unwrap_or_default();
-    let target = request.target.clone().unwrap_or_default();
-    if awaiting {
-        item.title = cut(&format!("Land {source} into {target}"), LINE_MAX);
-        item.question = "This landing changes the test map. Let it land?".to_owned();
-        item.cause = "It changes the test map, so it waits for you.".to_owned();
-        item.choices = vec![
-            choice(
-                "approve",
-                "Merge",
-                "Merged",
-                "The branch lands.",
-                Tone::Affirm,
-            ),
-            choice(
-                "reject",
-                "Put away",
-                "Put away",
-                "The landing is refused and the branch stays where it is.",
-                Tone::Neutral,
-            ),
-        ];
-    } else {
-        item.title = cut(
-            &format!("Git {} needs you ({})", request.op, request.status),
-            LINE_MAX,
-        );
-        item.question = "Resolve this git request.".to_owned();
-        item.cause = cut(
-            request.failure_reason.as_deref().unwrap_or_default(),
-            FACT_MAX,
-        );
-        if matches!(request.status.as_str(), "escalated" | "blocked") {
-            item.choices = vec![choice(
-                "dismiss",
-                "Put away",
-                "Put away",
-                "The request is put away; nothing is retried.",
-                Tone::Neutral,
-            )];
-        }
-    }
-    item.summary = item.title.clone();
-    item.evidence = facts(vec![
-        ("Operation", cut(&request.op, 40)),
-        ("Status", cut(&request.status, 40)),
-        ("Source", cut(&source, FACT_MAX)),
-        ("Target", cut(&target, FACT_MAX)),
-        ("Requested by", cut(&request.origin, 80)),
-        (
-            "Output",
-            cut(request.output_tail.as_deref().unwrap_or_default(), FACT_MAX),
-        ),
-    ]);
-    item.source = "Git queue".to_owned();
-    item.created_at = rfc3339(&request.created_at);
-    item.run = run_ref(request.resolution_run_id);
-    item.links.push(link(
-        "Open the git queue",
-        "/git",
-        &[("request", Value::from(request.id))],
-    ));
-    projects.place(&mut item, Some(request.project_id.as_str()));
-    item
-}
+use super::vcs_item::STATUS_AWAITING_OWNER;
+pub use super::vcs_item::{VCS_DROP_CHOICE, VCS_RETRY_CHOICE, is_daemon_tree_merge, vcs_item};
 
 // ---------------------------------------------------------------------------------------------
 // Decisions
@@ -1150,6 +1063,10 @@ pub async fn build_items(pool: &SqlitePool) -> Vec<WaitingItem> {
     let exclusions = crate::governance::exclusion::pending_requests(pool).await;
     let wheel = wheel_requests(pool).await;
     let merges = crate::integrations::contacts::pending_merges(pool).await;
+    // A merge for a tree that is over is closed here, so it never shows as waiting.
+    if let Err(error) = vcs::close_merges_of_dead_trees(pool).await {
+        tracing::warn!(%error, "closing the merges of dead trees failed");
+    }
     let mut git = or_skip("git", vcs::waiting_on_a_person(pool).await);
     let decisions = or_skip(
         "decisions",
@@ -1563,6 +1480,73 @@ mod tests {
         assert_eq!(escalated.choices[0].id, "dismiss");
         let other = vcs_item(&request("running"), &projects());
         assert!(other.choices.is_empty());
+    }
+
+    fn daemon_merge_into_tree(status: &str) -> RequestSummary {
+        let mut row = request(status);
+        row.origin = "daemon".to_owned();
+        row.source = Some("master".to_owned());
+        row.target = Some("tree/t".to_owned());
+        row.output_tail = Some(
+            "CONFLICT (content): Merge conflict in a.rs\nCONFLICT (content): Merge conflict in b.rs"
+                .to_owned(),
+        );
+        row
+    }
+
+    #[test]
+    fn an_exhausted_merge_escalation_shows_try_again_and_drop_branch() {
+        let item = vcs_item(&daemon_merge_into_tree("escalated"), &projects());
+        let labels: Vec<&str> = item.choices.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, ["Try again", "Drop branch"]);
+        assert_eq!(item.choices[0].id, VCS_RETRY_CHOICE);
+        assert_eq!(item.choices[1].id, VCS_DROP_CHOICE);
+        assert!(!item.answerable);
+        assert_invariants(&item);
+
+        let text = format!(
+            "{} {} {} {}",
+            item.title, item.summary, item.question, item.cause
+        );
+        assert!(!text.contains("Resolve this git request"));
+        assert!(!text.contains("not yours") && !text.contains("not the owner"));
+
+        // The conflict, both sides and the files, sits behind one disclosure.
+        let Some(Evidence::List { summary, rows }) = item
+            .evidence
+            .iter()
+            .find(|e| matches!(e, Evidence::List { .. }))
+        else {
+            panic!("a conflict list expected");
+        };
+        assert_eq!(summary.as_deref(), Some("Show conflict"));
+        let rows: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(rows, ["master", "tree/t", "a.rs", "b.rs"]);
+
+        // A merge that is not master into a tree keeps the one "Put away".
+        let by_hand = vcs_item(&request("escalated"), &projects());
+        assert_eq!(by_hand.choices[0].id, "dismiss");
+        assert!(!by_hand.question.contains("Resolve this git request"));
+    }
+
+    #[tokio::test]
+    async fn a_merge_for_a_dead_tree_never_reaches_waiting() {
+        let pool = crate::testdb::fresh_pool().await;
+        let repo = vcs::ResolvedRepo::synthetic("alpha", "C:/repo", "alpha");
+        let op = vcs::Op::Merge {
+            source: "master".into(),
+            target: "tree/gone".into(),
+        };
+        let id = vcs::submit(&pool, &repo, &op, vcs::Origin::Daemon)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE vcs_requests SET status = 'escalated', attempts = 3 WHERE id = ?")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let items = build_items(&pool).await;
+        assert!(items.iter().all(|i| i.id != format!("vcs:{id}")));
     }
 
     #[test]

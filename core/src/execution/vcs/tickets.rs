@@ -118,7 +118,14 @@ pub async fn list(
 /// The one predicate for "this request still wants a person": a terminal `escalated` or `blocked`
 /// row nobody has settled. The count on the badge and the list on the Waiting page both read it, so
 /// they cannot disagree about what is open.
-pub const WANTS_A_PERSON_SQL: &str = "status IN ('escalated','blocked') AND settled_at IS NULL";
+///
+/// An escalated daemon merge of master into a tree branch is not asking yet while the queue still
+/// retries it (`attempts` below `MOVED_TARGET_RETRY_CEILING`, 3; a test pins the two together): it
+/// shows up once its retries are spent.
+pub const WANTS_A_PERSON_SQL: &str = "status IN ('escalated','blocked') AND settled_at IS NULL \
+     AND NOT (status = 'escalated' AND origin = 'daemon' AND op = 'merge' AND attempts < 3 \
+              AND json_extract(args, '$.target') LIKE 'tree/%' \
+              AND json_extract(args, '$.source') NOT LIKE 'tree/%')";
 /// A merge paused because it changes the test map, until the owner approves or refuses it.
 /// Kept apart from `WANTS_A_PERSON_SQL` on purpose: that one also drives `settle_moot` and
 /// `dismiss`, which settle terminal rows, and this row is not terminal and is not dismissed but
