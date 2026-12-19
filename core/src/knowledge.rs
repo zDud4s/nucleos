@@ -29,6 +29,7 @@ mod rework;
 mod select;
 mod signature;
 mod store;
+mod vocab;
 
 #[cfg(test)]
 mod folder_sweep_tests;
@@ -42,6 +43,7 @@ pub use self::rework::*;
 pub use self::select::*;
 pub use self::signature::*;
 pub use self::store::*;
+pub use self::vocab::*;
 
 /// How much of what is known a single node's prompt may carry.
 ///
@@ -4304,5 +4306,106 @@ mod tests {
             assert_eq!(state(&pool, proposed).await.0, "proposed");
             assert!(events(&pool, permanent).await.is_empty());
         }
+    }
+
+    async fn seed_decision(pool: &SqlitePool, kind: &str, status: &str, title: &str) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO knowledge
+               (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
+             VALUES ('semantic', 'project', 'p', 'distiller', ?, ?, 'body', ?,
+                     '2026-12-18T00:00:00+00:00', (SELECT id FROM brain_folders WHERE kind = 'inbox'))
+             RETURNING id",
+        )
+        .bind(kind)
+        .bind(title)
+        .bind(status)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn delivered_ids(pool: &SqlitePool) -> Vec<i64> {
+        for_context(pool, &Context::for_project(Some("p")))
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.id)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn decision_kinds_parse_and_unknown_kind_is_invisible() {
+        for kind in DecisionKind::ALL {
+            assert_eq!(DecisionKind::parse(kind.as_str()), Some(kind));
+        }
+        assert_eq!(
+            DecisionKind::parse("rejected-alternative"),
+            Some(DecisionKind::RejectedAlternative)
+        );
+        assert_eq!(DecisionKind::parse("vibe"), None);
+        assert_eq!(Source::parse("distiller"), Some(Source::Distiller));
+        assert_eq!(Source::parse("robot"), None);
+
+        let pool = crate::testdb::fresh_pool().await;
+        seed_decision(&pool, "constraint", "active", "known").await;
+        seed_decision(&pool, "vibe", "active", "unknown").await;
+        let rows = decision_rows(
+            for_context(&pool, &Context::for_project(Some("p")))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, DecisionKind::Constraint);
+    }
+
+    #[tokio::test]
+    async fn needs_review_is_never_delivered_by_for_context() {
+        let pool = crate::testdb::fresh_pool().await;
+        let active = seed_decision(&pool, "decision", "active", "in force").await;
+        for status in [
+            STATUS_NEEDS_REVIEW,
+            STATUS_VERIFIED_PENDING,
+            STATUS_ANCHORED,
+        ] {
+            seed_decision(&pool, "decision", status, status).await;
+        }
+        assert_eq!(delivered_ids(&pool).await, vec![active]);
+    }
+
+    #[tokio::test]
+    async fn superseded_is_never_delivered_by_the_default_knowledge_read() {
+        let pool = crate::testdb::fresh_pool().await;
+        let active = seed_decision(&pool, "decision", "active", "new").await;
+        seed_decision(&pool, "decision", STATUS_SUPERSEDED, "old").await;
+        assert_eq!(delivered_ids(&pool).await, vec![active]);
+    }
+
+    #[tokio::test]
+    async fn needs_review_rows_are_visible_in_the_owner_queue() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_decision(&pool, "decision", "active", "in force").await;
+        let review = seed_decision(&pool, "decision", STATUS_NEEDS_REVIEW, "orphaned").await;
+        let queue: Vec<i64> = owner_queue(&pool)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(queue, vec![review]);
+    }
+
+    #[test]
+    fn silver_settings_carry_their_defaults() {
+        assert_eq!(setting_default("docs.gold"), Some("local"));
+        assert_eq!(DocsGold::parse("git"), Some(DocsGold::Git));
+        assert_eq!(DocsGold::parse("cloud"), None);
+        assert_eq!(
+            setting_default("knowledge.anchored_max_per_path"),
+            Some("5")
+        );
+        assert_eq!(
+            setting_default("knowledge.verified_pending_enabled"),
+            Some("false")
+        );
     }
 }

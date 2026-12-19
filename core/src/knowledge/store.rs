@@ -159,6 +159,21 @@ pub async fn all(pool: &SqlitePool) -> sqlx::Result<Vec<Known>> {
     .await
 }
 
+/// What waits for the owner's decision: the rows in [`OWNER_QUEUE_STATUSES`], oldest first. These
+/// are the only readers of `needs_review` and `verified_pending` — [`for_context`] never delivers them.
+pub async fn owner_queue(pool: &SqlitePool) -> sqlx::Result<Vec<Known>> {
+    // `AssertSqlSafe`, audited: the interpolated parts are [`COLUMNS`] and one `?` per entry of the
+    // fixed `OWNER_QUEUE_STATUSES`, which is bound below.
+    let marks = vec!["?"; OWNER_QUEUE_STATUSES.len()].join(", ");
+    let mut query = sqlx::query_as::<_, Known>(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM knowledge WHERE status IN ({marks}) ORDER BY id LIMIT 500"
+    )));
+    for status in OWNER_QUEUE_STATUSES {
+        query = query.bind(status);
+    }
+    query.fetch_all(pool).await
+}
+
 /// The conversation observations, newest first, at most `limit`.
 pub async fn observations(pool: &SqlitePool, limit: i64) -> sqlx::Result<Vec<Known>> {
     // `AssertSqlSafe`, audited: the only interpolation is [`COLUMNS`], a literal.

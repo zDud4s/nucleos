@@ -85,6 +85,8 @@ pub mod map {
 }
 pub mod mcp_tools;
 pub mod memory_budget;
+#[cfg(test)]
+mod migrations;
 pub use nucleos_base::mentions;
 pub mod models;
 pub mod node_scope;

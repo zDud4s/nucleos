@@ -849,6 +849,7 @@ the contract, not a snapshot.
 | `knowledge/select.rs` | Pure knowledge scoring, selection, and rendering. |
 | `knowledge/signature.rs` | Failure signature generation and normalisation helpers. |
 | `knowledge/store.rs` | Knowledge-store reads and closing working rows. |
+| `knowledge/vocab.rs` | Silver vocabulary of knowledge rows: decision kinds, sources, statuses, approval values, `generator=spec`, the `docs.gold` setting and the settings with their defaults. |
 | `lib.rs` | The library crate root: declares every module except the binary's own (`main`, `http`, `cli`, `startup`, `route_index`) and those in `nucleos-app`, all `pub`, so an edit to `http.rs` recompiles only the binary. The `testkit` feature exposes fixtures to the binary's tests. |
 | `loadout.rs` | The one resolver every spawn site with an agent goes through: builds the knowledge `Context` (machine -> project -> team -> agent -> job, node, files) and briefs it through `brief::of`. Phase 1b is memory only; tools and context refs arrive later. A read failure starts the run without a brief. |
 | `machine_config.rs` | The location of this machine's legacy settings files (`root()`, `~/.nucleos/`, shown as `~/.nucleos/<file>`, never an absolute path; what the one-time importer reads) and the table of credentials (`SECRETS`, `secret_for`). Settings themselves are database rows: see `settings/`. |
@@ -890,6 +891,7 @@ the contract, not a snapshot.
 | `memory_budget/plan.rs` | **Pure.** Splits a memory file losslessly into entries, scores them (`refs * 0.5^(days/30)`), and `compact` picks the lowest-scoring unpinned entries to leave until the text fits the budget. |
 | `memory_budget/run.rs` | I/O and the daemon-tick entry point: `tick` (archive first, then atomic live write; refuses a git work tree), `restore` (all, one version or one entry) and `resolve_budget` (declared value or default). |
 | `memory_budget/usage.rs` | `UsageTable`: per-entry reference count and last-used time, the usage signal, stored as `memory-usage.json` in the state dir. |
+| `migrations.rs` | TODO: say what this file is responsible for. |
 | `models.rs` | Parent of `models/`: which model answers — `agent_decide.rs`, `agent_report.rs`, `agent_route.rs`, `agent_spawns.rs`, `model_catalog.rs`, `openai_compatible.rs`, `local_agent.rs`, `route_advice.rs`, `route_report.rs`, `seat_advice.rs`. Only `pub mod` lines. |
 | `models/agent_decide.rs` | The decision behind `POST /hooks/agent-model`: `decide` (off ⇒ nothing; explicit kept; `wf-*` skipped; router inside the Claude families, else the ladder; one rung up after a recent failure; shadow records, apply returns the alias; every internal error answers `failopen`). |
 | `models/agent_report.rs` | `GET /agents/route-report`: cost per completed task (actual vs projected), re-dispatch rate and the shadow-to-apply gate (`evaluate`); `should_fall_back_to_shadow` and `guard_apply` only ever move agents from apply back to shadow. `skipped` rows are excluded. |
