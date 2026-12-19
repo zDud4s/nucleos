@@ -915,7 +915,7 @@ the contract, not a snapshot.
 | `ops/route.rs` | `GET /ops/live[?since=]` (NDJSON pumped through an in-memory pipe, 15 s heartbeat), `GET /ops/snapshot`, `GET /ops/heavy` (503 when `heavy.py` cannot answer). The hub and the cache hang off the router as an `Extension`. Admin-only for remote devices. |
 | `ops/snapshot.rs` | The one-transaction aggregate for the journey diagram: count, oldest age and items per stage from runs, jobs, tree branches, vcs_requests, postgate_state and task_claims, with a one-word cause for stopped items. |
 | `ops/waiting.rs` | What waits on a person, the five families each counted once, listed for `GET /waiting/*` and the `waiting` stage of `GET /ops/snapshot`. |
-| `owner_notes.rs` | The owner's own notes: `owner_notes`, their links, event history and FTS. Owner-only and never read by brief/knowledge/mcp_tools; the one exception is `distill.rs`, through `active_note_texts_for_project` only, and learnings that quote the owner's text are proposed, never recorded. |
+| `owner_notes.rs` | The owner's own notes (migration 0160): `owner_notes`, their links and event history, plus FTS; owner-only, so nothing here reaches an agent's prompt except `distill.rs` through `active_note_texts_for_project`. |
 | `owner_notes/embeddings.rs` | Local-embedder vectors for owner notes (`owner_note_embeddings`), the backfill loop and its own nudge. |
 | `owner_notes/related.rs` | Notes linked to a target, and related notes by embedding, shared target and text. |
 | `owner_notes/review.rs` | Weekly review of the notes, sent once per ISO week to the owner's channel. |
