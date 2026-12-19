@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::{Park, git, persist};
+use super::{Park, git, persist, red_hold};
 use crate::execution::git_exec::{OPERATION_TIMEOUT, is_landed};
 use crate::execution::vcs::{self, Op, Origin};
 use crate::state::AppState;
@@ -316,6 +316,21 @@ async fn relaunch_after(
     Ok(true)
 }
 
+/// The reason a red, unchanged branch skips its catch-up: it holds for the feature branch's delta and
+/// for the integration branch's, when that is another branch.
+async fn unchanged_red(job: &TreeJob, name: &str) -> Option<String> {
+    let feature = job.manifest.feature_branch.as_str();
+    if feature.is_empty() {
+        return None;
+    }
+    let reason = red_hold::skip_reason(job, name, feature).await?;
+    let (base, _) = crate::tree_job::open::project_tree_config(&job.manifest.project_root).await;
+    if base != feature {
+        red_hold::skip_reason(job, name, &base).await?;
+    }
+    Some(reason)
+}
+
 /// Settles a queued catch-up, or queues one when the branch is behind. See the module doc.
 pub(super) async fn catch_up(
     state: &AppState,
@@ -335,6 +350,31 @@ pub(super) async fn catch_up(
     if let Err(reason) = crate::tree_job::feature_ref::ensure(job).await {
         parks.push((node.to_owned(), reason));
         return Ok(Outcome::Handled);
+    }
+    // A red branch with no commit of its own since its red gate is not re-gated because the base
+    // moved, unless the move touches the failure's signature (`red_hold`).
+    if let Some(reason) = unchanged_red(job, name).await {
+        tracing::info!(job = %job.id, branch = %name, %reason, "catch-up skipped");
+        if job
+            .manifest
+            .branches
+            .get(name)
+            .and_then(|b| b.extra.get(red_hold::SKIPPED_KEY))
+            != Some(&json!(reason))
+        {
+            set_extra(job, name, red_hold::SKIPPED_KEY, Some(json!(reason)));
+            persist(pool, job).await?;
+        }
+        return Ok(Outcome::Proceed);
+    }
+    if job
+        .manifest
+        .branches
+        .get(name)
+        .is_some_and(|b| b.extra.contains_key(red_hold::SKIPPED_KEY))
+    {
+        set_extra(job, name, red_hold::SKIPPED_KEY, None);
+        persist(pool, job).await?;
     }
     if catch_up_feature(state, job, name).await? {
         return Ok(Outcome::Handled);
@@ -476,7 +516,7 @@ fn words(text: &str) -> Vec<String> {
 /// True when a changed file is one of the failing tests' files or modules: the file's stem is a
 /// segment of a failed id, or the id names the file's path. `mod`, `lib`, `main` and the like name
 /// no module, so they never match on their own.
-fn diff_touches(changed: &[String], ids: &[String]) -> bool {
+pub(super) fn diff_touches(changed: &[String], ids: &[String]) -> bool {
     const GENERIC: [&str; 7] = ["mod", "lib", "main", "index", "src", "tests", "test"];
     changed.iter().any(|file| {
         let path = file.replace('\\', "/").to_lowercase();

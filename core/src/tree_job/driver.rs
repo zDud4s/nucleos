@@ -57,6 +57,7 @@ use gate_task::spawn_gate;
 
 mod catchup;
 mod conflict;
+mod red_hold;
 use conflict::{conflict_attempts, park_if_unclaimed};
 #[cfg(test)]
 mod blocked_base_tests;

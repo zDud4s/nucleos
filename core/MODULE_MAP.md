@@ -1175,6 +1175,7 @@ the contract, not a snapshot.
 | `tree_job/driver/catchup_tests.rs` | Test-only: the catch-up merge answering a red branch behind the feature branch (fix counter unchanged), and the repeated-red park, over a real repository and queue. |
 | `tree_job/driver/conflict.rs` | Conflict bookkeeping of a branch merge: `conflict_attempts`, `note_unclaimed_conflict` (the grace stamp) and `park_if_unclaimed` (resolve in the tree after `RESOLVER_GRACE`, else park for the owner). |
 | `tree_job/driver/gate_task.rs` | The gate task of one branch: started in its own task, at most one per `(job, branch)`, its verdict recorded under the job's lock and an ungated branch parked outside it. |
+| `tree_job/driver/red_hold.rs` | TODO: say what this file is responsible for. |
 | `tree_job/driver/resync.rs` | A branch held on an inherited red takes its base (parent or feature branch) through the VCS queue once the base is green, at most once per base sha, then is re-gated; a conflict goes to the resolver. |
 | `tree_job/driver/resync_tests.rs` | Test-only: the resync queued once, none while the base is red, no loop, re-gate after the merge and the conflict resolver, over a real repository. |
 | `tree_job/engine.rs` | Stub, not implemented yet (wave 5): the branch state machine and the grouping of branches by width and path overlap. |
