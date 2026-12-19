@@ -528,7 +528,12 @@ async fn settle_dead_run(
         || super::driver::has_standing_done_report(pool, node_id).await?;
     if final_report {
         // The root stays running after its report until the driver lands the job.
-        if branch.is_none() {
+        let Some(branch) = branch else {
+            return Ok(());
+        };
+        // The report is recorded and the branch is in the gate's hands (queued or running) or
+        // waits for its merge: the driver takes it from here, nothing is wrong.
+        if matches!(branch.state.as_str(), "gating" | "green") {
             return Ok(());
         }
         let why = format!(
@@ -1282,6 +1287,77 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(status, "running");
+    }
+
+    /// Seeds a branch node whose run 61 ended long ago, with the branch in `branch_state`, and the
+    /// run's `done` report when `report` is set.
+    async fn seed_dead_run(state: &AppState, branch_state: &str, report: bool) {
+        seed_node(state, Some(61)).await;
+        seed_launch(state).await;
+        sqlx::query(
+            "INSERT INTO runs (id, prompt, status, created_at, completed_at) \
+             VALUES (61, 'p', 'completed', ?, ?)",
+        )
+        .bind(OLD)
+        .bind(OLD)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let mut job = store::load(&state.pool, JOB).await.unwrap().unwrap();
+        job.manifest.branches.get_mut("branch").unwrap().state = branch_state.to_owned();
+        store::save(&state.pool, &job).await.unwrap();
+        if report {
+            sqlx::query(
+                "INSERT INTO tree_transitions (node_id, transition, key, result, created_at) \
+                 VALUES (?, 'report', '61', 'done', ?)",
+            )
+            .bind(NODE)
+            .bind(OLD)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn open_decisions(state: &AppState) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM decisions WHERE tree_id = ?")
+            .bind(JOB)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_dead_run_with_a_report_and_the_gate_in_flight_raises_no_decision_and_no_relaunch() {
+        for branch_state in ["gating", "green"] {
+            let state = state().await;
+            seed_dead_run(&state, branch_state, true).await;
+
+            sweep(&state).await;
+
+            assert_eq!(open_decisions(&state).await, 0, "{branch_state}");
+            assert_eq!(
+                node_run(&state).await.as_deref(),
+                Some("61"),
+                "{branch_state}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dead_run_with_no_report_and_no_gate_still_raises_a_decision() {
+        let state = state().await;
+        seed_dead_run(&state, "building", false).await;
+        // No launch left to start it again: the watchdog asks the owner at once.
+        sqlx::query("DELETE FROM tree_launches WHERE node_id = ?")
+            .bind(NODE)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        sweep(&state).await;
+
+        assert!(open_decisions(&state).await > 0);
     }
 
     #[test]
