@@ -22,6 +22,13 @@ _CARGO_VALUE_FLAGS = {
     "--target", "--target-dir", "--manifest-path", "-j", "--jobs", "--example",
     "--bench", "--config", "-Z", "--color", "--message-format",
 }
+# `nextest run` value flags beyond cargo's: without them `--test-threads 10` reads as a test
+# filter and a full suite is classed filtered.
+_NEXTEST_VALUE_FLAGS = {
+    "--test-threads", "--retries", "--partition", "--archive-file", "--cargo-profile",
+    "--build-jobs", "--run-ignored", "--user-config-file", "--config-file", "--max-fail",
+    "--final-status-level", "--status-level",
+}
 _NPM_VALUE_FLAGS = {"--prefix", "-C", "--workspace", "-w", "--cwd"}
 
 _CARGO_WEIGHT2 = {"test", "build", "run", "doc"}
@@ -239,7 +246,7 @@ def _classify_cargo(args) -> Verdict:
         j, filtered = 0, False
         while j < len(before):
             a = before[j]
-            if a in _CARGO_VALUE_FLAGS:
+            if a in _CARGO_VALUE_FLAGS or a in _NEXTEST_VALUE_FLAGS:
                 j += 2
                 continue
             if not a.startswith("-"):

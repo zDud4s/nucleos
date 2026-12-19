@@ -1174,8 +1174,14 @@ def suite_cap(p=None) -> int:
 _SUITE_VALUE_FLAGS = {"--profile", "-j", "--jobs", "--test-threads", "--retries", "--partition",
                       "--archive-file", "--cargo-profile", "--build-jobs", "--run-ignored",
                       "--message-format", "--user-config-file", "--config-file", "--target",
-                      "--features", "-F", "--manifest-path", "--target-dir", "--cargo-quiet",
-                      "--max-fail", "--final-status-level", "--status-level", "--no-fail-fast"}
+                      "--features", "-F", "--manifest-path", "--target-dir",
+                      "--max-fail", "--final-status-level", "--status-level"}
+# Boolean flags take no value, so the next token is NOT skipped (skipping it hid
+# `--test-threads` after `--no-fail-fast` and made its value `10` read as a test filter).
+_SUITE_BOOL_FLAGS = {"--no-fail-fast", "--cargo-quiet", "--no-capture", "--nocapture", "--release",
+                     "--all-targets", "--lib", "--bins", "--tests", "--locked", "--offline",
+                     "--frozen", "--include-ignored", "--ignored", "-q", "--quiet", "-v",
+                     "--verbose", "--all-features", "--no-default-features"}
 
 
 def is_suite_argv(argv) -> bool:
@@ -1205,6 +1211,8 @@ def is_suite_argv(argv) -> bool:
                 crates += 1
             elif x == "--workspace" or x == "--all":
                 ws = True
+            elif x in _SUITE_BOOL_FLAGS:
+                pass
             elif x in _SUITE_VALUE_FLAGS:
                 k += 2
                 continue

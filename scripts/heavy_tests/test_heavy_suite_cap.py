@@ -47,6 +47,19 @@ class SuiteCap(unittest.TestCase):
         self.assertFalse(hc.is_suite_class("cargo|check|ws|a|c"))
         self.assertFalse(hc.is_suite_class(None))
 
+    GATE = ["cargo", "nextest", "run", "--target-dir", "X", "-p", "a", "-p", "b", "-p", "c",
+            "-p", "d", "--no-fail-fast", "--test-threads", "10"]
+
+    def test_boolean_flag_before_value_flag_is_a_suite(self):
+        self.assertTrue(hc.is_suite_argv(self.GATE))
+
+    def test_boolean_flag_then_filter_is_not_a_suite(self):
+        self.assertFalse(hc.is_suite_argv(
+            ["cargo", "nextest", "run", "-p", "a", "-p", "b", "--no-fail-fast", "my_test"]))
+
+    def test_held_suites_counts_boolean_flag_argv(self):
+        self.assertEqual(hc.held_suites([{"argv": self.GATE}, ({}, {"argv": self.GATE})]), 2)
+
     def test_denied_at_cap_with_room_everywhere_else(self):
         # The default is derived from the machine now (32 logical, quiet, roomy: 4 doubled to
         # 8), so the cap of 4 is pinned explicitly.
