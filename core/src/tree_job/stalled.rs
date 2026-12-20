@@ -30,8 +30,8 @@ use super::store::{self, TreeJob};
 use crate::state::AppState;
 
 /// The default quiet time (`autonomy.stalled_minutes`: 30) after which a job, with nothing running
-/// and nobody asked, is stalled. The detector reads the yaml; this is what the tests step by.
-#[cfg(test)]
+/// and nobody asked, is stalled. The detector reads the yaml; this is what the tests step by, and
+/// the base of the ask back-off.
 pub(super) const STALL_SECS: i64 = 30 * 60;
 /// The record of the rungs spent, on `manifest.extra`: `{"nudges": n, "at": <updated_at it wrote>}`.
 const RECORD_KEY: &str = "stalled";
