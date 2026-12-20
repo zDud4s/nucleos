@@ -428,11 +428,12 @@ const SHOTS_TO_TAKE = [
      line up from row to row — a thing only a stylesheet can get wrong. */
   ["09h-autopilot", { path: "/autopilot" }],
   ["09n-autopilot-light", { path: "/autopilot", theme: "light" }],
-  /* The first screen and the fleet, both themes: their stat cards and meters carry the threshold cue. */
+  /* The first screen and the agent sessions, both themes; the first screen's stat cards and meters
+     carry the threshold cue. */
   ["09j-home", { path: "/" }],
   ["09k-home-light", { path: "/", theme: "light" }],
-  ["09l-fleet", { path: "/fleet" }],
-  ["09m-fleet-light", { path: "/fleet", theme: "light" }],
+  ["09l-fleet", { path: "/operation?layer=agents" }],
+  ["09m-fleet-light", { path: "/operation?layer=agents", theme: "light" }],
   /* A run still going: the stage row centred over the page, and the live tail read as events
      rather than as the stream-json it arrives in. */
   ["09i-run-live", { path: "/runs/2" }],
@@ -526,7 +527,7 @@ const SHOTS_TO_TAKE = [
   ["38j-waiting-recruit-edit", { path: "/waiting/recruit/21", viewport: { width: 1440, height: 900 } }],
   /* The two other ways into a project: the switcher at the top of the rail, open,
      and the rail's own project rows, which the route opens inside a workspace. */
-  ["37a-switcher-open", { path: "/fleet", press: "NucleOS" }],
+  ["37a-switcher-open", { path: "/operation?layer=agents", press: "NucleOS" }],
   ["37b-rail-in-project", { path: "/projects/alpha/state" }],
   /* The way out, open — the workspace header's "More actions" menu, then its
      "Remove from NucleOS…" entry. `bravo` because it is the fixture with a record
@@ -670,7 +671,7 @@ const SHOTS_TO_TAKE = [
   ["99-web-browser", { path: "/web" }],
   ["99a-web-browser-archive", { path: "/web/archive" }],
   /* The README story (`?story=demo`, `preview/story.ts`): one project, one tree, one decision. */
-  ["readme-fleet-tree", { path: "/fleet", story: "demo", viewport: { width: 1440, height: 900 } }],
+  ["readme-fleet-tree", { path: "/operation?layer=agents", story: "demo", viewport: { width: 1440, height: 900 } }],
   ["readme-waiting", { path: "/waiting", story: "demo", viewport: { width: 1440, height: 900 } }],
   ["readme-home", { path: "/", story: "demo", viewport: { width: 1440, height: 900 } }],
 ];

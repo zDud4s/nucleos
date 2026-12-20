@@ -460,8 +460,10 @@ if (bootViolations.length === 0) {
 
   What this buys is the pages under the real policy, in the app rather than in the gate's harness.
   The first stop is what `/fleet` became: the agents layer of `/operation`, one press of its "Agents"
-  button past the rail link. It draws its sessions as a plain SVG, and only when the daemon has some
-  to show. No route in that list draws an xyflow canvas, so none is covered here.
+  button past the rail link. `AgentsLayer` (`pages/OperationAgents.tsx`) draws it as a plain SVG, and
+  only when the daemon has sessions to show. The one xyflow surface still routed is the workflow
+  canvas, in a project's `workflows` view; it needs a project id, so it is not listed here, and the
+  gate already covers the library.
 
   Arrival is read from what was rendered: the rail marks the link as current, the page slot holds
   elements that were not there before the click (a lazy page's Suspense fallback is empty), and the

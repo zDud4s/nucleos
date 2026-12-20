@@ -348,8 +348,8 @@ const SHOTS_TO_TAKE = [
   ["00-home-light", { path: "/", theme: "light" }],
   // `press` clicks a button by label and cannot send a chord.
   ["00-home-palette", { path: "/", press: "Go to" }],
-  ["01-fleet", { path: "/fleet" }],
-  ["01-fleet-light", { path: "/fleet", theme: "light" }],
+  ["01-fleet", { path: "/operation?layer=agents" }],
+  ["01-fleet-light", { path: "/operation?layer=agents", theme: "light" }],
   ["02-autopilot", { path: "/autopilot" }],
   /* The armed interlock. The carousel opens on bravo, the most urgent project (its queue is full),
      and shows one project's switch at a time — bravo's "Let it act" is the pressed setting, not an
