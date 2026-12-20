@@ -327,6 +327,8 @@ pub(super) const TOOL_EFFECTS: &[(&str, ToolEffect)] = &[
     // `Acts`: it changes which waiting tree starts first, so a paid root run opens sooner or later.
     ("tree_queue_move", ToolEffect::Acts),
     ("tree_status", ToolEffect::ReadsOwn),
+    // `Acts`: it changes the queue position, landing mode and engine of a tree job.
+    ("tree_update", ToolEffect::Acts),
     ("triage_email", ToolEffect::Acts),
     // `Acts`: it deletes a branch and its worktree from the repository (a snapshot ref is kept).
     ("vcs_discard", ToolEffect::Acts),

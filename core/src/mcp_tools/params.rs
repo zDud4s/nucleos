@@ -91,6 +91,68 @@ impl TreeLaunchParams {
     }
 }
 
+/// Keeps an explicit JSON `null` apart from an absent key: `Some(None)` is null.
+fn present_or_null<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    <Option<T> as serde::Deserialize>::deserialize(d).map(Some)
+}
+
+/// The body of `PATCH /trees/{id}`, with the job id lifted out into the path. Only the fields the
+/// caller names are sent.
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct TreeUpdateParams {
+    /// The tree job to change.
+    pub(super) id: String,
+    /// Owner VIP lane on or off.
+    #[serde(default)]
+    pub(super) priority: Option<bool>,
+    /// id of the tree that must land before this one starts; null clears it.
+    #[serde(default, deserialize_with = "present_or_null")]
+    pub(super) after: Option<Option<String>>,
+    /// `integration` lands the finished work into the integration branch; `hold` leaves it on the
+    /// feature branch.
+    #[serde(default)]
+    pub(super) land: Option<String>,
+    /// The engine every node runs on, same shape as `tree_launch`'s `engine`.
+    #[serde(default)]
+    pub(super) engine: Option<crate::engines::choice::EngineArg>,
+    /// A short name for the tree (max 120 characters).
+    #[serde(default)]
+    pub(super) title: Option<String>,
+    /// What the tree is for (max 300 characters).
+    #[serde(default)]
+    pub(super) purpose: Option<String>,
+}
+
+impl TreeUpdateParams {
+    /// The `PATCH /trees/{id}` body: only the fields that were given; `after: null` is kept.
+    pub(super) fn into_body(self) -> serde_json::Value {
+        let mut body = serde_json::Map::new();
+        if let Some(v) = self.priority {
+            body.insert("priority".into(), v.into());
+        }
+        if let Some(v) = self.after {
+            body.insert("after".into(), serde_json::json!(v));
+        }
+        if let Some(v) = self.land {
+            body.insert("land".into(), v.into());
+        }
+        if let Some(v) = self.engine {
+            body.insert("engine".into(), serde_json::json!(v));
+        }
+        if let Some(v) = self.title {
+            body.insert("title".into(), v.into());
+        }
+        if let Some(v) = self.purpose {
+            body.insert("purpose".into(), v.into());
+        }
+        serde_json::Value::Object(body)
+    }
+}
+
 /// `tree_queue_move`: the waiting tree and where it goes in the pending queue.
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct TreeQueueMoveParams {

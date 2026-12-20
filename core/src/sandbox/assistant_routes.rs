@@ -71,6 +71,7 @@ pub const ASSISTANT_ROUTES: &[(Method, &str)] = &[
     // the cost advice. None of them approves or lands anything.
     (Method::POST, "/trees"),
     (Method::GET, "/trees/{id}"),
+    (Method::PATCH, "/trees/{id}"),
     (Method::POST, "/trees/{id}/abandon"),
     (Method::POST, "/trees/{id}/pending-rebase"),
     (Method::POST, "/trees/{id}/merge-base"),

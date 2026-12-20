@@ -237,6 +237,7 @@ pub const WORKTREE_BOX_TOOLS: &[&str] = &[
     "tree_queue",
     "tree_queue_move",
     "tree_status",
+    "tree_update",
     "verify",
     "verify_status",
     "wait_advice",
@@ -861,6 +862,7 @@ mod tests {
                 true,
             ),
             ("tree_status", Method::GET, "/trees/{id}", true),
+            ("tree_update", Method::PATCH, "/trees/{id}", true),
             ("tree_abandon", Method::POST, "/trees/{id}/abandon", true),
             (
                 "tree_pending_rebase",

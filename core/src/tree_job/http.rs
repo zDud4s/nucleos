@@ -40,7 +40,10 @@ const BYTES_PER_GB: f64 = 1_073_741_824.0;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/trees", post(post_tree))
-        .route("/trees/{id}", get(get_tree))
+        .route(
+            "/trees/{id}",
+            get(get_tree).patch(super::update::patch_tree),
+        )
         .route("/trees/{id}/abandon", post(post_abandon))
         .route("/trees/{id}/branches", post(post_branch))
         .route("/trees/{id}/nodes/{node}/transition", post(post_transition))
@@ -56,7 +59,7 @@ pub(super) fn refuse(status: StatusCode, message: impl Into<String>) -> Refusal 
     (status, Json(json!({ "error": message.into() })))
 }
 
-fn bad_body(rejection: JsonRejection) -> Refusal {
+pub(super) fn bad_body(rejection: JsonRejection) -> Refusal {
     refuse(StatusCode::BAD_REQUEST, rejection.body_text())
 }
 
@@ -66,7 +69,7 @@ fn required(field: &str, value: Option<String>) -> Result<String, Refusal> {
         .ok_or_else(|| refuse(StatusCode::BAD_REQUEST, format!("{field} is required")))
 }
 
-fn db_refusal(error: sqlx::Error) -> Refusal {
+pub(super) fn db_refusal(error: sqlx::Error) -> Refusal {
     tracing::warn!(%error, "tree job storage failed");
     refuse(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -74,7 +77,7 @@ fn db_refusal(error: sqlx::Error) -> Refusal {
     )
 }
 
-fn store_refusal(error: StoreError) -> Refusal {
+pub(super) fn store_refusal(error: StoreError) -> Refusal {
     let status = match &error {
         StoreError::NotFound(_) => StatusCode::NOT_FOUND,
         _ => {
@@ -119,14 +122,14 @@ pub(super) fn job_lock(id: &str) -> Arc<tokio::sync::Mutex<()>> {
     locks.entry(id.to_owned()).or_default().clone()
 }
 
-async fn load_job(state: &AppState, id: &str) -> Result<TreeJob, Refusal> {
+pub(super) async fn load_job(state: &AppState, id: &str) -> Result<TreeJob, Refusal> {
     store::load(&state.pool, id)
         .await
         .map_err(store_refusal)?
         .ok_or_else(|| refuse(StatusCode::NOT_FOUND, format!("tree job {id} not found")))
 }
 
-fn now() -> String {
+pub(super) fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
@@ -217,7 +220,7 @@ pub(super) const ENGINE_KEY: &str = "engine";
 
 /// The role map a body's `engine` asks for, checked: an invalid one is the caller's to fix (400).
 /// `None` when the body names no engine or an empty map, which stores nothing.
-fn engine_of(
+pub(super) fn engine_of(
     engine: Option<crate::engines::choice::EngineArg>,
 ) -> Result<Option<crate::engines::choice::RoleMap>, Refusal> {
     let Some(engine) = engine else {
@@ -268,7 +271,7 @@ fn launch_fields(
 }
 
 /// The values of `land`, the first one being the default (no tree moves master unless asked).
-const LAND_MODES: [&str; 2] = ["hold", "integration"];
+pub(super) const LAND_MODES: [&str; 2] = ["hold", "integration"];
 
 fn summary(job: &TreeJob, replayed: bool) -> Value {
     if let Some(waiting) = crate::tree_job::after::summary(job, replayed) {
@@ -481,7 +484,7 @@ async fn post_tree(
 
 /// `GET /trees/{id}`: the job with its manifest, each parked branch's question (`park.question`,
 /// and `park.last_run` after repeated ends), the tree's `open_decisions` and the fix `ladder`.
-async fn get_tree(
+pub(super) async fn get_tree(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Refusal> {

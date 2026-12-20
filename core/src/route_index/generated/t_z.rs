@@ -319,6 +319,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "get_tree",
     },
     RouteEntry {
+        method: "PATCH",
+        path: "/trees/{id}",
+        purpose: "Patch tree.",
+        body: Body::Shapeless("Value"),
+        handler: "patch_tree",
+    },
+    RouteEntry {
         method: "POST",
         path: "/trees/{id}/abandon",
         purpose: "Post abandon.",

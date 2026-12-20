@@ -840,6 +840,22 @@ impl NucleosTools {
     }
 
     #[tool(
+        description = "Change a live tree job in place. `id` is the tree job id; give only the \
+                       fields to change: `priority` (bool), `after` (tree id that must land \
+                       first; null clears it), `land` (`integration` or `hold`), `engine` (as in \
+                       `tree_launch`), `title`, `purpose`. Returns the updated job and `changed`. \
+                       The daemon answers 404 for an unknown job, 409 for a finished one and 422 \
+                       for an invalid value."
+    )]
+    pub(super) async fn tree_update(
+        &self,
+        Parameters(params): Parameters<TreeUpdateParams>,
+    ) -> String {
+        let id = params.id.clone();
+        json_result(self.client.tree_update(&id, &params.into_body()).await)
+    }
+
+    #[tool(
         description = "Abandon a stuck tree job: it ends as finished/abandoned, its queued \
                        branches and pending starts are dropped with your reason. Merged work, \
                        worktrees, branches and master are left alone. The daemon answers 409 while \

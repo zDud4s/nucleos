@@ -116,6 +116,7 @@ pub mod superseded;
 mod tests_manifest_append;
 mod ticket_end;
 pub use ticket_end::tickets_named;
+mod update;
 mod waits_for;
 pub mod watchdog;
 mod worktree_heal;

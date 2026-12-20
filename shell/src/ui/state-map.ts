@@ -232,6 +232,8 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     work_tree_descent: { tone: "info", label: "node tree descended" },
     // An expired default answer was applied to an owner question (`tree_job/auto_default.rs`): a fact, said once.
     work_tree_auto_default: { tone: "info", label: "default answer applied" },
+    // The owner edited a tree after launch (`tree_job/update.rs`): a fact, said once per edit.
+    work_tree_updated: { tone: "info", label: "tree edited" },
     // A decision the driver settled itself, an ended-N-times or no-change case (`tree_job/auto_resolve.rs`,
     // `no_change.rs`): a fact, said once.
     work_tree_auto_resolve: { tone: "info", label: "decision auto-resolved" },

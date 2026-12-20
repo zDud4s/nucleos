@@ -1164,6 +1164,7 @@ mod tests {
                 "tree_queue",
                 "tree_queue_move",
                 "tree_status",
+                "tree_update",
                 "triage_email",
                 "vcs_discard",
                 "vcs_request",
@@ -2979,6 +2980,7 @@ mod tests {
                 "tree_queue",
                 "tree_queue_move",
                 "tree_status",
+                "tree_update",
                 "verify",
                 "verify_status",
                 "wait_advice"
@@ -3217,6 +3219,7 @@ mod tests {
                 "tree_merge_base",
                 "tree_pending_rebase",
                 "tree_queue_move",
+                "tree_update",
             ]
             .contains(&name);
             assert!(
@@ -3265,6 +3268,7 @@ mod tests {
                 "tree_queue",
                 "tree_queue_move",
                 "tree_status",
+                "tree_update",
                 "verify",
                 "verify_status",
                 "wait_advice"
@@ -3462,6 +3466,23 @@ mod tests {
         args.as_object_mut().unwrap().remove("after");
         let params: TreeLaunchParams = serde_json::from_value(args).expect("after is optional");
         assert!(params.into_body()["after"].is_null());
+    }
+
+    #[test]
+    fn tree_update_sends_only_given_fields_and_keeps_a_null_after() {
+        let params: TreeUpdateParams =
+            serde_json::from_value(serde_json::json!({"id": "t", "priority": true})).unwrap();
+        assert_eq!(params.into_body(), serde_json::json!({"priority": true}));
+        let params: TreeUpdateParams =
+            serde_json::from_value(serde_json::json!({"id": "t", "after": null})).unwrap();
+        assert_eq!(params.into_body(), serde_json::json!({"after": null}));
+        let params: TreeUpdateParams =
+            serde_json::from_value(serde_json::json!({"id": "t", "after": "x", "land": "hold"}))
+                .unwrap();
+        assert_eq!(
+            params.into_body(),
+            serde_json::json!({"after": "x", "land": "hold"})
+        );
     }
 
     /// `engine` is a runner name (every node) or a per-role object, and reaches the daemon body as
