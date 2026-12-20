@@ -75,7 +75,10 @@ class Base(unittest.TestCase):
         self.heavy = load_heavy()
 
     def sleeper(self) -> subprocess.Popen:
-        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        # Never exits on its own within a test run: the simulated clock runs on real CPU time, so a
+        # short sleep could end under load and let the broker see the holder as dead. The cleanup
+        # below kills it.
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(86400)"])
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         return p
