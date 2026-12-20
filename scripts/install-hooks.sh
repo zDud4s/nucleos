@@ -193,7 +193,7 @@ if [ "$branch" != "master" ] && printf '%s\n' "$subject" | LC_ALL=C grep -aqE \
   '^(Merge branch |Merge remote-tracking branch |Revert "|fixup! |squash! )'; then
   exit 0
 fi
-conv_re='^(feat|fix|docs|chore|refactor|test|perf|build|ci|security)(\([a-z0-9._/-]+\))?!?: [^ ].*$'
+conv_re='^(feat|fix|docs|chore|refactor|test|perf|build|ci|security)(\([a-z0-9._/-]+\))!?: [^ ].*$'
 conv_ok=1
 printf '%s\n' "$subject" | LC_ALL=C grep -aqE "$conv_re" || conv_ok=""
 case "$subject" in *.) conv_ok="" ;; esac
@@ -204,7 +204,7 @@ if [ -n "$conv_ok" ]; then
 fi
 if [ -z "$conv_ok" ]; then
   echo "commit blocked: the subject must be a conventional commit title ($subject)." >&2
-  echo "  shape:   type(scope): lowercase summary   (scope optional, no trailing period, max 72 chars)" >&2
+  echo "  shape:   type(scope): lowercase summary   (scope required, no trailing period, max 72 chars)" >&2
   echo "  types:   feat fix docs chore refactor test perf build ci security" >&2
   echo "  example: fix(core): stop repeated tree notifications flooding channels" >&2
   exit 1

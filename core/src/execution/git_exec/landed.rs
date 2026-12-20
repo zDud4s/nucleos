@@ -16,6 +16,8 @@ const NESTING_DEPTH: usize = 4;
 /// Object ids per git command line; Windows caps one at 32k characters.
 const REVS_PER_CALL: usize = 400;
 const WORK_SUBJECT_CAP: usize = 20;
+/// Branches that are never a rival of the one landing: a tree's leaves and a node's run branches.
+const RIVAL_EXEMPT_PREFIXES: [&str; 2] = ["refs/heads/tree/", "refs/heads/nucleos/"];
 
 /// A commit that landed something, and the tips its trailers name.
 struct Landing {
@@ -110,6 +112,86 @@ pub async fn landed_base(
         .into_iter()
         .next()
         .ok_or_else(|| format!("`{head}` and `{target}` have no merge base"))
+}
+
+/// The subjects, oldest first, of the commits a landing of `tip` squashes that are the branch's own:
+/// those `tip` adds over `base` and `target` (no merges), minus the ones a rival branch holds too. A
+/// tree cut from a sibling's unlanded tip carries the sibling's commits in its history; they are not
+/// covered by a `Landed-Tip` yet and are not this branch's work. A rival is a local branch that does
+/// not contain `tip`, outside `tree/` and `nucleos/` where a tree's own leaves and runs live. Fails
+/// open: when the branches cannot be listed or compared, the whole range is returned.
+pub async fn own_work_subjects(
+    repo: &Path,
+    tip: &str,
+    base: &str,
+    target: &str,
+    deadline: std::time::Instant,
+) -> Result<Vec<String>, String> {
+    let (not_base, not_target) = (format!("^{base}"), format!("^{target}"));
+    let listed = lines(
+        repo,
+        &[
+            "log",
+            "--no-merges",
+            "--reverse",
+            "--format=%H %s",
+            tip,
+            &not_base,
+            &not_target,
+            "--",
+        ],
+        deadline,
+    )
+    .await?;
+    let commits: Vec<(&str, &str)> = listed
+        .iter()
+        .map(|line| line.split_once(' ').unwrap_or((line.as_str(), "")))
+        .collect();
+    let rivals = lines(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--no-contains",
+            tip,
+            "refs/heads/",
+        ],
+        deadline,
+    )
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .filter(|name| {
+        !RIVAL_EXEMPT_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    })
+    .collect::<Vec<String>>();
+    let mut own: HashSet<String> = commits.iter().map(|(sha, _)| (*sha).to_owned()).collect();
+    for chunk in rivals.chunks(REVS_PER_CALL) {
+        let mut args = vec![
+            "rev-list",
+            "--no-merges",
+            tip,
+            &not_base,
+            &not_target,
+            "--not",
+        ];
+        args.extend(chunk.iter().map(String::as_str));
+        args.push("--");
+        match lines(repo, &args, deadline).await {
+            Ok(left) => {
+                let left: HashSet<String> = left.into_iter().collect();
+                own.retain(|sha| left.contains(sha));
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(commits
+        .into_iter()
+        .filter(|(sha, _)| own.contains(*sha))
+        .map(|(_, subject)| subject.to_owned())
+        .collect())
 }
 
 /// The message of the one commit that lands `branch` at `tip`: the subject, the distinct subjects of
@@ -388,6 +470,33 @@ mod tests {
         landing_of(repo, tip, "master", budget())
             .await
             .expect("answerable")
+    }
+
+    #[tokio::test]
+    async fn the_work_list_leaves_out_commits_a_sibling_branch_holds() {
+        let (_container, repo) = testkit::init_contained_repo("own-work-");
+        git_text(&repo, &["branch", "-M", "master"]);
+        commit(&repo, "base");
+        git_text(&repo, &["checkout", "-b", "sibling"]);
+        commit(&repo, "sibling-work");
+        git_text(&repo, &["checkout", "-b", "feat"]);
+        commit(&repo, "own-one");
+        git_text(&repo, &["branch", "tree/t/leaf"]);
+        commit(&repo, "own-two");
+        let subjects = |base: String| {
+            let repo = repo.clone();
+            async move {
+                own_work_subjects(&repo, "feat", &base, "master", budget())
+                    .await
+                    .expect("answerable")
+            }
+        };
+        let fork = rev(&repo, "master");
+        // The sibling is an ancestor of `feat` and the leaf is too: only the sibling is foreign.
+        assert_eq!(subjects(fork.clone()).await, ["own-one", "own-two"]);
+        // Once the sibling is deleted nothing marks its commit as foreign.
+        git_text(&repo, &["branch", "-D", "sibling"]);
+        assert_eq!(subjects(fork).await, ["sibling-work", "own-one", "own-two"]);
     }
 
     #[tokio::test]

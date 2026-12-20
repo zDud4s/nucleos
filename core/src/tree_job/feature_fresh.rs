@@ -30,7 +30,11 @@ pub(super) async fn bring_up_to_date(root: &str, feature: &str, base: &str) -> R
         .lines()
         .any(|line| line.strip_prefix("branch ") == Some(feature_ref.as_str()))
     {
-        tracing::warn!(feature, base, "the feature branch is behind the integration branch but checked out: left as it is");
+        tracing::warn!(
+            feature,
+            base,
+            "the feature branch is behind the integration branch but checked out: left as it is"
+        );
         return Ok(());
     }
     let behind = |why: String| {
@@ -66,7 +70,11 @@ pub(super) async fn bring_up_to_date(root: &str, feature: &str, base: &str) -> R
         .await?
     };
     git(root, &["update-ref", &feature_ref, &new, &old]).await?;
-    tracing::info!(feature, base, "the feature branch was behind the integration branch: brought up to date");
+    tracing::info!(
+        feature,
+        base,
+        "the feature branch was behind the integration branch: brought up to date"
+    );
     Ok(())
 }
 
@@ -115,7 +123,10 @@ mod tests {
         bring_up_to_date(&root(&dir), "feat", "master")
             .await
             .unwrap();
-        assert_eq!(sh(p, &["rev-parse", "feat"]), sh(p, &["rev-parse", "master"]));
+        assert_eq!(
+            sh(p, &["rev-parse", "feat"]),
+            sh(p, &["rev-parse", "master"])
+        );
     }
 
     #[tokio::test]
@@ -130,7 +141,10 @@ mod tests {
             .await
             .unwrap();
         let files = sh(p, &["ls-tree", "-r", "--name-only", "feat"]);
-        assert!(files.contains("own.txt") && files.contains("landed.txt"), "{files}");
+        assert!(
+            files.contains("own.txt") && files.contains("landed.txt"),
+            "{files}"
+        );
         sh(p, &["merge-base", "--is-ancestor", "master", "feat"]);
     }
 

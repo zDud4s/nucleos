@@ -30,14 +30,14 @@ REFUSED = [
     "in /home/someone/code/x",
     "cache C:/nucleos-dev/scratch/x.txt",
     "under AppData",
-    "fix: subject\n\nbody cites (C:/Projects/nucleos/core/x.rs)",
+    "fix(core): subject\n\nbody cites (C:/Projects/nucleos/core/x.rs)",
     "Co-Authored-By: someone",
-    "fix: ok\n\nCo-Authored-By: someone",
+    "fix(core): ok\n\nCo-Authored-By: someone",
     # Portuguese prose, lowercase and uppercase
-    "fix: correção do parser",
-    "fix: parser\n\nAgora não falha",
-    "fix: parser\n\nÀS VEZES FALHA",
-    "fix: `ok` então `ok`",
+    "fix(core): correção do parser",
+    "fix(core): parser\n\nAgora não falha",
+    "fix(core): parser\n\nÀS VEZES FALHA",
+    "fix(core): `ok` então `ok`",
     # subjects that do not say what changed
     "fix/some-branch",
     "tree/a-2026/commit_msg.v2",
@@ -55,23 +55,28 @@ REFUSED = [
     "fix(core): " + "x" * 70,
     "fix:no space",
     "fix(Core): bad scope case",
+    # the scope is required
+    "fix: parser edge case",
+    "feat!: drop the old installer",
+    "chore: merge master into fix/x",
+    "fix(): empty scope",
 ]
 ACCEPTED = [
-    "fix: parser edge case",
+    "fix(core): parser edge case",
     "fix(core): stop repeated tree notifications flooding channels",
     "feat(scripts)!: drop the old installer",
-    "chore: touch core/src/execution/worktree.rs and scripts/install-hooks.sh",
-    "docs: see https://github.com/org/repo/blob/master/README.md",
-    "fix: subject\n\n# C:/Users/someone is a comment line git strips",
+    "chore(hooks): touch core/src/x.rs and scripts/install-hooks.sh",
+    "docs(core): see https://github.com/org/repo/blob/master/README.md",
+    "fix(core): subject\n\n# C:/Users/someone is a comment line git strips",
     # non-ASCII that is not Portuguese: em dash, curly quotes, ellipsis, i diaeresis, n tilde
-    "fix: parser \u2014 \u201ccurly\u201d \u2018single\u2019\u2026 na\u00efve \u00f1 \u00fc",
-    "fix: match the `n\u00e3o` literal",
-    "fix: parser\n\n> n\u00e3o funciona",
-    "fix: parser\n\n# n\u00e3o is in a comment",
-    "fix: parser\n\n# ------------------------ >8 ------------------------\n+n\u00e3o",
-    "fix: parser\r\n\r\n> n\u00e3o\r",
-    "chore: merge master into fix/x",
-    "fix: stop core/src/x.rs from panicking",
+    "fix(core): parser \u2014 \u201ccurly\u201d \u2018single\u2019\u2026 na\u00efve \u00f1 \u00fc",
+    "fix(core): match the `n\u00e3o` literal",
+    "fix(core): parser\n\n> n\u00e3o funciona",
+    "fix(core): parser\n\n# n\u00e3o is in a comment",
+    "fix(core): parser\n\n# ------------------------ >8 ------------------------\n+n\u00e3o",
+    "fix(core): parser\r\n\r\n> n\u00e3o\r",
+    "chore(tree): merge master into fix/x",
+    "fix(core): stop core/src/x.rs from panicking",
 ]
 
 
@@ -118,7 +123,7 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/feature/x"], cwd=repo, check=True)
     # The refusal names the whole offending word.
     msg = Path(tmp) / "msg-word"
-    msg.write_text("fix: a correção\n", encoding="utf-8", newline="\n")
+    msg.write_text("fix(core): a correção\n", encoding="utf-8", newline="\n")
     stderr = run_hook(sh, hook, msg, repo).stderr
     if "(found 'correção')" not in stderr:
         failures.append(f"offending word not named: {stderr!r}")

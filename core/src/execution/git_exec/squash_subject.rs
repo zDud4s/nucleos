@@ -1,10 +1,13 @@
 //! The subject of a landing commit: English, and saying what changed.
 //!
+//! Every subject is `type(scope): summary`; a subject it derives takes the scope of the area most of
+//! the landed paths are in (`scope_of`).
+//!
 //! A tree with no linked spec is named by its conductor-written title; otherwise the landed work
 //! subjects name the commit, then the tree's title or purpose, then `Land <branch>`. A spec title is
 //! never used (specs are written in Portuguese), and a candidate with Portuguese letters is skipped.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 /// Longest subject, in characters.
 const SUBJECT_CAP: usize = 72;
@@ -17,6 +20,8 @@ const PORTUGUESE_LETTERS: &str = concat!(
 const TYPES: [&str; 10] = [
     "feat", "fix", "docs", "chore", "refactor", "test", "perf", "build", "ci", "security",
 ];
+/// The scope of a landing that changes no path at all.
+const DEFAULT_SCOPE: &str = "repo";
 /// What a truncated checkpoint title ends with.
 const ELLIPSIS: char = '\u{2026}';
 
@@ -31,18 +36,21 @@ struct Tree {
 /// A `tree_jobs` title and purpose, and whether a spec is linked to that tree.
 type TreeRow = (Option<String>, Option<String>, bool);
 
-/// The subject for landing `branch`, whose work commits are `work`, oldest first.
+/// The subject for landing `branch`, whose own work commits are `work`, oldest first, and whose
+/// landing changes `paths`.
 pub(super) async fn landing_subject(
     pool: Option<&sqlx::SqlitePool>,
     project_id: &str,
     branch: &str,
     work: &[String],
+    paths: &[String],
 ) -> String {
+    let scope = scope_of(paths);
     let tree = match pool {
         Some(pool) => tree_of(pool, project_id, branch).await,
         None => None,
     };
-    let subject = choose(tree, branch, work);
+    let subject = choose(tree, branch, work, &scope);
     // `git commit-tree` runs no hook, so nothing else would stop a subject the hook refuses.
     if is_conventional(&subject) {
         return subject;
@@ -51,7 +59,50 @@ pub(super) async fn landing_subject(
         branch,
         "landing title is not conventional; using the fallback"
     );
-    fallback(branch)
+    fallback(branch, &scope)
+}
+
+/// The scope a derived subject takes: the area most of `paths` are in, the alphabetically first on a
+/// tie, `repo` for no path. An area is `core/src/<module>` (a module file's stem), `sidecars/<name>`,
+/// else the top-level directory (`shell`, `scripts`, `docs`, ...) or a root file's stem.
+pub(super) fn scope_of(paths: &[String]) -> String {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for area in paths.iter().filter_map(|path| area_of(path)) {
+        *counts.entry(area).or_default() += 1;
+    }
+    // `BTreeMap` iterates in key order and `max_by_key` keeps the last maximum, so walk it reversed.
+    counts
+        .into_iter()
+        .rev()
+        .max_by_key(|(_, count)| *count)
+        .map_or_else(|| DEFAULT_SCOPE.to_owned(), |(area, _)| area)
+}
+
+/// The area one repository path belongs to, as a valid scope; `None` when it has no usable name.
+fn area_of(path: &str) -> Option<String> {
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let stem = |name: &str| {
+        name.split('.')
+            .find(|piece| !piece.is_empty())
+            .map(str::to_owned)
+    };
+    let raw = match parts.as_slice() {
+        ["core", "src", module, _, ..] | ["sidecars", module, _, ..] => (*module).to_owned(),
+        ["core", "src", file] => stem(*file)?,
+        [top, ..] => stem(*top)?,
+        [] => return None,
+    };
+    let scope: String = raw
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if is_scope_char(c) { c } else { '-' })
+        .collect();
+    let scope = scope.trim_matches(['-', '.', '/']);
+    (!scope.is_empty()).then(|| scope.to_owned())
+}
+
+fn is_scope_char(c: char) -> bool {
+    c.is_ascii_lowercase() || c.is_ascii_digit() || "._/-".contains(c)
 }
 
 /// The newest tree on `branch`. An unanswerable query reads as no tree: the work then names it.
@@ -81,30 +132,30 @@ fn first_line(text: Option<String>) -> Option<String> {
         .filter(|line| !line.is_empty())
 }
 
-fn choose(tree: Option<Tree>, branch: &str, work: &[String]) -> String {
+fn choose(tree: Option<Tree>, branch: &str, work: &[String], scope: &str) -> String {
     let tree = tree.unwrap_or_default();
     // Without a tree `title` is `None`, so only a real spec-less tree is named here.
     let own_title = tree.title.as_deref().filter(|_| !tree.has_spec);
     // A feat/fix work subject beats a plain title: a ticket title is a sentence, often cut short.
-    from_work(work, true)
-        .or_else(|| own_title.and_then(|title| english(title, "")))
-        .or_else(|| from_work(work, false))
+    from_work(work, true, scope)
+        .or_else(|| own_title.and_then(|title| english(title, "", scope)))
+        .or_else(|| from_work(work, false, scope))
         .or_else(|| {
             [&tree.title, &tree.purpose]
                 .into_iter()
                 .flatten()
-                .find_map(|text| english(text, ""))
+                .find_map(|text| english(text, "", scope))
         })
-        .unwrap_or_else(|| fallback(branch))
+        .unwrap_or_else(|| fallback(branch, scope))
 }
 
 /// `text` followed by `suffix`, within the cap; `None` when `text` has Portuguese letters.
-fn english(text: &str, suffix: &str) -> Option<String> {
+fn english(text: &str, suffix: &str, scope: &str) -> Option<String> {
     if text.chars().any(|c| PORTUGUESE_LETTERS.contains(c)) {
         return None;
     }
     let room = SUBJECT_CAP.saturating_sub(suffix.chars().count());
-    let conventional = conventional(text);
+    let conventional = conventional(text, scope);
     let mut short = cut(&conventional, room).trim_end_matches(['.', ' ']);
     let hard: String;
     if !is_conventional(short) {
@@ -126,25 +177,30 @@ pub(super) fn ticket_number(text: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-/// Whether `head` is `<type>(<scope>)?!?` with a known type and a `[a-z0-9._/-]+` scope.
+/// Whether `head` is `<type>(<scope>)!?` with a known type and a `[a-z0-9._/-]+` scope.
 fn is_head(head: &str) -> bool {
     let head = head.strip_suffix('!').unwrap_or(head);
-    let (kind, scope_ok) = match head.split_once('(') {
-        Some((kind, scope)) => (
-            kind,
-            scope.strip_suffix(')').is_some_and(|scope| {
-                !scope.is_empty()
-                    && scope
-                        .chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._/-".contains(c))
-            }),
-        ),
-        None => (head, true),
+    let Some((kind, scope)) = head.split_once('(') else {
+        return false;
     };
-    scope_ok && TYPES.contains(&kind)
+    TYPES.contains(&kind)
+        && scope
+            .strip_suffix(')')
+            .is_some_and(|scope| !scope.is_empty() && scope.chars().all(is_scope_char))
 }
 
-/// Whether `text` is a subject `.githooks/commit-msg` accepts: `<type>(<scope>)?!?: <summary>`, the
+/// `head` (a bare `<type>!?`) with `scope` added, or `None` when it is not a known type.
+fn scoped_head(head: &str, scope: &str) -> Option<String> {
+    let (kind, bang) = match head.strip_suffix('!') {
+        Some(kind) => (kind, "!"),
+        None => (head, ""),
+    };
+    TYPES
+        .contains(&kind)
+        .then(|| format!("{kind}({scope}){bang}"))
+}
+
+/// Whether `text` is a subject `.githooks/commit-msg` accepts: `<type>(<scope>)!?: <summary>`, the
 /// summary starting with a non-space, not with an upper-case letter, no trailing period, at most
 /// `SUBJECT_CAP` characters. Keep it equal to the hook (`scripts/install-hooks.sh`, `conv_re`).
 fn is_conventional(text: &str) -> bool {
@@ -186,27 +242,37 @@ fn lower_first_word(text: &str) -> String {
     format!("{}{}", word.to_lowercase(), &text[word_end..])
 }
 
-/// `text` as a conventional subject: kept when it already is one, else typed from its leading verb.
-/// A `Fix ticket #N:` prefix is dropped and the subject becomes `fix: ...`.
-fn conventional(text: &str) -> String {
+/// `text` as a conventional subject: kept when it already is one, else typed from its leading verb and
+/// given `scope`. A bare `fix:` head gains the scope; a `Fix ticket #N:` prefix is dropped and the
+/// subject becomes `fix(scope): ...`.
+fn conventional(text: &str, scope: &str) -> String {
     let text = text.trim().trim_end_matches('.').trim_end();
     if is_conventional(text) {
         return text.to_owned();
     }
     // A valid head over a capitalised summary: the hook wants the summary lower-case.
     if let Some((head, summary)) = text.split_once(": ")
-        && is_head(head)
         && !summary.trim().is_empty()
     {
-        return format!("{head}: {}", lower_first_word(summary.trim()));
+        let summary = lower_first_word(summary.trim());
+        if is_head(head) {
+            return format!("{head}: {summary}");
+        }
+        if let Some(head) = scoped_head(head, scope) {
+            return format!("{head}: {summary}");
+        }
     }
     if let Some(rest) = ticket_prefix_rest(text)
         && !rest.trim().is_empty()
     {
-        return format!("fix: {}", lower_first_word(rest.trim()));
+        return format!("fix({scope}): {}", lower_first_word(rest.trim()));
     }
     let verb = text.split_whitespace().next().unwrap_or_default();
-    format!("{}: {}", type_of_verb(verb), lower_first_word(text))
+    format!(
+        "{}({scope}): {}",
+        type_of_verb(verb),
+        lower_first_word(text)
+    )
 }
 
 /// What follows a `Fix ticket [#]N:` prefix (the `#` and spaces optional), or `None` without one.
@@ -253,7 +319,7 @@ fn cut(text: &str, room: usize) -> &str {
 
 /// The last resort, taken whatever the branch is called. A branch name is one word, so it is cut by
 /// characters: a word boundary would leave only `Land`.
-fn fallback(branch: &str) -> String {
+fn fallback(branch: &str, scope: &str) -> String {
     let slug: String = branch
         .chars()
         .map(|c| {
@@ -264,14 +330,14 @@ fn fallback(branch: &str) -> String {
             }
         })
         .collect();
-    format!("chore: land {}", slug.trim_matches('-'))
+    format!("chore({scope}): land {}", slug.trim_matches('-'))
         .chars()
         .take(SUBJECT_CAP)
         .collect()
 }
 
 /// The first `feat`/`fix` work subject, else (unless `typed_only`) the first one, counting the others.
-fn from_work(work: &[String], typed_only: bool) -> Option<String> {
+fn from_work(work: &[String], typed_only: bool, scope: &str) -> Option<String> {
     let mut seen = HashSet::new();
     let lines: Vec<&str> = work
         .iter()
@@ -290,7 +356,7 @@ fn from_work(work: &[String], typed_only: bool) -> Option<String> {
         0 => String::new(),
         more => format!(" (+{more} more)"),
     };
-    english(chosen, &suffix)
+    english(chosen, &suffix, scope)
 }
 
 /// A work subject without its checkpoint prefix, or `None` when it says nothing about the change.
@@ -331,8 +397,20 @@ fn is_slug(text: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// The scope the direct `choose` / `conventional` tests use.
+    const S: &str = "core";
+
     fn work(lines: &[&str]) -> Vec<String> {
         lines.iter().map(|line| (*line).to_owned()).collect()
+    }
+
+    /// Two paths in `tree_job` and one in `shell`: the scope is `tree_job`.
+    fn paths() -> Vec<String> {
+        work(&[
+            "core/src/tree_job/update.rs",
+            "core/src/tree_job/mod.rs",
+            "shell/src/a.tsx",
+        ])
     }
 
     async fn tree(pool: &sqlx::SqlitePool, title: &str) {
@@ -358,22 +436,37 @@ mod tests {
         .execute(&pool)
         .await
         .expect("spec");
-        let subject =
-            landing_subject(Some(&pool), "alpha", "feat/x", &work(&["feat: add a"])).await;
-        assert_eq!(subject, "feat: add a");
-        let empty = landing_subject(Some(&pool), "alpha", "feat/x", &work(&["wip"])).await;
-        assert_eq!(empty, "chore: tree title");
+        let subject = landing_subject(
+            Some(&pool),
+            "alpha",
+            "feat/x",
+            &work(&["feat: add a"]),
+            &paths(),
+        )
+        .await;
+        assert_eq!(subject, "feat(tree_job): add a");
+        let empty =
+            landing_subject(Some(&pool), "alpha", "feat/x", &work(&["wip"]), &paths()).await;
+        assert_eq!(empty, "chore(tree_job): tree title");
     }
 
     #[tokio::test]
     async fn a_tree_without_a_spec_uses_its_title() {
         let pool = crate::testdb::fresh_pool().await;
         tree(&pool, "Name landings in English\nsecond line").await;
-        let subject = landing_subject(Some(&pool), "alpha", "feat/x", &work(&["wip"])).await;
-        assert_eq!(subject, "chore: name landings in English");
+        let subject =
+            landing_subject(Some(&pool), "alpha", "feat/x", &work(&["wip"]), &paths()).await;
+        assert_eq!(subject, "chore(tree_job): name landings in English");
         // A feat/fix work subject outranks the title.
-        let typed = landing_subject(Some(&pool), "alpha", "feat/x", &work(&["feat: add a"])).await;
-        assert_eq!(typed, "feat: add a");
+        let typed = landing_subject(
+            Some(&pool),
+            "alpha",
+            "feat/x",
+            &work(&["feat: add a"]),
+            &paths(),
+        )
+        .await;
+        assert_eq!(typed, "feat(tree_job): add a");
     }
 
     #[test]
@@ -381,18 +474,18 @@ mod tests {
         for (text, want) in [
             (
                 "Fix ticket 1074: test_real_hooks: commit blocked by conventional-commit",
-                "fix: test_real_hooks: commit blocked by conventional-commit",
+                "fix(core): test_real_hooks: commit blocked by conventional-commit",
             ),
             (
                 "Fix ticket 1060: Slot-count test still expects 4; phase 4 makes the",
-                "fix: slot-count test still expects 4; phase 4 makes the",
+                "fix(core): slot-count test still expects 4; phase 4 makes the",
             ),
-            ("Fix ticket # 7 : Cap rows.", "fix: cap rows"),
-            ("fix ticket #7: Cap rows", "fix: cap rows"),
+            ("Fix ticket # 7 : Cap rows.", "fix(core): cap rows"),
+            ("fix ticket #7: Cap rows", "fix(core): cap rows"),
         ] {
-            assert_eq!(conventional(text), want, "{text}");
+            assert_eq!(conventional(text, S), want, "{text}");
         }
-        assert_eq!(conventional("Fix ticketing"), "fix: fix ticketing");
+        assert_eq!(conventional("Fix ticketing", S), "fix(core): fix ticketing");
     }
 
     #[test]
@@ -409,7 +502,7 @@ mod tests {
             "Fix ticket 1074: test_real_hooks: commit blocked by conventional-commit",
         ] {
             assert_eq!(
-                choose(Some(titled(title)), "fix/x", &fixed),
+                choose(Some(titled(title)), "fix/x", &fixed, S),
                 "fix(shell): drop the duplicate /operation detail route",
                 "{title}"
             );
@@ -419,9 +512,10 @@ mod tests {
             choose(
                 Some(titled("Make master green again (ticket 906)")),
                 "fix/x",
-                &work(&["tidy"])
+                &work(&["tidy"]),
+                S
             ),
-            "chore: make master green again (ticket 906)"
+            "chore(core): make master green again (ticket 906)"
         );
     }
 
@@ -434,7 +528,7 @@ mod tests {
             "add a test",
         ]);
         assert_eq!(
-            choose(None, "fix/x", &listed),
+            choose(None, "fix/x", &listed, S),
             "fix(api): answer 404 (+2 more)"
         );
     }
@@ -460,43 +554,46 @@ mod tests {
         };
         let accented = "\u{cd}ndice novo";
         assert_eq!(
-            choose(Some(portuguese()), "fix/x", &work(&["add a"])),
-            "feat: add a"
+            choose(Some(portuguese()), "fix/x", &work(&["add a"]), S),
+            "feat(core): add a"
         );
         assert_eq!(
-            choose(Some(portuguese()), "fix/x", &work(&[accented])),
-            "chore: name the landing"
+            choose(Some(portuguese()), "fix/x", &work(&[accented]), S),
+            "chore(core): name the landing"
         );
         assert_eq!(
-            choose(None, "fix/x", &work(&[accented])),
-            "chore: land fix-x"
+            choose(None, "fix/x", &work(&[accented]), S),
+            "chore(core): land fix-x"
         );
     }
 
     #[test]
     fn the_subject_is_capped_on_a_word_boundary_keeping_the_count() {
         let long = "word ".repeat(30);
-        let subject = choose(None, "fix/x", &work(&[&long, "other"]));
+        let subject = choose(None, "fix/x", &work(&[&long, "other"]), S);
         assert_eq!(
             subject,
-            format!("chore: {} (+1 more)", ["word"; 11].join(" "))
+            format!("chore(core): {} (+1 more)", ["word"; 10].join(" "))
         );
         assert!(subject.chars().count() <= SUBJECT_CAP);
         // Characters, not bytes, and a single long word is cut by characters.
         let dashes = "\u{2014}".repeat(SUBJECT_CAP);
-        let cut_dashes = choose(None, "fix/x", &work(&[&dashes]));
-        assert_eq!(cut_dashes, format!("chore: {}", "\u{2014}".repeat(65)));
+        let cut_dashes = choose(None, "fix/x", &work(&[&dashes]), S);
+        assert_eq!(
+            cut_dashes,
+            format!("chore(core): {}", "\u{2014}".repeat(59))
+        );
         let branch = "a".repeat(100);
-        assert_eq!(choose(None, &branch, &[]).chars().count(), SUBJECT_CAP);
+        assert_eq!(choose(None, &branch, &[], S).chars().count(), SUBJECT_CAP);
     }
 
     #[test]
     fn a_ticket_title_becomes_a_fix_subject_and_names_its_number() {
         let line = "Fix ticket #1044: merge master into fix/gate-unit-hang conflicts and the resolver gave up.";
-        let subject = choose(None, "fix/x", &work(&[line]));
+        let subject = choose(None, "fix/x", &work(&[line]), S);
         assert_eq!(
             subject,
-            "fix: merge master into fix/gate-unit-hang conflicts and the resolver"
+            "fix(core): merge master into fix/gate-unit-hang conflicts and the"
         );
         assert_eq!(ticket_number(line), Some(1044));
         assert_eq!(ticket_number("no mention"), None);
@@ -505,22 +602,25 @@ mod tests {
     #[test]
     fn a_non_conventional_candidate_is_typed_from_its_leading_verb() {
         for (text, want) in [
-            ("Fix the parser.", "fix: fix the parser"),
-            ("Add a retry", "feat: add a retry"),
-            ("Cap MODULE_MAP rows", "chore: cap MODULE_MAP rows"),
-            ("Remove the old path", "refactor: remove the old path"),
-            ("Let the leaf close", "feat: let the leaf close"),
-            ("Fix ticket #7: Cap rows.", "fix: cap rows"),
+            ("Fix the parser.", "fix(core): fix the parser"),
+            ("Add a retry", "feat(core): add a retry"),
+            ("Cap MODULE_MAP rows", "chore(core): cap MODULE_MAP rows"),
+            ("Remove the old path", "refactor(core): remove the old path"),
+            ("Let the leaf close", "feat(core): let the leaf close"),
+            ("Fix ticket #7: Cap rows.", "fix(core): cap rows"),
             ("feat(core): add a", "feat(core): add a"),
-            ("fix!: drop it.", "fix!: drop it"),
-            ("Feature: x", "chore: feature: x"),
-            ("API cleanup", "chore: API cleanup"),
+            ("feat(shell): Add a", "feat(shell): add a"),
+            ("fix: add a", "fix(core): add a"),
+            ("fix!: drop it.", "fix(core)!: drop it"),
+            ("Feature: x", "chore(core): feature: x"),
+            ("API cleanup", "chore(core): API cleanup"),
         ] {
-            assert_eq!(conventional(text), want, "{text}");
+            assert_eq!(conventional(text, S), want, "{text}");
         }
         assert!(is_conventional("security(core): close a hole"));
         assert!(!is_conventional("nucleos(9): fix: a"));
         assert!(!is_conventional("fix:"));
+        assert!(!is_conventional("fix: add a"));
     }
 
     /// Mirrors `scripts/test-commit-msg.py` (REFUSED / ACCEPTED subjects): one criterion for the hook
@@ -538,16 +638,20 @@ mod tests {
             "fix:  two spaces",
             "fix(): empty scope",
             "Make master green again (ticket 906)",
+            // the scope is required
+            "fix: parser edge case",
+            "feat!: drop the old installer",
+            "chore: merge master into fix/x",
         ];
         let long = format!("fix(core): {}", "x".repeat(70));
-        let at_cap = format!("fix: {}", "x".repeat(SUBJECT_CAP - 5));
-        let over_cap = format!("fix: {}", "x".repeat(SUBJECT_CAP - 4));
+        let at_cap = format!("fix(core): {}", "x".repeat(SUBJECT_CAP - 11));
+        let over_cap = format!("fix(core): {}", "x".repeat(SUBJECT_CAP - 10));
         let accepted = [
-            "fix: parser edge case",
+            "fix(core): parser edge case",
             "fix(core): stop repeated tree notifications flooding channels",
             "feat(scripts)!: drop the old installer",
-            "chore: touch core/src/execution/worktree.rs and scripts/install-hooks.sh",
-            "chore: merge master into fix/x",
+            "chore(hooks): touch core/src/x.rs and scripts/install-hooks.sh",
+            "chore(tree): merge master into fix/x",
             "fix(a.b_c/d-1)!: scoped",
             &at_cap,
         ];
@@ -566,8 +670,8 @@ mod tests {
     #[test]
     fn a_cut_prefers_a_clause_boundary_over_a_dangling_clause() {
         let long = "Fix the parser; then rework the lexer, and also the thing that goes on and on";
-        let subject = choose(None, "fix/x", &work(&[long]));
-        assert_eq!(subject, "fix: fix the parser; then rework the lexer");
+        let subject = choose(None, "fix/x", &work(&[long]), S);
+        assert_eq!(subject, "fix(core): fix the parser; then rework the lexer");
         assert!(is_conventional(&subject));
     }
 
@@ -588,7 +692,7 @@ mod tests {
             ),
         ] {
             for work in [work(&[line]), work(&[line, "second"]), Vec::new()] {
-                let subject = landing_subject(None, "p", "tree/x/y", &work).await;
+                let subject = landing_subject(None, "p", "tree/x/y", &work, &[]).await;
                 assert!(is_conventional(&subject), "{title}: {subject}");
             }
             let tree = Tree {
@@ -596,7 +700,7 @@ mod tests {
                 purpose: None,
                 has_spec: false,
             };
-            let subject = choose(Some(tree), "tree/x/y", &[]);
+            let subject = choose(Some(tree), "tree/x/y", &[], S);
             assert!(is_conventional(&subject), "{title}: {subject}");
         }
     }
@@ -608,10 +712,64 @@ mod tests {
             "Rework Waiting into one item queue with diff, answer and review routes",
             "tidy",
         ] {
-            let subject = choose(None, "tree/a/b", &work(&[line, "second"]));
+            let subject = choose(None, "tree/a/b", &work(&[line, "second"]), S);
             assert!(is_conventional(&subject), "{subject}");
             assert!(subject.chars().count() <= SUBJECT_CAP, "{subject}");
             assert!(!subject.ends_with('.'), "{subject}");
         }
+    }
+
+    #[test]
+    fn the_scope_is_the_most_common_area_of_the_changed_paths() {
+        let scope = |paths: &[&str]| scope_of(&work(paths));
+        assert_eq!(scope(&[]), "repo");
+        assert_eq!(
+            scope(&[
+                "core/src/tree_job/update.rs",
+                "core/src/tree_job/a/b.rs",
+                "shell/a.ts"
+            ]),
+            "tree_job"
+        );
+        assert_eq!(scope(&["core/src/lib.rs", "core/Cargo.toml"]), "core");
+        assert_eq!(
+            scope(&["sidecars/email/main.go", "sidecars/email/go.mod"]),
+            "email"
+        );
+        assert_eq!(
+            scope(&["shell/src/a.tsx", "scripts/a.py", "scripts/b.py"]),
+            "scripts"
+        );
+        // A tie goes to the alphabetically first area.
+        assert_eq!(scope(&["shell/a.ts", "scripts/a.py"]), "scripts");
+        assert_eq!(scope(&[".githooks/commit-msg", "CLAUDE.md"]), "claude");
+        assert_eq!(scope(&[".githooks/commit-msg"]), "githooks");
+        assert!(is_head(&format!(
+            "fix({})",
+            scope_of(&work(&["Weird Dir/x"]))
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_scope_is_required_and_every_derived_subject_has_one() {
+        assert!(!is_head("fix"));
+        assert!(!is_head("fix!"));
+        assert!(is_head("fix(core)!"));
+        assert!(!is_conventional("fix: parser edge case"));
+        assert!(!is_conventional("chore: land x"));
+        let paths = paths();
+        for lines in [
+            work(&["Fix ticket #7: Cap rows."]),
+            work(&["fix: bare head", "tidy"]),
+            work(&["Add a retry"]),
+            work(&["wip"]),
+            Vec::new(),
+        ] {
+            let subject = landing_subject(None, "p", "tree/x/y", &lines, &paths).await;
+            assert!(is_conventional(&subject), "{lines:?}: {subject}");
+            assert!(subject.contains("(tree_job)"), "{lines:?}: {subject}");
+        }
+        // The fallback carries a scope too.
+        assert_eq!(fallback("fix/x", "shell"), "chore(shell): land fix-x");
     }
 }
