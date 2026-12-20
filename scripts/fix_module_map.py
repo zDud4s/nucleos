@@ -4,8 +4,10 @@ and every `.rs` file on disk has a row (a moved file's row follows it; a new fil
 
 Run after a merge that left duplicate or unsorted rows (`core/MODULE_MAP.md merge=union` in
 .gitattributes keeps both sides' rows; this settles them):  python scripts/fix_module_map.py
-Of two rows for one path the longer is kept, so the choice is deterministic; drop the stale one by
-hand if it was the wrong pick. Specs are private, so a row's description never points at one: the
+Of two rows for one path the one within the cell cap is kept (the longer when both fit, the shorter
+when neither does), so the choice is deterministic; drop the stale one by hand if it was the wrong
+pick. A row still over the cell cap is listed on stderr and the exit code is 1: its prose is cut by
+hand, never by this script. Specs are private, so a row's description never points at one: the
 patterns below mirror site/tests/spec-refs.test.mjs and the matching text is removed.
 `fix` is also what scripts/merge_module_map.py applies after a union merge.
 """
@@ -159,16 +161,38 @@ def add_missing_rows(text, on_disk):
     return "\n".join(lines[:end] + added + lines[end:])
 
 
+def over_cap_rows(text):
+    """`(path, cell length)` of every row of the map block over the cell cap, in file order."""
+    lines = text.split("\n")
+    block = ci.map_block(lines)
+    if block is None:
+        return []
+    found = []
+    for line in lines[block[0] : block[1]]:
+        length = len(ci.row_cell(line))
+        if line.startswith("| `") and length > ci.MODULE_MAP_CELL_MAX_CHARS:
+            found.append((ci.row_key(line), length))
+    return found
+
+
 def main(root=HERE.parent):
     path = Path(root) / "core" / "MODULE_MAP.md"
     old = path.read_bytes().decode("utf-8")
     new = fix(add_missing_rows(old, files_on_disk(Path(root) / "core")))
     if new == old:
         print("core/MODULE_MAP.md already normalised")
-        return 0
-    path.write_bytes(new.encode("utf-8"))
-    print("core/MODULE_MAP.md normalised")
-    return 0
+    else:
+        path.write_bytes(new.encode("utf-8"))
+        print("core/MODULE_MAP.md normalised")
+    # Shortening a row is a judgement about its prose, so it is reported, never rewritten.
+    long_rows = over_cap_rows(new)
+    for key, length in long_rows:
+        print(
+            f"over the {ci.MODULE_MAP_CELL_MAX_CHARS}-char cell cap: `{key}` has {length} characters; "
+            "cut it to one sentence by hand",
+            file=sys.stderr,
+        )
+    return 1 if long_rows else 0
 
 
 if __name__ == "__main__":

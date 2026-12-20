@@ -231,9 +231,10 @@ root="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
 [ -f "$root/scripts/fix_module_map.py" ] && [ -f "$root/core/MODULE_MAP.md" ] || exit 0
 for candidate in python3 python; do
   if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c "" >/dev/null 2>&1; then
-    if "$candidate" "$root/scripts/fix_module_map.py" >/dev/null 2>&1; then
-      git add -- core/MODULE_MAP.md >/dev/null 2>&1
-    fi
+    # Exit 1 means the rows were settled but one is over the cell cap: stage them all the same, the
+    # gate names the long row.
+    "$candidate" "$root/scripts/fix_module_map.py" >/dev/null 2>&1
+    git add -- core/MODULE_MAP.md >/dev/null 2>&1
     break
   fi
 done

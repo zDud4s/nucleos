@@ -117,6 +117,18 @@ class SpecRefs(unittest.TestCase):
         self.assertEqual(rows_of(fm.fix(doc(row))), [row])
 
 
+class OverCap(unittest.TestCase):
+    def test_a_dedup_never_keeps_the_row_over_the_cap(self):
+        long_row = "| `src/a.rs` | " + "x" * 320 + " |"
+        text = doc(long_row, "| `src/a.rs` | short |")
+        self.assertEqual(rows_of(fm.fix(text)), ["| `src/a.rs` | short |"])
+        self.assertEqual(rows_of(fm.fix(doc("| `src/a.rs` | short |", long_row))), ["| `src/a.rs` | short |"])
+
+    def test_over_cap_rows_are_listed_with_path_and_length(self):
+        text = doc("| `src/a.rs` | ok |", "| `src/b.rs` | " + "y" * 301 + " |")
+        self.assertEqual(fm.over_cap_rows(text), [("src/b.rs", 301)])
+
+
 class MergeDriver(unittest.TestCase):
     def merge(self, path, base, ours, theirs):
         with tempfile.TemporaryDirectory() as tmp:
@@ -139,6 +151,48 @@ class MergeDriver(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(
             rows_of(merged), ["| `src/a.rs` | a |", "| `src/m.rs` | m |", "| `src/z.rs` | z |"]
+        )
+
+    LONG = "| `src/a.rs` | " + "x" * 320 + " |"
+    TRIMMED = "| `src/a.rs` | short |"
+
+    def test_a_trim_on_the_incoming_side_survives_an_unchanged_long_row(self):
+        base = ours = doc(self.LONG)
+        theirs = doc(self.TRIMMED)
+        code, merged = self.merge("core/MODULE_MAP.md", base, ours, theirs)
+        self.assertEqual(code, 0)
+        self.assertEqual(rows_of(merged), [self.TRIMMED])
+
+    def test_a_trim_on_our_side_survives_an_unchanged_long_row_on_theirs(self):
+        base = theirs = doc(self.LONG)
+        ours = doc(self.TRIMMED)
+        code, merged = self.merge("core/MODULE_MAP.md", base, ours, theirs)
+        self.assertEqual(code, 0)
+        self.assertEqual(rows_of(merged), [self.TRIMMED])
+
+    def test_two_different_changes_take_theirs_unless_it_is_over_the_cap(self):
+        base = doc("| `src/a.rs` | base |")
+        ours = doc("| `src/a.rs` | ours |")
+        theirs = doc("| `src/a.rs` | theirs |")
+        self.assertEqual(rows_of(self.merge("core/MODULE_MAP.md", base, ours, theirs)[1]), ["| `src/a.rs` | theirs |"])
+        theirs = doc(self.LONG)
+        self.assertEqual(rows_of(self.merge("core/MODULE_MAP.md", base, ours, theirs)[1]), ["| `src/a.rs` | ours |"])
+
+    def test_rows_added_or_deleted_on_one_side_follow_that_side(self):
+        base = doc("| `src/a.rs` | a |", "| `src/b.rs` | b |")
+        ours = doc("| `src/a.rs` | a |", "| `src/b.rs` | b |", "| `src/c.rs` | c |")
+        theirs = doc("| `src/a.rs` | a |")
+        code, merged = self.merge("core/MODULE_MAP.md", base, ours, theirs)
+        self.assertEqual(code, 0)
+        self.assertEqual(rows_of(merged), ["| `src/a.rs` | a |", "| `src/c.rs` | c |"])
+
+    def test_a_change_beats_a_deletion(self):
+        base = doc("| `src/a.rs` | a |", "| `src/b.rs` | b |")
+        ours = doc("| `src/a.rs` | a |", "| `src/b.rs` | b2 |")
+        theirs = doc("| `src/a.rs` | a |")
+        self.assertEqual(
+            rows_of(self.merge("core/MODULE_MAP.md", base, ours, theirs)[1]),
+            ["| `src/a.rs` | a |", "| `src/b.rs` | b2 |"],
         )
 
     def test_other_paths_keep_the_plain_union(self):

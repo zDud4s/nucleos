@@ -115,11 +115,25 @@ def row_cap_problem(line):
     )
 
 
+def preferred_row(old, new):
+    """Which of two rows for one path survives a dedup: a row whose cell fits
+    `MODULE_MAP_CELL_MAX_CHARS` beats one that does not; of two fitting rows the longer wins (the
+    later one on a tie); of two over-long rows the shorter wins, so a dedup never picks the longer
+    of two rows when one of them is over the cap."""
+    old_fits = len(row_cell(old)) <= MODULE_MAP_CELL_MAX_CHARS
+    new_fits = len(row_cell(new)) <= MODULE_MAP_CELL_MAX_CHARS
+    if old_fits != new_fits:
+        return new if new_fits else old
+    if old_fits:
+        return new if len(new) >= len(old) else old
+    return new if len(new) <= len(old) else old
+
+
 def normalize_map(text):
     """The map text with its row block joined to one row per line, deduped and sorted by path.
 
     A row broken over several lines is joined with a space; a blank line inside the block is
-    dropped; of rows sharing a path the longest wins (the later one on a tie). Text outside the row
+    dropped; of rows sharing a path `preferred_row` picks the survivor. Text outside the row
     block is untouched. This is what `scripts/fix_module_map.py` writes."""
     lines = text.split("\n")
     block = map_block(lines)
@@ -136,8 +150,7 @@ def normalize_map(text):
     best = {}
     for row in rows:
         key = row_key(row)
-        if key not in best or len(row) >= len(best[key]):
-            best[key] = row
+        best[key] = preferred_row(best[key], row) if key in best else row
     return "\n".join(lines[:start] + [best[key] for key in sorted(best)] + lines[end:])
 
 
