@@ -78,7 +78,7 @@ fn last_verdict_is_red(branch: &Branch) -> bool {
 }
 
 /// The HEAD the branch's red gate measured, as the gate remembered it.
-fn gated_head(branch: &Branch) -> Option<String> {
+pub(super) fn gated_head(branch: &Branch) -> Option<String> {
     ["gate_ticket", "gate_check_ticket"]
         .iter()
         .filter_map(|key| branch.extra.get(*key)?.get("head")?.as_str())

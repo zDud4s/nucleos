@@ -545,9 +545,12 @@ async fn settle_dead_run(
         {
             return Ok(());
         }
-        let why = format!(
+        let mut why = format!(
             "its run {run_id} ended with a final report that nothing acted on, and the node was never closed"
         );
+        if let Some(note) = super::driver::red_streak::note(branch) {
+            why = format!("{why}; {note}");
+        }
         return end_and_ask(pool, job, node_id, &why, false).await;
     }
     // What `wrap` deliberately waits out is left to it.

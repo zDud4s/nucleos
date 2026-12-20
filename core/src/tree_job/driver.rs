@@ -59,6 +59,7 @@ use gate_task::spawn_gate;
 mod catchup;
 mod conflict;
 mod red_hold;
+pub(super) mod red_streak;
 use conflict::{conflict_attempts, park_if_unclaimed};
 #[cfg(test)]
 mod blocked_base_tests;
@@ -875,6 +876,8 @@ async fn red(
         return persist(pool, job).await;
     }
 
+    // Before the catch-up can move the head: the red entry remembers the head it measured.
+    red_streak::stamp(state, job, name).await?;
     // A branch that lacks the feature branch's head may be red on what a sibling already fixed
     // there: merge the feature branch in and re-gate, with no fix counted.
     if matches!(
@@ -885,6 +888,10 @@ async fn red(
     }
     // The same failed tests twice in a row, outside the fix's diff: not another fix.
     if catchup::repeated_red(state, job, name, &node, parks).await? {
+        return Ok(());
+    }
+    // The same red three gates in a row: a triage decision, not another fixer run.
+    if red_streak::check(state, job, name, &node, &run, parks).await? {
         return Ok(());
     }
 
@@ -2596,15 +2603,20 @@ pub(crate) mod tests {
         fx.run_ended(NODE, Some("done")).await;
         fx.save_launch(NODE).await;
         let cap = FIX_CAP as usize;
-        let log = "running 5 tests\n\
-                   test a::one ... FAILED\n\
-                   test a::two ... ok\n\
-                   failures:\n\
-                   ---- a::one stdout ----\n\
-                   thread 'a::one' panicked at src/a.rs:42:9:\n\
-                   expected Running, got Parked\n\
-                   test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n";
-        let gate = FakeGate::answering((1..=cap + 2).map(|_| red(log)).collect());
+        // A different failing test each time, so the repeated-red streak stays out of the ladder.
+        let log = |n: usize| {
+            format!(
+                "running 5 tests\n\
+                 test a::one_{n} ... FAILED\n\
+                 test a::two ... ok\n\
+                 failures:\n\
+                 ---- a::one_{n} stdout ----\n\
+                 thread 'a::one_{n}' panicked at src/a.rs:42:9:\n\
+                 expected Running, got Parked\n\
+                 test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n"
+            )
+        };
+        let gate = FakeGate::answering((1..=cap + 2).map(|n| red(&log(n))).collect());
 
         for attempt in 1..=cap {
             fx.tick(JOB, &gate).await;
