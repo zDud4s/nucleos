@@ -155,6 +155,38 @@ async fn declared_red(pool: &sqlx::SqlitePool, job_id: &str, branch: &str) -> Ve
     }
 }
 
+/// The note of the RED half of RED/GREEN for a merge: the merge of branch `source` into the feature
+/// branch `target` of a tree job is red (`ticket`) on exactly the tests the node holding `source`
+/// declared `red_expected`. `None` for any other merge: a target that is no job's feature branch (the
+/// final land into the integration branch counts the declared tests as failures), a source no job
+/// holds, or a red that is not exactly the declared tests.
+pub(crate) async fn merge_red_proof(
+    pool: &sqlx::SqlitePool,
+    source: &str,
+    target: &str,
+    ticket: i64,
+) -> Option<String> {
+    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM tree_jobs WHERE feature_branch = ?")
+        .bind(target)
+        .fetch_all(pool)
+        .await
+        .ok()?;
+    for id in ids {
+        let Ok(Some(job)) = store::load(pool, &id).await else {
+            continue;
+        };
+        if !job.manifest.branches.contains_key(source) {
+            continue;
+        }
+        let declared = declared_red(pool, &id, source).await;
+        let (ticket, _) = crate::verify::read_ticket_with(pool, None, ticket, false)
+            .await
+            .ok()??;
+        return red_proof(&ticket, &declared);
+    }
+    None
+}
+
 /// The verdict of a finished ticket; a red is asked whether it is the one the branch declared, then
 /// whether the base already has it.
 async fn verdict_from(io: &impl GateIo, ticket: &Ticket) -> Result<GateVerdict, NotMeasured> {
@@ -1144,6 +1176,14 @@ mod red_proof_tests {
             }
             other => panic!("expected the RED proof, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_merge_into_a_branch_no_tree_job_owns_has_no_red_proof() {
+        // The final land counts the declared tests as failures: its target is no job's feature branch.
+        let pool = crate::testdb::fresh_pool().await;
+        let proof = merge_red_proof(&pool, "leaf", "master", 9).await;
+        assert_eq!(proof, None);
     }
 
     #[tokio::test]

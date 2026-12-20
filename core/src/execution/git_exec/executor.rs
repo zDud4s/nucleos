@@ -341,6 +341,7 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
                             self.verify.as_ref(),
                             !steps.is_empty() && lands_on_the_integration_branch(request, target),
                             Some(target.as_str()),
+                            Some(source.as_str()),
                             &moved,
                         )
                         .await
@@ -1010,6 +1011,7 @@ pub(super) async fn gate_the_merge(
         verify,
         steps_apply,
         land_target,
+        None,
         &MasterDelta::Unmoved,
     )
     .await
@@ -1031,6 +1033,7 @@ pub(super) async fn gate_the_merge_into(
     verify: Option<&std::sync::Arc<crate::verify::exec::Executor>>,
     steps_apply: bool,
     merge_target: Option<&str>,
+    merge_source: Option<&str>,
     moved: &MasterDelta,
 ) -> Result<MergeGate, Outcome> {
     let refuse = |reason: String| Outcome::Failed {
@@ -1122,7 +1125,20 @@ pub(super) async fn gate_the_merge_into(
                 crate::verify::ScopeVerdict::Measured(crate::gate::GateOutcome::Failed {
                     exit_code,
                     output,
-                }) => return Err(merge_gate_failed(exit_code, output)),
+                }) => {
+                    // A leaf merged into its tree's feature branch may be red on exactly the tests
+                    // it declared `red_expected`: that is the outcome it asked for, not a refusal.
+                    // Any other target (the integrated tip) counts those tests as failures.
+                    if let (Some(pool), Some(ticket), Some(source), Some(target)) =
+                        (pool, ticket, merge_source, merge_target)
+                        && let Some(note) =
+                            crate::tree_job::merge_red_proof(pool, source, target, ticket).await
+                    {
+                        tracing::info!(vcs_request_id = request_id, %note, "merge gate red as declared");
+                        return Ok(MergeGate::Scope);
+                    }
+                    return Err(merge_gate_failed(exit_code, output));
+                }
                 crate::verify::ScopeVerdict::Measured(crate::gate::GateOutcome::Errored {
                     reason,
                 }) => {

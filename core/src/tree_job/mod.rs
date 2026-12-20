@@ -37,6 +37,7 @@ mod fence_scope;
 mod final_verify;
 mod fix_prompt;
 mod gate;
+pub(crate) use gate::merge_red_proof;
 mod gate_preexisting;
 // Callers arrive with the driver/gate_task.rs wiring (gate-queue branch); until then only tests use it.
 #[allow(dead_code)]
