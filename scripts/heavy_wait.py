@@ -101,6 +101,42 @@ class Backoff:
         return cur * (0.8 + 0.4 * self._rng())
 
 
+WAITER_CAP_FRAC = 0.005  # a non-head waiter's back-off cap: 0.5% of the command's estimate
+
+
+def waiter_cap(expected_s) -> float | None:
+    """The back-off cap of a non-head waiter: exactly 0.5% of the expected duration. None (no
+    back-off, poll at the base) without a positive estimate. No floor, ceiling or fallback."""
+    try:
+        exp = float(expected_s)
+    except (TypeError, ValueError):
+        return None
+    return exp * WAITER_CAP_FRAC if exp > 0 else None
+
+
+class WaiterBackoff:
+    """Poll interval of a queued waiter: `base` while it is the head (or a bypass/fast candidate,
+    or has no `cap`); otherwise growing x1.5 per poll with +-20% jitter, never above `cap`.
+    Reaching the head resets to `base`."""
+
+    def __init__(self, base: float, cap: float | None, rng=random.random):
+        self.base = base
+        self.cap = cap
+        self._cur = base
+        self._rng = rng
+
+    def reset(self) -> None:
+        self._cur = self.base
+
+    def next(self, head: bool = False) -> float:
+        if head or self.cap is None:
+            self._cur = self.base
+            return self.base
+        iv = min(self.cap, self._cur * (0.8 + 0.4 * self._rng()))
+        self._cur = min(self.cap, self._cur * 1.5)
+        return iv
+
+
 def _get_priority():
     import ctypes
 

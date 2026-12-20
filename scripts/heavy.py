@@ -1566,6 +1566,8 @@ def _fast_classify(directory: Path, rec: dict, kind: str, argv: list) -> None:
         pred = fl.predict_run_s(_fast_log_rows(directory), key)
     except Exception:
         return
+    if pred is not None:
+        rec["exp_run_s"] = pred  # the waiter back-off cap is 0.5% of this
     if fl.is_fast(pred):
         rec["fast"] = True
         rec["pred_run_s"] = pred
@@ -1932,7 +1934,11 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
     last_light = None
     hold = None  # disk busy % while the head is held by the disk rule, else None
     hw = _wait_mod()
-    bo = hw.Backoff(poll * 0.4, poll * 2.0) if hw is not None else None
+    # Non-head waiters back off up to 0.5% of the command's estimate (rec["exp_run_s"], from the
+    # broker's own run history); VIP, fast-lane and no-history waiters keep the 50 ms poll.
+    bo_cap = (None if rec.get("fast") or _int_prio(rec.get("prio")) == VIP_PRIO
+              else (hw.waiter_cap(rec.get("exp_run_s")) if hw is not None else None))
+    bo = hw.WaiterBackoff(MUTEX_POLL_S, bo_cap) if hw is not None else None
     g = None
     own_torn = 0  # consecutive lock-free polls on which my own queue file did not parse
     last_why = None  # the refusal reasons last written into my queue entry
