@@ -54,6 +54,18 @@ tests:
         - scripts/context_fit_measure.py
         - scripts/tests/test_devtime_tick_bench.py
       command: python scripts/tests/test_devtime_tick_bench.py
+    gate-impact:
+      paths:
+        - scripts/gate-impact.py
+        - scripts/gate-impact-replay.py
+        - scripts/test-gate-impact.py
+      reads:
+        - scripts/gate-impact.py
+        - scripts/gate-impact-replay.py
+        - scripts/test-gate-impact.py
+        - scripts/gate-diff.sh
+        - nucleos.tests.yaml
+      command: python scripts/test-gate-impact.py
     gate-threads:
       paths:
         - scripts/gate_threads.py

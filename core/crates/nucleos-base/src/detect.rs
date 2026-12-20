@@ -489,6 +489,7 @@ fn group(paths: Vec<String>, command: String) -> Group {
         include_ignored: false,
         filters: Vec::new(),
         sweep: true,
+        scanners: Vec::new(),
     }
 }
 

@@ -49,8 +49,14 @@ add() { # add <target> <path>
   case " ${why[$1]:-} " in *" $2 "*) ;; *) why[$1]="${why[$1]:-}${why[$1]:+ }$2" ;; esac
 }
 
-if mb="$(git merge-base HEAD "$base" 2>/dev/null)" && [ -n "$mb" ]; then
-  paths="$( { git diff --name-only "$mb"; git ls-files --others --exclude-standard; } 2>/dev/null | sort -u)"
+# NUCLEOS_GATE_PATHS_FILE (scripts/gate-impact.py): when set, the changed paths are read from that
+# file (one per line) instead of git, so the classifier can ask "what would this path set gate".
+if [ -n "${NUCLEOS_GATE_PATHS_FILE:-}" ] || { mb="$(git merge-base HEAD "$base" 2>/dev/null)" && [ -n "$mb" ]; }; then
+  if [ -n "${NUCLEOS_GATE_PATHS_FILE:-}" ]; then
+    paths="$(sort -u "$NUCLEOS_GATE_PATHS_FILE")"
+  else
+    paths="$( { git diff --name-only "$mb"; git ls-files --others --exclude-standard; } 2>/dev/null | sort -u)"
+  fi
   while IFS= read -r p; do
     [ -n "$p" ] || continue
     case "$p" in

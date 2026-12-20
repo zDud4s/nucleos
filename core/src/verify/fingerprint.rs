@@ -348,6 +348,7 @@ mod tests {
             include_ignored: false,
             filters: Vec::new(),
             sweep: true,
+            scanners: Vec::new(),
         }
     }
 

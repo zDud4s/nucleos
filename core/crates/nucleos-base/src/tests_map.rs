@@ -82,6 +82,21 @@ pub struct Group {
     /// keeps a slow group that only its own `paths` can affect out of unrelated branches' plans.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub sweep: bool,
+    /// Tests that sweep a whole set of files (migrations, the module map, every CSS file). The
+    /// impact classifier runs one on the combined tree when both sides of a merge touch its
+    /// `inputs`. Read by tools outside the daemon too, so the shape is fixed: name, test, inputs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scanners: Vec<Scanner>,
+}
+
+/// One scanner of a group: `test` is a runner expression (a nextest filterset, say) or a command,
+/// `inputs` the repository-relative patterns whose change makes the scanner relevant.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scanner {
+    pub name: String,
+    pub test: String,
+    pub inputs: Vec<String>,
 }
 
 /// One slice of a group's tests: the paths that select it and the runner expression (a nextest
@@ -382,6 +397,23 @@ fn check_group(name: &str, group: &Group, errors: &mut Vec<String>) {
             ));
         }
     }
+    for (index, scanner) in group.scanners.iter().enumerate() {
+        let at = format!("{at}.scanners[{index}]");
+        if scanner.name.trim().is_empty() {
+            errors.push(format!("{at}.name: empty"));
+        }
+        if scanner.test.trim().is_empty() {
+            errors.push(format!("{at}.test: empty"));
+        }
+        if scanner.inputs.is_empty() {
+            errors.push(format!(
+                "{at}.inputs: a scanner nothing can touch would never run"
+            ));
+        }
+        for pattern in &scanner.inputs {
+            check_pattern(&format!("{at}.inputs"), pattern, errors);
+        }
+    }
 }
 
 /// A `select` template: splits like a gate command, carries at least one marker, every marker is
@@ -590,6 +622,46 @@ mod tests {
         assert!(core.cache, "cache defaults to true");
         assert!(!core.include_ignored);
         assert!(map.tests.full_sweep.is_empty());
+    }
+
+    #[test]
+    fn scanners_parse_expose_their_fields_and_default_to_none() {
+        assert!(
+            parse(MINIMAL).unwrap().tests.groups["core"]
+                .scanners
+                .is_empty()
+        );
+        let text = format!(
+            "{MINIMAL}      scanners:\n        - name: migrations\n          test: 'binary(migration_numbers)'\n          inputs: ['core/migrations/**', 'core/MODULE_MAP.md']\n"
+        );
+        let map = parse(&text).unwrap();
+        let scanner = &map.tests.groups["core"].scanners[0];
+        assert_eq!(scanner.name, "migrations");
+        assert_eq!(scanner.test, "binary(migration_numbers)");
+        assert_eq!(scanner.inputs, ["core/migrations/**", "core/MODULE_MAP.md"]);
+        assert!(
+            !serde_yaml::to_string(&parse(MINIMAL).unwrap())
+                .unwrap()
+                .contains("scanners")
+        );
+    }
+
+    #[test]
+    fn a_scanner_with_an_unknown_key_or_no_inputs_is_refused() {
+        let unknown = format!(
+            "{MINIMAL}      scanners:\n        - {{name: a, test: t, inputs: [x/], extra: 1}}\n"
+        );
+        assert!(errors(&unknown)[0].contains("not a test map"));
+        let empty =
+            format!("{MINIMAL}      scanners:\n        - {{name: a, test: t, inputs: []}}\n");
+        assert!(
+            errors(&empty)
+                .iter()
+                .any(|e| e.contains("scanners[0].inputs"))
+        );
+        let outside =
+            format!("{MINIMAL}      scanners:\n        - {{name: a, test: t, inputs: ['../x']}}\n");
+        assert!(!errors(&outside).is_empty());
     }
 
     #[test]
