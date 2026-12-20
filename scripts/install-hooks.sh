@@ -107,6 +107,33 @@ if [ -n "$dirty" ]; then
   echo "Strip the entries and re-stage, or: git restore --staged <file>" >&2
   exit 1
 fi
+
+# Cheap structural gates, the same two CI runs, so a violation fails here in seconds instead of in
+# the gate: the history-comment ratchet and the module map vs the files on disk (the Python twin of
+# core/tests/module_map.rs). Plain Python, no cargo, no broker. Covered by
+# scripts/tests/test_precommit_hook.py, which runs this text.
+#
+# Fail-open on infrastructure only: no usable interpreter, or a script this branch does not have
+# (an older checkout), skips the check; a script that RUNS and reports a problem blocks the commit.
+# `python3 -c ""` is probed, not just `command -v`, because the Windows Store stub of `python3`
+# exists on PATH and fails when run.
+root="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
+py=""
+for candidate in python3 python; do
+  if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c "" >/dev/null 2>&1; then
+    py="$candidate"
+    break
+  fi
+done
+if [ -n "$py" ]; then
+  for script in comment_history.py module_map_check.py; do
+    [ -f "$root/scripts/$script" ] || continue
+    if ! "$py" "$root/scripts/$script" 1>&2; then
+      echo "commit blocked: scripts/$script failed (output above); fix it and re-stage." >&2
+      exit 1
+    fi
+  done
+fi
 HOOK_EOF
 
 cat > "$target/commit-msg" <<'HOOK_EOF'

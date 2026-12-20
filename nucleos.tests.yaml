@@ -179,6 +179,10 @@ tests:
         # The offline database measurement script and its hermetic test.
         - scripts/db_measure.py
         - scripts/tests/test_db_measure.py
+        # The pre-commit module map check and the tests of it and of the hook.
+        - scripts/module_map_check.py
+        - scripts/tests/test_module_map_check.py
+        - scripts/tests/test_precommit_hook.py
         # The decision-event watcher and its test.
         - scripts/decision_watch.py
         - scripts/tests/test_decision_watch.py
@@ -257,6 +261,10 @@ tests:
         # The offline database measurement script and its hermetic test.
         - scripts/db_measure.py
         - scripts/tests/test_db_measure.py
+        # The pre-commit module map check and the tests of it and of the hook.
+        - scripts/module_map_check.py
+        - scripts/tests/test_module_map_check.py
+        - scripts/tests/test_precommit_hook.py
         # The decision-event watcher and its test.
         - scripts/decision_watch.py
         - scripts/tests/test_decision_watch.py
