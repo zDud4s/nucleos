@@ -142,6 +142,21 @@ clear: a stale base, an infrastructure red, a node that could not start on a loc
 owner answers relaunches the node (`answer_and_relaunch`); an owner-only question is never
 answered automatically.
 
+### Decision triage
+
+When a decision is created, the daemon triages it once on the cheapest configured engine. The class is
+`noise` (nothing to act on), `technical` (an agent can settle it) or `owner` (only a person can), and
+the triage may attach a `proposed_answer`. Triage only proposes: it never answers a decision. The
+result is stored on the decision, so a second pass over the same decision reuses it. Triage fails open:
+if the engine is unavailable or its output is unusable, the decision stays unclassified and the plain
+`decision.created` event is emitted as before.
+
+The decision events route and the decision list carry `triage_class` (absent when unclassified) and
+`proposed_answer`, and accept `class=technical,owner` to filter by class. Finishing a triage emits a
+`decision.triaged` event. `scripts/decision_watch.py` follows `class=technical,owner` by default, so a
+conductor monitor sees each line with its class and proposal and no noise; `--class` changes the set and
+`--include-unclassified` drops the filter, still hiding noise, to show decisions whose triage failed.
+
 ## The verify queue
 
 `core/src/verify.rs` is how the daemon measures a worktree for a caller. A caller names a kind,

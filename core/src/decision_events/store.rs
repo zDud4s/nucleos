@@ -39,6 +39,10 @@ pub struct Event {
     pub question: String,
     pub reopened: bool,
     pub created_at: String,
+    /// Triage class (`noise`, `technical`, `owner`); `None` while unclassified.
+    pub triage_class: Option<String>,
+    /// The answer a triage run proposed (never applied); `None` when it proposed none.
+    pub proposed_answer: Option<String>,
 }
 
 impl Event {
@@ -53,12 +57,19 @@ impl Event {
 pub struct Filter {
     pub owner_only: bool,
     pub kinds: Vec<String>,
+    /// Triage classes to keep. An event with no class (triage failed, was off or has not run)
+    /// always passes: the filter fails open.
+    pub classes: Vec<String>,
 }
 
 impl Filter {
     pub fn matches(&self, e: &Event) -> bool {
         (!self.owner_only || e.owner_bound)
             && (self.kinds.is_empty() || self.kinds.contains(&e.kind))
+            && (self.classes.is_empty()
+                || e.triage_class
+                    .as_ref()
+                    .is_none_or(|class| self.classes.contains(class)))
     }
 }
 
@@ -99,6 +110,8 @@ pub(super) struct NewEvent<'a> {
     pub origin: Option<&'a str>,
     pub question_head: &'a str,
     pub reopened: bool,
+    pub triage_class: Option<&'a str>,
+    pub proposed_answer: Option<&'a str>,
 }
 
 /// Appends one event; returns its `seq`.
@@ -110,8 +123,8 @@ pub(super) async fn insert(
     let res = sqlx::query(
         "INSERT INTO decision_events
            (event, decision_id, tree_id, branch, node_id, kind, owner_bound, origin,
-            question_head, reopened, created_at)
-         VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)",
+            question_head, reopened, created_at, triage_class, proposed_answer)
+         VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(e.event)
     .bind(e.decision_id)
@@ -123,6 +136,8 @@ pub(super) async fn insert(
     .bind(e.question_head)
     .bind(e.reopened)
     .bind(stamp(at))
+    .bind(e.triage_class)
+    .bind(e.proposed_answer)
     .execute(conn)
     .await?;
     Ok(res.last_insert_rowid())
@@ -150,7 +165,7 @@ pub async fn read_since(
     'scan: loop {
         let rows: Vec<Event> = sqlx::query_as(
             "SELECT seq, event, decision_id, tree_id, branch, node_id, kind, owner_bound, \
-             origin, question_head, reopened, created_at \
+             origin, question_head, reopened, created_at, triage_class, proposed_answer \
              FROM decision_events WHERE seq > ? ORDER BY seq LIMIT ?",
         )
         .bind(last_seq)
@@ -274,9 +289,11 @@ pub async fn prune(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<u64> {
     let res = sqlx::query(
         "DELETE FROM decision_events AS e
          WHERE e.seq <= ? AND e.created_at < ?
+           AND e.event != 'decision.triaged'
            AND NOT (e.event = 'decision.created'
                     AND e.seq = (SELECT MAX(seq) FROM decision_events
-                                 WHERE decision_id = e.decision_id)
+                                 WHERE decision_id = e.decision_id
+                                   AND event != 'decision.triaged')
                     AND EXISTS (SELECT 1 FROM decisions d WHERE d.id = e.decision_id
                                 AND d.status IN ('open', 'answered')))",
     )

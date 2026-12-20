@@ -47,6 +47,13 @@ pub struct Decision {
     /// RFC 3339 text: the time of the question until there is an answer, then of the answer.
     pub at: String,
     pub status: String,
+    /// The class a triage run gave it (`noise`, `technical`, `owner`, or `unclassified`); `None`
+    /// while pending. Absent from the narrower SELECTs, hence the default.
+    #[sqlx(default)]
+    pub triage_class: Option<String>,
+    /// What the triage run proposed. Only ever a proposal: nothing applies it.
+    #[sqlx(default)]
+    pub proposed_answer: Option<String>,
 }
 
 /// Origins that never stand for the owner: the row's own default until somebody answers, and the
@@ -185,7 +192,8 @@ impl From<sqlx::Error> for DecisionError {
 macro_rules! select_decisions {
     ($tail:literal) => {
         concat!(
-            "SELECT id, tree_id, node_id, question, answer, origin, at, status FROM decisions ",
+            "SELECT id, tree_id, node_id, question, answer, origin, at, status, triage_class, \
+             proposed_answer FROM decisions ",
             $tail
         )
     };
@@ -298,6 +306,8 @@ async fn park_inner(
         origin: Some(ORIGIN_AGENT.to_owned()),
         at: now(),
         status: STATUS_OPEN.to_owned(),
+        triage_class: None,
+        proposed_answer: None,
     };
     branch.park = Some(json!({ "prev_state": prev_state, "decision_id": decision.id }));
     // The tail is the wording of `work_nodes::feed_line`, whose `blocked` lines this one joins.
@@ -452,6 +462,8 @@ async fn ask_pending_inner(
         origin: Some(ORIGIN_AGENT.to_owned()),
         at: now(),
         status: STATUS_OPEN.to_owned(),
+        triage_class: None,
+        proposed_answer: None,
     };
     let line = format!(
         "{}: waiting — node {node_id}, decision {} — {question}",
@@ -530,6 +542,8 @@ async fn ask_ownerless_inner(
         origin: Some(ORIGIN_AGENT.to_owned()),
         at: now(),
         status: STATUS_OPEN.to_owned(),
+        triage_class: None,
+        proposed_answer: None,
     };
     let line = format!("decision {} — {question}", decision.id);
 
@@ -683,6 +697,8 @@ async fn ask_root_inner(
         origin: Some(ORIGIN_AGENT.to_owned()),
         at: now(),
         status: STATUS_OPEN.to_owned(),
+        triage_class: None,
+        proposed_answer: None,
     };
     job.manifest.extra.insert(
         ROOT_PARK_KEY.to_owned(),
@@ -1265,58 +1281,7 @@ pub async fn prune_obsolete(
     Ok(done.rows_affected())
 }
 
-/// One bounded page of decisions, filtered in SQL: `status` (`None` is every status), `tree_id`,
-/// and `before`, the id of a decision whose older neighbours are wanted (the previous page's first
-/// row). It takes the NEWEST `limit` matching rows and returns them oldest first, plus whether
-/// older ones were left out.
-pub async fn page(
-    pool: &SqlitePool,
-    status: Option<&str>,
-    tree_id: Option<&str>,
-    before: Option<&str>,
-    limit: i64,
-) -> Result<(Vec<Decision>, bool), DecisionError> {
-    // Only the conditions asked for are written, so `decisions_status` / `decisions_tree` stay
-    // usable (a `? IS NULL OR` guard would defeat them).
-    let mut conditions: Vec<&str> = Vec::new();
-    if status.is_some() {
-        conditions.push("status = ?");
-    }
-    if tree_id.is_some() {
-        conditions.push("tree_id = ?");
-    }
-    if before.is_some() {
-        conditions.push(
-            "(at < (SELECT at FROM decisions WHERE id = ?) \
-             OR (at = (SELECT at FROM decisions WHERE id = ?) AND id < ?))",
-        );
-    }
-    let filter = if conditions.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {} ", conditions.join(" AND "))
-    };
-    let sql = format!(
-        "SELECT id, tree_id, node_id, question, answer, origin, at, status FROM decisions \
-         {filter}ORDER BY at DESC, id DESC LIMIT ?"
-    );
-    // Audited: `sql` is built only from the literal fragments above; every value is bound.
-    let mut query = sqlx::query_as::<_, Decision>(sqlx::AssertSqlSafe(sql));
-    if let Some(status) = status {
-        query = query.bind(status);
-    }
-    if let Some(tree_id) = tree_id {
-        query = query.bind(tree_id);
-    }
-    if let Some(before) = before {
-        query = query.bind(before).bind(before).bind(before);
-    }
-    let mut rows = query.bind(limit.saturating_add(1)).fetch_all(pool).await?;
-    let truncated = rows.len() as i64 > limit;
-    rows.truncate(limit.max(0) as usize);
-    rows.reverse();
-    Ok((rows, truncated))
-}
+pub use super::decisions_page::{page, page_by_class};
 
 #[cfg(test)]
 mod tests {
@@ -1469,6 +1434,8 @@ mod tests {
             origin: origin.map(str::to_owned),
             at: at.to_owned(),
             status: status.to_owned(),
+            triage_class: None,
+            proposed_answer: None,
         }
     }
 
@@ -1579,6 +1546,8 @@ mod tests {
             ("cause", 0, 0),
             // The structured Waiting payload (JSON), NULL for a free-text producer.
             ("payload", 0, 0),
+            // The class a decision triage run gave it (noise, technical, owner, unclassified).
+            ("triage_class", 0, 0),
         ]
         .into_iter()
         .map(|(name, not_null, pk)| (name.to_owned(), "TEXT".to_owned(), not_null, pk))

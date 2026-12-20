@@ -1,6 +1,7 @@
 """Streams the daemon's decision events, one JSON line each, for a Monitor.
 
     python scripts/decision_watch.py [--since N] [--owner-only] [--kind K ...] [--once]
+                                     [--class C ...] [--include-unclassified]
                                      [--long-poll] [--verbose]
 
 Reads `GET /decisions/events` (spec 2026-12-14, 3.5): SSE by default, long-poll with
@@ -8,6 +9,12 @@ Reads `GET /decisions/events` (spec 2026-12-14, 3.5): SSE by default, long-poll 
 event lines (flushed), diagnostics go to stderr. The last `seq` seen is kept in memory and asked
 for again (`since=`) after every drop; the wait between attempts grows 1s -> 15s. An event whose
 `seq` is not past the last one is skipped, so a resume never repeats one.
+
+Triage (decision.triaged events): by default the watcher follows only triaged, non-noise
+decisions, asking the server for `class=technical,owner`; each line carries `triage_class` and
+`proposed_answer`. `--class` replaces that set (`noise` included, repeatable or comma
+separated). `--include-unclassified` drops the server filter and keeps every event except those
+classified `noise`, so a decision whose triage failed (a plain decision.created) still shows.
 
 The token comes from `NUCLEOS_TOKEN` or `nucleos-core --print-token` (or the checkout's control
 token, as scripts/refresh-models.py reads it); the port from `NUCLEOS_PORT`. The token is sent
@@ -81,9 +88,23 @@ def build_url(args, since: int | None, wait: int | None) -> str:
     if args.owner_only:
         q.append(("owner_only", "true"))
     q += [("kind", k) for k in args.kind or []]
+    classes = class_filter(args)
+    if classes:
+        q.append(("class", ",".join(classes)))
     if wait is not None:
         q.append(("wait", str(wait)))
     return f"{daemon_url()}{PATH}" + ("?" + urllib.parse.urlencode(q) if q else "")
+
+
+DEFAULT_CLASSES = ["technical", "owner"]
+
+
+def class_filter(args) -> list[str]:
+    """The classes sent as `class=`; empty with `--include-unclassified` (no server filter)."""
+    if args.include_unclassified:
+        return []
+    given = [c.strip() for item in args.cls or [] for c in item.split(",") if c.strip()]
+    return given or DEFAULT_CLASSES
 
 
 def emit(event: dict) -> None:
@@ -119,6 +140,11 @@ class Watcher:
         self.sse = not args.long_poll
 
     def take(self, event: dict) -> None:
+        if self.args.include_unclassified and event.get("triage_class") == "noise":
+            seq = event.get("seq")  # the cursor still moves past a hidden event
+            if isinstance(seq, int) and (self.last is None or seq > self.last):
+                self.last = seq
+            return
         seq = event.get("seq")
         if isinstance(seq, int):
             if self.last is not None and seq <= self.last:
@@ -210,6 +236,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="start after this seq (0 = retained history); default: only new events")
     ap.add_argument("--owner-only", action="store_true", help="only owner-bound events")
     ap.add_argument("--kind", action="append", default=[], help="decision kind (repeatable)")
+    ap.add_argument("--class", dest="cls", action="append", default=[],
+                    help="triage class to follow: noise, technical, owner (repeatable or "
+                         "comma separated; default technical,owner)")
+    ap.add_argument("--include-unclassified", action="store_true",
+                    help="no class filter: also show events with no triage class (triage "
+                         "failed); noise is still hidden")
     ap.add_argument("--once", action="store_true", help="exit after the first response")
     ap.add_argument("--long-poll", action="store_true", help="never use SSE")
     ap.add_argument("--verbose", action="store_true", help="log each connection to stderr")
@@ -221,7 +253,7 @@ def main(argv: list[str] | None = None) -> int:
     _secret.append(token)
     if args.verbose:
         log(f"watching {daemon_url()}{PATH} since={args.since} owner_only={args.owner_only} "
-            f"kind={args.kind} mode={'long-poll' if args.long_poll or args.once else 'sse'}")
+            f"kind={args.kind} class={class_filter(args)} mode={'long-poll' if args.long_poll or args.once else 'sse'}")
     try:
         return Watcher(args, token).run()
     except KeyboardInterrupt:

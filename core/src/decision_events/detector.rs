@@ -18,7 +18,7 @@ use chrono::Utc;
 use sqlx::SqlitePool;
 
 use super::store::{self, NewEvent};
-use super::{ANSWERED, CREATED, kick};
+use super::{ANSWERED, CREATED, TRIAGED, kick};
 use crate::tree_job::{auto_resolve, decision_kind};
 
 /// Default period of the safety-net sweep, seconds.
@@ -40,6 +40,27 @@ pub(super) struct Candidate {
     created_seq: i64,
     at: String,
     row: i64,
+    triage_class: Option<String>,
+    proposed_answer: Option<String>,
+}
+
+impl Candidate {
+    /// The class an event carries: `unclassified` (a failed or disabled triage) is no class.
+    fn class(&self) -> Option<&str> {
+        self.triage_class
+            .as_deref()
+            .filter(|c| crate::tree_job::decision_triage::Class::parse(c).is_some())
+    }
+
+    /// Open, never triaged and young enough: the triage worker may still settle it, so its
+    /// `decision.created` waits (fail open once the hold is over).
+    fn held(&self, hold_secs: u64, now: chrono::DateTime<Utc>) -> bool {
+        hold_secs > 0
+            && self.status == "open"
+            && self.triage_class.is_none()
+            && chrono::DateTime::parse_from_rfc3339(&self.at)
+                .is_ok_and(|at| (now - at.with_timezone(&Utc)).num_seconds() < hold_secs as i64)
+    }
 }
 
 /// What the read phase found: the work, and where the scan floor may move to.
@@ -50,7 +71,7 @@ pub(super) struct Scan {
 }
 
 const COLUMNS: &str = "d.id, d.tree_id, d.node_id, d.question, d.answer, d.origin, d.status,
-                d.at, d.rowid AS row";
+                d.at, d.rowid AS row, d.triage_class, d.proposed_answer";
 
 /// The read phase: no write lock. Finds the decisions that need an event.
 /// - open ones whose last event is absent or `decision.answered`;
@@ -64,7 +85,7 @@ pub(super) async fn scan(pool: &SqlitePool) -> sqlx::Result<Scan> {
     let open: Vec<Candidate> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS}, 0 AS created_seq,
                 (SELECT event FROM decision_events WHERE decision_id = d.id
-                 ORDER BY seq DESC LIMIT 1) AS last_event
+                   AND event != 'decision.triaged' ORDER BY seq DESC LIMIT 1) AS last_event
          FROM decisions d WHERE d.status = 'open'"
     )))
     .fetch_all(pool)
@@ -73,7 +94,8 @@ pub(super) async fn scan(pool: &SqlitePool) -> sqlx::Result<Scan> {
         "SELECT {COLUMNS}, e.seq AS created_seq, e.event AS last_event
          FROM decision_events e JOIN decisions d ON d.id = e.decision_id
          WHERE e.event = 'decision.created' AND e.seq > ? AND e.seq <= ?
-           AND e.seq = (SELECT MAX(seq) FROM decision_events WHERE decision_id = e.decision_id)"
+           AND e.seq = (SELECT MAX(seq) FROM decision_events
+                          WHERE decision_id = e.decision_id AND event != 'decision.triaged')"
     )))
     .bind(floor)
     .bind(latest)
@@ -85,9 +107,11 @@ pub(super) async fn scan(pool: &SqlitePool) -> sqlx::Result<Scan> {
         .map(|c| c.created_seq)
         .min();
     let new_floor = held.map_or(latest, |s| s - 1).max(floor);
+    let hold = super::triage_hold_secs();
+    let now = Utc::now();
     let mut rows: Vec<Candidate> = open
         .into_iter()
-        .filter(|c| c.last_event.as_deref() != Some(CREATED))
+        .filter(|c| c.last_event.as_deref() != Some(CREATED) && !c.held(hold, now))
         .chain(created.into_iter().filter(|c| c.status == "answered"))
         .collect();
     rows.sort_by(|a, b| (&a.at, a.row).cmp(&(&b.at, b.row)));
@@ -102,6 +126,65 @@ pub(super) async fn scan(pool: &SqlitePool) -> sqlx::Result<Scan> {
 /// taken; the transaction covers only the inserts (each re-checked against its decision's last
 /// event, so a concurrent pass cannot double-append).
 pub async fn run_once(pool: &SqlitePool) -> sqlx::Result<usize> {
+    let created = emit_state_events(pool).await?;
+    let triaged = emit_triaged(pool).await?;
+    if triaged > 0 {
+        kick::publish(store::latest_seq(pool).await?);
+    }
+    Ok(created + triaged)
+}
+
+/// `decision.triaged`, once per `decision.created`, for an open decision a triage run classified.
+/// It is appended after the created event (which already carries the class when triage settled
+/// first), so a reader of the filtered stream sees the class either way.
+async fn emit_triaged(pool: &SqlitePool) -> sqlx::Result<usize> {
+    let rows: Vec<Candidate> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS}, 0 AS created_seq, NULL AS last_event
+         FROM decisions d
+         WHERE d.status = 'open' AND d.triage_class IN ('noise', 'technical', 'owner')
+           AND (SELECT event FROM decision_events WHERE decision_id = d.id AND event != '{TRIAGED}'
+                ORDER BY seq DESC LIMIT 1) = '{CREATED}'
+           AND NOT EXISTS (SELECT 1 FROM decision_events t
+                           WHERE t.decision_id = d.id AND t.event = '{TRIAGED}'
+                             AND t.seq > (SELECT MAX(seq) FROM decision_events c
+                                          WHERE c.decision_id = d.id AND c.event = '{CREATED}'))
+         ORDER BY d.at, d.rowid"
+    )))
+    .fetch_all(pool)
+    .await?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let mut tx = crate::storage::begin_write(pool).await?;
+    let now = Utc::now();
+    let mut done = 0;
+    for row in &rows {
+        let kind = decision_kind::kind_of(&row.question);
+        store::insert(
+            &mut tx,
+            &NewEvent {
+                event: TRIAGED,
+                decision_id: &row.id,
+                tree_id: row.tree_id.as_deref(),
+                node_id: row.node_id.as_deref(),
+                kind,
+                owner_bound: auto_resolve::is_owner_only(kind),
+                origin: row.origin.as_deref(),
+                question_head: &store::question_head(&row.question),
+                reopened: false,
+                triage_class: row.class(),
+                proposed_answer: row.proposed_answer.as_deref(),
+            },
+            now,
+        )
+        .await?;
+        done += 1;
+    }
+    tx.commit().await?;
+    Ok(done)
+}
+
+async fn emit_state_events(pool: &SqlitePool) -> sqlx::Result<usize> {
     let Scan {
         rows,
         floor,
@@ -119,7 +202,8 @@ pub async fn run_once(pool: &SqlitePool) -> sqlx::Result<usize> {
     let mut done = 0;
     for row in &rows {
         let current: Option<String> = sqlx::query_scalar(
-            "SELECT event FROM decision_events WHERE decision_id = ? ORDER BY seq DESC LIMIT 1",
+            "SELECT event FROM decision_events WHERE decision_id = ? AND event != 'decision.triaged'
+             ORDER BY seq DESC LIMIT 1",
         )
         .bind(&row.id)
         .fetch_optional(&mut *tx)
@@ -154,6 +238,8 @@ pub async fn run_once(pool: &SqlitePool) -> sqlx::Result<usize> {
                 origin: row.origin.as_deref(),
                 question_head: &head,
                 reopened,
+                triage_class: row.class(),
+                proposed_answer: row.proposed_answer.as_deref(),
             },
             now,
         )

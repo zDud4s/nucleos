@@ -142,15 +142,15 @@ async fn read_since_filters_and_advances_over_dropped_events() {
     run_once(&pool).await.unwrap();
     let owner = Filter {
         owner_only: true,
-        kinds: Vec::new(),
+        ..Filter::default()
     };
     let page = store::read_since(&pool, 0, 10, &owner).await.unwrap();
     assert_eq!(page.events.len(), 1);
     assert_eq!(page.events[0].decision_id, "d2");
     assert_eq!(page.last_seq, store::latest_seq(&pool).await.unwrap());
     let by_kind = Filter {
-        owner_only: false,
         kinds: vec!["ordinary".to_owned()],
+        ..Filter::default()
     };
     let page = store::read_since(&pool, 0, 10, &by_kind).await.unwrap();
     assert_eq!(page.events.len(), 1);

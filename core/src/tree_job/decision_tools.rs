@@ -47,6 +47,8 @@ struct ListQuery {
     limit: Option<i64>,
     /// The id of the oldest decision already seen; the page holds the ones before it.
     before: Option<String>,
+    /// Triage classes to keep, comma separated (`technical,owner`). A decision with no class passes.
+    class: Option<String>,
 }
 
 const DEFAULT_LIMIT: i64 = 100;
@@ -101,12 +103,20 @@ async fn get_tree_decisions(
     }
     let pool = &state.pool;
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let (rows, truncated) = decisions::page(
+    let classes: Vec<String> = query
+        .class
+        .iter()
+        .flat_map(|c| c.split(','))
+        .map(|c| c.trim().to_ascii_lowercase())
+        .filter(|c| !c.is_empty())
+        .collect();
+    let (rows, truncated) = decisions::page_by_class(
         pool,
         (status != STATUS_ALL).then_some(status),
         query.tree_id.as_deref(),
         query.before.as_deref(),
         limit,
+        &classes,
     )
     .await
     .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:?}")))?;
@@ -139,6 +149,8 @@ async fn get_tree_decisions(
             "status": decision.status,
             "answer": decision.answer,
             "origin": decision.origin,
+            "triage_class": decision.triage_class,
+            "proposed_answer": decision.proposed_answer,
         }));
     }
     let mut body = json!({ "decisions": out });
@@ -399,6 +411,7 @@ mod tests {
                 status: status.map(str::to_owned),
                 limit,
                 before: before.map(str::to_owned),
+                class: None,
             }),
         )
         .await
@@ -414,6 +427,7 @@ mod tests {
                 status: status.map(str::to_owned),
                 limit: None,
                 before: None,
+                class: None,
             }),
         )
         .await
@@ -610,6 +624,7 @@ mod tests {
                 status: Some("bogus".to_owned()),
                 limit: None,
                 before: None,
+                class: None,
             }),
         )
         .await

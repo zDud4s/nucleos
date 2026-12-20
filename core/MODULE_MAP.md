@@ -1169,7 +1169,11 @@ the contract, not a snapshot.
 | `tree_job/commands.rs` | The closed list of heavy commands the daemon runs for a leaf, scoped to its branch; anything outside it parks the node. |
 | `tree_job/decision_kind.rs` | Classifies a tree decision by structure: a `[kind:<k>]` tag or the question header's wording; `wants_owner` and `governance_in_play` keep governance questions owner-only. |
 | `tree_job/decision_tools.rs` | The daemon routes behind the `decision_list` and `decision_answer` MCP tools: `GET /tree-decisions` and `POST /tree-decisions/{id}/answer` (via `open::answer_and_relaunch`, origin `conductor`). Mounted by `http/nodes.rs`; tree-run keys never reach them. |
+| `tree_job/decision_triage.rs` | TODO: say what this file is responsible for. |
+| `tree_job/decision_triage_engine.rs` | TODO: say what this file is responsible for. |
+| `tree_job/decision_triage_tests.rs` | TODO: say what this file is responsible for. |
 | `tree_job/decisions.rs` | Parking a branch on an owner decision (`park`), resuming it on the answer (`answer`, state only; call `open::answer_and_relaunch` to also restart the node), and the decision list. `ask_ownerless` opens a decision tied to no tree job. |
+| `tree_job/decisions_page.rs` | TODO: say what this file is responsible for. |
 | `tree_job/decisions_view.rs` | The open decisions of a tree as `GET /trees/{id}` shows them: each parked branch's question (and last run) put into the manifest, and the open decisions listed. |
 | `tree_job/docs_paths.rs` | The rules of a docs branch: the paths it may write under the state dir's specs, spikes, plans and notes folders and the states it may end in. No database. |
 | `tree_job/driver.rs` | The tree-job driver tick: advances every unfinished job one step per pass (gate a reported branch, fix a red one, queue or settle a merge, close finished nodes, land). |

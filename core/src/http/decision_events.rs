@@ -11,7 +11,8 @@
 //!   `: ping` comment every [`PING_SECS`] seconds. `Last-Event-ID` is `since`.
 //!
 //! `since` omitted means "from the current end" (only new events); `since=0` is the retained history.
-//! Filters: `owner_only=<bool>`, `kind=<k>` (several through commas: `kind=a,b`).
+//! Filters: `owner_only=<bool>`, `kind=<k>` (several through commas: `kind=a,b`),
+//! `class=<c>` (triage class, commas too: `class=technical,owner`; an unclassified event passes).
 
 use std::time::Duration;
 
@@ -43,6 +44,8 @@ struct EventsQuery {
     #[serde(default)]
     owner_only: bool,
     kind: Option<String>,
+    /// Triage classes to keep (`class=technical,owner`); an event with no class always passes.
+    class: Option<String>,
     wait: Option<u64>,
 }
 
@@ -57,6 +60,13 @@ impl EventsQuery {
                 .map(str::trim)
                 .filter(|k| !k.is_empty())
                 .map(str::to_owned)
+                .collect(),
+            classes: self
+                .class
+                .iter()
+                .flat_map(|c| c.split(','))
+                .map(|c| c.trim().to_ascii_lowercase())
+                .filter(|c| !c.is_empty())
                 .collect(),
         }
     }

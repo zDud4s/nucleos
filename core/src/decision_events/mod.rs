@@ -53,3 +53,18 @@ pub use store::{Event, Filter, Page};
 pub const CREATED: &str = "decision.created";
 /// `event` of a decision that was answered.
 pub const ANSWERED: &str = "decision.answered";
+/// `event` of a decision a triage run classified: it carries the class and the proposed answer.
+/// It is not a state of the decision, so the detector's "last event" lookups skip it.
+pub const TRIAGED: &str = "decision.triaged";
+
+static HOLD_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How long the detector holds back the `decision.created` of a decision whose triage has not
+/// settled (0 = never hold, the default). Set by the triage worker when it starts.
+pub fn set_triage_hold_secs(secs: u64) {
+    HOLD_SECS.store(secs, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn triage_hold_secs() -> u64 {
+    HOLD_SECS.load(std::sync::atomic::Ordering::Relaxed)
+}
