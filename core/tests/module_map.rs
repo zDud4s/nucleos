@@ -110,6 +110,24 @@ fn row_cap_problem(line: &str) -> Option<String> {
     })
 }
 
+/// Every row problem in `rows`, one message per offending row, in row order.
+fn row_cap_problems<'a>(rows: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    rows.into_iter().filter_map(row_cap_problem).collect()
+}
+
+#[test]
+fn every_over_long_row_is_reported_not_just_the_first() {
+    let long = "x".repeat(MODULE_MAP_CELL_MAX_CHARS + 1);
+    let rows = [
+        format!("| `a.rs` | {long} |"),
+        "| `b.rs` | short |".to_owned(),
+        format!("| `c.rs` | {long} |"),
+    ];
+    let problems = row_cap_problems(rows.iter().map(String::as_str));
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert!(problems[0].contains("`a.rs`") && problems[1].contains("`c.rs`"));
+}
+
 #[test]
 fn a_row_cell_of_the_cap_passes_and_one_past_it_fails() {
     let row = |n: usize| format!("| `a.rs` | {} |", "x".repeat(n));
@@ -148,10 +166,7 @@ fn the_module_map_matches_the_files_on_disk() {
             in_map
         })
         .collect::<Vec<_>>();
-    let too_long = map_rows
-        .iter()
-        .filter_map(|line| row_cap_problem(line))
-        .collect::<Vec<_>>();
+    let too_long = row_cap_problems(map_rows.iter().copied());
     assert!(too_long.is_empty(), "{}", too_long.join("\n"));
     let mapped_files = map_rows
         .into_iter()
