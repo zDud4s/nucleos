@@ -42,14 +42,86 @@ pub(super) async fn refuse_implausible_deletions(worktree_path: &Path) -> io::Re
     let Some(reason) = refusal else {
         return Ok(());
     };
+    unstage_and_refuse(worktree_path, reason).await
+}
 
-    let reset = git()
+/// `Ok(())` when no line this checkpoint stages is a conflict marker (`<<<<<<< ` or `>>>>>>> ` at
+/// column 0), or an error naming the files after the index was reset. A conflict left unresolved
+/// would otherwise be committed with its markers and gated as if it were work. Files under a
+/// `fixtures` directory are exempt: they hold marker text on purpose. A failure to read the staged
+/// diff is refused too.
+pub(super) async fn refuse_conflict_markers(worktree_path: &Path) -> io::Result<()> {
+    let diff = git()
+        .arg("-c")
+        .arg("core.quotepath=false")
         .arg("-C")
         .arg(worktree_path)
-        .arg("reset")
-        .arg("-q")
+        .args(["diff", "--cached", "-U0", "--no-color", "--no-ext-diff"])
         .output()
         .await;
+    let reason = match diff {
+        Ok(output) if output.status.success() => {
+            let files = files_with_conflict_markers(&String::from_utf8_lossy(&output.stdout));
+            if files.is_empty() {
+                return Ok(());
+            }
+            let reason = format!(
+                "refusing to checkpoint: conflict markers are staged in {}; resolve the conflict \
+                 in those files",
+                files.join(", ")
+            );
+            // Only those files are unstaged: a whole-index reset would also drop MERGE_HEAD and
+            // turn the open merge the node must finish into a plain edit.
+            return unstage_paths_and_refuse(worktree_path, &files, reason).await;
+        }
+        Ok(output) => format!(
+            "refusing to checkpoint: the staged diff could not be read for conflict markers: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+        Err(error) => format!(
+            "refusing to checkpoint: the staged diff could not be read for conflict markers: {error}"
+        ),
+    };
+    unstage_and_refuse(worktree_path, reason).await
+}
+
+/// Paths (in diff order, without repeats) with an added conflict-marker line in a `git diff -U0`.
+fn files_with_conflict_markers(diff: &str) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    let mut current: Option<&str> = None;
+    for line in diff.lines() {
+        if let Some(header) = line.strip_prefix("diff --git ") {
+            current = header.rsplit_once(" b/").map(|(_, path)| path);
+        } else if line.starts_with("+<<<<<<< ") || line.starts_with("+>>>>>>> ") {
+            let Some(path) = current else { continue };
+            if path.split('/').any(|part| part == "fixtures") {
+                continue;
+            }
+            if !files.iter().any(|seen| seen == path) {
+                files.push(path.to_owned());
+            }
+        }
+    }
+    files
+}
+
+/// Unstages everything with `reset -q` and answers `reason` as the error.
+async fn unstage_and_refuse(worktree_path: &Path, reason: String) -> io::Result<()> {
+    unstage_paths_and_refuse(worktree_path, &[], reason).await
+}
+
+/// Unstages `paths` (everything when empty) with `reset -q` and answers `reason` as the error.
+async fn unstage_paths_and_refuse(
+    worktree_path: &Path,
+    paths: &[String],
+    reason: String,
+) -> io::Result<()> {
+    let mut command = git();
+    command.arg("-C").arg(worktree_path).arg("reset").arg("-q");
+    if !paths.is_empty() {
+        command.arg("--").args(paths);
+    }
+    let reset = command.output().await;
     match reset {
         Ok(output) if output.status.success() => Err(io::Error::other(reason)),
         Ok(output) => Err(io::Error::other(format!(
@@ -220,6 +292,77 @@ mod tests {
             2
         );
         assert_eq!(git_out(dir, &["status", "--porcelain"]), "");
+    }
+
+    /// A merge stopped on a conflict, with markers in `src/f0.txt` and `MERGE_HEAD` set.
+    fn repo_with_open_conflicted_merge() -> tempfile::TempDir {
+        let repo = repo_tracking(3);
+        let dir = repo.path();
+        git_out(dir, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(dir.join("src/f0.txt"), "side\n").expect("write side");
+        git_out(dir, &["commit", "-q", "-am", "side"]);
+        git_out(dir, &["checkout", "-q", "-"]);
+        std::fs::write(dir.join("src/f0.txt"), "main\n").expect("write main");
+        git_out(dir, &["commit", "-q", "-am", "main"]);
+        let merge = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["merge", "--no-edit", "side"])
+            .output()
+            .expect("git should start");
+        assert!(!merge.status.success(), "the merge must conflict");
+        repo
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_checkpoint_of_an_unresolved_merge_is_refused_and_commits_nothing() {
+        let repo = repo_with_open_conflicted_merge();
+        let dir = repo.path();
+        let before = head_sha(dir).await.expect("read HEAD before");
+
+        let error = checkpoint(dir)
+            .await
+            .expect_err("an unresolved merge must not be checkpointed");
+
+        assert!(error.to_string().contains("src/f0.txt"), "{error}");
+        assert_eq!(head_sha(dir).await.expect("read HEAD after"), before);
+        assert!(
+            dir.join(".git/MERGE_HEAD").exists(),
+            "the merge must stay open for whoever resolves it"
+        );
+        assert!(
+            std::fs::read_to_string(dir.join("src/f0.txt"))
+                .expect("read the conflicted file")
+                .contains("<<<<<<< "),
+            "the markers stay in the file"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_checkpoint_staging_conflict_markers_is_refused_and_the_index_reset() {
+        let repo = repo_tracking(3);
+        let dir = repo.path();
+        let before = head_sha(dir).await.expect("read HEAD before");
+        std::fs::write(
+            dir.join("src/f1.txt"),
+            "a\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> side\n",
+        )
+        .expect("write markers");
+
+        let error = checkpoint(dir)
+            .await
+            .expect_err("staged markers must be refused");
+
+        assert!(error.to_string().contains("src/f1.txt"), "{error}");
+        assert_eq!(head_sha(dir).await.expect("read HEAD after"), before);
+        assert_eq!(git_out(dir, &["diff", "--cached", "--name-only"]), "");
+    }
+
+    #[test]
+    fn marker_lines_under_a_fixtures_directory_are_not_reported() {
+        let diff = "diff --git a/x/fixtures/a.txt b/x/fixtures/a.txt\n+<<<<<<< HEAD\n\
+                    diff --git a/src/b.txt b/src/b.txt\n+>>>>>>> side\n+======= \n";
+        assert_eq!(super::files_with_conflict_markers(diff), ["src/b.txt"]);
     }
 
     /// A path staged as deleted that is still a regular file on disk is git being wrong about the

@@ -1103,6 +1103,8 @@ pub async fn checkpoint_with_message(worktree_path: &Path, message: &str) -> io:
             let stderr = String::from_utf8_lossy(&add.stderr);
             return Err(io::Error::other(format!("git add failed: {stderr}")));
         }
+        // Staged conflict markers are refused and unstaged.
+        checkpoint_guard::refuse_conflict_markers(worktree_path).await?;
         // A wrong index (deletions of files still on disk) is refused and unstaged.
         checkpoint_guard::refuse_implausible_deletions(worktree_path).await?;
 
