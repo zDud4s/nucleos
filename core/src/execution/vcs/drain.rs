@@ -727,18 +727,20 @@ fn is_master_into_tree_merge(op: &Op) -> bool {
     matches!(op, Op::Merge { source, target }
         if target.as_str().starts_with("tree/") && !source.as_str().starts_with("tree/"))
 }
-/// Whether a tree job that has not finished owns `branch` as its feature branch.
+/// Whether an unfinished tree job owns `branch`: its feature branch or a branch's `git_branch`.
 async fn tree_is_alive(
     pool: &sqlx::SqlitePool,
     project_id: &str,
     branch: &str,
 ) -> sqlx::Result<bool> {
     let live: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM tree_jobs WHERE project_id = ? AND feature_branch = ? AND state != ?",
+        "SELECT COUNT(*) FROM tree_jobs WHERE project_id = ?1 AND state != ?2 AND (feature_branch = ?3 \
+         OR EXISTS (SELECT 1 FROM json_each(tree_jobs.manifest, '$.branches') \
+         WHERE json_extract(value, '$.git_branch') = ?3))",
     )
     .bind(project_id)
-    .bind(branch)
     .bind(crate::tree_job::model::JOB_TERMINAL_STATE)
+    .bind(branch)
     .fetch_one(pool)
     .await?;
     Ok(live > 0)
@@ -989,11 +991,11 @@ mod merge_retry_tests {
     async fn tree(pool: &sqlx::SqlitePool, branch: &str, state: &str) {
         sqlx::query(
             "INSERT INTO tree_jobs (id, root_node_id, project_id, feature_branch, goal, state, manifest, created_at, updated_at) \
-             VALUES (?1, ?1, 'alpha', ?2, 'g', ?3, '{}', 'x', 'x')",
+             VALUES (?1, ?1, 'alpha', ?1, 'g', ?2, ?3, 'x', 'x')",
         )
         .bind(branch)
-        .bind(branch)
         .bind(state)
+        .bind(format!(r#"{{"branches":{{"api":{{"git_branch":"{branch}/api"}}}}}}"#))
         .execute(pool)
         .await
         .unwrap();
@@ -1075,8 +1077,16 @@ mod merge_retry_tests {
         let finished = merge_row(&pool, "tree/done", "escalated", 3).await;
         let gone = merge_row(&pool, "tree/gone", "queued", 0).await;
         let live = merge_row(&pool, "tree/live", "escalated", 3).await;
-        assert_eq!(close_merges_of_dead_trees(&pool).await.unwrap(), 2);
-        assert_eq!(status_of(&pool, finished).await, "cancelled");
+        let live_api = merge_row(&pool, "tree/live/api", "queued", 0).await;
+        let done_api = merge_row(&pool, "tree/done/api", "queued", 0).await;
+        assert_eq!(close_merges_of_dead_trees(&pool).await.unwrap(), 3);
+        for (id, want) in [
+            (live_api, "queued"),
+            (done_api, "cancelled"),
+            (finished, "cancelled"),
+        ] {
+            assert_eq!(status_of(&pool, id).await, want);
+        }
         assert_eq!(status_of(&pool, gone).await, "cancelled");
         assert_eq!(status_of(&pool, live).await, "escalated");
     }
