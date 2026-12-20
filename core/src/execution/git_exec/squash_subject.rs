@@ -88,8 +88,8 @@ fn area_of(path: &str) -> Option<String> {
     };
     let raw = match parts.as_slice() {
         ["core", "src", module, _, ..] | ["sidecars", module, _, ..] => (*module).to_owned(),
-        ["core", "src", file] => stem(*file)?,
-        [top, ..] => stem(*top)?,
+        ["core", "src", file] => stem(file)?,
+        [top, ..] => stem(top)?,
         [] => return None,
     };
     let scope: String = raw

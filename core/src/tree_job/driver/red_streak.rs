@@ -278,11 +278,11 @@ pub(super) async fn check(
     };
     // The catch-up left its skip mark: the branch has no new commit since its red gate, so the run
     // that just ended fixed nothing and counts as one more strike.
-    if branch.extra.contains_key(SKIPPED_KEY) {
-        if let Some(record) = record_noop(branch, run) {
-            set_extra(job, name, NOOP_KEY, Some(record));
-            persist(&state.pool, job).await?;
-        }
+    if branch.extra.contains_key(SKIPPED_KEY)
+        && let Some(record) = record_noop(branch, run)
+    {
+        set_extra(job, name, NOOP_KEY, Some(record));
+        persist(&state.pool, job).await?;
     }
     let Some(branch) = job.manifest.branches.get(name) else {
         return Ok(false);
