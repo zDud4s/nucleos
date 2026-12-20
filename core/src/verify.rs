@@ -1773,6 +1773,38 @@ tests:
         }
     }
 
+    #[test]
+    fn an_unfinished_scope_gate_keeps_the_tail_of_a_unit_that_failed() {
+        use crate::gate::GateOutcome;
+
+        let mut pending = ticket(
+            false,
+            None,
+            vec![
+                unit(
+                    Some("core"),
+                    "failed",
+                    Some(101),
+                    Some("error: unused variable at stalled.rs:59"),
+                ),
+                unit(Some("py"), "queued", None, None),
+            ],
+        );
+        pending.progress.total = 2;
+        pending.progress.queued = 1;
+        match scope_outcome(&pending) {
+            ScopeVerdict::Measured(GateOutcome::Errored { reason }) => {
+                assert!(reason.contains("did not finish in time"), "{reason}");
+                assert!(reason.contains("stalled.rs:59"), "{reason}");
+                assert!(
+                    !reason.contains("py"),
+                    "a queued unit adds nothing: {reason}"
+                );
+            }
+            other => panic!("expected Errored, got {other:?}"),
+        }
+    }
+
     async fn insert_job_worktree(f: &Fixture, base: &str) {
         sqlx::query(
             "INSERT INTO worktrees (owner_kind, owner_id, project_id, project_root, path, branch, \

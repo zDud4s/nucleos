@@ -1,6 +1,6 @@
 //! Says which red steps a resolution's gate excused because its merge parents were already red.
 //!
-//! `inherited::judged` turns a red gate into a pass when every failing step is also failing on the
+//! `inherited::judged_excused` turns a red gate into a pass when every failing step is also failing on the
 //! parents, and only logs it. The resolution's `verify_runs` row keeps the raw red output, so a reader
 //! of the run record sees a failed gate next to a landed merge with no explanation. This wraps
 //! `judged`: it captures the raw outcome of the gate and, when the verdict flips to a pass, records
@@ -23,8 +23,13 @@ pub(super) fn inherited_note(run_id: i64, steps: &[String]) -> Option<String> {
     ))
 }
 
-/// `judged` plus the record of what it excused. The outcome is exactly `judged`'s.
-pub(super) async fn judged_recorded(runner: GateRunner, request: GateRequest) -> GateOutcome {
+/// `judged` plus the record of what it excused (also marked in `excused`, so the land can ask for a
+/// green gate at the head). The outcome is exactly `judged`'s.
+pub(super) async fn judged_recorded(
+    runner: GateRunner,
+    request: GateRequest,
+    excused: super::excused_land::Excused,
+) -> GateOutcome {
     let seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let spy: GateRunner = {
         let seen = Arc::clone(&seen);
@@ -43,8 +48,11 @@ pub(super) async fn judged_recorded(runner: GateRunner, request: GateRequest) ->
         })
     };
     let run_id = request.run_id;
-    let outcome = super::inherited::judged(spy, request).await;
-    if matches!(outcome, GateOutcome::Passed) {
+    let (outcome, was_excused) = super::inherited::judged_excused(spy, request).await;
+    if was_excused {
+        excused.mark(run_id);
+    }
+    if was_excused && matches!(outcome, GateOutcome::Passed) {
         let raw = seen.lock().ok().and_then(|slot| slot.clone());
         let steps: Vec<String> = raw
             .as_deref()

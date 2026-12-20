@@ -67,18 +67,44 @@ fn infra_units(ticket: &Ticket) -> impl Iterator<Item = &verify_plan::UnitReport
         .filter(|unit| unit.status == super::runs::STATUS_INFRA)
 }
 
+/// One `== name (why) ==` block with the output tail of each failed unit.
+fn failed_units_output(failed: &[&verify_plan::UnitReport]) -> String {
+    failed
+        .iter()
+        .map(|unit| {
+            let name = unit.group.clone().unwrap_or_else(|| unit.argv.join(" "));
+            format!(
+                "== {name} ({}) ==\n{}",
+                unit.why,
+                unit.output_tail.as_deref().unwrap_or("")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Translates a ticket into the outcome an item gate records. A failed ticket carries the tail of
 /// each failed unit, so the retry prompt still receives the end of the output.
 pub fn scope_outcome(ticket: &Ticket) -> ScopeVerdict {
     use crate::gate::GateOutcome;
 
     if !ticket.done {
-        return ScopeVerdict::Measured(GateOutcome::Errored {
-            reason: format!(
-                "scope verification did not finish in time ({} of {} units still queued)",
-                ticket.progress.queued, ticket.progress.total
-            ),
-        });
+        // Units that already finished red keep their tails in the reason, so a real failure is not
+        // lost behind the unfinished remainder (the resolver tells infra from a real red by it).
+        let mut reason = format!(
+            "scope verification did not finish in time ({} of {} units still queued)",
+            ticket.progress.queued, ticket.progress.total
+        );
+        let failed: Vec<&verify_plan::UnitReport> = ticket
+            .units
+            .iter()
+            .filter(|unit| unit.status == "failed")
+            .collect();
+        if !failed.is_empty() {
+            reason.push('\n');
+            reason.push_str(&failed_units_output(&failed));
+        }
+        return ScopeVerdict::Measured(GateOutcome::Errored { reason });
     }
     match ticket.verdict.as_deref() {
         Some("passed") => ScopeVerdict::Measured(GateOutcome::Passed),
@@ -94,22 +120,7 @@ pub fn scope_outcome(ticket: &Ticket) -> ScopeVerdict {
                 .and_then(|unit| unit.exit_code)
                 .and_then(|code| i32::try_from(code).ok())
                 .unwrap_or(1);
-            let output = failed
-                .iter()
-                .map(|unit| {
-                    let name = unit.group.clone().unwrap_or_else(|| unit.argv.join(" "));
-                    format!(
-                        "== {name} ({}) ==
-{}",
-                        unit.why,
-                        unit.output_tail.as_deref().unwrap_or("")
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(
-                    "
-",
-                );
+            let output = failed_units_output(&failed);
             ScopeVerdict::Measured(GateOutcome::Failed { exit_code, output })
         }
         Some("errored") if time_ceiling_hit(ticket).is_some() => {

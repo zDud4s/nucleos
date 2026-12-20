@@ -109,6 +109,8 @@ pub(super) struct Refusals {
     retries: HashMap<(i64, String), Slot>,
     /// The gate-only retries of resolutions whose gate hit an infrastructure error.
     pub(super) infra: super::gate_infra::InfraRetries,
+    /// The unexcused gate runs that an excused resolution needs before it lands.
+    pub(super) confirms: super::excused_land::Confirms,
 }
 
 impl Refusals {
@@ -140,8 +142,11 @@ impl Refusals {
                     );
                 }
                 // `judged`: a red that every parent already has is not the resolution's.
-                let running =
-                    tokio::spawn(super::parent_red::judged_recorded(runner.clone(), request));
+                let running = tokio::spawn(super::parent_red::judged_recorded(
+                    runner.clone(),
+                    request,
+                    self.infra.excused.clone(),
+                ));
                 self.retries.insert(key, Slot::Running(running));
                 return Retry::Pending;
             }

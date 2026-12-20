@@ -11,6 +11,7 @@
 
 mod continuation;
 mod discards;
+mod excused_land;
 mod finished;
 mod gate_infra;
 mod gate_retry;
@@ -1414,6 +1415,35 @@ async fn land_finished_with(
                         announce_once(pool, &summary).await;
                         continue;
                     }
+                }
+            }
+        }
+        // A gate passed by excuse (red on the parents) is not a green gate at this head: only such
+        // runs wait for the real gate here; every other run goes straight on.
+        if refused.infra.excused.contains(row.run_id) {
+            let request = GateRequest {
+                pool: pool.clone(),
+                project_id: row.project_id.clone(),
+                run_id: row.run_id,
+                worktree: std::path::PathBuf::from(&row.worktree_path),
+            };
+            match refused
+                .confirms
+                .check((row.id, head.clone()), request, gate_runner)
+                .await
+            {
+                excused_land::Confirm::Pending => continue,
+                excused_land::Confirm::Green => {}
+                excused_land::Confirm::Red(why) => {
+                    let summary = excused_land::refusal(
+                        &row.project_id,
+                        &row.branch,
+                        short_head(&head),
+                        &why,
+                    );
+                    refused.insert(pool, (row.id, head)).await;
+                    announce_once(pool, &summary).await;
+                    continue;
                 }
             }
         }
@@ -2914,19 +2944,23 @@ mod tests {
     }
 
     /// A gate that is red with `own` on the resolution's tree (`run-7`) and with `parent` on every
-    /// other checkout (the parents', which the resolver opens itself).
-    fn inheriting_gate(own: &'static str, parent: &'static str) -> GateRunner {
+    /// other checkout (the parents', which the resolver opens itself). Only the first look at
+    /// `run-7` is red: when `head_green`, the later unexcused run at the landing head passes.
+    fn inheriting_gate(own: &'static str, parent: &'static str, head_green: bool) -> GateRunner {
         let report = |steps: &str| crate::gate::GateOutcome::Failed {
             exit_code: 1,
             output: format!("gates FAILED:\n{steps}"),
         };
+        let own_looks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         std::sync::Arc::new(move |request| {
-            let steps = if request.worktree.ends_with("run-7") {
-                own
+            let outcome = if !request.worktree.ends_with("run-7") {
+                report(parent)
+            } else if head_green && own_looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0
+            {
+                crate::gate::GateOutcome::Passed
             } else {
-                parent
+                report(own)
             };
-            let outcome = report(steps);
             Box::pin(async move { outcome })
         })
     }
@@ -2965,6 +2999,7 @@ mod tests {
         let runner = inheriting_gate(
             "  core: clippy\n      lint\n  shell: deps not installed\n",
             "  core: clippy\n      lint\n",
+            true,
         );
 
         let mut refused = Default::default();
@@ -2972,6 +3007,32 @@ mod tests {
 
         assert_eq!(admitted_resolutions(&pool, &scenario).await.len(), 1);
         assert!(gate_announcements(&pool).await.is_empty());
+    }
+
+    /// The excuse alone does not land: with the real gate still red at the head, the land is held
+    /// and announced instead of handed to the queue.
+    #[tokio::test]
+    async fn an_excused_resolution_is_not_landed_while_the_gate_at_its_head_is_red() {
+        let pool = test_pool().await;
+        let scenario = resolution_scenario(
+            &pool,
+            "nucleos-resolver-excused-red-",
+            "completed",
+            Progress::Committed,
+        )
+        .await;
+        gate(&pool, "failed").await;
+        let runner = inheriting_gate(
+            "  core: clippy\n      lint\n",
+            "  core: clippy\n      lint\n",
+            false,
+        );
+
+        let mut refused = Default::default();
+        tick_until_decided(&pool, &scenario, &mut refused, &runner).await;
+
+        assert!(admitted_resolutions(&pool, &scenario).await.is_empty());
+        assert_eq!(gate_announcements(&pool).await.len(), 1);
     }
 
     /// A step red on neither parent is the resolution's own: still refused.
@@ -2989,6 +3050,7 @@ mod tests {
         let runner = inheriting_gate(
             "  core: clippy\n      lint\n  core: test\n      boom\n",
             "  core: clippy\n      lint\n",
+            false,
         );
 
         let mut refused = Default::default();

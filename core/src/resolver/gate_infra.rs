@@ -50,6 +50,21 @@ const INFRA_MARKERS: [&str; 5] = [
     "database is locked",
 ];
 
+/// Whether `output` carries a diagnostic from a unit that ran to a real failure: a rustc or clippy
+/// error (`error[E0425]`, `error: ...`), a panic, or a failed test. A cargo "could not compile"
+/// wrapper line alone is not one.
+fn shows_real_failure(output: &str) -> bool {
+    output.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("error[")
+            || line.contains("panicked at")
+            || line.contains("FAILED")
+            || (line.starts_with("error:")
+                && !line.contains("could not compile")
+                && !line.contains("process didn't exit successfully"))
+    })
+}
+
 /// Whether an errored gate's stored reason (`runs.gate_output`) is one of the infrastructure errors
 /// that a gate-only re-run can cure. Anything else (an unreadable configuration, no gate command)
 /// keeps the older handling.
@@ -57,6 +72,11 @@ pub(super) fn is_infra_reason(reason: Option<&str>) -> bool {
     let Some(reason) = reason else {
         return false;
     };
+    // A unit that finished with a real failure is the merge's verdict, whatever else timed out
+    // beside it: the gate must not be treated as infrastructure and retried or landed.
+    if shows_real_failure(reason) {
+        return false;
+    }
     let reason = reason.to_lowercase();
     INFRA_MARKERS.iter().any(|marker| reason.contains(marker))
 }
@@ -98,6 +118,8 @@ enum Slot {
 #[derive(Default)]
 pub(super) struct InfraRetries {
     slots: HashMap<(i64, String), Slot>,
+    /// The runs whose gate was passed by excuse, here or in `gate_retry`.
+    pub(super) excused: super::excused_land::Excused,
 }
 
 fn store_key(key: &(i64, String)) -> String {
@@ -190,7 +212,11 @@ impl InfraRetries {
                     return Infra::Waiting;
                 }
                 // `judged`: a red that every parent already has is not the resolution's.
-                let running = tokio::spawn(super::inherited::judged(runner.clone(), request));
+                let running = tokio::spawn(super::parent_red::judged_recorded(
+                    runner.clone(),
+                    request,
+                    self.excused.clone(),
+                ));
                 self.slots.insert(key, Slot::Running(running));
                 Infra::Pending
             }
@@ -332,6 +358,31 @@ mod tests {
         assert!(!is_infra_reason(Some(
             "the project has no gate command configured"
         )));
+    }
+
+    #[test]
+    fn a_timed_out_unit_beside_a_real_compile_failure_is_not_infrastructure() {
+        let timeout = "scope verification did not finish in time (1 of 3 units still queued)";
+        for failure in [
+            "error[E0425]: cannot find value `x` in this scope\n --> src/stalled.rs:59:5",
+            "error: this could be rewritten (clippy::needless_return)\n --> src/stalled.rs:59:5",
+            "test stalled::t ... FAILED",
+            "thread 'x' panicked at src/lib.rs:1",
+        ] {
+            let output = format!("{timeout}\n== verify-24118 (clippy) ==\n{failure}");
+            assert!(!is_infra_reason(Some(&output)), "{output}");
+            assert!(!is_infra_gate("errored", Some(&output)), "{output}");
+        }
+    }
+
+    #[test]
+    fn a_pure_timeout_with_only_a_cargo_wrapper_line_is_still_infrastructure() {
+        let output = "gate command timed out after 2700s\nerror: could not compile `x` (lib)";
+        assert!(is_infra_gate("errored", Some(output)));
+        assert!(is_infra_gate(
+            "errored",
+            Some("scope verification did not finish in time (3 of 9 units still queued)")
+        ));
     }
 
     #[test]
