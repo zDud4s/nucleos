@@ -593,27 +593,33 @@ autonomy:
     }
 
     /// The repo's own `speed.yaml` and the shipped asset copy carry the same `autonomy:` section,
-    /// and both read back as the defaults (limits and default-answer knobs alike).
+    /// and both read back as the defaults (limits and default-answer knobs alike). The repo copy is
+    /// local and untracked, so its assertions are skipped when it is absent.
     #[test]
     fn both_speed_yaml_copies_agree_on_the_autonomy_section() {
         let shipped = include_str!("../../assets/nucleos-dev/.nucleos/workflow/speed.yaml");
-        let repo = include_str!("../../../.nucleos/workflow/speed.yaml");
+        let repo_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../.nucleos/workflow/speed.yaml");
         let section = |text: &str| {
             let doc: serde_yaml::Value = serde_yaml::from_str(text).expect("speed.yaml parses");
             doc.get("autonomy").cloned()
         };
-        // The shipped copy always carries the section; the repo's may omit it (an absent section
-        // reads back as the defaults, asserted below), but when present it must be the same.
         assert!(
             section(shipped).is_some(),
             "shipped copy has an autonomy: section"
         );
-        if let Some(repo_section) = section(repo) {
+        // `.nucleos/` is local and untracked, so a clean checkout such as CI has no repo copy.
+        let Ok(repo) = std::fs::read_to_string(&repo_path) else {
+            return;
+        };
+        // The repo's copy may omit the section (an absent section reads back as the defaults,
+        // asserted below), but when present it must be the same as the shipped one.
+        if let Some(repo_section) = section(&repo) {
             assert_eq!(Some(repo_section), section(shipped));
         }
-        assert_eq!(AutonomyLimits::from_yaml(repo), AutonomyLimits::default());
+        assert_eq!(AutonomyLimits::from_yaml(&repo), AutonomyLimits::default());
         assert_eq!(
-            super::super::auto_default::Config::from_yaml(repo),
+            super::super::auto_default::Config::from_yaml(&repo),
             super::super::auto_default::Config::default()
         );
     }
