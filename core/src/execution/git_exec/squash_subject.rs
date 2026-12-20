@@ -42,7 +42,16 @@ pub(super) async fn landing_subject(
         Some(pool) => tree_of(pool, project_id, branch).await,
         None => None,
     };
-    choose(tree, branch, work)
+    let subject = choose(tree, branch, work);
+    // `git commit-tree` runs no hook, so nothing else would stop a subject the hook refuses.
+    if is_conventional(&subject) {
+        return subject;
+    }
+    tracing::warn!(
+        branch,
+        "landing title is not conventional; using the fallback"
+    );
+    fallback(branch)
 }
 
 /// The newest tree on `branch`. An unanswerable query reads as no tree: the work then names it.
@@ -96,14 +105,14 @@ fn english(text: &str, suffix: &str) -> Option<String> {
     }
     let room = SUBJECT_CAP.saturating_sub(suffix.chars().count());
     let conventional = conventional(text);
-    let mut short = cut(&conventional, room);
+    let mut short = cut(&conventional, room).trim_end_matches(['.', ' ']);
     let hard: String;
     if !is_conventional(short) {
-        // A word boundary left only the type: cut by characters instead.
+        // A boundary left only the type: cut by characters instead.
         hard = conventional.chars().take(room).collect();
-        short = &hard;
+        short = hard.trim_end_matches(['.', ' ']);
     }
-    Some(format!("{}{suffix}", short.trim_end_matches(['.', ' '])))
+    Some(format!("{short}{suffix}"))
 }
 
 /// The `N` of a `ticket #N` mention in `text`, wherever it stands in the line.
@@ -117,22 +126,38 @@ pub(super) fn ticket_number(text: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-/// Whether `text` already reads `<type>(<scope>)?!?: <summary>` with a known type.
-fn is_conventional(text: &str) -> bool {
-    let Some((head, summary)) = text.split_once(": ") else {
-        return false;
-    };
+/// Whether `head` is `<type>(<scope>)?!?` with a known type and a `[a-z0-9._/-]+` scope.
+fn is_head(head: &str) -> bool {
     let head = head.strip_suffix('!').unwrap_or(head);
     let (kind, scope_ok) = match head.split_once('(') {
         Some((kind, scope)) => (
             kind,
-            scope
-                .strip_suffix(')')
-                .is_some_and(|scope| !scope.is_empty() && !scope.contains(char::is_whitespace)),
+            scope.strip_suffix(')').is_some_and(|scope| {
+                !scope.is_empty()
+                    && scope
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._/-".contains(c))
+            }),
         ),
         None => (head, true),
     };
-    scope_ok && TYPES.contains(&kind) && !summary.trim().is_empty()
+    scope_ok && TYPES.contains(&kind)
+}
+
+/// Whether `text` is a subject `.githooks/commit-msg` accepts: `<type>(<scope>)?!?: <summary>`, the
+/// summary starting with a non-space, not with an upper-case letter, no trailing period, at most
+/// `SUBJECT_CAP` characters. Keep it equal to the hook (`scripts/install-hooks.sh`, `conv_re`).
+fn is_conventional(text: &str) -> bool {
+    let Some((head, summary)) = text.split_once(": ") else {
+        return false;
+    };
+    is_head(head)
+        && summary
+            .chars()
+            .next()
+            .is_some_and(|c| c != ' ' && !c.is_ascii_uppercase())
+        && !text.ends_with('.')
+        && text.chars().count() <= SUBJECT_CAP
 }
 
 /// The type a leading verb suggests; `chore` when it suggests none.
@@ -168,6 +193,13 @@ fn conventional(text: &str) -> String {
     if is_conventional(text) {
         return text.to_owned();
     }
+    // A valid head over a capitalised summary: the hook wants the summary lower-case.
+    if let Some((head, summary)) = text.split_once(": ")
+        && is_head(head)
+        && !summary.trim().is_empty()
+    {
+        return format!("{head}: {}", lower_first_word(summary.trim()));
+    }
     if let Some(rest) = ticket_prefix_rest(text)
         && !rest.trim().is_empty()
     {
@@ -192,12 +224,24 @@ fn ticket_prefix_rest(text: &str) -> Option<&str> {
     after[digits..].trim_start().strip_prefix(':')
 }
 
-/// At most `room` characters of `text`, ending on a word boundary when there is one.
+/// At most `room` characters of `text`, ending on a clause boundary (`;`, `,`, ` - `) in the second
+/// half of the room when there is one, else on a word boundary when there is one.
 fn cut(text: &str, room: usize) -> &str {
     let Some((end, next)) = text.char_indices().nth(room) else {
         return text;
     };
     let head = &text[..end];
+    let floor = text.char_indices().nth(room / 2).map_or(0, |(at, _)| at);
+    let clause = [head.rfind(';'), head.rfind(','), head.rfind(" - ")]
+        .into_iter()
+        .flatten()
+        .max();
+    if let Some(at) = clause.filter(|at| *at >= floor) {
+        let clause_head = head[..at].trim_end();
+        if is_conventional(clause_head) {
+            return clause_head;
+        }
+    }
     if next.is_whitespace() {
         return head.trim_end();
     }
@@ -477,6 +521,84 @@ mod tests {
         assert!(is_conventional("security(core): close a hole"));
         assert!(!is_conventional("nucleos(9): fix: a"));
         assert!(!is_conventional("fix:"));
+    }
+
+    /// Mirrors `scripts/test-commit-msg.py` (REFUSED / ACCEPTED subjects): one criterion for the hook
+    /// and for `is_conventional`.
+    #[test]
+    fn is_conventional_agrees_with_the_commit_msg_hook() {
+        let refused = [
+            "Fix ticket 1044: merge master into fix/gate-unit-hang and the resolver gave up",
+            "Cap MODULE_MAP rows at 300 characters and trim the long ones",
+            "fix(core): stop the flood.",
+            "fix(core): Stop the flood",
+            "wip(core): stop the flood",
+            "fix:no space",
+            "fix(Core): bad scope case",
+            "fix:  two spaces",
+            "fix(): empty scope",
+            "Make master green again (ticket 906)",
+        ];
+        let long = format!("fix(core): {}", "x".repeat(70));
+        let at_cap = format!("fix: {}", "x".repeat(SUBJECT_CAP - 5));
+        let over_cap = format!("fix: {}", "x".repeat(SUBJECT_CAP - 4));
+        let accepted = [
+            "fix: parser edge case",
+            "fix(core): stop repeated tree notifications flooding channels",
+            "feat(scripts)!: drop the old installer",
+            "chore: touch core/src/execution/worktree.rs and scripts/install-hooks.sh",
+            "chore: merge master into fix/x",
+            "fix(a.b_c/d-1)!: scoped",
+            &at_cap,
+        ];
+        for text in refused
+            .iter()
+            .copied()
+            .chain([long.as_str(), over_cap.as_str()])
+        {
+            assert!(!is_conventional(text), "should refuse: {text}");
+        }
+        for text in accepted {
+            assert!(is_conventional(text), "should accept: {text}");
+        }
+    }
+
+    #[test]
+    fn a_cut_prefers_a_clause_boundary_over_a_dangling_clause() {
+        let long = "Fix the parser; then rework the lexer, and also the thing that goes on and on";
+        let subject = choose(None, "fix/x", &work(&[long]));
+        assert_eq!(subject, "fix: fix the parser; then rework the lexer");
+        assert!(is_conventional(&subject));
+    }
+
+    #[tokio::test]
+    async fn every_landing_subject_is_conventional() {
+        for (title, line) in [
+            (
+                "Fix ticket 1074: test_real_hooks: commit blocked by conventional-commit",
+                "Fix ticket 1074: test_real_hooks: commit blocked by conventional-commit",
+            ),
+            (
+                "Fix ticket 1060: Slot-count test still expects 4; phase 4 makes the",
+                "Fix ticket 1060: Slot-count test still expects 4; phase 4 makes the",
+            ),
+            (
+                "Make master green again (ticket 906)",
+                "Make master green again (ticket 906)",
+            ),
+        ] {
+            for work in [work(&[line]), work(&[line, "second"]), Vec::new()] {
+                let subject = landing_subject(None, "p", "tree/x/y", &work).await;
+                assert!(is_conventional(&subject), "{title}: {subject}");
+            }
+            let tree = Tree {
+                title: Some(title.to_owned()),
+                purpose: None,
+                has_spec: false,
+            };
+            let subject = choose(Some(tree), "tree/x/y", &[]);
+            assert!(is_conventional(&subject), "{title}: {subject}");
+        }
     }
 
     #[test]
