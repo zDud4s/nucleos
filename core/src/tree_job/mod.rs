@@ -32,6 +32,7 @@ pub mod docs_paths;
 pub mod driver;
 pub mod engine;
 mod failed_list;
+mod feature_fresh;
 mod feature_ref;
 mod fence_scope;
 mod final_verify;

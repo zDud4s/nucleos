@@ -629,6 +629,10 @@ pub async fn open_branch(
     .await
     .is_ok()
     {
+        // A reused branch may be days behind the integration branch: never build on a stale base.
+        super::feature_fresh::bring_up_to_date(&root_text, &feature, &config.base_branch)
+            .await
+            .map_err(OpenError::Git)?;
         None
     } else {
         git(&root_text, &["branch", &feature, &config.base_branch])

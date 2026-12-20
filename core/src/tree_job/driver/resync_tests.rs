@@ -226,6 +226,34 @@ async fn the_merge_base_route_queues_one_merge_and_a_second_call_replays() {
 }
 
 #[tokio::test]
+async fn a_branch_behind_its_base_is_merged_without_being_held() {
+    const JOB: &str = "drv-resync-stale";
+    let fx = Fixture::new().await;
+    move_base(&fx, "sibling-fix.txt");
+    seed(&fx, JOB, code_branch("api", "gating", Some(NODE))).await;
+    assert!(!base_is_in_branch(&fx));
+
+    let (status, answer) = post_merge_base(&fx, JOB, json!({ "branch": "api" })).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(fx.requests().await, 1);
+    fx.drain().await;
+    assert!(base_is_in_branch(&fx), "the base was merged in");
+}
+
+#[tokio::test]
+async fn a_branch_that_already_has_its_base_still_gets_a_409() {
+    const JOB: &str = "drv-resync-up-to-date";
+    let fx = Fixture::new().await;
+    seed(&fx, JOB, code_branch("api", "gating", Some(NODE))).await;
+    assert!(base_is_in_branch(&fx));
+
+    let (status, answer) = post_merge_base(&fx, JOB, json!({ "branch": "api" })).await;
+    assert_eq!(status, 409, "{answer}");
+    assert!(answer.to_string().contains("already contains"), "{answer}");
+    assert_eq!(fx.requests().await, 0);
+}
+
+#[tokio::test]
 async fn the_merge_base_route_refuses_what_it_cannot_merge() {
     const JOB: &str = "drv-resync-route-refused";
     let fx = Fixture::new().await;

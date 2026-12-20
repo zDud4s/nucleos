@@ -90,8 +90,8 @@ async fn merge_base(state: &AppState, id: &str, branch: &str) -> Result<Value, R
         Resync::NotHeld => Err(refuse(
             StatusCode::CONFLICT,
             format!(
-                "branch {branch} is not held on a red inherited from its base: there is nothing \
-                 to merge here. Do not run `git merge` yourself."
+                "branch {branch} is not held on a red inherited from its base and already contains \
+                 its base: there is nothing to merge here. Do not run `git merge` yourself."
             ),
         )),
     }

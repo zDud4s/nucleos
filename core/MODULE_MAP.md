@@ -1187,6 +1187,7 @@ the contract, not a snapshot.
 | `tree_job/driver/resync_tests.rs` | Test-only: the resync queued once, none while the base is red, no loop, re-gate after the merge and the conflict resolver, over a real repository. |
 | `tree_job/engine.rs` | Stub, not implemented yet (wave 5): the branch state machine and the grouping of branches by width and path overlap. |
 | `tree_job/failed_list.rs` | The failed tests of a red gate grouped by file for the fix leaf: the list the gate summary printed, else one built from test ids (30 named plus total, byte-capped). |
+| `tree_job/feature_fresh.rs` | Brings an existing feature branch up to date with the integration branch before a tree opens a branch from it, by fast-forward or a ref-only merge, refusing with a clear reason on a conflict. |
 | `tree_job/feature_ref.rs` | Makes sure a live tree's feature branch exists before the driver merges into it, recreating it from the integration branch when that loses nothing, else saying why not so the caller parks naming the missing ref. |
 | `tree_job/fence_scope.rs` | What the path fence counts against a branch: drops files identical to the default branch and formatter-only rewrites, lists shared append-only files, and decides when a small unowned out-of-path set is auto-widened. Pure helpers. |
 | `tree_job/final_verify.rs` | What the driver does with the queue's whole-tree verify at the landing tip: a red gate restarts the root node as a fix run carrying the failing tests, counted on the `Kind::FinalFix` ladder before the owner is asked. |

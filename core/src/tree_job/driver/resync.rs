@@ -40,7 +40,7 @@ pub(in crate::tree_job) enum Resync {
     Queued(i64),
     /// The branch already had the base tip: the hold is dropped and it is gated again.
     Contained,
-    /// The branch is not held on an inherited red, so nothing was done.
+    /// The branch is not held on an inherited red and already contains its base: nothing to do.
     NotHeld,
 }
 
@@ -148,16 +148,23 @@ async fn merge_base(state: &AppState, job: &mut TreeJob, name: &str) -> Result<R
     let Some(branch) = job.manifest.branches.get(name) else {
         return Err(format!("branch {name} is not in this tree"));
     };
-    if !inherited_wait::is_held(branch) {
-        return Ok(Resync::NotHeld);
-    }
-    if let Some(id) = stored_request_id(branch, REQUEST_KEY) {
+    // A branch that is not held is still merged when it is behind its base (a stale base, whatever
+    // the red). That merge leaves no record on the branch: the driver settles held branches only.
+    let held = inherited_wait::is_held(branch);
+    if held && let Some(id) = stored_request_id(branch, REQUEST_KEY) {
         return Ok(Resync::Queued(id));
     }
-    let git_branch = branch
-        .git_branch
-        .clone()
-        .ok_or_else(|| format!("branch {name} has no git branch"))?;
+    let Some(git_branch) = branch.git_branch.clone() else {
+        return if held {
+            Err(format!("branch {name} has no git branch"))
+        } else {
+            Ok(Resync::NotHeld)
+        };
+    };
+    // A branch with no git ref yet has nothing to be behind: a non-held one is left alone.
+    if !held && tip(job, &git_branch).await.is_err() {
+        return Ok(Resync::NotHeld);
+    }
     let worktree = branch.worktree.clone();
     let base = crate::tree_job::nesting::merge_target(&job.manifest, name)?;
     let sha = tip(job, &base).await?;
@@ -169,9 +176,15 @@ async fn merge_base(state: &AppState, job: &mut TreeJob, name: &str) -> Result<R
         &git_ref(&git_branch),
         deadline,
     )
-    .await
-    .map_err(|e| e.to_string())?;
-    set_extra(job, name, BASE_SHA_KEY, Some(json!(sha)));
+    .await;
+    // Not behind (or not checkable): nothing to merge, and nothing is recorded.
+    if !held && contained.as_ref().map_or(true, |contained| *contained) {
+        return Ok(Resync::NotHeld);
+    }
+    let contained = contained.map_err(|e| e.to_string())?;
+    if held {
+        set_extra(job, name, BASE_SHA_KEY, Some(json!(sha)));
+    }
     if contained {
         set_extra(job, name, inherited_wait::MARKER, None);
         persist(pool, job).await?;
@@ -199,8 +212,10 @@ async fn merge_base(state: &AppState, job: &mut TreeJob, name: &str) -> Result<R
                 .map_err(|e| e.to_string())?
         }
     };
-    set_extra(job, name, REQUEST_KEY, Some(json!(id)));
-    persist(pool, job).await?;
+    if held {
+        set_extra(job, name, REQUEST_KEY, Some(json!(id)));
+        persist(pool, job).await?;
+    }
     Ok(Resync::Queued(id))
 }
 
