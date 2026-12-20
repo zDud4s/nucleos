@@ -1010,6 +1010,61 @@ pub async fn flake_green(pool: &SqlitePool, project_id: &str, red_sha: &str) -> 
     Ok(true)
 }
 
+/// The recheck on `red_sha` ended without a verdict (errored, timed out, infra): the red is not
+/// confirmed, so it is cleared like a flake but NOT counted green (`last_green_sha` stays), nobody
+/// is told and no bisection starts. When the tip is the sha last attempted, `unmeasured_runs` earns
+/// it the one retry `unmeasured_retry_due` grants, so a fresh tip gate follows through the
+/// ordinary path. Refused (`false`) unless the project is in the flake-check phase for `red_sha`.
+pub async fn flake_unfinished(
+    pool: &SqlitePool,
+    project_id: &str,
+    red_sha: &str,
+) -> sqlx::Result<bool> {
+    let mut tx = crate::storage::begin_write(pool).await?;
+    let before = read_before(&mut tx, project_id).await?;
+    let done = sqlx::query(
+        "UPDATE postgate_state SET \
+             unmeasured_runs = CASE WHEN last_attempted_sha = red_sha \
+                 THEN unmeasured_runs + 1 ELSE unmeasured_runs END, \
+             red_groups = '[]', red_since_sha = NULL, \
+             red_phase = NULL, red_sha = NULL, red_base_sha = NULL, probe_sha = NULL, \
+             probe_request_id = NULL, probes = '[]', reported_sha = NULL, culprit_sha = NULL, \
+             candidates = '[]', also_suspect = '[]', \
+             updated_at = CURRENT_TIMESTAMP \
+         WHERE project_id = ? AND red_phase = 'flake_check' AND red_sha = ?",
+    )
+    .bind(project_id)
+    .bind(red_sha)
+    .execute(&mut *tx)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Ok(false);
+    }
+    crate::transition::record(
+        &mut *tx,
+        "postgate",
+        project_id,
+        Some("flake_check"),
+        "unfinished",
+        "gate_unfinished",
+        None,
+    )
+    .await?;
+    record_transition(
+        &mut tx,
+        project_id,
+        before.red,
+        Colour::Green,
+        Some(red_sha),
+        &[],
+        "unfinished",
+        before.reverted,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// The recheck on `red_sha` did not clear it: move to the bisection with no probes recorded.
 /// Refused (`false`) unless the project is in the flake-check phase for exactly that sha.
 pub async fn begin_bisect(
@@ -2489,6 +2544,36 @@ mod tests {
         assert_eq!(
             state_moves(&pool).await,
             ["running>flake_check:gate_red", "flake_check>green:flake"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_recheck_clears_the_red_without_a_green_and_earns_a_retry() {
+        let pool = crate::testdb::fresh_pool().await;
+        red_project(&pool, "g0", "r1").await;
+
+        // Wrong sha, wrong project, wrong phase: nothing changes.
+        let before = load(&pool, "p").await.unwrap();
+        assert!(!flake_unfinished(&pool, "p", "zzz").await.unwrap());
+        assert!(!flake_unfinished(&pool, "other", "r1").await.unwrap());
+        assert_eq!(load(&pool, "p").await.unwrap(), before);
+
+        assert!(flake_unfinished(&pool, "p", "r1").await.unwrap());
+        let s = load(&pool, "p").await.unwrap().unwrap();
+        assert_eq!(s.red_phase, None);
+        assert_eq!(s.red_sha, None);
+        assert!(s.red_groups.is_empty());
+        assert_eq!(s.red_since_sha, None);
+        assert_eq!(s.last_green_sha.as_deref(), Some("g0"), "not counted green");
+        assert_eq!(s.unmeasured_runs, 1);
+        assert!(s.unmeasured_retry_due("r1"));
+        assert!(!flake_unfinished(&pool, "p", "r1").await.unwrap());
+        assert_eq!(
+            state_moves(&pool).await,
+            [
+                "running>flake_check:gate_red",
+                "flake_check>unfinished:gate_unfinished"
+            ]
         );
     }
 

@@ -185,7 +185,7 @@ pub(super) async fn drop_revert(
         short(merge_sha),
         target = state.target
     );
-    revert::settle_failed_revert(
+    let step = revert::settle_failed_revert(
         pool,
         project_id,
         merge_sha,
@@ -193,7 +193,10 @@ pub(super) async fn drop_revert(
         format!("not reproduced: {note}"),
         incident::RevertEnd::Failed,
     )
-    .await
+    .await;
+    // After the settle: the failure marker needed the live row.
+    incident::close_not_reproduced(pool, project_id, note).await;
+    step
 }
 
 #[cfg(test)]

@@ -440,6 +440,20 @@ pub(super) async fn record_not_reproduced(
     row
 }
 
+/// The red did not reproduce at the culprit: master is not known to be red, so the `master-red`
+/// ticket is closed (resolved, with the note) instead of left open claiming it is.
+pub(super) async fn close_not_reproduced(pool: &sqlx::SqlitePool, project_id: &str, note: &str) {
+    let Some(row) = live_master_red(pool, project_id).await else {
+        return;
+    };
+    let note = format!("resolved: not reproduced: {note}");
+    if let Err(error) =
+        task_claims::store::done(pool, row.id, Closer::Resolved, &note, Utc::now()).await
+    {
+        tracing::warn!(incident = row.id, %error, "postgate: cannot close the incident");
+    }
+}
+
 /// The answer to "may the daemon revert now?".
 pub(super) enum RevertRight {
     /// The incident is the gate's (just claimed, or already its own).

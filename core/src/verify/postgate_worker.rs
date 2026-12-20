@@ -853,10 +853,10 @@ async fn handle_red(
         }
         let status = ticket.verdict.as_deref().unwrap_or("");
         if matches!(phase, RedPhase::FlakeCheck)
-            && verify_flaky::rerun_verdict(status) != Rerun::Flaky
+            && verify_flaky::rerun_verdict(status) == Rerun::Red
             && !state.red_superseded()
         {
-            // Confirmed: open the incident now, with what the failing units
+            // Confirmed (the tip gate and this recheck both failed): open the incident now, with what the failing units
             // named. A crash before `begin_bisect` repeats this on the next pass: the ticket is
             // still there.
             let failures = incident::failures_of_ticket(&ticket);
@@ -956,22 +956,34 @@ async fn settle(
     };
     match phase {
         RedPhase::FlakeCheck => {
-            // Only a pass clears the red. A recheck with no verdict proves nothing, so the
-            // original red stands and the bisection goes ahead.
-            if verify_flaky::rerun_verdict(status) == Rerun::Flaky {
-                match verify_postgate::flake_green(pool, project_id, sha).await {
+            // A pass clears the red; only a second `failed` confirms it. A recheck that ended
+            // without a verdict (errored, timed out) proves nothing either way: no incident, no
+            // bisection, and the tip is gated again through the unmeasured-retry path.
+            match verify_flaky::rerun_verdict(status) {
+                Rerun::Flaky => match verify_postgate::flake_green(pool, project_id, sha).await {
                     Ok(true) => {
                         watchdog::clear_gate_taint(project_id);
                         Step::Flaky(sha.to_owned())
                     }
                     Ok(false) => waiting(),
                     Err(error) => Step::Failed(format!("cannot record the flake: {error}")),
-                }
-            } else {
-                match verify_postgate::begin_bisect(pool, project_id, sha).await {
+                },
+                Rerun::Red => match verify_postgate::begin_bisect(pool, project_id, sha).await {
                     Ok(true) => Step::Confirmed(sha.to_owned()),
                     Ok(false) => waiting(),
                     Err(error) => Step::Failed(format!("cannot begin the bisection: {error}")),
+                },
+                Rerun::Inconclusive => {
+                    match verify_postgate::flake_unfinished(pool, project_id, sha).await {
+                        Ok(true) => Step::Abandoned {
+                            sha: sha.to_owned(),
+                            reason: "gate did not finish".to_owned(),
+                        },
+                        Ok(false) => waiting(),
+                        Err(error) => {
+                            Step::Failed(format!("cannot record the unfinished gate: {error}"))
+                        }
+                    }
                 }
             }
         }
@@ -2366,6 +2378,81 @@ mod tests {
         assert_eq!(count(&f.pool, "task_claims").await, 0);
     }
 
+    /// Ends every queued unit as `status` (no executor runs in these tests).
+    async fn end_queued_units(f: &Fixture, status: &str) {
+        sqlx::query(
+            "UPDATE verify_runs SET status = ?, finished_at = ?, output_tail = 'timeout' \
+             WHERE status = 'queued'",
+        )
+        .bind(status)
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_red_tip_whose_recheck_also_fails_opens_the_incident() {
+        let f = fixture(Some(GATE_ON)).await;
+        tick_until(&f, |s| matches!(s, Step::Started { .. })).await;
+        end_queued_units(&f, "failed").await;
+        tick_until(&f, |s| matches!(s, Step::Red { .. })).await;
+        tick_until(&f, |s| matches!(s, Step::Recheck { .. })).await;
+        end_queued_units(&f, "failed").await;
+        tick_until(&f, |s| matches!(s, Step::Confirmed(_))).await;
+
+        assert!(incident(&f).await.is_some(), "failed + failed is a red");
+    }
+
+    #[tokio::test]
+    async fn a_red_tip_whose_recheck_errors_is_not_red_and_is_gated_again() {
+        let f = fixture(Some(GATE_ON)).await;
+        tick_until(&f, |s| matches!(s, Step::Started { .. })).await;
+        end_queued_units(&f, "failed").await;
+        tick_until(&f, |s| matches!(s, Step::Red { .. })).await;
+        tick_until(&f, |s| matches!(s, Step::Recheck { .. })).await;
+        end_queued_units(&f, "errored").await;
+        let step = tick_until(&f, |s| matches!(s, Step::Abandoned { .. })).await;
+        assert!(
+            matches!(step, Step::Abandoned { ref reason, .. } if reason == "gate did not finish")
+        );
+
+        assert_eq!(
+            count(&f.pool, "task_claims").await,
+            0,
+            "no master-red ticket"
+        );
+        assert_eq!(units_by(&f.pool, "bisect").await, 0, "no bisection");
+        let s = verify_postgate::load(&f.pool, "alpha")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.red_phase, None);
+        assert!(s.red_groups.is_empty());
+        assert_eq!(s.last_green_sha, None, "not counted green either");
+        assert_eq!(s.unmeasured_runs, 1);
+
+        // The existing retry path gates the same tip once more.
+        let step = tick_until(&f, |s| matches!(s, Step::Started { .. })).await;
+        assert!(matches!(step, Step::Started { ref sha, .. } if *sha == f.tip));
+    }
+
+    #[tokio::test]
+    async fn an_errored_tip_gate_never_enters_red() {
+        let f = fixture(Some(GATE_ON)).await;
+        tick_until(&f, |s| matches!(s, Step::Started { .. })).await;
+        end_queued_units(&f, "errored").await;
+        tick_until(&f, |s| matches!(s, Step::Abandoned { .. })).await;
+
+        let s = verify_postgate::load(&f.pool, "alpha")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.red_phase, None);
+        assert!(s.red_groups.is_empty());
+        assert_eq!(count(&f.pool, "task_claims").await, 0);
+    }
+
     /// Every summary the feed holds, oldest first.
     async fn feed_summaries(pool: &sqlx::SqlitePool) -> Vec<String> {
         sqlx::query_scalar("SELECT summary FROM feed ORDER BY id")
@@ -2664,12 +2751,10 @@ mod tests {
         let step = repro::drop_revert(&f.ex, "alpha", &f.root, &state, "the step passed").await;
         assert!(matches!(step, Step::RevertFailed { .. }), "{step:?}");
         assert!(queue_rows(&f.pool).await.is_empty(), "no revert was queued");
-        let row = incident(&f).await.unwrap();
-        assert_eq!(
-            row.detail["not_reproduced"],
-            serde_json::json!("the step passed")
+        assert!(
+            incident(&f).await.is_none(),
+            "a red that did not reproduce leaves no open master-red ticket"
         );
-        assert_eq!(row.detail["revert_failed_for"], serde_json::json!(c3));
         assert!(
             feed_summaries(&f.pool)
                 .await
