@@ -417,3 +417,25 @@ async fn a_deleted_configured_topic_is_never_recreated() {
     assert_eq!(sends(&state).await.len(), 2);
     assert_eq!(notices(&state).await, 1);
 }
+
+#[tokio::test]
+async fn a_transient_creation_failure_retries_without_a_notice_or_a_state_change() {
+    let state = primed(ChannelConfig::default()).await;
+    hello(&state, true).await;
+    let (first, _) = creations(&state).await[0].clone();
+    let transient = contract::Ack::Failed {
+        failed: contract::Failure {
+            retryable: true,
+            retry_after_ms: Some(1000),
+            reason: "network".to_owned(),
+        },
+    };
+    ack(&state, first, transient).await;
+
+    assert_eq!(creations(&state).await.len(), 5);
+    assert_eq!(
+        topic(&state, "trabalho").await,
+        ("creating".to_owned(), None)
+    );
+    assert_eq!(notices(&state).await, 0);
+}
