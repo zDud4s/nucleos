@@ -1002,6 +1002,31 @@ if [ "$target" = core ] || [ "$target" = all ]; then
     echo "core: gating only $gate_crates"
   fi
 
+  # Cheap repo checks first: pure Python, about a second each, and a red one (an over-long
+  # MODULE_MAP row, a comment that narrates history) would otherwise be found only after the
+  # half-hour cargo steps. A red one stops the group here: `run` skips every later step, so cargo
+  # never starts. NUCLEOS_GATE_KEEP_GOING=1 still runs the rest. The hooks group skips the two
+  # checks when this pre-step already ran them (`cheap_checks_done`). No python: nothing here, and
+  # the hooks group reports it.
+  cheap_checks_done=""
+  cheap_py=""
+  for candidate in python3 python; do
+    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c "" >/dev/null 2>&1; then
+      cheap_py="$candidate"
+      break
+    fi
+  done
+  if [ -n "$cheap_py" ]; then
+    run "core: cheap check: repo invariants" . "$cheap_py" scripts/check_invariants.py
+    run "core: cheap check: comment history" . "$cheap_py" scripts/comment_history.py
+    cheap_checks_done=1
+    if [ -n "$failures" ] && [ "${NUCLEOS_GATE_KEEP_GOING:-0}" != 1 ]; then
+      printf 'fail fast: cheap repo check red, so no cargo step starts\n' >&2
+      [ -z "${failures##*invariants*}" ] && printf 'fail fast: repo invariants\n' >&2
+      [ -z "${failures##*comment history*}" ] && printf 'fail fast: comment history\n' >&2
+    fi
+  fi
+
   run "core: fmt"    . cargo fmt --all -- --check
   # `cargo fmt` compiles nothing and takes no --target-dir, so it needs no flag.
   gate_build_args check,test
@@ -1239,7 +1264,7 @@ if [ "$target" = hooks ] || [ "$target" = all ]; then
     run "docs: refs tests"  . "$py" scripts/test-docs-refs.py
     run "docs: refs"        . "$py" scripts/docs_refs.py
     run "comments: history tests" . "$py" scripts/test-comment-history.py
-    run "comments: history" . "$py" scripts/comment_history.py
+    if [ -z "${cheap_checks_done:-}" ]; then run "comments: history" . "$py" scripts/comment_history.py; fi
     run "gates: warm seed" . "$py" scripts/test-gate-seed.py
     run "gates: build slot" . "$py" scripts/test-build-slot.py
     run "gates: sandbox group" . "$py" scripts/tests/test_gates_sandbox_group.py
@@ -1258,7 +1283,7 @@ if [ "$target" = hooks ] || [ "$target" = all ]; then
     run "repo: invariants"  . "$py" scripts/test-check-invariants.py
     # The checkout itself, not just the checker's unit tests: a duplicate, unsorted or dangling
     # module map row fails here before it reaches master.
-    run "repo: invariants (checkout)" . "$py" scripts/check_invariants.py
+    if [ -z "${cheap_checks_done:-}" ]; then run "repo: invariants (checkout)" . "$py" scripts/check_invariants.py; fi
     run "repo: module map fix" . "$py" scripts/test-fix-module-map.py
     # The published pages carry no spec reference; core/MODULE_MAP.md is one of them and a change
     # to it selects this group. Needs only node and git (the manifest has no dependencies), so it
