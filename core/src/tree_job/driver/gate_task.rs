@@ -14,6 +14,14 @@ fn gating() -> &'static StdMutex<HashSet<(String, String)>> {
     GATING.get_or_init(Default::default)
 }
 
+/// Whether a gate task is running in this process for the `(job, branch)` pair.
+pub(in crate::tree_job) fn in_flight(job_id: &str, branch: &str) -> bool {
+    gating()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&(job_id.to_owned(), branch.to_owned()))
+}
+
 /// Frees the `(job, branch)` pair when the gate task ends, however it ends.
 struct GateGuard((String, String));
 

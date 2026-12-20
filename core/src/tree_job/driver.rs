@@ -53,6 +53,7 @@ use crate::state::AppState;
 use crate::tree_cost::budget::{self as tree_budget, Permit};
 use crate::verify::ScopeVerdict;
 use crate::work_nodes::{self, CLOSE_STATUSES, CloseArgs, NodeLimits};
+pub(super) use gate_task::in_flight as gate_in_flight;
 use gate_task::spawn_gate;
 
 mod catchup;

@@ -496,8 +496,11 @@ const TOP_EXTRA_GRACE_SECS: i64 = 30 * 60;
 ///
 /// - a root or branch top with no final report and a stored launch is started again under
 ///   `orphan-dead-{run}` (the budget gate is honoured);
-/// - a branch top whose final report nothing consumed, or whose relaunch left it dead again, is
-///   parked with a question for the owner;
+/// - a branch top with a final report is left alone while its gate is in flight (state "gating",
+///   "green", or "building"/"fixing"/"reviewing", where the driver starts the gate itself, or a
+///   gate task running here);
+/// - a branch top whose final report nothing consumed (e.g. "red"), or whose relaunch left it dead
+///   again, is parked with a question for the owner;
 /// - a leaf, or a node with no stored launch, fails and the owner is asked why.
 async fn settle_dead_run(
     state: &AppState,
@@ -532,8 +535,14 @@ async fn settle_dead_run(
             return Ok(());
         };
         // The report is recorded and the branch is in the gate's hands (queued or running) or
-        // waits for its merge: the driver takes it from here, nothing is wrong.
-        if matches!(branch.state.as_str(), "gating" | "green") {
+        // waits for its merge: the driver takes it from here, nothing is wrong. A branch still
+        // "building"/"fixing"/"reviewing" is where the driver starts the gate itself on a done
+        // report (it keeps that state while the gate runs, possibly hours in the broker queue).
+        if matches!(
+            branch.state.as_str(),
+            "gating" | "green" | "building" | "fixing" | "reviewing"
+        ) || super::driver::gate_in_flight(&job.id, &branch.name)
+        {
             return Ok(());
         }
         let why = format!(
@@ -1329,7 +1338,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_dead_run_with_a_report_and_the_gate_in_flight_raises_no_decision_and_no_relaunch() {
-        for branch_state in ["gating", "green"] {
+        for branch_state in ["gating", "green", "building", "fixing", "reviewing"] {
             let state = state().await;
             seed_dead_run(&state, branch_state, true).await;
 
@@ -1342,6 +1351,16 @@ mod tests {
                 "{branch_state}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_dead_run_with_a_report_on_a_state_nothing_acts_on_still_raises_a_decision() {
+        let state = state().await;
+        seed_dead_run(&state, "red", true).await;
+
+        sweep(&state).await;
+
+        assert!(open_decisions(&state).await > 0);
     }
 
     #[tokio::test]
