@@ -156,6 +156,18 @@ impl Report {
     }
 }
 
+/// The daemon rewrites a handoff with [`render_handoff`], which drops a header line or a section it
+/// does not know; a declaration found only there is repeated under the decisions so it survives.
+fn keep_red_expected(report: &mut Report, text: &str) {
+    let declared = parse_red_expected(text);
+    let kept = report.red_expected();
+    if declared.iter().any(|name| !kept.contains(name)) {
+        report
+            .decisions
+            .push(format!("red_expected: [{}]", declared.join(", ")));
+    }
+}
+
 /// The names on every `red_expected: [a, b]` line of `text`, without repeats. The line may be a
 /// bullet and may be wrapped in backticks, and so may each name.
 fn parse_red_expected(text: &str) -> Vec<String> {
@@ -261,18 +273,6 @@ fn render_evidence(report: &Report) -> String {
     }
     let lines: Vec<String> = report.evidence.iter().map(render_evidence_line).collect();
     format!("## Evidence\n{}\n\n", bullets(&lines))
-}
-
-/// The daemon rewrites a handoff with [`render_handoff`], which drops a header line or a section it
-/// does not know; a declaration found only there is repeated under the decisions so it survives.
-fn keep_red_expected(report: &mut Report, text: &str) {
-    let declared = parse_red_expected(text);
-    let kept = report.red_expected();
-    if declared.iter().any(|name| !kept.contains(name)) {
-        report
-            .decisions
-            .push(format!("red_expected: [{}]", declared.join(", ")));
-    }
 }
 
 /// The problem text for a root leaf that closes `done` on a spec with criteria and no evidence.
