@@ -829,7 +829,7 @@ def test_exec() -> None:
         log = git_out(repo, "log", "-1", "--format=%s%n%b", "wave/7/a")
         check("a_finished_unit_is_committed_on_its_branch_without_a_trailer",
               isinstance(first, dict) and first["outcome"] == "done"
-              and log.splitlines()[0] == "chore(wave): wave 7 unit a" and "co-authored-by" not in log.lower()
+              and log.splitlines()[0] == "chore(wave): run wave 7 unit a" and "co-authored-by" not in log.lower()
               and git_out(repo, "show", "wave/7/a:a.txt").strip() == "a", repr((first, log)))
         saved = we.read_state(path)
         check("claude_usage_reaches_the_state_and_the_row",
@@ -1002,7 +1002,7 @@ def test_consolidate_lands() -> None:
         # Mutation M33: in consolidate, take the done units in manifest order (iterate
         # `state["units"]`) instead of sorted.
         check("units_merge_one_at_a_time_in_unit_id_order",
-              len(subjects) >= 2 and subjects[1] == "chore(wave): wave 7 unit a", repr(subjects))
+              len(subjects) >= 2 and subjects[1] == "chore(wave): run wave 7 unit a", repr(subjects))
         check("consolidate_lands_done_units_and_returns_the_rest",
               isinstance(result, dict) and result["landed"] == ["a", "b"] and result["pending"] == ["c"],
               repr(result))

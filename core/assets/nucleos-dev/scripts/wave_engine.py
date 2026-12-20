@@ -421,7 +421,7 @@ def snapshot_base(root: Path, wave_id: int) -> tuple[str, str]:
     """(base commit, base tree). The RED tests are uncommitted in the controller's tree, so
     HEAD alone would hand every unit a tree without them."""
     tree = snapshot_tree(root)
-    commit = git(root, "commit-tree", tree, "-p", "HEAD", "-m", f"wave {wave_id} base").strip()
+    commit = git(root, "commit-tree", tree, "-p", "HEAD", "-m", f"chore(wave): snapshot base of wave {wave_id}").strip()
     return commit, tree
 
 
@@ -974,7 +974,7 @@ def commit_unit(worktree: Path, wave_id: int, unit_id: str) -> None:
     if not paths:
         return
     git(worktree, "add", "--", *paths)
-    git(worktree, "commit", "-q", "-m", f"chore(wave): wave {wave_id} unit {unit_id}")
+    git(worktree, "commit", "-q", "-m", f"chore(wave): run wave {wave_id} unit {unit_id}")
 
 
 def finish_unit(*, worktree: Path, base: str, owned: list[str], packet: Path, wave_id: int,
