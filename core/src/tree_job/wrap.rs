@@ -1540,7 +1540,7 @@ mod tests {
             .unwrap();
         tick(&state).await;
 
-        assert_eq!(launches(&state, NODE, "died-").await, 1, "retried");
+        assert_eq!(launches(&state, NODE, "orphan-dead-").await, 1, "retried");
         let (branch, asked) = parked_and_asked(&state).await;
         assert_eq!(branch, "building", "{asked:?}");
     }

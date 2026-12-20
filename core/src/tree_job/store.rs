@@ -1080,7 +1080,7 @@ mod tests {
         parked.manifest.park = Some(serde_json::json!({"needs": "a decision"}));
         save(&pool, &parked).await.unwrap();
         let open = store_job(&pool, "job-open", "open", CREATED).await;
-        seed_run(&pool, DEAD_RUN, "interrupted").await;
+        seed_run(&pool, DEAD_RUN, "failed").await;
         seed_node(
             &pool,
             "node-dead",
@@ -1111,10 +1111,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resume_all_fails_a_running_node_whose_run_was_interrupted_and_spares_a_live_one() {
+    async fn resume_all_fails_a_running_node_whose_run_failed_and_spares_a_live_one() {
         let pool = crate::testdb::fresh_pool().await;
         store_job(&pool, "job-1", "open", CREATED).await;
-        seed_run(&pool, DEAD_RUN, "interrupted").await;
+        seed_run(&pool, DEAD_RUN, "failed").await;
         seed_run(&pool, LIVE_RUN, "running").await;
         seed_node(&pool, "node-dead", "running", Some("job-1"), Some(DEAD_RUN)).await;
         seed_node(&pool, "node-live", "running", Some("job-1"), Some(LIVE_RUN)).await;
@@ -1131,7 +1131,7 @@ mod tests {
         let pool = crate::testdb::fresh_pool().await;
         store_job(&pool, "job-1", "open", CREATED).await;
         store_job(&pool, "job-2", "parked", LATER).await;
-        seed_run(&pool, DEAD_RUN, "interrupted").await;
+        seed_run(&pool, DEAD_RUN, "failed").await;
         seed_node(&pool, "node-dead", "running", Some("job-1"), Some(DEAD_RUN)).await;
         seed_node(&pool, "node-waiting", "running", Some("job-1"), None).await;
         reserve(&pool, "node-waiting", "key-1").await;

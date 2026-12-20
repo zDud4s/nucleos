@@ -125,7 +125,11 @@ pub(super) const WATCHDOG_PREFIX: &str = "watchdog-";
 /// The relaunch after the weekly quota reset (`wrap`); it replays the prompt like the
 /// transient one and spends no allowance.
 pub(super) const QUOTA_PREFIX: &str = "quota-";
-const RESUME_PREFIX: &str = "resume-";
+pub(super) const RESUME_PREFIX: &str = "resume-";
+/// What every decision about a run a daemon restart cut says, and what [`node_waiting_on`] keys on.
+pub(super) const RESTART_MARK: &str = "interrupted by a daemon restart";
+/// The relaunch of a node whose run ended with nothing closing it (the watchdog's `settle_dead_run`).
+pub(super) const ORPHAN_DEAD_PREFIX: &str = "orphan-dead-";
 const SUFFIXED_KEY_PREFIXES: [&str; 10] = [
     QUOTA_PREFIX,
     WRAP_PREFIX,
@@ -224,6 +228,20 @@ pub(super) async fn run_is_live(pool: &SqlitePool, run_id: &str) -> Result<bool,
     Ok(status.is_some_and(|status| LIVE_RUN_STATUSES.contains(&status.as_str())))
 }
 
+/// The status of the run row, `None` when the id is not a run or the row is gone.
+pub(super) async fn run_status(
+    pool: &SqlitePool,
+    run_id: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let Ok(run_number) = run_id.parse::<i64>() else {
+        return Ok(None);
+    };
+    sqlx::query_scalar("SELECT status FROM runs WHERE id = ?")
+        .bind(run_number)
+        .fetch_optional(pool)
+        .await
+}
+
 /// True when the run's row says it ended in a terminal state other than `interrupted`.
 async fn run_ended_for_good(pool: &SqlitePool, run_id: &str) -> Result<bool, sqlx::Error> {
     let Ok(run_number) = run_id.parse::<i64>() else {
@@ -281,7 +299,9 @@ const CONTINUING_PREFIXES: [&str; 3] = [FIX_PREFIX, RESCUE_PREFIX, WRAP_PREFIX];
 /// key, and `died-` too, because the sweep's first tick runs alongside the boot relaunch and the one
 /// that wins names the key. [`resumable_session`] still starts a failed run cold.
 fn resumes_interrupted(key: &str) -> bool {
-    key.starts_with(RESUME_PREFIX) || key.starts_with(DIED_PREFIX)
+    key.starts_with(RESUME_PREFIX)
+        || key.starts_with(DIED_PREFIX)
+        || key.starts_with(ORPHAN_DEAD_PREFIX)
 }
 
 /// What a continued fix, rescue or wrap session is told before the relaunch's own sentence.
@@ -810,7 +830,45 @@ async fn node_waiting_on(pool: &SqlitePool, decision_id: &str) -> Option<String>
                 .and_then(Value::as_str)
                 == Some(decision_id)
     });
-    waits.then_some(node_id)
+    if waits {
+        return Some(node_id);
+    }
+    // A restart decision whose park is gone (healed, or the branch moved on) must not strand the
+    // node: it is still `running` with a dead run, so the answer starts it again.
+    restart_orphan_waits(pool, &job, &decision.question, &node_id)
+        .await
+        .then_some(node_id)
+}
+
+/// Whether `question` is a restart decision (see [`RESTART_MARK`]) about `node_id`, a still
+/// `running` node of an unfinished job whose branch, if any, has not ended and is not parked on
+/// another decision.
+async fn restart_orphan_waits(
+    pool: &SqlitePool,
+    job: &store::TreeJob,
+    question: &str,
+    node_id: &str,
+) -> bool {
+    if !question.contains(RESTART_MARK) || job.state == super::model::JOB_TERMINAL_STATE {
+        return false;
+    }
+    let branch_blocks = job.manifest.branches.values().any(|branch| {
+        branch.node_id.as_deref() == Some(node_id)
+            && (branch.state == PARKED
+                || matches!(branch.state.as_str(), "merged" | "dropped" | "done"))
+    });
+    if branch_blocks {
+        return false;
+    }
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM work_nodes WHERE id = ? AND tree_job_id = ?")
+            .bind(node_id)
+            .bind(&job.id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    status.as_deref() == Some("running")
 }
 
 /// Answers a decision and, when that put a parked branch back to work and its node has no live

@@ -387,6 +387,22 @@ pub async fn reconcile_running(pool: &SqlitePool) -> Result<Vec<String>, NodeRun
         {
             continue;
         }
+        // A leaf whose run the daemon's restart cut is resumed once by the watchdog, which fails
+        // the node itself when that is not possible: it is not failed here first.
+        if status.as_deref() == Some("interrupted")
+            && jobs.get(&job_id).is_some_and(|job| {
+                job.as_ref().is_some_and(|job| {
+                    job.state != JOB_TERMINAL_STATE
+                        && !job
+                            .manifest
+                            .branches
+                            .values()
+                            .any(|branch| branch.node_id.as_deref() == Some(id.as_str()))
+                })
+            })
+        {
+            continue;
+        }
         let now = chrono::Utc::now().to_rfc3339();
         let summary = format!("run {run_id} is no longer live; the node cannot still be running");
         let changed = sqlx::query(
@@ -1153,9 +1169,9 @@ mod tests {
     // ----- reconcile_running -----
 
     #[tokio::test]
-    async fn reconcile_fails_a_running_node_whose_run_was_interrupted() {
+    async fn reconcile_fails_a_running_node_whose_run_failed() {
         let pool = pool_with_job().await;
-        seed_run(&pool, DEAD_RUN, "interrupted").await;
+        seed_run(&pool, DEAD_RUN, "failed").await;
         seed_node(&pool, "node-1", "running", Some(JOB), Some(DEAD_RUN)).await;
 
         assert_eq!(reconciled(&pool).await, ["node-1"]);
@@ -1163,10 +1179,28 @@ mod tests {
         assert_failed_naming_run(&pool, "node-1", DEAD_RUN).await;
     }
 
+    /// A leaf cut by a restart is the watchdog's to resume once, so boot does not fail it; once its
+    /// job is finished nothing will resume it and it fails like any other dead node.
+    #[tokio::test]
+    async fn reconcile_spares_a_leaf_whose_run_a_restart_interrupted_while_its_job_is_unfinished() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_run(&pool, DEAD_RUN, "interrupted").await;
+        seed_job(&pool, JOB, "open", &[]).await;
+        seed_job(&pool, "job-2", JOB_TERMINAL_STATE, &[]).await;
+        seed_node(&pool, "leaf", "running", Some(JOB), Some(DEAD_RUN)).await;
+        seed_node(&pool, "leaf-2", "running", Some("job-2"), Some(DEAD_RUN)).await;
+        let before = node_row(&pool, "leaf").await;
+
+        assert_eq!(reconciled(&pool).await, ["leaf-2"]);
+
+        assert_eq!(node_row(&pool, "leaf").await, before);
+        assert_failed_naming_run(&pool, "leaf-2", DEAD_RUN).await;
+    }
+
     #[tokio::test]
     async fn a_node_whose_run_died_gets_the_daemon_close_entry() {
         let pool = pool_with_job().await;
-        seed_run(&pool, DEAD_RUN, "interrupted").await;
+        seed_run(&pool, DEAD_RUN, "failed").await;
         seed_node(&pool, "node-1", "running", Some(JOB), Some(DEAD_RUN)).await;
 
         assert_eq!(reconciled(&pool).await, ["node-1"]);
@@ -1335,7 +1369,8 @@ mod tests {
         for (_, node) in &names {
             seed_node(&pool, node, "running", Some(JOB), Some(DEAD_RUN)).await;
         }
-        seed_node(&pool, "leaf", "running", Some(JOB), Some(DEAD_RUN)).await;
+        seed_run(&pool, 9002, "failed").await;
+        seed_node(&pool, "leaf", "running", Some(JOB), Some(9002)).await;
 
         assert_eq!(reconciled(&pool).await, ["leaf"]);
 
@@ -1379,14 +1414,15 @@ mod tests {
             Some(DEAD_RUN),
         )
         .await;
-        seed_node(&pool, "leaf", "running", Some(JOB), Some(DEAD_RUN)).await;
+        seed_run(&pool, 9002, "failed").await;
+        seed_node(&pool, "leaf", "running", Some(JOB), Some(9002)).await;
         let before = node_row(&pool, "job-1-root").await;
 
         assert_eq!(reconciled(&pool).await, ["job-2-root", "leaf"]);
 
         assert_eq!(node_row(&pool, "job-1-root").await, before);
         assert_failed_naming_run(&pool, "job-2-root", DEAD_RUN).await;
-        assert_failed_naming_run(&pool, "leaf", DEAD_RUN).await;
+        assert_failed_naming_run(&pool, "leaf", 9002).await;
     }
 
     /// Once the branch is `merged` or `dropped` the
@@ -1437,7 +1473,7 @@ mod tests {
     #[tokio::test]
     async fn reconcile_a_second_time_returns_nothing_and_changes_nothing() {
         let pool = pool_with_job().await;
-        seed_run(&pool, DEAD_RUN, "interrupted").await;
+        seed_run(&pool, DEAD_RUN, "failed").await;
         seed_node(&pool, "node-1", "running", Some(JOB), Some(DEAD_RUN)).await;
         assert_eq!(reconciled(&pool).await, ["node-1"]);
         let before = node_row(&pool, "node-1").await;

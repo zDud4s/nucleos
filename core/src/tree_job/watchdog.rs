@@ -27,7 +27,10 @@ use super::decisions;
 use super::engine::branch_node_may_close;
 use super::ladder::{self, AutonomyLimits, Kind, Spent, Step};
 use super::model::JOB_TERMINAL_STATE;
-use super::open::{latest_launch, relaunch_node, run_is_live};
+use super::open::{
+    DIED_PREFIX, ORPHAN_DEAD_PREFIX, RESUME_PREFIX, latest_launch, relaunch_node, run_is_live,
+    successor_key,
+};
 use super::relaunch::{BudgetGate, budget_gate, refusal_question};
 use super::store;
 
@@ -492,6 +495,18 @@ async fn fail_leaf(pool: &SqlitePool, node_id: &str, reason: &str) -> Result<(),
 /// transient backoff is half an hour.
 const TOP_EXTRA_GRACE_SECS: i64 = 30 * 60;
 
+async fn has_launch_key(pool: &sqlx::SqlitePool, node_id: &str, key: &str) -> Result<bool, String> {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM tree_transitions WHERE node_id = ? AND transition = 'launch' AND key = ?",
+    )
+    .bind(node_id)
+    .bind(key)
+    .fetch_one(pool)
+    .await
+    .map(|n| n > 0)
+    .map_err(|e| e.to_string())
+}
+
 /// Acts, once per dead run, on a running node whose `run_id` ended and that nothing closed:
 ///
 /// - a root or branch top with no final report and a stored launch is started again under
@@ -515,10 +530,6 @@ async fn settle_dead_run(
     if Utc::now() < super::wrap::run_ended_at(pool, run_id).await + Duration::seconds(grace) {
         return Ok(());
     }
-    if !top {
-        let why = format!("its run {run_id} ended and the leaf was never closed");
-        return end_and_ask(pool, job, node_id, &why, true).await;
-    }
     let report: Option<String> = sqlx::query_scalar(
         "SELECT result FROM tree_transitions WHERE node_id = ? AND transition = 'report' AND key = ?",
     )
@@ -527,9 +538,33 @@ async fn settle_dead_run(
     .fetch_optional(pool)
     .await
     .map_err(|e| e.to_string())?;
-    let final_report = matches!(report.as_deref(), Some("done" | "blocked" | "failed"))
-        || super::driver::has_standing_done_report(pool, node_id).await?;
-    if final_report {
+    let own_final = matches!(report.as_deref(), Some("done" | "blocked" | "failed"));
+    // A run the daemon's restart cut, with no final report of its own, is resumed whatever the
+    // node's role: an earlier run's standing report says nothing about this one.
+    let restart = !own_final
+        && super::relaunch::run_status(pool, run_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .as_deref()
+            == Some("interrupted")
+        // A `died-{run}` link already answered this run's death: the old path owns it.
+        && !has_launch_key(pool, node_id, &format!("{DIED_PREFIX}{run_id}")).await?;
+    if !top && !restart {
+        let why = format!("its run {run_id} ended and the leaf was never closed");
+        return end_and_ask(pool, job, node_id, &why, true).await;
+    }
+    let standing = top && super::driver::has_standing_done_report(pool, node_id).await?;
+    if restart {
+        // The gate or the merge is in the driver's hands, and a root that reported waits for the
+        // landing: the cut run is not what they wait on.
+        let driven = match branch {
+            Some(branch) => matches!(branch.state.as_str(), "gating" | "green"),
+            None => top && standing,
+        };
+        if driven {
+            return Ok(());
+        }
+    } else if own_final || standing {
         // The root stays running after its report until the driver lands the job.
         let Some(branch) = branch else {
             return Ok(());
@@ -573,13 +608,44 @@ async fn settle_dead_run(
     .await
     .map_err(|e| e.to_string())?;
     let hold = Duration::seconds(TOP_EXTRA_GRACE_SECS);
-    if newest_link
-        .and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
-        .is_some_and(|at| Utc::now() < at.with_timezone(&Utc) + hold)
+    // A restart cut is not a chain `wrap` spaces out; the successor key below bounds it to one.
+    if !restart
+        && newest_link
+            .and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
+            .is_some_and(|at| Utc::now() < at.with_timezone(&Utc) + hold)
     {
         return Ok(());
     }
-    let key = format!("orphan-dead-{run_id}");
+    if restart {
+        // Resumed once: a run that itself began as a restart relaunch and was cut again raises the
+        // decision instead of looping.
+        let began_as: Option<String> = sqlx::query_scalar(
+            "SELECT key FROM tree_transitions WHERE node_id = ? AND transition = 'launch' AND result = ?",
+        )
+        .bind(node_id)
+        .bind(run_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        if began_as.is_some_and(|key| {
+            [ORPHAN_DEAD_PREFIX, RESUME_PREFIX, DIED_PREFIX]
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+        }) {
+            let why = format!(
+                "its run {run_id} was interrupted by a daemon restart again after a restart had already resumed it once"
+            );
+            return end_and_ask(pool, job, node_id, &why, !top).await;
+        }
+    }
+    let key = successor_key(
+        pool,
+        node_id,
+        run_id,
+        &format!("{ORPHAN_DEAD_PREFIX}{run_id}"),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     let tried: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM tree_transitions WHERE node_id = ? AND transition = 'launch' AND key = ?",
     )
@@ -589,8 +655,14 @@ async fn settle_dead_run(
     .await
     .map_err(|e| e.to_string())?;
     if tried > 0 {
-        let why = format!("its run {run_id} ended and the relaunch did not keep it alive");
-        return end_and_ask(pool, job, node_id, &why, false).await;
+        let why = if restart {
+            format!(
+                "its run {run_id} was interrupted by a daemon restart and the relaunch did not keep it alive"
+            )
+        } else {
+            format!("its run {run_id} ended and the relaunch did not keep it alive")
+        };
+        return end_and_ask(pool, job, node_id, &why, !top).await;
     }
     match budget_gate(pool, node_id).await {
         BudgetGate::Open => {}
@@ -1380,6 +1452,219 @@ mod tests {
         sweep(&state).await;
 
         assert!(open_decisions(&state).await > 0);
+    }
+
+    async fn seed_run_row(state: &AppState, id: i64, status: &str) {
+        sqlx::query(
+            "INSERT INTO runs (id, prompt, status, created_at, completed_at) \
+             VALUES (?, 'p', ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(status)
+        .bind(OLD)
+        .bind(OLD)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn seed_transition(state: &AppState, node: &str, kind: &str, key: &str, result: &str) {
+        sqlx::query(
+            "INSERT INTO tree_transitions (node_id, transition, key, result, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(node)
+        .bind(kind)
+        .bind(key)
+        .bind(result)
+        .bind(OLD)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn questions(state: &AppState) -> Vec<String> {
+        sqlx::query_scalar("SELECT question FROM decisions WHERE tree_id = ?")
+            .bind(JOB)
+            .fetch_all(&state.pool)
+            .await
+            .unwrap()
+    }
+
+    /// A leaf whose run a restart interrupted resumes on its own, once, with no decision.
+    #[tokio::test]
+    async fn a_leaf_whose_run_a_restart_interrupted_is_relaunched_without_a_decision() {
+        let state = state().await;
+        seed_node(&state, None).await;
+        seed_leaf(&state, Some(71), OLD).await;
+        seed_run_row(&state, 71, "interrupted").await;
+        save_leaf_launch(&state).await;
+
+        sweep(&state).await;
+
+        let (status, run, _) = leaf_row(&state).await;
+        assert_eq!(status, "running");
+        assert!(run.is_some_and(|run| run != "71"), "a new run");
+        let launches: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tree_transitions WHERE node_id = ? AND transition = 'launch' \
+             AND key = 'orphan-dead-71'",
+        )
+        .bind(LEAF)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(launches, 1);
+        assert!(questions(&state).await.is_empty());
+    }
+
+    /// An earlier run's `done` report must not make a restart-cut run read as "a final report that
+    /// nothing acted on".
+    #[tokio::test]
+    async fn a_branch_node_cut_by_a_restart_after_an_earlier_report_is_relaunched() {
+        let state = state().await;
+        seed_dead_run(&state, "fixing", false).await;
+        sqlx::query("UPDATE runs SET status = 'interrupted' WHERE id = 61")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        seed_transition(&state, NODE, "report", "60", "done").await;
+
+        sweep(&state).await;
+
+        assert_ne!(node_run(&state).await.as_deref(), Some("61"));
+        assert_eq!(open_decisions(&state).await, 0);
+    }
+
+    /// The report of the cut run itself still counts: nothing is relaunched over it.
+    #[tokio::test]
+    async fn a_branch_node_cut_by_a_restart_after_its_own_final_report_still_asks() {
+        let state = state().await;
+        seed_dead_run(&state, "fixing", true).await;
+        sqlx::query("UPDATE runs SET status = 'interrupted' WHERE id = 61")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        sweep(&state).await;
+
+        assert_eq!(node_run(&state).await.as_deref(), Some("61"));
+        assert!(questions(&state).await[0].contains("final report"));
+    }
+
+    /// Resumed once: the relaunched run cut again raises a decision that names the restart.
+    #[tokio::test]
+    async fn a_run_cut_again_after_a_restart_relaunch_raises_a_restart_decision() {
+        let state = state().await;
+        seed_node(&state, None).await;
+        seed_leaf(&state, Some(72), OLD).await;
+        seed_run_row(&state, 72, "interrupted").await;
+        save_leaf_launch(&state).await;
+        seed_transition(&state, LEAF, "launch", "orphan-dead-71", "72").await;
+
+        sweep(&state).await;
+
+        let questions = questions(&state).await;
+        assert_eq!(questions.len(), 1);
+        assert!(questions[0].contains("interrupted by a daemon restart again"));
+        assert!(!questions[0].contains("final report"));
+        assert_eq!(leaf_row(&state).await.0, "failed");
+        assert_eq!(leaf_row(&state).await.1.as_deref(), Some("72"));
+    }
+
+    /// Nothing is resumed in a finished job.
+    #[tokio::test]
+    async fn a_restart_cut_leaf_of_a_finished_job_is_not_relaunched() {
+        let state = state().await;
+        seed_node(&state, None).await;
+        seed_leaf(&state, Some(71), OLD).await;
+        seed_run_row(&state, 71, "interrupted").await;
+        save_leaf_launch(&state).await;
+        let mut job = store::load(&state.pool, JOB).await.unwrap().unwrap();
+        job.state = JOB_TERMINAL_STATE.to_owned();
+        store::update(&state.pool, &job).await.unwrap();
+
+        sweep(&state).await;
+
+        assert_eq!(leaf_row(&state).await.1.as_deref(), Some("71"));
+        assert!(questions(&state).await.is_empty());
+    }
+
+    /// An open restart decision on the branch top, as the watchdog words it, with no park behind it.
+    async fn seed_restart_decision(state: &AppState) -> String {
+        sqlx::query(
+            "INSERT INTO decisions (id, tree_id, node_id, question, answer, origin, at, status) \
+             VALUES ('d-restart', ?, ?, ?, NULL, 'agent', ?, 'open')",
+        )
+        .bind(JOB)
+        .bind(NODE)
+        .bind(
+            "Node wd-node was still running but its run 61 was interrupted by a daemon restart \
+             and the relaunch did not keep it alive. The watchdog left it; decide how to continue.",
+        )
+        .bind(OLD)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        "d-restart".to_owned()
+    }
+
+    async fn seed_cut_branch_node(state: &AppState, branch_state: &str) {
+        seed_dead_run(state, "fixing", false).await;
+        sqlx::query("UPDATE runs SET status = 'interrupted' WHERE id = 61")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let mut job = store::load(&state.pool, JOB).await.unwrap().unwrap();
+        job.manifest.branches.get_mut("branch").unwrap().state = branch_state.to_owned();
+        store::update(&state.pool, &job).await.unwrap();
+    }
+
+    /// An answered restart decision starts the node even when no park record names it.
+    #[tokio::test]
+    async fn answering_a_restart_decision_relaunches_a_node_whose_park_is_gone() {
+        let state = state().await;
+        seed_cut_branch_node(&state, "fixing").await;
+        let id = seed_restart_decision(&state).await;
+
+        let answered =
+            crate::tree_job::relaunch::answer_and_relaunch(&state, &id, "resume", "owner")
+                .await
+                .unwrap();
+
+        assert!(answered.relaunched.is_some(), "{answered:?}");
+    }
+
+    /// A branch that ended is not started again by that answer.
+    #[tokio::test]
+    async fn answering_a_restart_decision_does_not_relaunch_an_ended_branch() {
+        let state = state().await;
+        seed_cut_branch_node(&state, "merged").await;
+        let id = seed_restart_decision(&state).await;
+
+        let answered =
+            crate::tree_job::relaunch::answer_and_relaunch(&state, &id, "resume", "owner")
+                .await
+                .unwrap();
+
+        assert_eq!(answered.relaunched, None);
+    }
+
+    /// Nor is a node of a finished job.
+    #[tokio::test]
+    async fn answering_a_restart_decision_does_not_relaunch_a_finished_job() {
+        let state = state().await;
+        seed_cut_branch_node(&state, "fixing").await;
+        let id = seed_restart_decision(&state).await;
+        let mut job = store::load(&state.pool, JOB).await.unwrap().unwrap();
+        job.state = JOB_TERMINAL_STATE.to_owned();
+        store::update(&state.pool, &job).await.unwrap();
+
+        let answered =
+            crate::tree_job::relaunch::answer_and_relaunch(&state, &id, "resume", "owner")
+                .await
+                .unwrap();
+
+        assert_eq!(answered.relaunched, None);
     }
 
     #[test]

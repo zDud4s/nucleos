@@ -911,7 +911,8 @@ pub use super::relaunch::{
     latest_launch, relaunch_resumed, save_launch, stored_launch,
 };
 pub(super) use super::relaunch::{
-    DIED_PREFIX, FIX_PREFIX, WRAP_PREFIX, relaunch_node, run_is_live,
+    DIED_PREFIX, FIX_PREFIX, ORPHAN_DEAD_PREFIX, RESUME_PREFIX, WRAP_PREFIX, relaunch_node,
+    run_is_live, successor_key,
 };
 
 // ----- routes -----
@@ -2990,7 +2991,7 @@ mod tests {
     /// A job holding a running node on a run that is gone, the case `reconcile_running` acts on.
     async fn seed_job_with_dead_node(pool: &SqlitePool, id: &str, node: &str, run_id: i64) {
         store_dated(pool, id, CREATED).await;
-        seed_run(pool, run_id, "interrupted").await;
+        seed_run(pool, run_id, "failed").await;
         seed_node_row(pool, node, &format!("{id}-root"), Some(id), Some(run_id)).await;
     }
 
@@ -3327,7 +3328,7 @@ mod tests {
         let state = live_agent_state().await;
         let pool = &state.pool;
         seed_elsewhere(pool, Vec::new()).await;
-        seed_run(pool, DEAD_RUN, "interrupted").await;
+        seed_run(pool, DEAD_RUN, "failed").await;
         seed_linked_node(pool, NODE, Some(DEAD_RUN)).await;
         save_shadow_launch(pool, NODE, KEY).await;
         let resumed = store::resume_all(pool).await.unwrap();
