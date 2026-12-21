@@ -157,6 +157,31 @@ pub fn branch_admission(
     }
 }
 
+/// Holds a new code branch back while a conflict resolution or landing fix of the project waits for
+/// a slot (`concurrency::finishers_waiting`), so the slot a finishing branch frees reaches it and
+/// not another start. A wait, not a refusal for good. A docs branch takes no slot and is untouched,
+/// as is a start with no project to look up.
+pub fn with_finishers(
+    mut admission: Admission,
+    project_id: Option<&str>,
+    layer: &str,
+) -> Admission {
+    let Some(project_id) = project_id else {
+        return admission;
+    };
+    if layer == DOCS_LAYER || !crate::execution::concurrency::finishers_waiting(project_id) {
+        return admission;
+    }
+    // A refusal that was already not waitable stays so.
+    admission.waitable = admission.admit || admission.waitable;
+    admission.admit = false;
+    admission.disk_only = false;
+    admission
+        .reasons
+        .push("a conflict resolution is waiting for a slot; new branches wait".to_owned());
+    admission
+}
+
 /// The first branch, by name, outside the new branch's base chain that still holds paths
 /// overlapping `paths`. The chain is the base, its base, and so on (through pending starts too), and
 /// is cut where a name repeats or names neither. The `parent` and its ancestors are exempt the same
@@ -615,4 +640,52 @@ fn apply_cap(
         format!("{label}: {project_live} leaves are live in the project, the limit is {cap}"),
     );
     admission
+}
+
+#[cfg(test)]
+mod finisher_tests {
+    use super::*;
+
+    fn admitted() -> Admission {
+        Admission {
+            admit: true,
+            cost_gb: 1.0,
+            reasons: Vec::new(),
+            disk_only: false,
+            waitable: false,
+        }
+    }
+
+    /// A code branch waits while a resolution does; a docs branch and a project nobody waits in are
+    /// untouched. Fails on the old code, where `with_finishers` does not exist and no start ever
+    /// waits for a resolution.
+    #[test]
+    fn a_waiting_finisher_makes_a_code_branch_wait_and_leaves_docs_alone() {
+        let project = "slots-finisher-project";
+        assert_eq!(
+            with_finishers(admitted(), Some(project), "core"),
+            admitted(),
+            "nobody waits yet"
+        );
+
+        crate::execution::concurrency::note_finisher_refused(project);
+
+        let held = with_finishers(admitted(), Some(project), "core");
+        assert!(!held.admit);
+        assert!(held.waitable);
+        assert!(!held.disk_only);
+        assert_eq!(
+            held.reasons,
+            ["a conflict resolution is waiting for a slot; new branches wait"]
+        );
+        assert_eq!(
+            with_finishers(admitted(), Some(project), DOCS_LAYER),
+            admitted()
+        );
+        assert_eq!(
+            with_finishers(admitted(), Some("slots-finisher-other"), "core"),
+            admitted()
+        );
+        assert_eq!(with_finishers(admitted(), None, "core"), admitted());
+    }
 }

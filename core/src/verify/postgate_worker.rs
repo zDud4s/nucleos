@@ -373,7 +373,9 @@ async fn tick_project(
     let stored = state.as_ref().filter(|s| s.target == target.as_str());
     // A tip whose gate measured nothing is not up to date yet: it reads as never attempted, so
     // `decide` starts it again, within the retry budget.
-    let retry = stored.is_some_and(|s| s.unmeasured_retry_due(&tip));
+    // On a time ladder (`postgate/unmeasured.rs`); a tip that spent it keeps being retried at the
+    // top rung and the owner is told once: nothing is red, but a push waits for a green head.
+    let retry = verify_postgate::retry_or_tell(pool, stored, &tip).await;
     let view = TargetState {
         tip: &tip,
         last_green: stored.and_then(|s| s.last_green_sha.as_deref()),
@@ -828,10 +830,11 @@ async fn submit_full(
         .map_err(|error| error.message().to_owned())
 }
 
-/// Releases the slot of the gate running for `sha` without a verdict.
+/// Releases the slot of a gate that could not be launched, and puts the tip on the retry ladder
+/// (`verify_postgate::abandon_launch_failed`) so it is gated again instead of staying idle.
 async fn give_up(pool: &sqlx::SqlitePool, project_id: &str, sha: &str, reason: String) -> Step {
     tracing::warn!(project = project_id, sha, %reason, "postgate: gate abandoned");
-    match verify_postgate::abandon(pool, project_id, sha).await {
+    match verify_postgate::abandon_launch_failed(pool, project_id, sha).await {
         Ok(_) => Step::Abandoned {
             sha: sha.to_owned(),
             reason,
@@ -2444,6 +2447,52 @@ mod tests {
         assert_eq!(s.unmeasured_runs, 1);
         assert_eq!(count(&f.pool, "task_claims").await, 0);
 
+        let step = tick_until(&f, |s| matches!(s, Step::Started { .. })).await;
+        assert!(matches!(step, Step::Started { ref sha, .. } if *sha == f.tip));
+    }
+
+    /// The status a stall kill is recorded with since `exit_status::stop_status`: `infra`, its
+    /// `stalled:` lines kept. It must reach the same outcome as the old stall-only `failed` row.
+    #[tokio::test]
+    async fn an_infra_stalled_tip_gate_is_unmeasured_not_red() {
+        let f = fixture(Some(GATE_ON)).await;
+        tick_until(&f, |s| matches!(s, Step::Started { .. })).await;
+        let reason = "stalled: no CPU/output for 10 min";
+        end_queued_units_with_tail(&f, "infra", &format!("{reason}\nx\n{reason}")).await;
+        tick_until(&f, |s| matches!(s, Step::Abandoned { .. })).await;
+
+        let s = verify_postgate::load(&f.pool, "alpha")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.red_phase, None);
+        assert!(s.red_groups.is_empty());
+        assert_eq!(s.last_green_sha, None);
+        assert_eq!(s.unmeasured_runs, 1);
+        assert_eq!(count(&f.pool, "task_claims").await, 0);
+        let step = tick_until(&f, |s| matches!(s, Step::Started { .. })).await;
+        assert!(matches!(step, Step::Started { ref sha, .. } if *sha == f.tip));
+    }
+
+    /// A unit whose compiler died with no diagnostic is recorded `infra` (`exit_status::status_of`):
+    /// the tip gate reads it as unmeasured, not as a red.
+    #[tokio::test]
+    async fn an_infra_compiler_death_tip_gate_is_unmeasured_not_red() {
+        let f = fixture(Some(GATE_ON)).await;
+        tick_until(&f, |s| matches!(s, Step::Started { .. })).await;
+        let tail = "memory allocation of 1835008 bytes failed\nerror: could not compile `nucleos-core` (lib)\n\nCaused by:\n  process didn't exit successfully: `rustc.exe --crate-name nucleos_core` (exit code: 0xc0000409, STATUS_STACK_BUFFER_OVERRUN)";
+        end_queued_units_with_tail(&f, "infra", tail).await;
+        tick_until(&f, |s| matches!(s, Step::Abandoned { .. })).await;
+
+        let s = verify_postgate::load(&f.pool, "alpha")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.red_phase, None);
+        assert!(s.red_groups.is_empty());
+        assert_eq!(s.last_green_sha, None);
+        assert_eq!(s.unmeasured_runs, 1);
+        assert_eq!(count(&f.pool, "task_claims").await, 0);
         let step = tick_until(&f, |s| matches!(s, Step::Started { .. })).await;
         assert!(matches!(step, Step::Started { ref sha, .. } if *sha == f.tip));
     }

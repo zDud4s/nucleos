@@ -844,6 +844,7 @@ async fn post_branch(
     );
     let admission = apply_project_cap(&state.pool, &job.manifest, admission, &layer).await;
     let admission = global_leaf_gate(&state.pool, &job.manifest, &name, &layer, admission).await;
+    let admission = super::slots::with_finishers(admission, job.project_id.as_deref(), &layer);
     if !admission.admit {
         let error = format!("branch not admitted: {}", admission.reasons.join("; "));
         let mut refusal =

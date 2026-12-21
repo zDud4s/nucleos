@@ -4,8 +4,9 @@
 //! the landed paths are in (`scope_of`).
 //!
 //! A tree with no linked spec is named by its conductor-written title; otherwise the landed work
-//! subjects name the commit, then the tree's title or purpose, then `Land <branch>`. A spec title is
-//! never used (specs are written in Portuguese), and a candidate with Portuguese letters is skipped.
+//! subjects name the commit, then the tree's title or purpose, then a ticket-number or `update <scope>`
+//! fallback. A spec title is never used (specs are written in Portuguese). A candidate with Portuguese
+//! letters, one naming a branch, spec date or sha (`names_a_ref`), or one starting `merge ` is skipped.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -22,6 +23,10 @@ const TYPES: [&str; 10] = [
 ];
 /// The scope of a landing that changes no path at all.
 const DEFAULT_SCOPE: &str = "repo";
+/// The first path segment of a branch name: a word with one of these before a `/` names a ref.
+const REF_PREFIXES: [&str; 9] = [
+    "spec", "fix", "feat", "tree", "ticket", "chore", "refactor", "release", "hotfix",
+];
 /// What a truncated checkpoint title ends with.
 const ELLIPSIS: char = '\u{2026}';
 
@@ -52,14 +57,78 @@ pub(super) async fn landing_subject(
     };
     let subject = choose(tree, branch, work, &scope);
     // `git commit-tree` runs no hook, so nothing else would stop a subject the hook refuses.
-    if is_conventional(&subject) {
+    if is_acceptable_subject(&subject) {
         return subject;
     }
     tracing::warn!(
         branch,
-        "landing title is not conventional; using the fallback"
+        "landing title is not acceptable; using the fallback"
     );
-    fallback(branch, &scope)
+    fallback(branch, None, &scope)
+}
+
+/// Whether `text` is a subject the daemon may write: conventional, naming no ref (`names_a_ref`) and
+/// not describing a merge (a conflict-resolution title says how the work went, not what changed).
+fn is_acceptable_subject(text: &str) -> bool {
+    is_conventional(text)
+        && !names_a_ref(text)
+        && !text
+            .split_once(": ")
+            .is_some_and(|(_, summary)| summary.starts_with("merge "))
+}
+
+/// Whether `text` names a branch or ref (`spec/...`, `fix/...`, `tree-...-1`, `ticket-7-...`), a spec
+/// date slug (`YYYY-MM-DD`) or a sha-like hex token: none of them says what changed.
+pub(super) fn names_a_ref(text: &str) -> bool {
+    has_date_slug(text) || text.split_whitespace().any(is_ref_token)
+}
+
+/// Whether `text` holds `20YY-MM-DD` as digits.
+fn has_date_slug(text: &str) -> bool {
+    text.as_bytes().windows(10).any(|w| {
+        w[..2] == *b"20"
+            && w[2].is_ascii_digit()
+            && w[3].is_ascii_digit()
+            && w[4] == b'-'
+            && w[5..7].iter().all(u8::is_ascii_digit)
+            && w[7] == b'-'
+            && w[8..10].iter().all(u8::is_ascii_digit)
+    })
+}
+
+/// Whether one whitespace-separated word is a branch ref, a tree or ticket slug, or a sha.
+fn is_ref_token(word: &str) -> bool {
+    let word = word
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+        .to_ascii_lowercase();
+    if let Some((prefix, rest)) = word.split_once('/')
+        && !rest.is_empty()
+        && REF_PREFIXES.contains(&prefix)
+    {
+        return true;
+    }
+    let ticket_slug = word
+        .strip_prefix("ticket-")
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+    let tree_slug = word.starts_with("tree-") && word.chars().any(|c| c.is_ascii_digit());
+    let sha = (7..=40).contains(&word.len())
+        && word.chars().all(|c| c.is_ascii_hexdigit())
+        && word.chars().any(|c| c.is_ascii_digit())
+        && word.chars().any(|c| c.is_ascii_alphabetic());
+    ticket_slug || tree_slug || sha
+}
+
+/// Whether `line` is a work subject the daemon itself wrote as a last resort (`<type>(<scope>): land
+/// <slug>`).
+fn is_daemon_fallback(line: &str) -> bool {
+    line.split_once(": ").is_some_and(|(head, summary)| {
+        is_head(head) && summary.strip_prefix("land ").is_some_and(is_slug)
+    })
+}
+
+/// Whether a work subject says nothing about the change: it names a ref or is a daemon fallback.
+pub(super) fn says_nothing(line: &str) -> bool {
+    names_a_ref(line) || is_daemon_fallback(line.trim())
 }
 
 /// The scope a derived subject takes: the area most of `paths` are in, the alphabetically first on a
@@ -146,12 +215,12 @@ fn choose(tree: Option<Tree>, branch: &str, work: &[String], scope: &str) -> Str
                 .flatten()
                 .find_map(|text| english(text, "", scope))
         })
-        .unwrap_or_else(|| fallback(branch, scope))
+        .unwrap_or_else(|| fallback(branch, tree.title.as_deref(), scope))
 }
 
 /// `text` followed by `suffix`, within the cap; `None` when `text` has Portuguese letters.
 fn english(text: &str, suffix: &str, scope: &str) -> Option<String> {
-    if text.chars().any(|c| PORTUGUESE_LETTERS.contains(c)) {
+    if text.chars().any(|c| PORTUGUESE_LETTERS.contains(c)) || names_a_ref(text) {
         return None;
     }
     let room = SUBJECT_CAP.saturating_sub(suffix.chars().count());
@@ -163,7 +232,8 @@ fn english(text: &str, suffix: &str, scope: &str) -> Option<String> {
         hard = conventional.chars().take(room).collect();
         short = hard.trim_end_matches(['.', ' ']);
     }
-    Some(format!("{short}{suffix}"))
+    let subject = format!("{short}{suffix}");
+    is_acceptable_subject(&subject).then_some(subject)
 }
 
 /// The `N` of a `ticket #N` mention in `text`, wherever it stands in the line.
@@ -317,23 +387,37 @@ fn cut(text: &str, room: usize) -> &str {
     }
 }
 
-/// The last resort, taken whatever the branch is called. A branch name is one word, so it is cut by
-/// characters: a word boundary would leave only `Land`.
-fn fallback(branch: &str, scope: &str) -> String {
-    let slug: String = branch
+/// The `N` of a `ticket-N` segment of a branch name.
+fn branch_ticket(branch: &str) -> Option<u64> {
+    let lower = branch.to_ascii_lowercase();
+    let at = lower.find("ticket-")? + "ticket-".len();
+    let digits: String = lower[at..]
         .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
+        .take_while(char::is_ascii_digit)
         .collect();
-    format!("chore({scope}): land {}", slug.trim_matches('-'))
-        .chars()
-        .take(SUBJECT_CAP)
-        .collect()
+    digits.parse().ok()
+}
+
+/// The last resort, taken whatever the branch is called, and never naming it. A ticket number from
+/// the tree title or the branch gives `fix(scope): resolve ticket #N`; a conflict-resolution tree
+/// (its title is `merge X into Y conflicts ...`) gives `fix(scope): resolve the merge conflict of
+/// ticket #N`; with no ticket it is `chore(scope): update scope`.
+fn fallback(branch: &str, title: Option<&str>, scope: &str) -> String {
+    let ticket = title
+        .and_then(ticket_number)
+        .or_else(|| branch_ticket(branch));
+    let conflict = title.is_some_and(|title| {
+        let lower = title.to_ascii_lowercase();
+        lower.contains("merge ") && lower.contains("conflict")
+    });
+    let subject = match ticket {
+        Some(number) if conflict => {
+            format!("fix({scope}): resolve the merge conflict of ticket #{number}")
+        }
+        Some(number) => format!("fix({scope}): resolve ticket #{number}"),
+        None => format!("chore({scope}): update {scope}"),
+    };
+    subject.chars().take(SUBJECT_CAP).collect()
 }
 
 /// The first `feat`/`fix` work subject, else (unless `typed_only`) the first one, counting the others.
@@ -381,7 +465,8 @@ fn clean(line: &str) -> Option<&str> {
             | "wip"
             | "fmt"
     ) || lower.starts_with("merge ")
-        || lower.starts_with("chore: merge ");
+        || lower.starts_with("chore: merge ")
+        || says_nothing(text);
     (!fixup).then_some(text)
 }
 
@@ -563,7 +648,7 @@ mod tests {
         );
         assert_eq!(
             choose(None, "fix/x", &work(&[accented]), S),
-            "chore(core): land fix-x"
+            "chore(core): update core"
         );
     }
 
@@ -584,18 +669,25 @@ mod tests {
             format!("chore(core): {}", "\u{2014}".repeat(59))
         );
         let branch = "a".repeat(100);
-        assert_eq!(choose(None, &branch, &[], S).chars().count(), SUBJECT_CAP);
+        assert_eq!(choose(None, &branch, &[], S), "chore(core): update core");
     }
 
     #[test]
     fn a_ticket_title_becomes_a_fix_subject_and_names_its_number() {
-        let line = "Fix ticket #1044: merge master into fix/gate-unit-hang conflicts and the resolver gave up.";
+        let line =
+            "Fix ticket #1044: stop the gate hanging on unit tests when the resolver gave up.";
         let subject = choose(None, "fix/x", &work(&[line]), S);
         assert_eq!(
             subject,
-            "fix(core): merge master into fix/gate-unit-hang conflicts and the"
+            "fix(core): stop the gate hanging on unit tests when the resolver gave up"
         );
         assert_eq!(ticket_number(line), Some(1044));
+        // A conflict-resolution title names a ref and a merge: it falls to the ticket-number form.
+        let merge = "Fix ticket #1044: merge master into fix/gate-unit-hang conflicts and the resolver gave up.";
+        assert_eq!(
+            choose(None, "fix/x", &work(&[merge]), S),
+            "chore(core): update core"
+        );
         assert_eq!(ticket_number("no mention"), None);
     }
 
@@ -770,6 +862,96 @@ mod tests {
             assert!(subject.contains("(tree_job)"), "{lines:?}: {subject}");
         }
         // The fallback carries a scope too.
-        assert_eq!(fallback("fix/x", "shell"), "chore(shell): land fix-x");
+        assert_eq!(
+            fallback("fix/x", None, "shell"),
+            "chore(shell): update shell"
+        );
+    }
+
+    /// The exact inputs of the master commit 3914536d1.
+    const TICKET_TITLE: &str = "Fix ticket #1130: merge spec/2026-12-14-trigger-de-decisoes-design into master conflicts and the resolver gave up";
+    const OLD_FALLBACK: &str = "chore(core): land tree-ticket-1130-1-resolve-trigger-merge";
+
+    #[test]
+    fn a_conflict_ticket_landing_names_the_ticket_never_a_slug() {
+        let tree = Tree {
+            title: Some(TICKET_TITLE.to_owned()),
+            purpose: None,
+            has_spec: false,
+        };
+        let subject = choose(Some(tree), "fix/ticket-1130", &work(&[OLD_FALLBACK]), S);
+        assert_eq!(
+            subject,
+            "fix(core): resolve the merge conflict of ticket #1130"
+        );
+        for slug in ["spec/", "2026", "tree-", "land "] {
+            assert!(!subject.contains(slug), "{subject}");
+        }
+        assert!(is_acceptable_subject(&subject));
+    }
+
+    #[tokio::test]
+    async fn the_landing_subject_and_body_of_a_conflict_ticket_hold_no_slug() {
+        let pool = crate::testdb::fresh_pool().await;
+        sqlx::query(
+            "INSERT INTO tree_jobs (id, root_node_id, project_id, feature_branch, goal, state, \
+             manifest, created_at, updated_at, title, purpose) VALUES ('t1', 'n1', 'alpha', \
+             'fix/ticket-1130', 'goal', 'done', '{}', 'now', 'now', ?, NULL)",
+        )
+        .bind(TICKET_TITLE)
+        .execute(&pool)
+        .await
+        .expect("tree");
+        let lines = work(&[OLD_FALLBACK]);
+        let subject = landing_subject(Some(&pool), "alpha", "fix/ticket-1130", &lines, &[]).await;
+        assert_eq!(
+            subject,
+            "fix(repo): resolve the merge conflict of ticket #1130"
+        );
+        let message =
+            crate::execution::git_exec::landing_message(&subject, &lines, "fix/ticket-1130", "abc");
+        assert!(!message.contains("- "), "{message}");
+        assert!(!message.contains("tree-ticket"), "{message}");
+    }
+
+    #[test]
+    fn a_work_line_naming_a_ref_is_skipped_for_the_next_good_one() {
+        let lines = work(&[
+            "feat(core): wire feat/x into the router",
+            "fix(api): answer 404",
+        ]);
+        assert_eq!(choose(None, "fix/x", &lines, S), "fix(api): answer 404");
+        assert_eq!(clean(OLD_FALLBACK), None);
+        assert_eq!(clean("fix(core): merge fix/x into master"), None);
+        assert_eq!(clean("fix(core): land tidy"), None);
+        assert!(names_a_ref("see 0123abc4def in the log"));
+        assert!(names_a_ref("follow-up of 2026-12-14"));
+        assert!(!names_a_ref("tree-shaking and core/src/x.rs and and/or"));
+        assert!(!is_acceptable_subject(
+            "fix(core): merge master into a branch"
+        ));
+    }
+
+    #[test]
+    fn the_fallback_never_names_the_branch() {
+        for (branch, title, want) in [
+            ("fix/ticket-7", None, "fix(core): resolve ticket #7"),
+            (
+                "tree/x",
+                Some("Fix ticket #9: Cap rows"),
+                "fix(core): resolve ticket #9",
+            ),
+            ("spec/2026-12-14-a", None, "chore(core): update core"),
+            (
+                "tree/x",
+                Some("Fix ticket #9: merge a into b conflicts"),
+                "fix(core): resolve the merge conflict of ticket #9",
+            ),
+        ] {
+            let subject = fallback(branch, title, S);
+            assert_eq!(subject, want);
+            assert!(subject.chars().count() <= SUBJECT_CAP);
+            assert!(is_acceptable_subject(&subject));
+        }
     }
 }

@@ -57,6 +57,7 @@ mod idle_watch;
 mod inherited_wait;
 pub mod journal_facts;
 mod ladder;
+pub(crate) use ladder::{POSTGATE_RUNGS, postgate_backoff};
 mod ladder_view;
 mod land_conflict;
 mod land_owner;

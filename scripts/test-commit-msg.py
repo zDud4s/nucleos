@@ -60,6 +60,10 @@ REFUSED = [
     "feat!: drop the old installer",
     "chore: merge master into fix/x",
     "fix(): empty scope",
+    # a spec date slug, spec branch or ticket slug is not a description
+    "fix(core): merge spec/2026-12-14-trigger-de-decisoes-design into master",
+    "chore(core): land tree-ticket-1130-1-resolve-trigger-merge",
+    "fix(core): follow up 2026-12-14 design",
 ]
 ACCEPTED = [
     "fix(core): parser edge case",

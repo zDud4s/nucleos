@@ -56,6 +56,35 @@ pub(crate) fn has_work_changes(porcelain: &str, links: &[String]) -> bool {
     })
 }
 
+/// True when `path` has a `.git` entry (a file in a linked worktree), i.e. it is a checkout at all.
+/// A directory without one is a leftover, whatever name it carries.
+fn is_worktree_dir(path: &Path) -> bool {
+    path.join(".git").symlink_metadata().is_ok()
+}
+
+/// The worktree paths of the tree jobs that are not finished, for the unregistered-directory
+/// reconcile in the worktree GC: every branch's recorded worktree and the standard path of each branch and of the root. `None`
+/// when a stored manifest cannot be read, because then nothing can be proven unowned.
+pub async fn live_tree_worktrees(pool: &SqlitePool) -> Option<Vec<PathBuf>> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT id, manifest FROM tree_jobs WHERE state != ?")
+            .bind(JOB_TERMINAL_STATE)
+            .fetch_all(pool)
+            .await
+            .ok()?;
+    let mut live = Vec::new();
+    for (tree_id, manifest) in rows {
+        let manifest = serde_json::from_str::<Manifest>(&manifest).ok()?;
+        let root = PathBuf::from(&manifest.project_root);
+        live.push(open::worktree_path(&root, &tree_id, ROOT_BRANCH));
+        for (name, branch) in &manifest.branches {
+            live.push(open::worktree_path(&root, &tree_id, name));
+            live.extend(branch.worktree.as_ref().map(PathBuf::from));
+        }
+    }
+    Some(live)
+}
+
 /// Whether the worktree at `path` may go: its HEAD is `git_branch`, the branch is contained in the
 /// tree's feature branch or the project's current HEAD, and its status holds no work of its own.
 async fn finished_and_clean(
@@ -65,6 +94,11 @@ async fn finished_and_clean(
     feature: &str,
     links: &[String],
 ) -> bool {
+    // Never run git in a directory with no `.git` of its own: git would walk up to the main
+    // repository and answer for the wrong checkout.
+    if !is_worktree_dir(path) {
+        return false;
+    }
     let text = open::path_text(path);
     match open::git(&text, &["symbolic-ref", "--short", "HEAD"]).await {
         Ok(head) if head == git_branch => {}
@@ -156,9 +190,31 @@ pub async fn sweep_finished_worktrees(pool: &SqlitePool, min_age: std::time::Dur
                 .and_then(|metadata| metadata.modified().ok())
                 .and_then(|modified| modified.elapsed().ok())
                 .is_some_and(|age| age >= min_age);
-            if !old_enough
-                || !finished_and_clean(&root_text, &path, &git_branch, feature, &links).await
-            {
+            if !old_enough {
+                continue;
+            }
+            // A finished tree's directory with no `.git` is not a worktree: nothing for git to
+            // remove, and no git command may run in it. Clear it as a leftover, unless git still
+            // lists the path.
+            if !is_worktree_dir(&path) {
+                if !matches!(
+                    crate::execution::worktree::registration(&root, &path).await,
+                    Ok(crate::execution::worktree::Registration::Absent)
+                ) {
+                    continue;
+                }
+                match crate::execution::worktree::remove_leftover_dir(&path) {
+                    Ok(files) => {
+                        removed += 1;
+                        tracing::info!(worktree = %path.display(), files, "removed a finished tree's leftover directory");
+                    }
+                    Err(error) => {
+                        tracing::warn!(worktree = %path.display(), %error, "finished tree's leftover directory not removed");
+                    }
+                }
+                continue;
+            }
+            if !finished_and_clean(&root_text, &path, &git_branch, feature, &links).await {
                 continue;
             }
             open::discard_unbound_worktree(&root_text, &open::path_text(&path), Some(&git_branch))
@@ -281,6 +337,46 @@ mod tests {
         initialize_repo(&repo);
         clear(&repo.to_string_lossy().replace('\\', "/"), "job-1").await;
         assert!(!open::worktree_path(&repo, "job-1", ROOT_BRANCH).exists());
+    }
+
+    fn finished_job(root: &str) -> crate::tree_job::store::TreeJob {
+        let mut manifest = Manifest::new("job-1", "feat/x", "goal", root, &[]);
+        manifest.state = JOB_TERMINAL_STATE.to_owned();
+        crate::tree_job::store::TreeJob {
+            id: "job-1".to_owned(),
+            root_node_id: "job-1-root".to_owned(),
+            project_id: None,
+            feature_branch: Some("feat/x".to_owned()),
+            goal: "goal".to_owned(),
+            state: JOB_TERMINAL_STATE.to_owned(),
+            manifest,
+            contract: None,
+            created_at: "2026-01-01T00:00:00+00:00".to_owned(),
+            updated_at: "2026-01-01T00:00:00+00:00".to_owned(),
+        }
+    }
+
+    // Fails on the old sweep: `finished_and_clean` ran `git symbolic-ref` inside a directory with
+    // no `.git`, git walked up to the main repository, read its branch (not the tree's) and the
+    // directory was kept for ever.
+    #[tokio::test]
+    async fn a_finished_trees_directory_with_no_git_entry_is_cleared_as_a_leftover() {
+        let container = space_free_tempdir("tree-root-leftover-");
+        let repo = container.path().join("repo");
+        initialize_repo(&repo);
+        let pool = crate::testdb::fresh_pool().await;
+        let root = repo.to_string_lossy().replace('\\', "/");
+        crate::tree_job::store::save(&pool, &finished_job(&root))
+            .await
+            .unwrap();
+        let leftover = open::worktree_path(&repo, "job-1", ROOT_BRANCH);
+        std::fs::create_dir_all(leftover.join("shell")).unwrap();
+        std::fs::write(leftover.join("shell/x.txt"), "x").unwrap();
+
+        let swept = sweep_finished_worktrees(&pool, std::time::Duration::ZERO).await;
+
+        assert_eq!(swept, 1);
+        assert!(leftover.symlink_metadata().is_err(), "the leftover is gone");
     }
 
     fn dropped(stamp: Option<chrono::DateTime<chrono::Utc>>) -> Branch {

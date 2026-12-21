@@ -262,12 +262,24 @@ type JobRow = (
     Option<String>,
 );
 
-/// Every tree job, oldest first.
-pub(crate) async fn load_jobs(pool: &SqlitePool) -> sqlx::Result<Vec<JobInfo>> {
+/// Slack under the SQL bound: `finished_at` may come from the manifest and the timestamp text
+/// formats differ a little, so SQL only drops what is clearly older and Rust re-checks exactly.
+const LOAD_SLACK_DAYS: i64 = 1;
+
+/// Every open tree job plus the finished ones last touched at or after `since` (less a day of
+/// slack), oldest first. A finished job older than that never shows in a briefing or an overview,
+/// so it is not read, and its manifest is not parsed. Uses `tree_jobs_by_state_updated`.
+pub(crate) async fn load_jobs_since(
+    pool: &SqlitePool,
+    since: DateTime<Utc>,
+) -> sqlx::Result<Vec<JobInfo>> {
+    let bound = fmt_time(since - Duration::days(LOAD_SLACK_DAYS));
     let rows: Vec<JobRow> = sqlx::query_as(
         "SELECT id, goal, state, manifest, created_at, updated_at, title, purpose \
-         FROM tree_jobs ORDER BY created_at, id",
+         FROM tree_jobs WHERE state != 'finished' OR updated_at >= ?1 \
+         ORDER BY created_at, id",
     )
+    .bind(bound)
     .fetch_all(pool)
     .await?;
     Ok(rows
@@ -346,7 +358,7 @@ async fn build_window(
     to: DateTime<Utc>,
     defaulted: bool,
 ) -> sqlx::Result<Briefing> {
-    let jobs = load_jobs(pool).await?;
+    let jobs = load_jobs_since(pool, from).await?;
     let in_window = |t: Option<DateTime<Utc>>| t.is_some_and(|t| t >= from && t <= to);
 
     let mut finished = Vec::new();
@@ -915,5 +927,67 @@ mod tests {
         let (_, body) = current(&pool, ts("2026-11-28T12:00:10Z")).await.unwrap();
         assert_eq!(body["window"]["from"], "2026-11-28T10:00:00.000Z");
         assert_eq!(body["window"]["defaulted"], false);
+    }
+
+    #[tokio::test]
+    async fn old_finished_jobs_are_not_loaded_but_open_and_recent_ones_are() {
+        let pool = crate::testdb::fresh_pool().await;
+        let fin = |at: &str| json!({"finish": {"status": "done", "at": at}});
+        job(
+            &pool,
+            "old-done",
+            "finished",
+            fin("2026-01-01T00:00:00Z"),
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        job(
+            &pool,
+            "old-open",
+            "running",
+            json!({}),
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        job(
+            &pool,
+            "new-done",
+            "finished",
+            fin("2026-11-28T00:00:00Z"),
+            "2026-11-28T00:00:00Z",
+        )
+        .await;
+        let jobs = load_jobs_since(&pool, ts("2026-11-27T00:00:00Z"))
+            .await
+            .unwrap();
+        let ids: Vec<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
+        // Fails on the old `load_jobs`, which returned "old-done" too.
+        assert_eq!(ids, vec!["new-done", "old-open"]);
+        assert_eq!(jobs[0].manifest["finish"]["status"], "done");
+    }
+
+    #[tokio::test]
+    async fn the_briefing_is_the_same_with_old_history_present() {
+        let pool = crate::testdb::fresh_pool().await;
+        let fin = json!({"finish": {"status": "done", "at": "2026-11-28T09:00:00Z"}});
+        job(&pool, "in", "finished", fin, "2026-11-28T09:00:00Z").await;
+        let before = build(
+            &pool,
+            ts("2026-11-28T00:00:00Z"),
+            ts("2026-11-28T12:00:00Z"),
+        )
+        .await
+        .unwrap();
+        let old = json!({"finish": {"status": "done", "at": "2026-01-01T00:00:00Z"}});
+        job(&pool, "ancient", "finished", old, "2026-01-01T00:00:00Z").await;
+        let after = build(
+            &pool,
+            ts("2026-11-28T00:00:00Z"),
+            ts("2026-11-28T12:00:00Z"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(before, after);
+        assert_eq!(after.counts.finished, 1);
     }
 }

@@ -195,7 +195,8 @@ pub async fn own_work_subjects(
 }
 
 /// The message of the one commit that lands `branch` at `tip`: the subject, the distinct subjects of
-/// the work it squashes (autoformat and merge commits left out), and the two trailers.
+/// the work it squashes (autoformat and merge commits, daemon fallbacks and lines naming a ref left
+/// out), and the two trailers.
 pub fn landing_message(subject: &str, work_subjects: &[String], branch: &str, tip: &str) -> String {
     let mut seen = HashSet::new();
     let work: Vec<String> = work_subjects
@@ -203,6 +204,7 @@ pub fn landing_message(subject: &str, work_subjects: &[String], branch: &str, ti
         .map(|line| line.trim())
         .filter(|line| {
             !line.is_empty()
+                && !super::squash_subject::says_nothing(line)
                 && !line.starts_with("merge ")
                 && !line.starts_with("chore: merge ")
                 && !matches!(
@@ -592,6 +594,16 @@ mod tests {
         assert_eq!(
             landing_message("subject", &[], "b", "t"),
             "subject\n\nLanded-Branch: b\nLanded-Tip: t\n"
+        );
+        // A daemon fallback and a line naming a ref say nothing about the change.
+        let noisy = [
+            "chore(core): land tree-ticket-1130-1-resolve-trigger-merge".to_owned(),
+            "fix(core): merge spec/2026-12-14-x into master".to_owned(),
+            "fix(core): keep a".to_owned(),
+        ];
+        assert_eq!(
+            landing_message("subject", &noisy, "b", "t"),
+            "subject\n\n- fix(core): keep a\n\nLanded-Branch: b\nLanded-Tip: t\n"
         );
         let ticketed = ["nucleos(9): slug: Fix ticket #1044: merge it".to_owned()];
         assert_eq!(

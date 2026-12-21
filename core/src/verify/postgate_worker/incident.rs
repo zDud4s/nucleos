@@ -890,6 +890,7 @@ mod tests {
             running_targets: None,
             held_note: None,
             unmeasured_runs: 0,
+            idle_secs: 0,
         }
     }
 

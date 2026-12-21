@@ -314,6 +314,7 @@ async fn retry_pending_start(
         }
         let layer = record["layer"].as_str().unwrap_or("code");
         let admission = current_admission(pool, &job.manifest, layer).await?;
+        let admission = super::slots::with_finishers(admission, job.project_id.as_deref(), layer);
         if !admission.admit {
             // A record from before congestion waits (it has a decision, or crashed before it) asks
             // now, once. A congestion record never asks anybody.

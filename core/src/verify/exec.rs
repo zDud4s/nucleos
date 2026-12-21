@@ -27,7 +27,7 @@ use crate::verify::exit_status::{
     BROKER_QUEUE_TIMEOUT_EXIT, BROKER_SPAWN_FAILED_EXIT, BROKER_STALLED_EXIT, is_infra_exit_code,
 };
 use crate::verify::exit_status::{
-    infra_reason, infra_tail, is_broker_queue_timeout, status_of, tail_of,
+    infra_reason, infra_tail, is_broker_queue_timeout, status_of, stop_status, tail_of,
 };
 use crate::verify::runs::{self as verify_runs, Claimed, Request, State, Submitted};
 use crate::verify::{live, resolve};
@@ -870,8 +870,10 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
             error: None,
         },
     };
-    // A stalled unit is red for its own verify ticket and never retried here; the post-land gate
-    // treats a stall-only failure as unmeasured (`postgate_worker::stall::was_stalled`).
+    // A unit the daemon killed for a stall or for pace alone is `infra` (nothing measured) and never
+    // retried here, so a loaded machine cannot loop it; a stop on failing tests stays `failed`
+    // (`exit_status::stop_status`). Old rows kept the stop as `failed`: the post-land gate still
+    // reads those from their tail (`postgate_worker::stall::was_stalled`).
     let stalled = watch.verdict();
     if outcome.timed_out {
         tracing::warn!(
@@ -948,8 +950,8 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
     }
     // A gate script (`scripts/gates.sh`) hands its steps to the broker itself, so `broker_wait` says
     // "behind a broker" for it too, where `via_broker` (a prefix) does not.
-    let (status, exit_code) = match stalled {
-        Some(_) => (verify_runs::STATUS_FAILED, None),
+    let (status, exit_code) = match &stalled {
+        Some(reason) => stop_status(reason),
         None => status_of(&outcome, via_broker || broker_wait.is_some()),
     };
     let tail = match &stalled {
@@ -1291,7 +1293,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_unit_that_sleeps_without_cpu_or_output_is_killed_and_failed() {
+    async fn a_unit_that_sleeps_without_cpu_or_output_is_killed_as_infra() {
         let root = tempfile::tempdir().unwrap();
         let wt = tempfile::tempdir().unwrap();
         let ex = impatient_executor(root.path()).await;
@@ -1307,7 +1309,16 @@ mod tests {
             .id;
         assert_eq!(ex.start_ready().await, 1);
         let state = wait_terminal(&ex, id).await;
-        assert_eq!(state.status, verify_runs::STATUS_FAILED);
+        assert_eq!(
+            state.status,
+            verify_runs::STATUS_INFRA,
+            "a stall measured nothing about the code"
+        );
+        assert_eq!(state.exit_code, None);
+        assert_eq!(
+            state.interruptions, 0,
+            "a stalled unit is not requeued under load: one row, one run"
+        );
         let tail = state.output_tail.unwrap();
         assert!(tail.contains("stalled: no CPU/output for"), "{tail}");
         assert!(tail.contains("begun"), "{tail}");
@@ -1317,6 +1328,142 @@ mod tests {
             .join(format!("verify-{id}.log"));
         let log = std::fs::read_to_string(log).unwrap();
         assert!(log.contains("begun") && log.contains("stalled:"), "{log}");
+    }
+
+    /// A unit the stall watch kills: the executor, its terminal row, its argv and worktree path;
+    /// the dirs keep the log root and the worktree alive.
+    async fn stalled_unit() -> (
+        Arc<Executor>,
+        State,
+        Vec<String>,
+        String,
+        (tempfile::TempDir, tempfile::TempDir),
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let ex = impatient_executor(root.path()).await;
+        let argv = vec![bash(), "-c".to_owned(), "echo begun; sleep 50".to_owned()];
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let id = ex
+            .submit(request(wt.path(), &refs, Some("fp-stall"), 1))
+            .await
+            .unwrap()
+            .id;
+        assert_eq!(ex.start_ready().await, 1);
+        let state = wait_terminal(&ex, id).await;
+        let worktree = wt.path().to_string_lossy().into_owned();
+        (ex, state, argv, worktree, (root, wt))
+    }
+
+    /// (b) `prior_run` must not answer a later request from a stall kill.
+    #[tokio::test]
+    async fn a_stalled_unit_is_never_replayed_by_prior_run() {
+        let (ex, state, argv, worktree, _dirs) = stalled_unit().await;
+        let prior = crate::verify::store::prior_run(
+            &ex.pool,
+            &worktree,
+            Some("core"),
+            "test",
+            &argv,
+            "fp-stall",
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.status, verify_runs::STATUS_INFRA);
+        assert!(
+            prior.is_none(),
+            "a daemon stall kill would be replayed as a red: {prior:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_unit_is_no_flaky_evidence() {
+        use crate::verify::flaky::{Run, group_rates};
+        let (_ex, state, _argv, _worktree, _dirs) = stalled_unit().await;
+        let row = |id: i64, status: &str| Run {
+            id,
+            group_name: Some("core".to_owned()),
+            sha: Some("sha".to_owned()),
+            fingerprint: Some("fp-stall".to_owned()),
+            status: status.to_owned(),
+            requested_by: "agent".to_owned(),
+        };
+        let rates = group_rates(&[row(1, verify_runs::STATUS_PASSED), row(2, &state.status)]);
+        let rate = &rates["core"];
+        assert_eq!(rate.flaky, 0, "a stall is not a failure that then passed");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_unit_leaves_its_ticket_errored_which_both_drivers_read_as_unmeasured() {
+        use crate::gate::GateOutcome;
+        use crate::verify::ScopeVerdict;
+        use crate::verify::store::{PlannedUnit, RequestRow};
+        let (_ex, state, argv, worktree, _dirs) = stalled_unit().await;
+        let request = RequestRow {
+            id: 1,
+            project_id: "proj".to_owned(),
+            worktree,
+            kind: "scope".to_owned(),
+            scope: "full".to_owned(),
+            base: None,
+            priority: 0,
+            caller: "owner".to_owned(),
+            note: None,
+            unclaimed: Vec::new(),
+            plan: vec![PlannedUnit {
+                group: Some("core".to_owned()),
+                argv,
+                why: "paths: a".to_owned(),
+                fingerprint: Some("fp-stall".to_owned()),
+                cacheable: true,
+                run_id: Some(state.id),
+                cached_from: None,
+                skipped: None,
+            }],
+            created_at: String::new(),
+            inherited_task_ids: Vec::new(),
+            classification: None,
+            probe_outcome: None,
+        };
+        let live = HashMap::from([(state.id, state)]);
+        let ticket = crate::verify::plan::assemble(&request, &live);
+        // (a) The post-land gate maps any verdict but `passed` / `failed` to `abandon_unmeasured`,
+        // and the old stall-only `failed` is only read by tail: `errored` is unmeasured outright.
+        assert_eq!(ticket.verdict.as_deref(), Some("errored"));
+        // (e) The tree driver's gate: an `Errored` reason opening with the infrastructure marker is
+        // load (`tree_job::retry::is_load_reason`), never the branch's own red.
+        match crate::verify::scope_outcome(&ticket) {
+            ScopeVerdict::Measured(GateOutcome::Errored { reason }) => {
+                assert!(reason.starts_with(verify_runs::INFRA_MARKER), "{reason}");
+            }
+            other => panic!("a stall kill must be unmeasured, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn only_a_stall_or_a_pace_only_stop_is_infra() {
+        for reason in [
+            "stalled: no CPU/output for 10 min",
+            "stalled: ran past the hard ceiling of 60 min",
+            "gate stopped: 33% of normal speed (239 against 734 tests/min, 589 tests done)",
+        ] {
+            assert_eq!(
+                stop_status(reason),
+                (verify_runs::STATUS_INFRA, None),
+                "{reason}"
+            );
+        }
+        // Anti-goal: a stop on failing tests is the code's own red.
+        for reason in [
+            "gate stopped: 74% of 2100 tests failed",
+            "gate stopped: 30% of normal speed (1 against 3 tests/min, 600 tests done); first failure: a::b",
+        ] {
+            assert_eq!(
+                stop_status(reason),
+                (verify_runs::STATUS_FAILED, None),
+                "{reason}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1577,6 +1724,48 @@ mod tests {
                 status_of(&outcome(Some(code), false, None), true),
                 (verify_runs::STATUS_FAILED, Some(i64::from(code))),
                 "exit {code} from the gate script itself"
+            );
+        }
+    }
+
+    /// A gate's output when rustc ran out of memory: trimmed from a real log (the backtrace frames
+    /// between the first line and cargo's report are cut).
+    const RUSTC_OOM_TAIL: &str = "heavy: admitted after 1s in the queue\n   Compiling nucleos-core v0.1.0 (C:\\Projects\\core)\nmemory allocation of 1835008 bytes failed\nstack backtrace:\n   0:     0x7ffa7bc87dad - std::backtrace_rs::backtrace::win64::trace\n  92:     0x7ffabc319c6c - <unknown>\nerror: could not compile `nucleos-core` (lib)\n\nCaused by:\n  process didn't exit successfully: `sccache.exe rustc.exe --crate-name nucleos_core --edition=2024 core\\src\\lib.rs` (exit code: 0xc0000409, STATUS_STACK_BUFFER_OVERRUN)\nerror: command `cargo.exe test --no-run --message-format=json-render-diagnostics` exited with code 101\n";
+
+    #[test]
+    fn a_compiler_death_without_a_diagnostic_is_infra_not_failed() {
+        let died = ArgvOutcome {
+            tail: RUSTC_OOM_TAIL.into(),
+            ..outcome(Some(101), false, None)
+        };
+        assert_eq!(
+            status_of(&died, true),
+            (verify_runs::STATUS_INFRA, Some(101))
+        );
+        assert_eq!(
+            status_of(&died, false),
+            (verify_runs::STATUS_INFRA, Some(101))
+        );
+        let tail = infra_tail(Some(101), &tail_of(&died));
+        assert!(tail.starts_with(verify_runs::INFRA_MARKER), "{tail}");
+    }
+
+    #[test]
+    fn a_compiler_death_beside_a_diagnostic_stays_failed() {
+        for diagnostic in [
+            "error[E0308]: mismatched types",
+            "thread 'a::b' panicked at src/lib.rs:1:1",
+            "test a::b ... FAILED",
+        ] {
+            let tail = format!("{diagnostic}\n{RUSTC_OOM_TAIL}");
+            let red = ArgvOutcome {
+                tail,
+                ..outcome(Some(101), false, None)
+            };
+            assert_eq!(
+                status_of(&red, true),
+                (verify_runs::STATUS_FAILED, Some(101)),
+                "{diagnostic}"
             );
         }
     }

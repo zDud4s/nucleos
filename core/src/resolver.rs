@@ -32,7 +32,7 @@ use finished::{
     announce_once, branch_already_queued, finished_merge_head, request_is_moot, short_head,
 };
 use gate_retry::{GateRequest, GateRunner, MAX_ERRORED_RELEASES, Refusals, Retry};
-use moot::settle_moot;
+use moot::{MootCursor, settle_moot, settle_moot_batch};
 use prompt::resolution_prompt;
 
 /// The built-in tools a conflict-resolution run is denied (everything but the six it needs).
@@ -90,9 +90,10 @@ pub async fn run_resolution_loop(state: AppState) {
     let mut interval = tokio::time::interval(POLL_INTERVAL);
     let mut launch_interval = tokio::time::interval(LAUNCH_POLL_INTERVAL);
     let mut refused = Refusals::default();
+    let moot_cursor = MootCursor::default();
     loop {
         tokio::select! {
-            _ = interval.tick() => full_tick(&state, &mut refused).await,
+            _ = interval.tick() => full_tick(&state, &mut refused, &moot_cursor).await,
             _ = launch_interval.tick() => {
                 launch_once(&state).await;
             }
@@ -101,7 +102,7 @@ pub async fn run_resolution_loop(state: AppState) {
 }
 
 /// One full pass of the resolution loop.
-async fn full_tick(state: &AppState, refused: &mut Refusals) {
+async fn full_tick(state: &AppState, refused: &mut Refusals, moot_cursor: &MootCursor) {
     // First, so a conflict tree's delivery that failed is settled before anything resolves it.
     step_with_timeout(
         "deliver_conflicts",
@@ -120,7 +121,7 @@ async fn full_tick(state: &AppState, refused: &mut Refusals) {
     launch_once(state).await;
     land_finished(&state.pool, refused).await;
     step_with_timeout("record_discards", record_discards(&state.pool)).await;
-    step_with_timeout("settle_moot", settle_moot(&state.pool)).await;
+    step_with_timeout("settle_moot", settle_moot_batch(&state.pool, moot_cursor)).await;
     step_with_timeout(
         "close_settled_conflicts",
         crate::task_claims::autoclose::close_settled_conflicts(&state.pool),

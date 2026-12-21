@@ -22,6 +22,16 @@ pub fn command_word() -> String {
     }
 }
 
+/// The program to hand to `Command::new`: bare `bash` on non-Windows, else the resolved Git bash
+/// path (unquoted, since no shell splits it).
+pub fn program() -> String {
+    if cfg!(windows) {
+        resolve()
+    } else {
+        "bash".to_string()
+    }
+}
+
 /// `bash` stays bare; any other path is written with forward slashes and wrapped in double
 /// quotes, so `gate::split_command` keeps a path with spaces as one argv word.
 pub fn program_word(bash: &str) -> String {
@@ -100,6 +110,15 @@ mod tests {
             want
         );
         assert_eq!(bash_beside_git(&root.join("other").join("git.exe")), None);
+    }
+
+    #[test]
+    fn the_spawn_program_matches_the_platform() {
+        if cfg!(windows) {
+            assert!(program().ends_with("bash.exe"), "{}", program());
+        } else {
+            assert_eq!(program(), "bash");
+        }
     }
 
     #[cfg(not(windows))]

@@ -19,7 +19,9 @@ use serde::Serialize;
 use serde_json::Value;
 use sqlx::SqlitePool;
 
-use crate::tree_journal::briefing::{JobInfo, OpenDecision, human_duration, load_jobs, shorten};
+use crate::tree_journal::briefing::{
+    JobInfo, OpenDecision, human_duration, load_jobs_since, shorten,
+};
 use crate::tree_journal::{Entry, list_tree};
 
 /// How long a finished tree stays in the overview, in days.
@@ -253,9 +255,9 @@ async fn tree_overview(
 /// The overview at `now`: open trees plus those finished within [`FINISHED_VISIBLE_DAYS`], oldest
 /// first. `now` is a parameter so a test can fix the clock.
 pub async fn build(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<Vec<TreeOverview>> {
-    let jobs = load_jobs(pool).await?;
-    let decisions = crate::tree_journal::briefing::open_decisions(pool).await?;
     let cutoff = now - Duration::days(FINISHED_VISIBLE_DAYS);
+    let jobs = load_jobs_since(pool, cutoff).await?;
+    let decisions = crate::tree_journal::briefing::open_decisions(pool).await?;
     let mut out = Vec::new();
     for job in &jobs {
         if job.is_finished() && !job.finished_at().is_some_and(|t| t >= cutoff) {

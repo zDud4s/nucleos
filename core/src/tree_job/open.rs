@@ -486,7 +486,7 @@ pub(super) async fn discard_unbound_worktree(
 
 // The sweep of finished tree worktrees lives in `root_orphan.rs`, beside the other worktree
 // collection; this is its public path.
-pub use super::root_orphan::sweep_finished_worktrees;
+pub use super::root_orphan::{live_tree_worktrees, sweep_finished_worktrees};
 
 // ----- open -----
 
@@ -610,6 +610,8 @@ pub async fn open_branch(
     let admission =
         super::budget::global_leaf_gate(pool, &job.manifest, branch_name, &branch.layer, admission)
             .await;
+    let admission =
+        super::slots::with_finishers(admission, job.project_id.as_deref(), &branch.layer);
     if !admission.admit {
         return Err(OpenError::NotAdmitted(admission.reasons));
     }

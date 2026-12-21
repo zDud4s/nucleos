@@ -222,7 +222,15 @@ pub async fn open_conflict_tickets(
                 _ => None,
             };
             let Some(parent) = live else {
-                tracing::warn!(%source, %target, "tasks: a conflict into a fix branch with no live ticket, none opened");
+                // Nothing here can act on it, and left open it would be read again every tick:
+                // settle it once, with the reason on the row.
+                let mut settled = 0;
+                for id in &group.request_ids {
+                    if crate::execution::vcs::settle(pool, *id, "no-live-ticket").await? {
+                        settled += 1;
+                    }
+                }
+                tracing::info!(%source, %target, settled, "tasks: a conflict into a fix branch with no live ticket, settled with none opened");
                 continue;
             };
             if report_exists(pool, parent.id, &title).await? {
@@ -1133,10 +1141,30 @@ mod tests {
     #[tokio::test]
     async fn a_conflict_into_a_fix_branch_with_no_live_ticket_opens_nothing() {
         let pool = crate::testdb::fresh_pool().await;
-        escalated(&pool, "tree/ticket-9-1/x", "fix/ticket-9999", MAX).await;
+        let request = escalated(&pool, "tree/ticket-9-1/x", "fix/ticket-9999", MAX).await;
         let opened = open_conflict_tickets(&pool, MAX, Utc::now()).await.unwrap();
         assert_eq!(opened, 0);
         assert_eq!(ticket_count(&pool).await, 0);
+        // It was settled with a reason, so no later tick reads it again.
+        let (settled_at, reason): (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT settled_at, settled_reason FROM vcs_requests WHERE id = ?")
+                .bind(request)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(settled_at.is_some());
+        assert_eq!(reason.as_deref(), Some("no-live-ticket"));
+        let open: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM vcs_requests WHERE status = 'escalated' AND settled_at IS NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(open, 0, "a second tick has nothing left to see");
+        assert_eq!(
+            open_conflict_tickets(&pool, MAX, Utc::now()).await.unwrap(),
+            0
+        );
     }
 
     #[tokio::test]

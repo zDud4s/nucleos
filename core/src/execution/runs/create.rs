@@ -33,6 +33,23 @@ fn self_check_inputs() -> SelfCheckInputs {
     }
 }
 
+/// Which line a run waits in for a project slot: a conflict resolution or a landing fix finishes
+/// work already done, everything else starts new work and yields to a finisher that waits.
+fn class_of(provisioning: Option<&Provisioning>) -> crate::execution::concurrency::Class {
+    use crate::execution::concurrency::Class;
+    match provisioning {
+        Some(Provisioning::Resolution(_) | Provisioning::Correction(_)) => Class::Finish,
+        _ => Class::Start,
+    }
+}
+
+/// Remembers that a finisher found the project full, so new starts leave the next freed slot to it.
+fn note_if_finisher(class: crate::execution::concurrency::Class, project_id: &str) {
+    if class == crate::execution::concurrency::Class::Finish {
+        crate::execution::concurrency::note_finisher_refused(project_id);
+    }
+}
+
 pub async fn create_run_inner(
     state: &AppState,
     prompt: String,
@@ -469,6 +486,7 @@ async fn create_run_with_policy(
     // The house rule, asked once: everything but a job node brings a checkout of its own, and
     // therefore claims a slot, records a row and is charged disk for it.
     let owns_a_tree = provisioning.as_ref().is_none_or(Provisioning::owns_a_tree);
+    let class = class_of(provisioning.as_ref());
     let standalone = provisioning.is_none();
     if mode == "worktree" && (project_id.is_none() || cwd.is_none()) {
         return Err(CreateRunError::Invalid(
@@ -498,8 +516,11 @@ async fn create_run_with_policy(
         // Swept first: a run's slot is given back by this sweep, derived from liveness, rather than
         // at each of the many places that write a terminal status.
         let _ = crate::execution::concurrency::reconcile_orphaned_slots(&state.pool).await;
-        match crate::execution::concurrency::room_for(&state.pool, project).await {
-            Ok(Some(_)) => return Err(CreateRunError::Busy),
+        match crate::execution::concurrency::room_for_as(&state.pool, project, class).await {
+            Ok(Some(_)) => {
+                note_if_finisher(class, project);
+                return Err(CreateRunError::Busy);
+            }
             Ok(None) => {}
             Err(error) => return Err(CreateRunError::Db(error)),
         }
@@ -613,11 +634,17 @@ async fn create_run_with_policy(
 
                 // Anything that brings a tree claims a slot (a node never reaches this arm). `claim`
                 // is idempotent per owner, so an item's retry reuses the slot it already holds.
-                match crate::execution::concurrency::claim(&state.pool, worktree_project_id, owner)
-                    .await
+                match crate::execution::concurrency::claim_as(
+                    &state.pool,
+                    worktree_project_id,
+                    owner,
+                    class,
+                )
+                .await
                 {
                     Ok(crate::execution::concurrency::ClaimOutcome::Claimed(_)) => {}
                     Ok(crate::execution::concurrency::ClaimOutcome::Full(full)) => {
+                        note_if_finisher(class, worktree_project_id);
                         // The same 409 the unique index gave, reached by counting instead of by
                         // colliding. `Busy` is what every caller already maps.
                         fail_provisioning(state, id, project_id.as_deref(), &full.reason()).await;
@@ -1475,6 +1502,71 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(claimed, Some(run));
+    }
+
+    /// A resolution refused for want of a slot is remembered, so a plain worktree start of the same
+    /// project is refused even once a slot frees up (drain before fill). On the old code the freed
+    /// slot is simply taken by the start and the last assertion fails.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_resolution_holds_the_next_freed_slot_against_a_plain_start() {
+        use crate::execution::concurrency::{self, ClaimOutcome};
+        use crate::execution::worktree::Owner;
+
+        let (state, _runner) =
+            test_state_with_runner(None, crate::state::DEFAULT_RUN_TIMEOUT).await;
+        sqlx::query(
+            "UPDATE autopilot_global SET max_concurrent_slots = 1, max_concurrent_total = 9",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let project = "proj-finisher-create";
+        let holder: i64 = sqlx::query_scalar(
+            "INSERT INTO runs (project_id, prompt, status, mode, created_at)
+             VALUES (?, 'holds the slot', 'running', 'worktree', '2026-08-08T00:00:00Z')
+             RETURNING id",
+        )
+        .bind(project)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            concurrency::claim(&state.pool, project, Owner::Run(holder))
+                .await
+                .unwrap(),
+            ClaimOutcome::Claimed(0)
+        );
+
+        let refused = create_resolution_run(
+            &state,
+            "resolve the conflict".into(),
+            project.into(),
+            "C:/not-a-repo".into(),
+            resolution(1),
+        )
+        .await;
+        assert!(matches!(refused, Err(CreateRunError::Busy)), "{refused:?}");
+        assert!(
+            concurrency::finishers_waiting(project),
+            "the refusal registers"
+        );
+
+        concurrency::release(&state.pool, Owner::Run(holder))
+            .await
+            .unwrap();
+        let start = create_run_inner(
+            &state,
+            "a plain start".into(),
+            Some(project.into()),
+            Some("C:/not-a-repo".into()),
+            "worktree",
+            false,
+        )
+        .await;
+        assert!(
+            matches!(start, Err(CreateRunError::Busy)),
+            "a start must leave the freed slot to the waiting resolution: {start:?}"
+        );
     }
 
     fn tree_with(launch: NodeLaunchRoute) -> Provisioning {

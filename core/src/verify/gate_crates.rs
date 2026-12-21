@@ -139,7 +139,9 @@ async fn dry_run(root: &Path, worktree: &Path) -> Option<String> {
     if trusted.is_empty() || trusted != theirs {
         return None;
     }
-    let mut command = tokio::process::Command::new("bash");
+    // A bare `bash` is not on the daemon's PATH on Windows (and may be WSL's), so resolve Git's.
+    let program = crate::git_bash::program();
+    let mut command = tokio::process::Command::new(&program);
     command
         .arg(SCRIPT)
         .arg("--dry-run")
@@ -152,7 +154,7 @@ async fn dry_run(root: &Path, worktree: &Path) -> Option<String> {
         Ok(Ok(output)) if output.status.success() => output,
         Ok(Ok(_)) => return None,
         Ok(Err(error)) => {
-            tracing::warn!(%error, "verify executor: cannot run gate-diff; all four crates");
+            tracing::warn!(%error, %program, "verify executor: cannot run gate-diff; all four crates");
             return None;
         }
         Err(_) => {

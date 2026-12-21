@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
 use super::briefing::{
-    self, JobInfo, human_duration, load_jobs, open_decisions, shorten, wait_secs,
+    self, JobInfo, human_duration, load_jobs_since, open_decisions, shorten, wait_secs,
 };
 use super::{fmt_time, list_branch, list_tree, load_snapshot, mark_seen};
 use crate::state::AppState;
@@ -158,9 +158,9 @@ pub(crate) async fn overview(
     pool: &SqlitePool,
     now: chrono::DateTime<Utc>,
 ) -> sqlx::Result<Vec<Value>> {
-    let jobs = load_jobs(pool).await?;
-    let decisions = open_decisions(pool).await?;
     let cutoff = now - Duration::days(FINISHED_VISIBLE_DAYS);
+    let jobs = load_jobs_since(pool, cutoff).await?;
+    let decisions = open_decisions(pool).await?;
     let mut out = Vec::new();
     for job in &jobs {
         if job.is_finished() && !job.finished_at().is_some_and(|t| t >= cutoff) {

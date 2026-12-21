@@ -202,6 +202,11 @@ if [ -n "$conv_ok" ]; then
   summary="${subject#*: }"
   case "$summary" in [A-Z]*) conv_ok="" ;; esac
 fi
+if [ -n "$conv_ok" ] && printf '%s\n' "${subject#*: }" | LC_ALL=C grep -aqE \
+  '20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]|(^|[ (])spec/[A-Za-z0-9]|(^|[ (])tree-ticket-|(^|[ (])ticket-[0-9]'; then
+  echo "commit blocked: the subject names a spec date, spec branch or ticket slug ($subject); describe the change instead." >&2
+  exit 1
+fi
 if [ -z "$conv_ok" ]; then
   echo "commit blocked: the subject must be a conventional commit title ($subject)." >&2
   echo "  shape:   type(scope): lowercase summary   (scope required, no trailing period, max 72 chars)" >&2

@@ -602,6 +602,38 @@ def data_migration_problems(root):
     return problems
 
 
+BARE_BASH_RE = re.compile(r"\bCommand::new\(\s*\"bash\"")
+
+
+def is_test_file(rel):
+    """A file that is test code as a whole: `tests.rs`, `*_tests.rs`, or under a `tests/` dir."""
+    parts = rel.split("/")
+    return parts[-1] == "tests.rs" or parts[-1].endswith("_tests.rs") or "tests" in parts[:-1]
+
+
+def bare_bash_hits(text):
+    """Production lines (inline `#[cfg(test)]` modules and comments skipped) that spawn a bare `bash`."""
+    return [line.strip() for line in code_line_texts(text) if BARE_BASH_RE.search(line)]
+
+
+def bare_bash_problems(root):
+    """No `Command::new("bash")` (tokio or std) in production code: on Windows a bare `bash` is not
+    on the daemon's PATH, or is WSL's launcher."""
+    problems = []
+    for _prefix, directory in source_dirs(Path(root) / "core"):
+        for name, path in rust_files(directory):
+            if is_test_file(name):
+                continue
+            hits = bare_bash_hits(path.read_text(encoding="utf-8", errors="replace"))
+            if hits:
+                problems.append(
+                    f"{path.relative_to(root).as_posix()}: {len(hits)} `Command::new(\"bash\")`: a bare "
+                    "`bash` is not on the daemon's PATH on Windows (or is WSL's); spawn "
+                    "`crate::git_bash::program()` (built on `git_bash::resolve()`) instead"
+                )
+    return problems
+
+
 def main(root=ROOT):
     core = Path(root) / "core"
     problems = (
@@ -612,6 +644,7 @@ def main(root=ROOT):
         + tx_io_problems(root)
         + retried_write_problems(root)
         + data_migration_problems(root)
+        + bare_bash_problems(root)
     )
     for problem in problems:
         print(problem)

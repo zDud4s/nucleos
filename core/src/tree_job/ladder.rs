@@ -325,6 +325,15 @@ pub(super) fn backoff(kind: Kind, retries: i64) -> Duration {
     wait(kind, retries, &DEFAULT_BACKOFF_MINUTES)
 }
 
+/// The wait before retry number `retries` (0-based) of a post-merge gate that measured nothing:
+/// the schedule of [`Kind::Gate`], so the postgate does not keep a copy of the numbers.
+pub(crate) fn postgate_backoff(retries: i64) -> Duration {
+    backoff(Kind::Gate, retries)
+}
+
+/// How many distinct rungs the default schedule has before its last value repeats.
+pub(crate) const POSTGATE_RUNGS: i64 = DEFAULT_BACKOFF_MINUTES.len() as i64;
+
 /// [`AutonomyLimits::next_step`] of the defaults.
 pub(super) fn next_step(kind: Kind, spent: Spent) -> Step {
     rung(kind, spent, retry_cap(kind), backoff(kind, spent.retries))

@@ -722,6 +722,11 @@ pub async fn run_gc(pool: SqlitePool) {
         if swept > 0 {
             tracing::info!(swept, "collected finished tree worktrees");
         }
+        // Directories under `.claude/worktrees` that git does not list and nothing owns.
+        let reconciled = super::reconcile::reconcile_all(&pool).await;
+        if reconciled > 0 {
+            tracing::info!(reconciled, "collected unregistered worktree directories");
+        }
     }
 }
 

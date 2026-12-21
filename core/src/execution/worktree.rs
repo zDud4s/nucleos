@@ -13,6 +13,8 @@ pub use checkpoint_message::{CheckpointContext, checkpoint_message, is_checkpoin
 mod gc;
 mod links;
 mod rearm;
+mod reconcile;
+pub(crate) use reconcile::remove_leftover_dir;
 mod registry;
 mod sandbox_checkpoint;
 mod tree_state;

@@ -29,11 +29,21 @@ pub(crate) fn is_broker_infra_exit(code: i32) -> bool {
 /// The tail of a unit recorded as [`verify_runs::STATUS_INFRA`]: it opens with the words the tree
 /// driver reads as load, then the output.
 pub(super) fn infra_tail(code: Option<i64>, output: &str) -> String {
-    let head = format!(
-        "{}: the heavy broker ended the unit with exit {} (queue timeout or stall); nothing was measured",
-        verify_runs::INFRA_MARKER,
-        code.map_or_else(|| "?".to_owned(), |code| code.to_string())
-    );
+    let shown = code.map_or_else(|| "?".to_owned(), |code| code.to_string());
+    let by_broker = code
+        .and_then(|code| i32::try_from(code).ok())
+        .is_some_and(is_broker_infra_exit);
+    let head = if by_broker {
+        format!(
+            "{}: the heavy broker ended the unit with exit {shown} (queue timeout or stall); nothing was measured",
+            verify_runs::INFRA_MARKER
+        )
+    } else {
+        format!(
+            "{}: a compiler process died without any diagnostic (exit {shown}); nothing was measured",
+            verify_runs::INFRA_MARKER
+        )
+    };
     if output.is_empty() {
         head
     } else {
@@ -80,6 +90,11 @@ pub(super) fn status_of(outcome: &ArgvOutcome, via_broker: bool) -> (&'static st
         {
             (verify_runs::STATUS_INFRA, Some(i64::from(code)))
         }
+        // A compiler or tool process that died with no diagnostic (rustc out of memory, an sccache
+        // reset) judged nothing about the code: the same rule the tree driver reads as load.
+        Some(code) if is_undiagnosed_compiler_death(&outcome.tail) => {
+            (verify_runs::STATUS_INFRA, Some(i64::from(code)))
+        }
         Some(code) => (verify_runs::STATUS_FAILED, Some(i64::from(code))),
         None => (verify_runs::STATUS_ERRORED, None),
     }
@@ -111,6 +126,84 @@ pub(crate) fn infra_reason(outcome: &ArgvOutcome) -> Option<String> {
         )),
         _ => None,
     }
+}
+
+/// Whether a stop the daemon itself imposed on a unit (the stall watch's `stalled: ...` or the
+/// gate-anomaly rule's `gate stopped: ...`) says the machine, not the code, ended it: a stall, or a
+/// stop for pace alone (`N% of normal speed`, no test failed). A stop for failures (`... tests
+/// failed`, or a `first failure`) is a real red. Also read from stored tails (old rows kept the stop
+/// as `failed`).
+pub(crate) fn is_unmeasured_stop(line: &str) -> bool {
+    line.starts_with("stalled: ")
+        || (line.starts_with("gate stopped: ")
+            && line.contains("% of normal speed")
+            && !line.contains("tests failed")
+            && !line.contains("first failure"))
+}
+
+/// The status and exit code of a unit the daemon stopped with `reason`: `infra` for an unmeasured
+/// stop (see [`is_unmeasured_stop`]; a requeue would only repeat it under the same load), `failed`
+/// for a stop on failing tests. Neither has an exit code: the process was killed.
+pub(super) fn stop_status(reason: &str) -> (&'static str, Option<i64>) {
+    if is_unmeasured_stop(reason) {
+        (verify_runs::STATUS_INFRA, None)
+    } else {
+        (verify_runs::STATUS_FAILED, None)
+    }
+}
+
+/// The summary header `scripts/gates.sh print_summary` writes before its failed steps. It names the
+/// failure, it is not a diagnostic of one.
+pub(crate) fn is_gates_header(line: &str) -> bool {
+    line.trim() == "gates FAILED:"
+}
+
+/// Whether a line is the sccache client saying it lost its server. Only sccache's own lines count:
+/// a bare `os error 10054` is a connection reset any test may report.
+fn is_sccache_reset(line: &str) -> bool {
+    let line = line.trim_start().to_ascii_lowercase();
+    line.starts_with("sccache:")
+        && [
+            "error reading compile response from server",
+            "failed to read response header",
+            "failed to send data to server",
+            "os error 10054",
+        ]
+        .iter()
+        .any(|marker| line.contains(marker))
+}
+
+/// Whether `text` shows a compiler that died without judging the code: the build tool's own report
+/// of it (`could not compile` with `process didn't exit successfully`, e.g. rustc out of memory), or
+/// the sccache reset, which may be all that gates.sh's few kept lines hold of it.
+pub(crate) fn shows_compiler_crash(text: &str) -> bool {
+    (text.contains("could not compile") && text.contains("process didn't exit successfully"))
+        || text.lines().any(is_sccache_reset)
+}
+
+/// Whether the output of a non-zero unit is a compiler process dying with no diagnostic: it shows a
+/// compiler crash, and neither rustc nor a test runner said anything about the code (no `error[..]`
+/// or other `error:` line, no failed or panicked test). The unit measured nothing, so it is
+/// infrastructure, not a red. The tree driver (`tree_job::retry::infrastructure_failure`) reads the
+/// same rule on a gate's findings.
+pub(crate) fn is_undiagnosed_compiler_death(output: &str) -> bool {
+    if !shows_compiler_crash(output) {
+        return false;
+    }
+    !output.lines().any(|line| {
+        if is_gates_header(line) {
+            return false;
+        }
+        let line = line.trim_start();
+        line.starts_with("error[")
+            || line.contains("panicked at")
+            || line.contains("FAILED")
+            || (line.starts_with("error:")
+                && !line.contains("could not compile")
+                && !line.contains("process didn't exit successfully")
+                // nextest wrapping the failed build; gates.sh may cut off its exit code.
+                && !(line.starts_with("error: command `") && line.contains("--no-run")))
+    })
 }
 
 /// The tail recorded for an outcome: why it errored, if it did, then the output.

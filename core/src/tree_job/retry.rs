@@ -20,6 +20,9 @@ use super::store::{self, TreeJob};
 use crate::gate::GateOutcome;
 use crate::state::AppState;
 use crate::verify::ScopeVerdict;
+use crate::verify::exit_status::{
+    is_gates_header, is_undiagnosed_compiler_death, shows_compiler_crash,
+};
 
 /// Gates of one branch in a row that may end without measuring anything before the owner is asked:
 /// the first, and the ladder's retries of it. The code asks the ladder itself; tests count with this.
@@ -154,12 +157,6 @@ pub(super) fn is_load_reason(reason: &str) -> bool {
     .any(|marker| reason.contains(marker))
 }
 
-/// The summary header `scripts/gates.sh print_summary` writes before its failed steps. It names the
-/// failure, it is not a diagnostic of one.
-fn is_gates_header(line: &str) -> bool {
-    line.trim() == "gates FAILED:"
-}
-
 /// The failed steps under the `gates FAILED:` header, each as its label and evidence text joined
 /// (label at two spaces of indent, evidence at six; the section ends at the first unindented line).
 /// Empty when the output has no such header.
@@ -190,52 +187,14 @@ fn gate_steps(output: &str) -> Vec<String> {
     steps
 }
 
-/// Whether a line is the sccache client saying it lost its server (#811). Only sccache's own
-/// lines count: a bare `os error 10054` is a connection reset any test may report.
-fn is_sccache_reset(line: &str) -> bool {
-    let line = line.trim_start().to_ascii_lowercase();
-    line.starts_with("sccache:")
-        && [
-            "error reading compile response from server",
-            "failed to read response header",
-            "failed to send data to server",
-            "os error 10054",
-        ]
-        .iter()
-        .any(|marker| line.contains(marker))
-}
-
-/// Whether `text` shows a compiler that died without judging the code: cargo's own report of it,
-/// or the sccache reset, which may be all that gates.sh's few kept lines hold of it.
-fn shows_compiler_crash(text: &str) -> bool {
-    (text.contains("could not compile") && text.contains("process didn't exit successfully"))
-        || text.lines().any(is_sccache_reset)
-}
-
 /// Whether a failed unit's output is infrastructure, not the branch's: cargo says it could not
 /// compile and that a process did not exit successfully, or sccache lost its server, but neither
 /// rustc nor a test runner said anything about the code (no `error[..]` or other `error:` line, no
 /// failed or panicked test). Answers the reason to give the gate, which `is_load_reason` reads as
 /// load.
 pub(crate) fn infrastructure_failure(output: &str) -> Option<String> {
-    if !shows_compiler_crash(output) {
-        return None;
-    }
-    let diagnosed = output.lines().any(|line| {
-        if is_gates_header(line) {
-            return false;
-        }
-        let line = line.trim_start();
-        line.starts_with("error[")
-            || line.contains("panicked at")
-            || line.contains("FAILED")
-            || (line.starts_with("error:")
-                && !line.contains("could not compile")
-                && !line.contains("process didn't exit successfully")
-                // nextest wrapping the failed build; gates.sh may cut off its exit code.
-                && !(line.starts_with("error: command `") && line.contains("--no-run")))
-    });
-    if diagnosed {
+    // One rule with the verify executor's `failed` -> `infra` typing: a compiler that died, no diagnostic.
+    if !is_undiagnosed_compiler_death(output) {
         return None;
     }
     // Every step gates.sh lists as failed must itself show the crash; one that does not (a fmt diff,

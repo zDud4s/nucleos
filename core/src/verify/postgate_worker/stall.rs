@@ -1,4 +1,5 @@
-//! Whether a post-merge gate unit was killed by the stall watch, read from its stored tail.
+//! Whether a post-merge gate unit was killed by the stall watch, read from its stored tail. New rows
+//! are recorded `infra` (`exit_status::stop_status`); this reads the `failed` rows older ones left.
 
 use crate::verify::runs::STATUS_FAILED;
 
@@ -10,14 +11,7 @@ use crate::verify::runs::STATUS_FAILED;
 /// `first failure`) is a real red.
 pub(super) fn was_stalled(tail: Option<&str>) -> bool {
     tail.and_then(|t| t.lines().rev().find(|l| !l.trim().is_empty()))
-        .is_some_and(|line| line.starts_with("stalled: ") || pace_only_stop(line))
-}
-
-fn pace_only_stop(line: &str) -> bool {
-    line.starts_with("gate stopped: ")
-        && line.contains("% of normal speed")
-        && !line.contains("tests failed")
-        && !line.contains("first failure")
+        .is_some_and(crate::verify::exit_status::is_unmeasured_stop)
 }
 
 /// At least one tail, and every one says the stall watch killed its unit: the gate measured

@@ -8,26 +8,31 @@
 //! whether the step should be stopped:
 //!
 //! * more than a fifth of the tests done so far failed, or
-//! * the tests per minute are below 40% of the median of the last green runs of the same step.
+//! * the finished tests that have a history took more than 2.5 times as long as that history says
+//!   (40% of normal speed), see `pace.rs`.
 //!
-//! The normal pace is the daemon's own: when a step ends with an all-passed nextest summary of
-//! enough tests, [`Tracker`] appends its rate to `gate-rates.json` (beside the `gate-logs/`
-//! directory, the last `BASELINE_RUNS` per step). `gates.sh` prunes `gate-logs/` across all steps,
-//! so a scan of those logs is only the fallback.
+//! The normal pace is the daemon's own: when a step ends with an all-passed nextest summary,
+//! [`Tracker`] folds the duration of each test into `gate-durations.json` (beside the `gate-logs/`
+//! directory). A per-test comparison does not care that the long tests start first or that a run
+//! was narrowed.
 //!
 //! Neither rule speaks before a warm-up (500 tests done or five minutes, and never under 30 tests),
-//! and with no green run to compare with only the failure ratio applies. Only nextest status lines
+//! the pace rule also wants enough tests with a history (`MIN_KNOWN`, `MIN_EXPECTED_SECS`), and with
+//! no green run to compare with only the failure ratio applies. Only nextest status lines
 //! (`PASS [ 1.2s] (12/16728) crate path::test`) are understood, so any other runner, and a step with
 //! no such line, is never judged. `NUCLEOS_GATE_ANOMALY=0` turns the whole rule off.
 
-use std::collections::{BTreeMap, HashSet};
-use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+mod pace;
+
+use pace::{Figures, Pace};
 
 /// Failing share of the tests done above which a step is doomed.
 const FAIL_RATIO: f64 = 0.20;
-/// Share of the normal tests per minute below which a step is doomed.
+/// Share of the normal speed (expected over actual test time) below which a step is doomed.
 const SPEED_RATIO: f64 = 0.40;
 /// Tests done after which the rules speak.
 const WARM_TESTS: u64 = 500;
@@ -35,14 +40,10 @@ const WARM_TESTS: u64 = 500;
 const WARM_SECS: u64 = 5 * 60;
 /// No verdict on fewer tests than this, however long they took: a handful of slow ones says nothing.
 const MIN_TESTS: u64 = 30;
-/// How many earlier green runs make the baseline.
-const BASELINE_RUNS: usize = 10;
-/// A green log of fewer tests is a narrowed re-run, not a measure of the suite.
-const BASELINE_MIN_TESTS: u64 = 500;
-/// How many finished logs of the step are looked at, newest first, to find `BASELINE_RUNS` usable.
-const BASELINE_SCAN: usize = 40;
-/// How much of a finished log's end is read: nextest's `Summary` line is the last thing it prints.
-const SUMMARY_TAIL: u64 = 32 * 1024;
+/// Tests with a history that must have finished before the pace rule speaks.
+const MIN_KNOWN: u64 = 100;
+/// Seconds of expected time those tests must add up to: a pile of tiny tests proves nothing.
+const MIN_EXPECTED_SECS: f64 = 20.0;
 /// Non-status lines read after the first failure while looking for its `panicked at` location.
 const LOCATION_SCAN: u32 = 400;
 
@@ -54,6 +55,8 @@ pub(super) struct Limits {
     pub warm_tests: u64,
     pub warm_secs: u64,
     pub min_tests: u64,
+    pub min_known: u64,
+    pub min_expected_secs: f64,
 }
 
 impl Default for Limits {
@@ -64,13 +67,16 @@ impl Default for Limits {
             warm_tests: WARM_TESTS,
             warm_secs: WARM_SECS,
             min_tests: MIN_TESTS,
+            min_known: MIN_KNOWN,
+            min_expected_secs: MIN_EXPECTED_SECS,
         }
     }
 }
 
 impl Limits {
-    /// The defaults, with `NUCLEOS_GATE_ANOMALY_{FAIL_PCT,SPEED_PCT,WARM_TESTS,WARM_SECS,MIN_TESTS}`
-    /// applied when set to a positive number.
+    /// The defaults, with `NUCLEOS_GATE_ANOMALY_{FAIL_PCT,SPEED_PCT,WARM_TESTS,WARM_SECS,MIN_TESTS,
+    /// MIN_KNOWN,MIN_EXPECTED_SECS}` applied when set to a positive number. `SPEED_PCT` is the
+    /// expected share of the actual test time: 40 stops a step whose tests take 2.5 times as long.
     pub(super) fn from_env() -> Self {
         let number = |name: &str| {
             std::env::var(name)
@@ -93,6 +99,12 @@ impl Limits {
         }
         if let Some(tests) = number("NUCLEOS_GATE_ANOMALY_MIN_TESTS") {
             limits.min_tests = tests as u64;
+        }
+        if let Some(tests) = number("NUCLEOS_GATE_ANOMALY_MIN_KNOWN") {
+            limits.min_known = tests as u64;
+        }
+        if let Some(secs) = number("NUCLEOS_GATE_ANOMALY_MIN_EXPECTED_SECS") {
+            limits.min_expected_secs = secs;
         }
         limits
     }
@@ -119,6 +131,8 @@ pub(super) struct Sample {
     pub first_failure: Option<(String, Option<String>)>,
     /// Time since the first test finished (so compiling and queueing do not count).
     pub elapsed: Duration,
+    /// The finished tests with a history against that history.
+    pace: Figures,
 }
 
 /// Why a step is doomed.
@@ -131,20 +145,20 @@ fn percent(ratio: f64) -> u64 {
     (ratio * 100.0).round().max(0.0) as u64
 }
 
-/// `Some` when the step should be stopped. `baseline` is the normal tests per minute, if known.
-pub(super) fn verdict(sample: &Sample, baseline: Option<f64>, limits: &Limits) -> Option<Anomaly> {
+/// `Some` when the step should be stopped.
+pub(super) fn verdict(sample: &Sample, limits: &Limits) -> Option<Anomaly> {
     if !limits.warm(sample) {
         return None;
     }
     let done = sample.done as f64;
-    let minutes = sample.elapsed.as_secs_f64() / 60.0;
-    let rate = (minutes > 0.0).then(|| done / minutes);
-    let speed = match (rate, baseline) {
-        (Some(rate), Some(normal)) if normal > 0.0 => Some((rate, normal)),
-        _ => None,
-    };
+    let pace = &sample.pace;
+    // Normal speed is the expected test time over the actual one: 100% is as usual, 40% is 2.5x slower.
+    let speed = (pace.known >= limits.min_known
+        && pace.expected >= limits.min_expected_secs
+        && pace.actual > 0.0)
+        .then(|| pace.expected / pace.actual);
     let too_many_failures = sample.failed as f64 / done > limits.fail_ratio;
-    let too_slow = speed.is_some_and(|(rate, normal)| rate < normal * limits.speed_ratio);
+    let too_slow = speed.is_some_and(|speed| speed < limits.speed_ratio);
     if !too_many_failures && !too_slow {
         return None;
     }
@@ -156,12 +170,12 @@ pub(super) fn verdict(sample: &Sample, baseline: Option<f64>, limits: &Limits) -
             sample.done
         ));
     }
-    if let Some((rate, normal)) = speed {
-        let share = percent(rate / normal);
+    if let Some(speed) = speed {
+        let share = percent(speed);
         if too_slow && !too_many_failures {
             parts.push(format!(
-                "{share}% of normal speed ({rate:.0} against {normal:.0} tests/min, {} tests done)",
-                sample.done
+                "{share}% of normal speed ({:.0}s against {:.0}s expected, {} tests compared)",
+                pace.actual, pace.expected, pace.known
             ));
         } else {
             parts.push(format!("{share}% of normal speed"));
@@ -182,26 +196,43 @@ struct Status {
     failed: bool,
     n: u64,
     name: String,
+    /// The test's own duration, from the bracket.
+    secs: Option<f64>,
+    /// A final-attempt `PASS` line: the only kind whose duration says how long the test takes.
+    plain_pass: bool,
 }
 
-/// `PASS [ 1.234s] (123/16728) crate path::test`, optionally led by `TRY 2 `. Anything else (`SLOW`,
-/// `START`, the output of a test, another runner's line) is not a status.
+/// `PASS [ 1.234s] (123/16728) crate path::test`, optionally led by `TRY 2 ` (an attempt of a
+/// retried test: `TRY 1 FAIL`, then `TRY 2 PASS`) or `FLAKY 2/2` (the pass of a retried test).
+/// Anything else (`SLOW`, `START`, the output of a test, another runner's line) is not a status.
 fn parse_status(line: &str) -> Option<Status> {
     let mut rest = line.trim();
+    let mut retry = false;
     if let Some(after) = rest.strip_prefix("TRY ") {
+        retry = true;
         rest = after
             .trim_start()
             .trim_start_matches(|c: char| c.is_ascii_digit())
             .trim_start();
     }
-    let (word, after) = rest.split_once(char::is_whitespace)?;
+    let (word, mut after) = rest.split_once(char::is_whitespace)?;
+    if word == "FLAKY" {
+        // `FLAKY 2/2 [ 0.5s] ...`: the attempt counter sits before the bracket.
+        after = after.trim_start().split_once(char::is_whitespace)?.1;
+    }
     let failed = match word {
-        "PASS" => false,
+        "PASS" | "FLAKY" => false,
         "FAIL" | "TIMEOUT" | "EXECFAIL" | "SIGABRT" | "SIGSEGV" | "SIGKILL" | "SIGTERM" => true,
         _ => return None,
     };
     let after = after.trim_start().strip_prefix('[')?;
-    let (_, after) = after.split_once(']')?;
+    let (stamp, after) = after.split_once(']')?;
+    let secs = stamp
+        .trim()
+        .trim_start_matches('>')
+        .trim()
+        .strip_suffix('s')
+        .and_then(|secs| secs.trim().parse::<f64>().ok());
     let after = after.trim_start().strip_prefix('(')?;
     let (counts, name) = after.split_once(')')?;
     let (n, total) = counts.split_once('/')?;
@@ -212,6 +243,8 @@ fn parse_status(line: &str) -> Option<Status> {
         failed,
         n,
         name: name.to_owned(),
+        secs,
+        plain_pass: word == "PASS" && !retry,
     })
 }
 
@@ -220,6 +253,10 @@ fn parse_status(line: &str) -> Option<Status> {
 pub(super) struct Parser {
     done: u64,
     failed: HashSet<String>,
+    /// The names in `failed`, in the order they first failed.
+    order: Vec<String>,
+    /// `(test, seconds)` of each test that passed at the first attempt, as printed.
+    observed: Vec<(String, f64)>,
     first_failure: Option<String>,
     location: Option<String>,
     scan_left: u32,
@@ -233,10 +270,29 @@ impl Parser {
             return false;
         };
         self.done = self.done.max(status.n).max(1);
-        if status.failed && self.failed.insert(status.name.clone()) && self.first_failure.is_none()
+        if status.failed {
+            if self.failed.insert(status.name.clone()) {
+                self.order.push(status.name.clone());
+                if self.first_failure.is_none() {
+                    self.first_failure = Some(status.name);
+                    self.scan_left = LOCATION_SCAN;
+                }
+            }
+            return true;
+        }
+        // Only a test's final status counts: a `TRY 1 FAIL` that a retry then passed is no failure.
+        if self.failed.remove(&status.name) {
+            self.order.retain(|name| *name != status.name);
+            if self.first_failure.as_deref() == Some(status.name.as_str()) {
+                self.first_failure = self.order.first().cloned();
+                self.location = None;
+                self.scan_left = 0;
+            }
+        }
+        if status.plain_pass
+            && let Some(secs) = status.secs.filter(|secs| secs.is_finite() && *secs >= 0.0)
         {
-            self.first_failure = Some(status.name);
-            self.scan_left = LOCATION_SCAN;
+            self.observed.push((status.name, secs));
         }
         true
     }
@@ -277,6 +333,7 @@ impl Parser {
                 .clone()
                 .map(|test| (test, self.location.clone())),
             elapsed,
+            pace: Figures::default(),
         }
     }
 }
@@ -293,54 +350,6 @@ pub(super) fn sanitize_label(label: &str) -> String {
             }
         })
         .collect()
-}
-
-/// Tests per minute of a finished run, from nextest's `Summary [ 3480.512s] 16728 tests run: ...`.
-fn summary_rate(text: &str) -> Option<f64> {
-    let line = text.lines().rev().find(|line| line.contains("Summary ["))?;
-    let (_, after) = line.split_once("Summary [")?;
-    let (secs, after) = after.split_once(']')?;
-    let secs: f64 = secs.trim().trim_end_matches('s').trim().parse().ok()?;
-    let mut words = after.split_whitespace();
-    let tests: u64 = words.next()?.parse().ok()?;
-    if !matches!(words.next()?, "test" | "tests") || tests < BASELINE_MIN_TESTS || secs <= 0.0 {
-        return None;
-    }
-    Some(tests as f64 / secs * 60.0)
-}
-
-fn median(mut rates: Vec<f64>) -> Option<f64> {
-    if rates.is_empty() {
-        return None;
-    }
-    rates.sort_by(f64::total_cmp);
-    let middle = rates.len() / 2;
-    Some(if rates.len() % 2 == 1 {
-        rates[middle]
-    } else {
-        (rates[middle - 1] + rates[middle]) / 2.0
-    })
-}
-
-fn tail_of(path: &Path) -> Option<String> {
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    file.seek(SeekFrom::Start(len.saturating_sub(SUMMARY_TAIL)))
-        .ok()?;
-    let mut bytes = Vec::new();
-    file.take(SUMMARY_TAIL).read_to_end(&mut bytes).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-/// The daemon's own record of recent green rates, beside `gate-logs/`.
-fn rates_path(dir: &Path) -> Option<PathBuf> {
-    Some(dir.parent()?.join("gate-rates.json"))
-}
-
-/// Every step's recorded rates; empty on a missing or corrupted file.
-fn read_rates(path: &Path) -> Option<BTreeMap<String, Vec<f64>>> {
-    let text = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&text).ok()
 }
 
 /// Whether nextest's summary line reports every test run as passed (no failures, no timeouts).
@@ -362,74 +371,6 @@ fn summary_all_passed(text: &str) -> bool {
     passed == Some(tests) && !after.contains("failed") && !after.contains("timed out")
 }
 
-/// Appends the rate of a finished green step to `gate-rates.json`, keeping the last
-/// `BASELINE_RUNS` per step. Fail-open: any IO or parse problem records nothing.
-pub(super) fn record_summary(dir: &Path, label: &str, summary: &str) {
-    if !summary_all_passed(summary) {
-        return;
-    }
-    let Some(rate) = summary_rate(summary) else {
-        return;
-    };
-    let Some(path) = rates_path(dir) else {
-        return;
-    };
-    // A corrupted file starts over; a missing one is the first run.
-    let mut all: BTreeMap<String, Vec<f64>> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
-    let rates = all.entry(label.to_owned()).or_default();
-    rates.push(rate);
-    if rates.len() > BASELINE_RUNS {
-        let extra = rates.len() - BASELINE_RUNS;
-        rates.drain(..extra);
-    }
-    let Ok(json) = serde_json::to_string(&all) else {
-        return;
-    };
-    let temp = path.with_extension("json.tmp");
-    if std::fs::write(&temp, json).is_ok() && std::fs::rename(&temp, &path).is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-}
-
-/// The normal tests per minute of step `label` (already sanitized): the median of the daemon's
-/// recorded rates (`gate-rates.json`), else of the newest green logs in `dir` (`gate-logs/`, not
-/// its `failed/` or `running/` subdirectories). `None` when neither is usable.
-pub(super) fn baseline_rate(dir: &Path, label: &str) -> Option<f64> {
-    let recorded = rates_path(dir)
-        .and_then(|path| read_rates(&path))
-        .and_then(|mut all| all.remove(label))
-        .map(|rates| {
-            rates
-                .into_iter()
-                .filter(|rate| rate.is_finite() && *rate > 0.0)
-                .collect::<Vec<f64>>()
-        })
-        .and_then(median);
-    recorded.or_else(|| baseline_from_logs(dir, label))
-}
-
-fn baseline_from_logs(dir: &Path, label: &str) -> Option<f64> {
-    let suffix = format!("-{label}.log");
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| name.ends_with(&suffix))
-        .collect();
-    // The UTC stamp leads the name, so newest first is reverse name order.
-    names.sort_unstable_by(|a, b| b.cmp(a));
-    let rates: Vec<f64> = names
-        .iter()
-        .take(BASELINE_SCAN)
-        .filter_map(|name| summary_rate(&tail_of(&dir.join(name))?))
-        .take(BASELINE_RUNS)
-        .collect();
-    median(rates)
-}
-
 /// Follows one unit's live output. Fail-open: a line or a directory it cannot make sense of means
 /// no verdict.
 pub(super) struct Tracker {
@@ -442,8 +383,8 @@ pub(super) struct Tracker {
     first_test: Option<Instant>,
     /// nextest printed its summary: the step is over, however long the rest of the unit takes.
     finished: bool,
-    /// Read once per step, at the first moment a verdict is possible.
-    baseline: Option<Option<f64>>,
+    /// Loaded once per step, at the first moment a verdict is possible.
+    pace: Option<Option<Pace>>,
 }
 
 impl Tracker {
@@ -460,7 +401,7 @@ impl Tracker {
             parser: Parser::default(),
             first_test: None,
             finished: false,
-            baseline: None,
+            pace: None,
         }
     }
 
@@ -488,9 +429,10 @@ impl Tracker {
         }
         if text.starts_with("Summary [") {
             if !self.finished
+                && summary_all_passed(text)
                 && let (Some(dir), Some(label)) = (&self.logs, &self.label)
             {
-                record_summary(dir, &sanitize_label(label), text);
+                pace::record(dir, &sanitize_label(label), &self.parser.observed);
             }
             self.finished = true;
             return;
@@ -506,28 +448,38 @@ impl Tracker {
             return None;
         }
         let first = self.first_test?;
-        let sample = self.parser.sample(now.saturating_duration_since(first));
+        let mut sample = self.parser.sample(now.saturating_duration_since(first));
         if !self.limits.warm(&sample) {
             return None;
         }
-        if self.baseline.is_none() {
-            self.baseline = Some(match (&self.logs, &self.label) {
-                (Some(dir), Some(label)) => baseline_rate(dir, &sanitize_label(label)),
+        if self.pace.is_none() {
+            self.pace = Some(match (&self.logs, &self.label) {
+                (Some(dir), Some(label)) => {
+                    pace::expected(dir, &sanitize_label(label)).map(Pace::new)
+                }
                 _ => None,
             });
         }
-        verdict(&sample, self.baseline.flatten(), &self.limits).map(|anomaly| anomaly.reason)
+        if let Some(Some(pace)) = self.pace.as_mut() {
+            sample.pace = pace.advance(&self.parser.observed);
+        }
+        verdict(&sample, &self.limits).map(|anomaly| anomaly.reason)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     const MINUTE: Duration = Duration::from_secs(60);
 
     fn status(word: &str, n: u64, total: u64, name: &str) -> String {
-        format!("        {word} [   0.010s] ({n:>5}/{total}) nucleos-core {name}")
+        timed(word, n, total, name, 0.010)
+    }
+
+    fn timed(word: &str, n: u64, total: u64, name: &str, secs: f64) -> String {
+        format!("        {word} [{secs:>8.3}s] ({n:>5}/{total}) nucleos-core {name}")
     }
 
     /// `done` tests, of which `failing` percent fail (each with a retry line first, and the first
@@ -558,18 +510,33 @@ mod tests {
             failed,
             first_failure: None,
             elapsed: MINUTE * minutes as u32,
+            pace: Figures::default(),
+        }
+    }
+
+    fn paced(done: u64, actual: f64, expected: f64) -> Sample {
+        Sample {
+            pace: Figures {
+                known: done,
+                actual,
+                expected,
+            },
+            ..sample(done, 0, 20)
         }
     }
 
     #[test]
     fn a_normal_run_is_never_stopped() {
-        let normal = sample(1500, 0, 5);
-        assert_eq!(verdict(&normal, Some(290.0), &Limits::default()), None);
-        // A few flaky retries are not a doomed gate.
         assert_eq!(
-            verdict(&sample(1500, 12, 5), Some(290.0), &Limits::default()),
+            verdict(&paced(1500, 100.0, 100.0), &Limits::default()),
             None
         );
+        // A few flaky retries are not a doomed gate.
+        let flaky = Sample {
+            failed: 12,
+            ..paced(1500, 100.0, 100.0)
+        };
+        assert_eq!(verdict(&flaky, &Limits::default()), None);
     }
 
     #[test]
@@ -577,10 +544,15 @@ mod tests {
         let mut parser = Parser::default();
         // 74 of every 100 tests fail, so tests numbered 0..=73 mod 100 do.
         feed_run(&mut parser, 2100, 74);
-        let seen = parser.sample(MINUTE * 25);
+        let mut seen = parser.sample(MINUTE * 25);
         assert_eq!(seen.done, 2100);
         assert_eq!(seen.failed, 1554);
-        let reason = verdict(&seen, Some(290.0), &Limits::default())
+        seen.pace = Figures {
+            known: 500,
+            actual: 100.0,
+            expected: 100.0,
+        };
+        let reason = verdict(&seen, &Limits::default())
             .expect("a doomed run")
             .reason;
         assert!(
@@ -595,45 +567,56 @@ mod tests {
     }
 
     #[test]
-    fn a_slow_green_run_is_stopped_for_its_throughput() {
-        let reason = verdict(&sample(1000, 0, 20), Some(290.0), &Limits::default())
+    fn a_slow_green_run_is_stopped_for_its_pace() {
+        let reason = verdict(&paced(1000, 300.0, 100.0), &Limits::default())
             .expect("a slow run")
             .reason;
         assert!(
-            reason.starts_with("gate stopped: 17% of normal speed"),
+            reason.starts_with("gate stopped: 33% of normal speed ("),
             "{reason}"
         );
         assert!(!reason.contains("failed"), "{reason}");
-        // Just above the line (40% of 290 = 116 per minute) is fine.
+        // Just above the line (40% of normal speed = 2.5x as long) is fine.
         assert_eq!(
-            verdict(&sample(2400, 0, 20), Some(290.0), &Limits::default()),
+            verdict(&paced(1000, 240.0, 100.0), &Limits::default()),
             None
         );
+    }
+
+    #[test]
+    fn the_pace_rule_needs_enough_tests_with_a_history() {
+        let limits = Limits::default();
+        // Slow, but only 50 known tests, or only 5 expected seconds: not enough to say.
+        assert_eq!(verdict(&paced(50, 300.0, 100.0), &limits), None);
+        let mut few = paced(1000, 30.0, 10.0);
+        assert_eq!(verdict(&few, &limits), None);
+        few.pace.expected = 20.0;
+        few.pace.actual = 60.0;
+        assert!(verdict(&few, &limits).is_some());
     }
 
     #[test]
     fn nothing_is_said_before_the_warm_up() {
         let limits = Limits::default();
         // Everything fails, but only 100 tests in 2 minutes.
-        assert_eq!(verdict(&sample(100, 100, 2), Some(290.0), &limits), None);
+        assert_eq!(verdict(&sample(100, 100, 2), &limits), None);
         // Ten minutes in, but under the 30-test floor.
-        assert_eq!(verdict(&sample(20, 20, 10), Some(290.0), &limits), None);
+        assert_eq!(verdict(&sample(20, 20, 10), &limits), None);
         // 500 tests count as warm whatever the clock says.
-        assert!(verdict(&sample(500, 400, 1), None, &limits).is_some());
+        assert!(verdict(&sample(500, 400, 1), &limits).is_some());
         // Five minutes with 100 tests is warm.
-        assert!(verdict(&sample(100, 90, 5), None, &limits).is_some());
+        assert!(verdict(&sample(100, 90, 5), &limits).is_some());
     }
 
     #[test]
-    fn with_no_baseline_only_the_failure_ratio_applies() {
+    fn with_no_history_only_the_failure_ratio_applies() {
         let limits = Limits::default();
-        assert_eq!(verdict(&sample(1000, 0, 60), None, &limits), None);
-        assert_eq!(verdict(&sample(1000, 0, 60), Some(0.0), &limits), None);
-        let reason = verdict(&sample(1000, 300, 60), None, &limits)
+        assert_eq!(verdict(&sample(1000, 0, 60), &limits), None);
+        let reason = verdict(&sample(1000, 300, 60), &limits)
             .expect("30% failed")
             .reason;
         assert_eq!(reason, "gate stopped: 30% of 1000 tests failed");
-        assert_eq!(verdict(&sample(1000, 200, 60), None, &limits), None);
+        assert_eq!(verdict(&sample(1000, 200, 60), &limits), None);
     }
 
     #[test]
@@ -655,7 +638,37 @@ mod tests {
         );
     }
 
-    /// A `gate-logs/` directory inside its own root, so `gate-rates.json` lands in the root.
+    #[test]
+    fn a_test_that_fails_then_passes_on_retry_is_no_failure() {
+        // Fails on the old parser: `TRY 1 FAIL` stayed in `failed` and set `first_failure`.
+        let mut parser = Parser::default();
+        parser.feed(&status("TRY 1 FAIL", 1, 10, "a::b"));
+        parser.feed("thread 'a::b' panicked at core/src/foo.rs:1:1:");
+        parser.feed(&status("TRY 2 PASS", 1, 10, "a::b"));
+        let seen = parser.sample(MINUTE);
+        assert_eq!((seen.done, seen.failed, seen.first_failure), (1, 0, None));
+        // The same through nextest's `FLAKY` line, and the first failure passes on to the next one.
+        parser.feed(&status("TRY 1 FAIL", 2, 10, "a::c"));
+        parser.feed(&status("TRY 1 FAIL", 3, 10, "a::d"));
+        parser.feed(&format!(
+            "       FLAKY 2/2 [   0.5s] (    2/10) nucleos-core {}",
+            "a::c"
+        ));
+        let seen = parser.sample(MINUTE);
+        assert_eq!(seen.failed, 1);
+        assert_eq!(
+            seen.first_failure,
+            Some(("nucleos-core a::d".to_owned(), None))
+        );
+        // A retried pass is no sample of how long the test takes; a plain pass is.
+        let mut parser = Parser::default();
+        parser.feed(&timed("PASS", 1, 10, "a", 1.5));
+        parser.feed(&timed("TRY 2 PASS", 2, 10, "b", 9.0));
+        parser.feed("        SLOW [>  60.000s] (  3/10) nucleos-core c");
+        assert_eq!(parser.observed, vec![("nucleos-core a".to_owned(), 1.5)]);
+    }
+
+    /// A `gate-logs/` directory inside its own root, so the durations file lands in the root.
     fn logs_dir() -> (tempfile::TempDir, PathBuf) {
         let root = tempfile::tempdir().unwrap();
         let logs = root.path().join("gate-logs");
@@ -663,90 +676,70 @@ mod tests {
         (root, logs)
     }
 
-    struct Dir(PathBuf);
-
-    impl Dir {
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
     const GREEN: &str = "     Summary [  60.000s] 600 tests run: 600 passed, 3 skipped";
 
-    #[test]
-    fn a_green_summary_is_recorded_and_read_back_as_the_median() {
-        let (root, logs) = logs_dir();
-        record_summary(&logs, "core__test", GREEN);
-        record_summary(
-            &logs,
-            "core__test",
-            "Summary [ 180.000s] 600 tests run: 600 passed (1 flaky)",
-        );
-        record_summary(
-            &logs,
-            "core__test",
-            "Summary [ 120.000s] 600 tests run: 600 passed",
-        );
-        assert!(root.path().join("gate-rates.json").is_file());
-        // 600, 300 and 200 tests/min.
-        assert_eq!(baseline_rate(&logs, "core__test"), Some(300.0));
-        assert_eq!(baseline_rate(&logs, "shell__test"), None);
-        assert!(!root.path().join("gate-rates.json.tmp").exists());
-    }
-
-    #[test]
-    fn only_the_last_baseline_runs_are_kept() {
-        let (root, logs) = logs_dir();
-        for _ in 0..BASELINE_RUNS {
-            record_summary(
-                &logs,
-                "core__test",
-                "Summary [ 600.000s] 600 tests run: 600 passed",
-            );
+    /// 50 long tests (60 s each) and 950 short ones (0.2 s each): the profile of a whole suite.
+    fn record_profile(logs: &Path) {
+        let mut profile = Vec::new();
+        for n in 0..1000u64 {
+            let (name, secs) = if n < 50 {
+                (format!("nucleos-core long{n}"), 60.0)
+            } else {
+                (format!("nucleos-core short{n}"), 0.2)
+            };
+            profile.push((name, secs));
         }
-        // Newer, faster runs push the slow ones out.
-        for _ in 0..BASELINE_RUNS {
-            record_summary(&logs, "core__test", GREEN);
+        pace::record(logs, "core__test", &profile);
+    }
+
+    /// Feeds the first 500 tests of a run (the 50 long ones first, as nextest starts them), each
+    /// `factor` times as slow as its profile.
+    fn feed_first_500(tracker: &mut Tracker, factor: f64, at: Instant) {
+        for n in 0..500u64 {
+            let (name, secs) = if n < 50 {
+                (format!("long{n}"), 60.0)
+            } else {
+                (format!("short{n}"), 0.2)
+            };
+            tracker.line(&timed("PASS", n + 1, 16728, &name, secs * factor), at);
         }
-        let all = read_rates(&root.path().join("gate-rates.json")).unwrap();
-        assert_eq!(all["core__test"].len(), BASELINE_RUNS);
-        assert_eq!(baseline_rate(&logs, "core__test"), Some(600.0));
     }
 
     #[test]
-    fn a_failed_or_narrow_summary_is_not_recorded() {
-        let (root, logs) = logs_dir();
-        record_summary(
-            &logs,
-            "core__test",
-            "Summary [ 60.000s] 600 tests run: 590 passed, 10 failed, 3 skipped",
-        );
-        record_summary(
-            &logs,
-            "core__test",
-            "Summary [ 60.000s] 600 tests run: 599 passed, 1 timed out",
-        );
-        record_summary(
-            &logs,
-            "core__test",
-            "Summary [ 1.000s] 40 tests run: 40 passed",
-        );
-        record_summary(
-            &logs,
-            "core__test",
-            "Summary [ 60.000s] 600 tests run: 0 passed",
-        );
-        assert!(!root.path().join("gate-rates.json").exists());
+    fn long_tests_first_do_not_look_like_a_slow_run() {
+        // Fails on the old rule: 500 tests in 10 minutes is ~50 per minute, far under 40% of the
+        // ~800 per minute of a whole-suite run, though every test took exactly its usual time.
+        let (_root, logs) = logs_dir();
+        record_profile(&logs);
+        let start = Instant::now();
+        let mut tracker = Tracker::with(Limits::default(), true);
+        tracker.set_logs(logs);
+        tracker.line("=== core: test ===", start);
+        feed_first_500(&mut tracker, 1.0, start);
+        assert_eq!(tracker.check(start + MINUTE * 10), None);
+        // Even after the clock runs far on: only the tests' own durations are compared.
+        assert_eq!(tracker.check(start + MINUTE * 90), None);
     }
 
     #[test]
-    fn a_corrupted_rates_file_is_no_baseline_and_is_replaced_on_the_next_record() {
-        let (root, logs) = logs_dir();
-        let file = root.path().join("gate-rates.json");
-        std::fs::write(&file, "{ not json").unwrap();
-        assert_eq!(baseline_rate(&logs, "core__test"), None);
-        record_summary(&logs, "core__test", GREEN);
-        assert_eq!(baseline_rate(&logs, "core__test"), Some(600.0));
+    fn a_uniformly_slow_run_is_stopped_whatever_the_order_and_names_no_failure() {
+        let (_root, logs) = logs_dir();
+        record_profile(&logs);
+        let start = Instant::now();
+        let mut tracker = Tracker::with(Limits::default(), true);
+        tracker.set_logs(logs);
+        tracker.line("=== core: test ===", start);
+        // A flaky test must not turn the pace stop into a red.
+        tracker.line(&timed("TRY 1 FAIL", 1, 16728, "long0", 5.0), start);
+        tracker.line(&timed("TRY 2 PASS", 1, 16728, "long0", 5.0), start);
+        feed_first_500(&mut tracker, 3.0, start);
+        let reason = tracker.check(start + MINUTE * 10).expect("3x slower");
+        assert!(
+            reason.starts_with("gate stopped: 33% of normal speed ("),
+            "{reason}"
+        );
+        assert!(!reason.contains("failed"), "{reason}");
+        assert!(!reason.contains("first failure"), "{reason}");
     }
 
     #[test]
@@ -756,82 +749,37 @@ mod tests {
         let mut tracker = Tracker::with(Limits::default(), true);
         tracker.set_logs(logs.clone());
         tracker.line("=== core: test ===", start);
-        tracker.line(&status("PASS", 1, 600, "a"), start);
+        tracker.line(&timed("PASS", 1, 600, "a", 2.0), start);
         tracker.line(GREEN, start);
-        assert!(root.path().join("gate-rates.json").is_file());
-        assert_eq!(baseline_rate(&logs, "core__test"), Some(600.0));
+        assert!(root.path().join("gate-durations.json").is_file());
+        let map = pace::expected(&logs, "core__test").unwrap();
+        assert_eq!(map.get("nucleos-core a"), Some(&2.0));
+        // A red summary records nothing more.
+        tracker.line("=== core: test ===", start);
+        tracker.line(&timed("PASS", 1, 600, "b", 2.0), start);
+        tracker.line(
+            "     Summary [ 60.000s] 600 tests run: 599 passed, 1 failed",
+            start,
+        );
+        assert!(
+            !pace::expected(&logs, "core__test")
+                .unwrap()
+                .contains_key("nucleos-core b")
+        );
     }
 
     #[test]
-    fn the_baseline_is_the_median_of_the_green_logs_of_the_same_step() {
-        let (_root, dir_path) = logs_dir();
-        let dir = Dir(dir_path);
-        let log = |stamp: &str, label: &str, summary: &str| {
-            std::fs::write(
-                dir.path().join(format!("{stamp}-111-{label}.log")),
-                format!("noise\n{summary}\n"),
-            )
-            .unwrap();
-        };
-        // 600 tests/min, 300/min, 100/min: the median is 300.
-        log(
-            "20260101T000000Z",
-            "core__test",
-            "     Summary [  60.000s] 600 tests run: 600 passed",
-        );
-        log(
-            "20260102T000000Z",
-            "core__test",
-            "     Summary [ 120.000s] 600 tests run: 600 passed",
-        );
-        log(
-            "20260103T000000Z",
-            "core__test",
-            "     Summary [ 360.000s] 600 tests run: 600 passed",
-        );
-        // Not this step, a narrowed run, and a log with no summary.
-        log(
-            "20260104T000000Z",
-            "shell__test",
-            "     Summary [  10.000s] 9000 tests run: 9000 passed",
-        );
-        log(
-            "20260105T000000Z",
-            "core__test",
-            "     Summary [   1.000s] 40 tests run: 40 passed",
-        );
-        log("20260106T000000Z", "core__test", "killed");
-        assert_eq!(baseline_rate(dir.path(), "core__test"), Some(300.0));
-        assert_eq!(baseline_rate(dir.path(), "site__test"), None);
-        assert_eq!(
-            baseline_rate(&dir.path().join("missing"), "core__test"),
-            None
-        );
-        assert_eq!(sanitize_label("core: test"), "core__test");
-    }
-
-    #[test]
-    fn the_tracker_stops_a_doomed_step_and_forgets_it_at_the_next_one() {
+    fn the_tracker_forgets_a_step_at_the_next_one_and_never_judges_a_finished_one() {
         let (_root, logs) = logs_dir();
-        let logs = Dir(logs);
-        std::fs::write(
-            logs.path().join("20260101T000000Z-1-core__test.log"),
-            "     Summary [ 3480.000s] 16728 tests run: 16728 passed\n",
-        )
-        .unwrap();
+        record_profile(&logs);
         let start = Instant::now();
         let mut tracker = Tracker::with(Limits::default(), true);
-        tracker.set_logs(logs.path().to_path_buf());
+        tracker.set_logs(logs);
         tracker.line("\n", start);
         tracker.line("=== core: test ===", start);
-        for n in 1..=200u64 {
-            tracker.line(&status("PASS", n, 16728, &format!("t{n}")), start);
-        }
-        // 200 tests in 10 minutes against ~288 per minute: far too slow.
+        feed_first_500(&mut tracker, 3.0, start);
         let late = start + MINUTE * 10;
-        let reason = tracker.check(late).expect("a slow step");
-        assert!(reason.contains("% of normal speed"), "{reason}");
-        // The next step starts clean, and a finished step is never judged.
+        assert!(tracker.check(late).is_some());
         tracker.line("=== shell: test ===", late);
         assert_eq!(tracker.check(late + MINUTE * 30), None);
         tracker.line("=== core: test ===", late);

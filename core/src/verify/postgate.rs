@@ -20,6 +20,8 @@ use crate::verify::batch::TargetState;
 use crate::verify::bisect::{Probe, Verdict};
 
 mod revert;
+mod unmeasured;
+pub use unmeasured::{abandon_launch_failed, retry_or_tell};
 
 pub use crate::transition::postgate_log::{Colour, Transition, history, record_transition};
 use crate::transition::postgate_log::{
@@ -205,6 +207,9 @@ pub struct State {
     pub held_note: Option<String>,
     /// How many gates of `last_attempted_sha` ended without a verdict.
     pub unmeasured_runs: i64,
+    /// Seconds since the row was last written. An unmeasured gate writes it as it ends, so it is
+    /// the time that gate has been waiting (`unmeasured.rs`).
+    pub idle_secs: i64,
 }
 
 impl State {
@@ -238,14 +243,6 @@ impl State {
             None if self.last_green_sha.is_some() => PostgateState::Green,
             None => PostgateState::Idle,
         }
-    }
-
-    /// `tip` was attempted, every gate of it ended without a verdict, and it is still within
-    /// [`UNMEASURED_RETRIES`]: the worker gates it once more instead of calling it up to date.
-    pub fn unmeasured_retry_due(&self, tip: &str) -> bool {
-        self.last_attempted_sha.as_deref() == Some(tip)
-            && !self.is_green(tip)
-            && (1..=UNMEASURED_RETRIES).contains(&self.unmeasured_runs)
     }
 
     /// The post-land gate has judged `sha` green: it is the last green sha, or a tip a daemon
@@ -352,6 +349,7 @@ struct Row {
     running_targets: Option<String>,
     held_note: Option<String>,
     unmeasured_runs: i64,
+    idle_secs: i64,
 }
 
 /// A JSON column that cannot be decoded reads as empty, with a warning, like `red_groups`.
@@ -444,6 +442,7 @@ impl From<Row> for State {
             running_targets,
             held_note: row.held_note,
             unmeasured_runs: row.unmeasured_runs,
+            idle_secs: row.idle_secs,
         }
     }
 }
@@ -456,7 +455,9 @@ pub async fn load(pool: &SqlitePool, project_id: &str) -> sqlx::Result<Option<St
                 probe_sha, probe_request_id, probes, reported_sha, culprit_sha, candidates, \
                 also_suspect, revert_merge_sha, revert_request_id, revert_sha, fix_branch, \
                 fix_run_id, covered_sha, green_targets, running_targets, held_note, \
-                unmeasured_runs \
+                unmeasured_runs, \
+                COALESCE(CAST((julianday('now') - julianday(updated_at)) * 86400 AS INTEGER), \
+                         0) AS idle_secs \
          FROM postgate_state WHERE project_id = ?",
     )
     .bind(project_id)
@@ -705,7 +706,9 @@ pub async fn set_request(
 }
 
 /// Gives up the gate running for `sha` without a verdict: the slot is released and
-/// `last_attempted_sha` stays, so the same tip is not retried; only a new merge is.
+/// `last_attempted_sha` stays, so the same tip is not retried by the ordinary path. A gate that
+/// measured nothing is released by [`abandon_unmeasured`] or [`abandon_launch_failed`] instead,
+/// which put the tip on the retry ladder; this one is for a real red beside an investigation.
 pub async fn abandon(pool: &SqlitePool, project_id: &str, sha: &str) -> sqlx::Result<bool> {
     let done = sqlx::query(
         "UPDATE postgate_state SET \
@@ -720,12 +723,8 @@ pub async fn abandon(pool: &SqlitePool, project_id: &str, sha: &str) -> sqlx::Re
     Ok(done.rows_affected() > 0)
 }
 
-/// How many more gates a tip gets after its gate ended without a verdict. One: a timeout on a
-/// loaded machine is worth a second run, and a gate that errors every time must not loop.
-pub const UNMEASURED_RETRIES: i64 = 1;
-
 /// Like [`abandon`], for a gate whose ticket finished without a verdict: it also counts the run in
-/// `unmeasured_runs`, which earns the tip [`UNMEASURED_RETRIES`] more gates.
+/// `unmeasured_runs`, which earns the tip another gate (`State::unmeasured_retry_due`).
 pub async fn abandon_unmeasured(
     pool: &SqlitePool,
     project_id: &str,
@@ -2011,6 +2010,7 @@ mod tests {
             running_targets: None,
             held_note: None,
             unmeasured_runs: 0,
+            idle_secs: 0,
         });
         assert_eq!(state.diagram_state(), PostgateState::Idle);
 
@@ -2067,6 +2067,7 @@ mod tests {
             running_targets: None,
             held_note: None,
             unmeasured_runs: 0,
+            idle_secs: 0,
         };
         assert_eq!(
             state.already_failing("core").as_deref(),

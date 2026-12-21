@@ -74,5 +74,32 @@ class RetriedWrites(unittest.TestCase):
         self.assertEqual(ci.retried_write_problems(ci.ROOT), [])
 
 
+class BareBash(unittest.TestCase):
+    def test_a_production_bare_bash_spawn_is_refused_but_tests_and_comments_are_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "core" / "src"
+            src.mkdir(parents=True)
+            (src / "bad.rs").write_text(
+                'fn a() { let c = tokio::process::Command::new("bash"); }\n'
+                'fn b() { std::process::Command::new( "bash" ); }\n',
+                encoding="utf-8",
+            )
+            (src / "ok.rs").write_text(
+                '// Command::new("bash")\n'
+                "fn a() { Command::new(git_bash::program()); }\n"
+                "#[cfg(test)]\nmod tests {\n"
+                '    fn t() { Command::new("bash"); }\n}\n',
+                encoding="utf-8",
+            )
+            (src / "tests.rs").write_text('fn t() { Command::new("bash"); }\n', encoding="utf-8")
+            problems = ci.bare_bash_problems(Path(tmp))
+            self.assertEqual(len(problems), 1)
+            self.assertIn("core/src/bad.rs: 2 ", problems[0])
+            self.assertIn("git_bash::resolve()", problems[0])
+
+    def test_the_real_tree_has_no_bare_bash_spawn(self):
+        self.assertEqual(ci.bare_bash_problems(ci.ROOT), [])
+
+
 if __name__ == "__main__":
     unittest.main()

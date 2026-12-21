@@ -33,6 +33,63 @@ pub enum NoRoom {
     /// Another machine holds this project (`central/readonly.rs`): this one is read-only for it
     /// until the owner takes it back. The same reasoning as `ProtocolOutdated` puts it here.
     ReadOnlyNode,
+    /// A slot may be free, but a conflict resolution or landing fix of this project was refused for
+    /// want of one a moment ago: new starts wait so that the next freed slot reaches it (drain
+    /// before fill). Expires on its own (`FINISHER_TTL`).
+    FinishersWaiting,
+}
+
+/// What a request for a slot is for. A `Finish` completes work already done (a conflict resolution,
+/// a landing fix) and only has to find a free slot; a `Start` begins new work and also yields to a
+/// finisher that is waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    Finish,
+    Start,
+}
+
+/// How long a refused finisher keeps the project's new starts waiting without refusing again.
+///
+/// Three times the resolver's slowest retry cadence (`resolver::POLL_INTERVAL`, 60 s; its launch
+/// look is every 5 s), so one missed pass does not reopen the door, and a finisher that gave up
+/// stops holding the project within minutes.
+const FINISHER_TTL: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Project -> when a finisher was last refused for want of a slot. In memory only: a restart loses
+/// it, and the next refusal writes it again within one retry period.
+static FINISHERS: std::sync::Mutex<Option<std::collections::HashMap<String, std::time::Instant>>> =
+    std::sync::Mutex::new(None);
+
+/// Records that a `Finish` run of `project_id` was refused for want of room.
+pub fn note_finisher_refused(project_id: &str) {
+    note_finisher_refused_at(project_id, std::time::Instant::now());
+}
+
+/// [`note_finisher_refused`] at a given instant, so a test can place a refusal in the past.
+pub fn note_finisher_refused_at(project_id: &str, at: std::time::Instant) {
+    let mut guard = FINISHERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .get_or_insert_with(Default::default)
+        .insert(project_id.to_owned(), at);
+}
+
+/// Whether a finisher of `project_id` was refused within `FINISHER_TTL` of `now`. A pure read: a
+/// successful claim does not clear it, since with several finishers waiting one claim says nothing
+/// about the rest, and the expiry covers them all.
+pub fn finishers_waiting(project_id: &str) -> bool {
+    finishers_waiting_at(project_id, std::time::Instant::now())
+}
+
+fn finishers_waiting_at(project_id: &str, now: std::time::Instant) -> bool {
+    let guard = FINISHERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .as_ref()
+        .and_then(|map| map.get(project_id))
+        .is_some_and(|at| now.saturating_duration_since(*at) < FINISHER_TTL)
 }
 
 impl NoRoom {
@@ -51,6 +108,10 @@ impl NoRoom {
             }
             Self::ReadOnlyNode => {
                 "another machine holds this project, so this one is read-only for it".to_owned()
+            }
+            Self::FinishersWaiting => {
+                "a conflict resolution or landing fix is waiting for a slot in this project"
+                    .to_owned()
             }
         }
     }
@@ -154,7 +215,17 @@ pub async fn claim(
     project_id: &str,
     owner: Owner,
 ) -> sqlx::Result<ClaimOutcome> {
-    claim_on(&mut *pool.acquire().await?, project_id, owner).await
+    claim_as(pool, project_id, owner, Class::Start).await
+}
+
+/// [`claim`] for a request of the given [`Class`].
+pub async fn claim_as(
+    pool: &SqlitePool,
+    project_id: &str,
+    owner: Owner,
+    class: Class,
+) -> sqlx::Result<ClaimOutcome> {
+    claim_on_as(&mut *pool.acquire().await?, project_id, owner, class).await
 }
 
 /// `claim` on a connection the caller holds, in practice an open write transaction.
@@ -167,11 +238,21 @@ pub async fn claim_on(
     project_id: &str,
     owner: Owner,
 ) -> sqlx::Result<ClaimOutcome> {
+    claim_on_as(conn, project_id, owner, Class::Start).await
+}
+
+/// [`claim_on`] for a request of the given [`Class`].
+pub async fn claim_on_as(
+    conn: &mut SqliteConnection,
+    project_id: &str,
+    owner: Owner,
+    class: Class,
+) -> sqlx::Result<ClaimOutcome> {
     if let Some(slot) = slot_of_on(conn, owner).await? {
         return Ok(ClaimOutcome::Claimed(slot));
     }
 
-    if let Some(full) = room_for_on(conn, project_id).await? {
+    if let Some(full) = room_for_on(conn, project_id, class).await? {
         return Ok(ClaimOutcome::Full(full));
     }
 
@@ -206,12 +287,22 @@ pub async fn claim_on(
 /// Advisory: `claim` is the only authoritative answer. It exists so a refused job does not leave a
 /// retired row behind each time a scheduler fires against a full project.
 pub async fn room_for(pool: &SqlitePool, project_id: &str) -> sqlx::Result<Option<NoRoom>> {
-    room_for_on(&mut *pool.acquire().await?, project_id).await
+    room_for_as(pool, project_id, Class::Start).await
+}
+
+/// [`room_for`] for a request of the given [`Class`].
+pub async fn room_for_as(
+    pool: &SqlitePool,
+    project_id: &str,
+    class: Class,
+) -> sqlx::Result<Option<NoRoom>> {
+    room_for_on(&mut *pool.acquire().await?, project_id, class).await
 }
 
 async fn room_for_on(
     conn: &mut SqliteConnection,
     project_id: &str,
+    class: Class,
 ) -> sqlx::Result<Option<NoRoom>> {
     // Before any count: a draining daemon has no room at all. `claim_on` reaches this only after
     // an owner that already holds a slot got its own back, so work in flight is never refused.
@@ -229,6 +320,10 @@ async fn room_for_on(
         .is_some()
     {
         return Ok(Some(NoRoom::ReadOnlyNode));
+    }
+    // Drain before fill: while a finisher waits, a freed slot is left for it, not taken by a start.
+    if class == Class::Start && finishers_waiting(project_id) {
+        return Ok(Some(NoRoom::FinishersWaiting));
     }
     let house = house_limit_on(conn).await?;
     if slots_in_flight_on(conn).await? >= house {
@@ -1078,6 +1173,166 @@ mod tests {
 
         assert_eq!(readout.house.limit, UNREADABLE_CEILING);
         assert_eq!(readout.projects[0].limit, UNREADABLE_CEILING);
+    }
+
+    /// A refusal long enough ago to be past `FINISHER_TTL`.
+    fn long_ago() -> std::time::Instant {
+        std::time::Instant::now()
+            .checked_sub(FINISHER_TTL + std::time::Duration::from_secs(1))
+            .expect("the machine has been up longer than the TTL")
+    }
+
+    /// Once a finisher was refused, a start is held even with a slot free and a finisher is not.
+    /// Fails on the old code: there is no class and no registry, so a free slot always answers
+    /// `None`.
+    #[tokio::test]
+    async fn a_waiting_finisher_holds_starts_but_not_finishers_with_slots_free() {
+        let pool = test_pool().await;
+        set_limits(&pool, 3, 9).await;
+        let project = "finisher-free-slots";
+        assert_eq!(
+            room_for_as(&pool, project, Class::Start).await.unwrap(),
+            None
+        );
+
+        note_finisher_refused(project);
+
+        assert_eq!(
+            room_for_as(&pool, project, Class::Start).await.unwrap(),
+            Some(NoRoom::FinishersWaiting)
+        );
+        assert_eq!(
+            room_for_as(&pool, project, Class::Finish).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            room_for(&pool, project).await.unwrap(),
+            Some(NoRoom::FinishersWaiting),
+            "the plain `room_for` is a start"
+        );
+    }
+
+    /// The scenario of the stuck landings: the project is full, the resolver is refused, one slot
+    /// frees and a new start must not be the one to take it.
+    #[tokio::test]
+    async fn the_slot_that_frees_goes_to_the_finisher_and_not_to_a_start() {
+        let pool = test_pool().await;
+        set_limits(&pool, 2, 9).await;
+        let project = "finisher-drain";
+        claim(&pool, project, Owner::Run(1)).await.unwrap();
+        claim(&pool, project, Owner::Run(2)).await.unwrap();
+        assert_eq!(
+            claim_as(&pool, project, Owner::Run(3), Class::Finish)
+                .await
+                .unwrap(),
+            ClaimOutcome::Full(NoRoom::Project { limit: 2 })
+        );
+        note_finisher_refused(project);
+
+        release(&pool, Owner::Run(1)).await.unwrap();
+
+        assert_eq!(
+            claim_as(&pool, project, Owner::Run(4), Class::Start)
+                .await
+                .unwrap(),
+            ClaimOutcome::Full(NoRoom::FinishersWaiting)
+        );
+        assert_eq!(
+            claim_as(&pool, project, Owner::Run(3), Class::Finish)
+                .await
+                .unwrap(),
+            ClaimOutcome::Claimed(0)
+        );
+    }
+
+    /// The hold is a lease, not a flag: a finisher that stopped asking stops holding the project.
+    #[tokio::test]
+    async fn a_refusal_older_than_the_ttl_no_longer_holds_starts() {
+        let pool = test_pool().await;
+        set_limits(&pool, 3, 9).await;
+        let project = "finisher-ttl";
+
+        note_finisher_refused_at(project, long_ago());
+
+        assert_eq!(
+            room_for_as(&pool, project, Class::Start).await.unwrap(),
+            None
+        );
+        assert!(!finishers_waiting(project));
+
+        let at = std::time::Instant::now();
+        note_finisher_refused_at(project, at);
+        let second = std::time::Duration::from_secs(1);
+        assert!(finishers_waiting_at(project, at + FINISHER_TTL - second));
+        assert!(!finishers_waiting_at(project, at + FINISHER_TTL));
+    }
+
+    /// One project's waiting finisher says nothing about another's.
+    #[tokio::test]
+    async fn a_waiting_finisher_holds_only_its_own_project() {
+        let pool = test_pool().await;
+        set_limits(&pool, 3, 9).await;
+
+        note_finisher_refused("finisher-iso-a");
+
+        assert_eq!(
+            room_for_as(&pool, "finisher-iso-a", Class::Start)
+                .await
+                .unwrap(),
+            Some(NoRoom::FinishersWaiting)
+        );
+        assert_eq!(
+            room_for_as(&pool, "finisher-iso-b", Class::Start)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    /// A claim does not clear the hold: with three finishers waiting, the first one through says
+    /// nothing about the other two, and only the expiry lets starts back in.
+    #[tokio::test]
+    async fn one_finisher_getting_through_does_not_reopen_the_project_to_starts() {
+        let pool = test_pool().await;
+        set_limits(&pool, 3, 9).await;
+        let project = "finisher-three";
+        for owner in 1..=3 {
+            claim(&pool, project, Owner::Run(owner)).await.unwrap();
+        }
+        for finisher in 11..=13 {
+            assert_eq!(
+                claim_as(&pool, project, Owner::Run(finisher), Class::Finish)
+                    .await
+                    .unwrap(),
+                ClaimOutcome::Full(NoRoom::Project { limit: 3 })
+            );
+            note_finisher_refused(project);
+        }
+
+        release(&pool, Owner::Run(1)).await.unwrap();
+        assert_eq!(
+            claim_as(&pool, project, Owner::Run(11), Class::Finish)
+                .await
+                .unwrap(),
+            ClaimOutcome::Claimed(0)
+        );
+        release(&pool, Owner::Run(2)).await.unwrap();
+
+        assert_eq!(
+            claim_as(&pool, project, Owner::Run(20), Class::Start)
+                .await
+                .unwrap(),
+            ClaimOutcome::Full(NoRoom::FinishersWaiting),
+            "a slot is free, and two finishers are still waiting for it"
+        );
+
+        note_finisher_refused_at(project, long_ago());
+        assert_eq!(
+            claim_as(&pool, project, Owner::Run(20), Class::Start)
+                .await
+                .unwrap(),
+            ClaimOutcome::Claimed(1)
+        );
     }
 
     /// A wave may own slots but never a daemon worktree, and the schema holds that rule rather than
