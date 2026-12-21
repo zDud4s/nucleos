@@ -1143,7 +1143,7 @@ async fn merge(
 
 /// Closes the node with the report its latest run left and the handoff file recorded for it, when it
 /// is open, its run is over and both exist. `Ok(false)` when there was nothing to close.
-async fn close_with_report(pool: &SqlitePool, node_id: &str) -> Result<bool, String> {
+pub(super) async fn close_with_report(pool: &SqlitePool, node_id: &str) -> Result<bool, String> {
     let node = work_nodes::get(pool, node_id)
         .await
         .map_err(|e| e.to_string())?;

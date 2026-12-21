@@ -916,6 +916,15 @@ pub async fn answer_and_relaunch_widening(
             widened: None,
         });
     }
+    // A decision about a final report nothing acted on: the node has reported, so the answer acts
+    // on that report (its gate, its close) instead of starting the agent to report again.
+    if super::final_report_answer::act_on_standing_report(state, &decision).await {
+        return Ok(Answered {
+            decision,
+            relaunched: None,
+            widened: None,
+        });
+    }
     // A fence refusal answered without widening: say so, rather than leave the next refusal to
     // reopen the same decision.
     let widened = fenced.then(Vec::new);

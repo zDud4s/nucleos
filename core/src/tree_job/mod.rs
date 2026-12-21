@@ -35,6 +35,7 @@ mod failed_list;
 mod feature_fresh;
 mod feature_ref;
 mod fence_scope;
+mod final_report_answer;
 mod final_verify;
 mod fix_prompt;
 mod gate;

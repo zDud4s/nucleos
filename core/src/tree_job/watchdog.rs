@@ -581,7 +581,8 @@ async fn settle_dead_run(
             return Ok(());
         }
         let mut why = format!(
-            "its run {run_id} ended with a final report that nothing acted on, and the node was never closed"
+            "its run {run_id} {}, and the node was never closed",
+            super::final_report_answer::FINAL_REPORT_MARK
         );
         if let Some(note) = super::driver::red_streak::note(branch) {
             why = format!("{why}; {note}");
