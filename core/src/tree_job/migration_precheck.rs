@@ -126,10 +126,21 @@ mod tests {
             collision_message(
                 "master",
                 &names(&["20261221103000_x.sql"]),
-                &names(&["20261221103000_y.sql", "0428_b.sql"]),
+                &names(&["20261221103000_x.sql", "0428_b.sql"]),
             ),
             None
         );
+    }
+
+    #[test]
+    fn the_same_timestamp_id_under_another_name_collides() {
+        let message = collision_message(
+            "master",
+            &names(&["20261221103000_x.sql"]),
+            &names(&["20261221103000_y.sql"]),
+        )
+        .expect("one timestamp version used by two files is a collision");
+        assert!(message.contains("20261221103000_y.sql"), "{message}");
     }
 
     fn git(repo: &Path, args: &[&str]) {
