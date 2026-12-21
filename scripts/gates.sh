@@ -219,6 +219,13 @@ run() {
   # so every later heavy step would wait out its own queue timeout too. Exit 75 early instead.
   # One exception (NUCLEOS_GATE_NO_FAIL_FAST=1): `core: invariants` red on failing tests alone does not
   # skip `core: test`, so one gate reports the failures of both. A compile error still skips it.
+  # Another exception, whatever KEEP_GOING says: a red `test_wiring::migration_numbers` means a duplicate
+  # migration number, which makes every DB test panic, so a suite run would only burn the broker.
+  if [ "$label" = "core: test" ] && [ -n "${invariants_migrations_red:-}" ]; then
+    printf 'skip %s: core: invariants failed test_wiring::migration_numbers (duplicate migration number), so every DB test would fail\n' "$label"
+    skipped="$skipped  $label"$'\n'
+    return 0
+  fi
   if [ -n "$unadmitted" ] || { [ -n "$failures" ] && [ "${NUCLEOS_GATE_KEEP_GOING:-0}" != 1 ] \
       && ! { [ "$label" = "core: test" ] && [ -n "${invariants_tests_red:-}" ]; }; }; then
     printf 'skip %s\n' "$label"
@@ -329,6 +336,7 @@ run() {
             listed=$'\001'"failed:$failed_n"$'\n'
             if [ "$label" = "core: invariants" ] && ! grep -q 'could not compile' "$capture"; then
               invariants_tests_red=1
+              grep -q 'migration_numbers' "$captures/failed.$failed_n" && invariants_migrations_red=1
             fi
           fi ;;
       esac
@@ -357,11 +365,14 @@ run() {
 #   NUCLEOS_GATE_JOBS           cargo `-j` (build parallelism).
 #   NUCLEOS_GATE_TEST_THREADS   `--test-threads` for nextest / the libtest binaries.
 #   NUCLEOS_GATE_NO_FAIL_FAST   `1` (the daemon, on tree branch gates and fix-loop re-gates) reports
-#                               every failure in one gate: the core test steps run with
-#                               `--no-fail-fast` (unset: nextest `--max-fail=1`, libtest cargo's own
-#                               fail-fast), `core: test` still runs after `core: invariants` failed on
-#                               tests, a PARTIAL (failed-first) pass is re-run in full, and the
-#                               summary names the failed tests.
+#                               many failures in one gate: nextest core steps run with
+#                               `--max-fail=$NUCLEOS_GATE_MAX_FAIL` (default 50; `all` or `0` is
+#                               `--no-fail-fast`), libtest with `--no-fail-fast` (unset: nextest
+#                               `--max-fail=1`, libtest cargo's own fail-fast), `core: test` still
+#                               runs after `core: invariants` failed on tests (not on
+#                               `test_wiring::migration_numbers`), a PARTIAL (failed-first) pass is
+#                               re-run in full, and the summary names the failed tests.
+#   NUCLEOS_GATE_MAX_FAIL       the nextest failure cap under NO_FAIL_FAST (see above).
 #   NUCLEOS_GATE_SKIP_CLIPPY    `1` skips the `core: clippy` step. Only the verify executor sets it,
 #                               on a test unit whose check unit passed for the same tree
 #                               (core/src/verify/skip_clippy.rs); every other caller keeps clippy.
@@ -1055,8 +1066,10 @@ if [ "$target" = core ] || [ "$target" = all ]; then
   #
   # Fail fast: `--max-fail=1` stops the run at the first test that fails for good. nextest counts a
   # failure only after the `retries` of .config/nextest.toml are spent, so a flake that passes on
-  # its retry does not stop the run. NUCLEOS_GATE_NO_FAIL_FAST=1 restores `--no-fail-fast` (every
-  # failure reported): the daemon sets it on tree gates, so one fix round sees every failure.
+  # its retry does not stop the run. NUCLEOS_GATE_NO_FAIL_FAST=1 (the daemon sets it on tree gates)
+  # widens that to `--max-fail=${NUCLEOS_GATE_MAX_FAIL:-50}`: one fix round sees up to 50 failures, and
+  # a systemic break (a duplicate migration number fails every DB test, each retried) stops early
+  # instead of holding the broker for hours. NUCLEOS_GATE_MAX_FAIL=all (or 0) restores `--no-fail-fast`.
   #
   # Invariants first: the static guards (file_size, module_map, no_legacy_telegram,
   # routes_still_used, engine_names, migration_numbers, context_files_are_generated) are compiled
@@ -1076,7 +1089,14 @@ if [ "$target" = core ] || [ "$target" = all ]; then
   esac
   if cargo nextest --version >/dev/null 2>&1; then
     gate_threads nextest
-    if [ "${NUCLEOS_GATE_NO_FAIL_FAST:-}" = 1 ]; then gate_ff=--no-fail-fast; else gate_ff=--max-fail=1; fi
+    if [ "${NUCLEOS_GATE_NO_FAIL_FAST:-}" != 1 ]; then gate_ff=--max-fail=1
+    else
+      case "${NUCLEOS_GATE_MAX_FAIL:-50}" in
+        all|0) gate_ff=--no-fail-fast ;;
+        *[!0-9]*|"") gate_ff=--max-fail=50 ;;
+        *) gate_ff="--max-fail=${NUCLEOS_GATE_MAX_FAIL:-50}" ;;
+      esac
+    fi
     run "core: invariants" . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} -p nucleos-daemon "$gate_ff" -E 'test(/^test_wiring::/)' ${gate_tt[@]+"${gate_tt[@]}"}
     # A filter that matches no test in the selected crates leaves nextest with "no tests to run" and a
     # non-zero exit, on purpose: a filtered gate must not pass by running nothing.

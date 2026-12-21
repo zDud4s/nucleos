@@ -581,7 +581,7 @@ echo "$*" >> "$FAKE_CALLS"
 """
 
 
-def core_commands(no_fail_fast: str, nextest: bool) -> list[str]:
+def core_commands(no_fail_fast: str, nextest: bool, max_fail: str = "") -> list[str]:
     """Run the real `gates.sh core` against a fake `cargo`; the arguments of each test command."""
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -596,6 +596,8 @@ def core_commands(no_fail_fast: str, nextest: bool) -> list[str]:
                    NUCLEOS_HEAVY="0", NUCLEOS_BUILD_SLOTS="0", NUCLEOS_GATE_SKIP_CLIPPY="1",
                    NUCLEOS_GATE_NO_FAIL_FAST=no_fail_fast, FAKE_CALLS=calls.as_posix(),
                    FAKE_NO_NEXTEST="0" if nextest else "1")
+        if max_fail:
+            env["NUCLEOS_GATE_MAX_FAIL"] = max_fail
         # The fake goes first inside bash: Git's launcher puts its own directories ahead of an
         # inherited search path.
         script = 'cd "$1" && fake="$(cd "$2" && pwd)" && PATH="$fake:$PATH" exec bash scripts/gates.sh core'
@@ -611,7 +613,16 @@ def core_commands(no_fail_fast: str, nextest: bool) -> list[str]:
 
 def test_the_variable_selects_fail_fast_with_and_without_nextest() -> None:
     for line in core_commands("1", nextest=True):
-        assert line.startswith("nextest run ") and "--no-fail-fast" in line and "--max-fail" not in line, line
+        assert line.startswith("nextest run ") and "--max-fail=50" in line and "--no-fail-fast" not in line, line
+    for line in core_commands("1", nextest=True, max_fail="7"):
+        assert "--max-fail=7 " in line + " " and "--no-fail-fast" not in line, line
+    for value in ("all", "0"):
+        for line in core_commands("1", nextest=True, max_fail=value):
+            assert line.startswith("nextest run ") and "--no-fail-fast" in line and "--max-fail" not in line, line
+    for line in core_commands("1", nextest=True, max_fail="junk"):
+        assert "--max-fail=50" in line, line
+    for line in core_commands("", nextest=True, max_fail="7"):
+        assert "--max-fail=1" in line and "--max-fail=7" not in line, line
     for line in core_commands("", nextest=True):
         assert line.startswith("nextest run ") and "--max-fail=1" in line and "--no-fail-fast" not in line, line
     for line in core_commands("1", nextest=False):
@@ -705,6 +716,11 @@ def test_red_invariant_tests_do_not_skip_core_test_but_a_compile_error_does() ->
     assert status == 1 and "\nok   core: test\n" in output and "\nskip fake: later\n" in output, output[-2000:]
     status, output = drive_labelled([red, *after], no_fail_fast="")
     assert "\nskip core: test\n" in output, output[-2000:]
+    migrations = ("core: invariants", 100,
+                  nx("FAIL", "test_wiring::migration_numbers::migration_numbers_are_unique"))
+    status, output = drive_labelled([migrations, *after])
+    assert status == 1 and "\nskip core: test: " in output and "migration_numbers" in output, output[-2000:]
+    assert "\nok   core: test\n" not in output and "suite ran" not in output, output[-2000:]
     broken = ("core: invariants", 101, "error[E0432]: x\n" + COULD_NOT)
     status, output = drive_labelled([broken, *after])
     assert "\nskip core: test\n" in output, output[-2000:]
