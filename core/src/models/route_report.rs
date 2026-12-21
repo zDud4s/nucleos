@@ -58,6 +58,24 @@ fn clamp_days(days: Option<i64>) -> i64 {
     days.unwrap_or(DEFAULT_DAYS).clamp(1, MAX_DAYS)
 }
 
+/// Equal models, or a launched tier alias (`sonnet`) against an advised full id of its family
+/// (`claude-sonnet-5-5`). Two NULLs are equal; a NULL never matches a value.
+fn model_matches(launched: &Option<String>, advised: &Option<String>) -> bool {
+    if launched == advised {
+        return true;
+    }
+    let (Some(l), Some(a)) = (launched, advised) else {
+        return false;
+    };
+    let (l_provider, l_family) = crate::models::model_catalog::family_of(l);
+    let (a_provider, a_family) = crate::models::model_catalog::family_of(a);
+    // Only a bare alias is a family stand-in: a launched full id must equal the advised one.
+    l_provider == "anthropic"
+        && a_provider == "anthropic"
+        && l_family == l.trim().to_lowercase()
+        && l_family == a_family
+}
+
 pub async fn report(
     pool: &SqlitePool,
     days: i64,
@@ -65,24 +83,46 @@ pub async fn report(
 ) -> sqlx::Result<Report> {
     let since = (now - chrono::Duration::days(days)).to_rfc3339();
 
-    let (runs, shadow, apply, advised, shadow_advised, matched): (i64, i64, i64, i64, i64, i64) =
-        sqlx::query_as(
-            "SELECT COUNT(*),
+    let (runs, shadow, apply, advised, shadow_advised): (i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*),
                 COALESCE(SUM(route_mode = 'shadow'), 0),
                 COALESCE(SUM(route_mode = 'apply'), 0),
                 COALESCE(SUM(route_decision_id IS NOT NULL), 0),
-                COALESCE(SUM(route_mode = 'shadow' AND route_decision_id IS NOT NULL), 0),
-                COALESCE(SUM(route_mode = 'shadow'
-                             AND route_decision_id IS NOT NULL
-                             AND advised_runner IS runner
-                             AND advised_model IS model
-                             AND advised_effort IS effort), 0)
+                COALESCE(SUM(route_mode = 'shadow' AND route_decision_id IS NOT NULL), 0)
          FROM runs
          WHERE route_mode IS NOT NULL AND created_at >= ?",
-        )
-        .bind(&since)
-        .fetch_one(pool)
-        .await?;
+    )
+    .bind(&since)
+    .fetch_one(pool)
+    .await?;
+
+    // `matched` is decided here rather than in SQL: a launched tier alias and an advised full id
+    // name the same model, which a column comparison cannot see.
+    type Combo = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+    );
+    let combos: Vec<Combo> = sqlx::query_as(
+        "SELECT runner, model, effort, advised_runner, advised_model, advised_effort, COUNT(*)
+             FROM runs
+             WHERE route_mode = 'shadow' AND route_decision_id IS NOT NULL AND created_at >= ?
+             GROUP BY runner, model, effort, advised_runner, advised_model, advised_effort",
+    )
+    .bind(&since)
+    .fetch_all(pool)
+    .await?;
+    let matched: i64 = combos
+        .iter()
+        .filter(|(runner, model, effort, a_runner, a_model, a_effort, _)| {
+            runner == a_runner && effort == a_effort && model_matches(model, a_model)
+        })
+        .map(|c| c.6)
+        .sum();
 
     let pairs = sqlx::query_as::<_, Pair>(
         "SELECT runner, model, effort, advised_runner, advised_model, advised_effort,
@@ -272,6 +312,59 @@ mod tests {
         for p in &r.pairs[1..] {
             assert_eq!((p.runs, p.passed, p.failed), (1, 0, 0));
         }
+    }
+
+    #[tokio::test]
+    async fn a_launched_alias_matches_an_advised_full_id_of_its_family() {
+        let pool = test_pool().await;
+        let t = "2026-09-30T00:00:00+00:00";
+        let alias = ("claude", "sonnet", "high");
+        let id = |m: &'static str| ("claude", m, "high");
+        seed(
+            &pool,
+            "completed",
+            t,
+            Some("shadow"),
+            Some("a"),
+            alias,
+            id("claude-sonnet-5-5"),
+        )
+        .await;
+        seed(
+            &pool,
+            "completed",
+            t,
+            Some("shadow"),
+            Some("b"),
+            alias,
+            id("claude-opus-4-7"),
+        )
+        .await;
+        // A launched full id must equal the advised one exactly.
+        seed(
+            &pool,
+            "completed",
+            t,
+            Some("shadow"),
+            Some("c"),
+            id("claude-sonnet-4-6"),
+            id("claude-sonnet-5-5"),
+        )
+        .await;
+        // The runner must still match.
+        seed(
+            &pool,
+            "completed",
+            t,
+            Some("shadow"),
+            Some("d"),
+            alias,
+            ("agy", "claude-sonnet-5-5", "high"),
+        )
+        .await;
+        let r = report(&pool, 30, now()).await.unwrap();
+        assert_eq!(r.shadow_advised, 4);
+        assert_eq!(r.matched, 1);
     }
 
     #[tokio::test]
