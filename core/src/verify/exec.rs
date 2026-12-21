@@ -871,7 +871,7 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
         },
     };
     // A stalled unit is red for its own verify ticket and never retried here; the post-land gate
-    // treats a stall-only failure as unmeasured (`postgate_worker::was_stalled`).
+    // treats a stall-only failure as unmeasured (`postgate_worker::stall::was_stalled`).
     let stalled = watch.verdict();
     if outcome.timed_out {
         tracing::warn!(

@@ -1337,6 +1337,7 @@ the contract, not a snapshot.
 | `verify/postgate_worker/revert.rs` | Reverting a confirmed postgate culprit. |
 | `verify/postgate_worker/side_gate.rs` | The one tip gate beside an open red, in its own `.tip` worktree: publishes its green like a normal one, drops its red without touching the investigation. |
 | `verify/postgate_worker/side_gate_tests.rs` | Tests of the tip gate beside a red: gated before the bisect ends, green kept, culprit still reported, at most two slots. |
+| `verify/postgate_worker/stall.rs` | **Pure.** Whether a post-merge gate unit was killed by the stall watch: the last non-empty line of its stored tail starts with `stalled: `. A failed gate whose every failed unit stalled is unmeasured, not red. |
 | `verify/postgate_worker/watchdog.rs` | The post-merge gate's watchdog: caps the batch idle hold, and tells the owner once per incident when the gate was held or unfinished past the cap, or master stayed red over an hour with no gate in flight. Its `notify_owner` is local because `channels::owner_notice` compiles in the app crate. |
 | `verify/probe.rs` | Proofs on the master head. |
 | `verify/provision.rs` | Makes the IDE verify box available to a project's IDE worktrees: `reconcile` writes a daemon-owned `.mcp.json` and settings entry when `autopilot_state.ide_verify` is on and removes them when off. Runs only on `POST /projects/{id}/ide-verify`. |

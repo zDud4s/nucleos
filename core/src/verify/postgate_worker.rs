@@ -71,6 +71,7 @@ mod revert;
 mod side_gate;
 #[cfg(test)]
 mod side_gate_tests;
+mod stall;
 pub(crate) mod watchdog;
 
 pub use self::correction::*;
@@ -652,14 +653,6 @@ async fn machine_idle(command: &str, root: &Path) -> Result<(), String> {
     }
 }
 
-/// Whether a unit's stored tail says the stall watch killed it. The verify executor writes
-/// `stalled: <reason>` at both ends of the tail and the row keeps the last characters, so the last
-/// non-empty line is the one to read. A gate-anomaly stop (`gate stopped: ...`) is not a stall.
-fn was_stalled(tail: Option<&str>) -> bool {
-    tail.and_then(|t| t.lines().rev().find(|l| !l.trim().is_empty()))
-        .is_some_and(|line| line.starts_with("stalled: "))
-}
-
 /// Reads the ticket of the gate running for `sha` and records its verdict once it is done.
 ///
 /// No rules are read here: the targets a green covers were stored at submit time
@@ -693,7 +686,7 @@ async fn follow(pool: &sqlx::SqlitePool, project_id: &str, sha: &str, request: i
                 .filter(|u| u.status == "failed")
                 .collect();
             // Every failed unit was killed by the stall watch: nothing was measured about the code.
-            if !failed.is_empty() && failed.iter().all(|u| was_stalled(u.output_tail.as_deref())) {
+            if stall::all_stalled(failed.iter().map(|u| u.output_tail.as_deref())) {
                 let reason = format!("ticket {request}: every failed unit was stalled");
                 tracing::warn!(project = project_id, sha, %reason, "postgate: gate measured nothing");
                 return match verify_postgate::abandon_unmeasured(pool, project_id, sha).await {
@@ -2452,20 +2445,6 @@ mod tests {
 
         let step = tick_until(&f, |s| matches!(s, Step::Started { .. })).await;
         assert!(matches!(step, Step::Started { ref sha, .. } if *sha == f.tip));
-    }
-
-    #[test]
-    fn was_stalled_reads_the_last_line_only() {
-        let stalled = "stalled: ran past the hard ceiling of 60 min\nx\n\
-                       stalled: ran past the hard ceiling of 60 min\n";
-        assert!(was_stalled(Some(stalled)));
-        assert!(!was_stalled(None));
-        assert!(!was_stalled(Some("")));
-        assert!(!was_stalled(Some("timeout")));
-        assert!(!was_stalled(Some("gate stopped: ratio")));
-        assert!(!was_stalled(Some(
-            "stalled: no output\nFAIL some::test\nerror: test run failed"
-        )));
     }
 
     #[tokio::test]
