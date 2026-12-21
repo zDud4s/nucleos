@@ -14,12 +14,14 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
-use super::driver::{Park, RESOLVER_GRACE, now, persist};
+use super::driver::{Park, RESOLVER_GRACE, now, persist, persist_wait};
 use super::ladder::{AutonomyLimits, Kind, Spent, Step};
 use super::landing::{LandSettlement, claim_land};
 use super::merge_recovery::resolve_suffix;
 use super::relaunch::{BUDGET_UNREADABLE, BudgetGate, RESOLVE_PREFIX, budget_gate, relaunch_node};
-use super::retry::{LAND_ESCALATED_SINCE, land_cap, land_question, land_record, set_land_record};
+use super::retry::{
+    LAND_ATTEMPTS_KEY, LAND_ESCALATED_SINCE, land_cap, land_question, land_record, set_land_record,
+};
 use super::store::TreeJob;
 use super::ticket_end::landed_target;
 use crate::execution::concurrency;
@@ -37,24 +39,124 @@ fn land_id(job: &TreeJob) -> Option<i64> {
     job.manifest.extra.get("land_id").and_then(Value::as_i64)
 }
 
+/// The key of `Manifest.extra` counting how often the grace restarted because the resolver was held.
+pub(super) const LAND_GRACE_RESTARTS_KEY: &str = "land_grace_restarts";
+
+/// How many times the grace restarts on a held resolver before the owner is asked.
+pub(super) const HELD_GRACE_RESTARTS: u32 = 2;
+
+/// The key of `Manifest.extra` set (with the reason) when the queue ended the landing as blocked
+/// by uncommitted work in the target checkout; `retry::count_land_attempt` parks on it.
+pub(super) const LAND_BLOCKED_KEY: &str = "land_blocked";
+
 /// Why a resolver has no slot to run in for this tree's project, or `None` when it has room. A
 /// resolution is a run: with no slot the queue's resolver cannot take the landing's conflict, so
-/// the grace must not count that wait against it.
+/// the grace must not count that wait against it. A landing completes work already done, so it is
+/// judged as a finisher: a waiting finisher does not hold it back.
 pub(super) async fn no_room_reason(pool: &SqlitePool, job: &TreeJob) -> Option<String> {
     let project = job.project_id.as_deref()?;
     // As `create_run` does before it counts: a dead owner's slot is not a full project.
     concurrency::reconcile_orphaned_slots(pool).await.ok()?;
-    concurrency::room_for(pool, project)
+    concurrency::room_for_as(pool, project, concurrency::Class::Finish)
         .await
         .ok()
         .flatten()
         .map(|full| full.reason())
 }
 
-/// Forgets the wait for a resolver (the stamp and the request it was for).
+/// Forgets the wait for a resolver (the stamp, the request it was for and the restart count).
 pub(super) fn clear_grace(job: &mut TreeJob) -> bool {
     let had = job.manifest.extra.remove(LAND_ESCALATED_SINCE).is_some();
-    job.manifest.extra.remove(LAND_ESCALATED_ID).is_some() || had
+    let counted = job.manifest.extra.remove(LAND_GRACE_RESTARTS_KEY).is_some();
+    job.manifest.extra.remove(LAND_ESCALATED_ID).is_some() || had || counted
+}
+
+/// The grace of a landing whose resolver is held restarts, without touching `updated_at` (a wait is
+/// not progress). Past [`HELD_GRACE_RESTARTS`] restarts the owner is asked instead.
+pub(super) async fn on_held(
+    pool: &SqlitePool,
+    job: &mut TreeJob,
+    held: &str,
+    queue_reason: &str,
+    parks: &mut Vec<Park>,
+) -> Result<(), String> {
+    let restarts = job
+        .manifest
+        .extra
+        .get(LAND_GRACE_RESTARTS_KEY)
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if restarts >= u64::from(HELD_GRACE_RESTARTS) {
+        return park_held(pool, job, held, queue_reason, parks).await;
+    }
+    job.manifest
+        .extra
+        .insert(LAND_GRACE_RESTARTS_KEY.to_owned(), json!(restarts + 1));
+    start_grace(job);
+    persist_wait(pool, job).await
+}
+
+/// The resolver stayed held through every grace restart: the request is claimed (so a late
+/// resolver never spends on it), the allowance is spent and the owner is asked.
+pub(super) async fn park_held(
+    pool: &SqlitePool,
+    job: &mut TreeJob,
+    held: &str,
+    queue_reason: &str,
+    parks: &mut Vec<Park>,
+) -> Result<(), String> {
+    match claim_land(pool, job).await.map_err(|e| e.to_string())? {
+        LandSettlement::NotLanded { .. } => {
+            clear_grace(job);
+            let reason = format!(
+                "the landing conflicts and its conflict resolver stayed held through {HELD_GRACE_RESTARTS} grace restarts ({held}): {queue_reason}"
+            );
+            let cap = land_cap(job);
+            set_land_record(job, cap, &reason);
+            persist(pool, job).await?;
+            parks.push((job.root_node_id.clone(), land_question(cap, &reason)));
+            Ok(())
+        }
+        // The resolver claimed it first, or it landed meanwhile.
+        LandSettlement::Pending | LandSettlement::Finished { .. } => {
+            clear_grace(job);
+            persist(pool, job).await
+        }
+    }
+}
+
+/// What the owner is asked when the queue blocked the landing on uncommitted work.
+pub(super) fn blocked_question(reason: &str) -> String {
+    format!(
+        "The landing is blocked by uncommitted work in the target checkout: {reason}. Commit, stash or move it, then answer to let the landing try again."
+    )
+}
+
+/// Parks a landing the queue blocked, without counting an attempt. The record keeps its count and
+/// is marked `blocked`, so `land_allowed` holds the landing until the owner answers and asks the
+/// blocked question again while the park is lost.
+pub(super) async fn park_blocked(
+    pool: &SqlitePool,
+    job: &mut TreeJob,
+    reason: &str,
+    parks: &mut Vec<Park>,
+) -> Result<(), String> {
+    let count = land_record(job)
+        .get("count")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    set_land_record(job, count, reason);
+    if let Some(record) = job
+        .manifest
+        .extra
+        .get_mut(LAND_ATTEMPTS_KEY)
+        .and_then(Value::as_object_mut)
+    {
+        record.insert("blocked".to_owned(), json!(true));
+    }
+    persist(pool, job).await?;
+    parks.push((job.root_node_id.clone(), blocked_question(reason)));
+    Ok(())
 }
 
 /// When the current landing request was first seen waiting for a resolver. A stamp that belongs to
@@ -791,5 +893,141 @@ mod tests {
         end_the_landing(&fx, JOB, "failed", "merge conflict in a.rs").await;
         fx.tick(JOB, &gate).await;
         assert_eq!(land_attempts(&fx, JOB).await, Some(1));
+    }
+
+    /// Restarts the grace of a stored landable job once, `restarts` times in a row.
+    async fn restart_grace(fx: &Fixture, job: &str, restarts: usize) -> (TreeJob, Vec<Park>) {
+        landable_job(fx, job).await;
+        let mut stored = fx.job(job).await;
+        stored.updated_at = "2026-01-01T00:00:00+00:00".to_owned();
+        store::update(&fx.state.pool, &stored).await.unwrap();
+        let mut parks = Vec::new();
+        for _ in 0..restarts {
+            on_held(
+                &fx.state.pool,
+                &mut stored,
+                "budget",
+                "conflict",
+                &mut parks,
+            )
+            .await
+            .unwrap();
+        }
+        (fx.job(job).await, parks)
+    }
+
+    #[tokio::test]
+    async fn a_grace_restart_does_not_change_updated_at() {
+        let fx = Fixture::new().await;
+        let (stored, parks) = restart_grace(&fx, "lc-wait-stamp", 1).await;
+        assert_eq!(stored.updated_at, "2026-01-01T00:00:00+00:00");
+        assert!(stored.manifest.extra.contains_key(LAND_ESCALATED_SINCE));
+        assert!(parks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_grace_restart_counter_increments_per_restart() {
+        let fx = Fixture::new().await;
+        let (stored, parks) = restart_grace(&fx, "lc-restarts", HELD_GRACE_RESTARTS as usize).await;
+        assert_eq!(
+            stored.manifest.extra[LAND_GRACE_RESTARTS_KEY].as_u64(),
+            Some(u64::from(HELD_GRACE_RESTARTS))
+        );
+        assert!(parks.is_empty(), "the cap is not reached yet");
+    }
+
+    #[tokio::test]
+    async fn the_held_grace_parks_the_job_at_the_restart_cap() {
+        const JOB: &str = "lc-held-cap";
+        let fx = Fixture::new().await;
+        let gate = FakeGate::answering(vec![]);
+        let id = escalated(&fx, JOB, &gate).await;
+        let mut stored = fx.job(JOB).await;
+        stored.manifest.extra.insert(
+            LAND_GRACE_RESTARTS_KEY.to_owned(),
+            json!(HELD_GRACE_RESTARTS),
+        );
+        let mut parks = Vec::new();
+
+        on_held(
+            &fx.state.pool,
+            &mut stored,
+            "budget",
+            "conflict",
+            &mut parks,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(parks.len(), 1, "{parks:?}");
+        assert!(parks[0].1.contains("did not go through"), "{}", parks[0].1);
+        let stored = fx.job(JOB).await;
+        assert_eq!(
+            land_record(&stored)["count"].as_i64(),
+            Some(land_cap(&stored))
+        );
+        assert!(!stored.manifest.extra.contains_key(LAND_GRACE_RESTARTS_KEY));
+        let settled: Option<String> =
+            sqlx::query_scalar("SELECT settled_reason FROM vcs_requests WHERE id = ?")
+                .bind(id)
+                .fetch_one(&fx.state.pool)
+                .await
+                .unwrap();
+        assert!(settled.is_some(), "the request was claimed");
+    }
+
+    #[tokio::test]
+    async fn clear_grace_removes_the_restart_counter() {
+        let fx = Fixture::new().await;
+        let (mut stored, _) = restart_grace(&fx, "lc-clear", 1).await;
+        assert!(clear_grace(&mut stored));
+        assert!(!stored.manifest.extra.contains_key(LAND_GRACE_RESTARTS_KEY));
+        assert!(!stored.manifest.extra.contains_key(LAND_ESCALATED_SINCE));
+    }
+
+    #[tokio::test]
+    async fn a_blocked_landing_parks_with_its_question_and_spends_no_attempt() {
+        const JOB: &str = "lc-blocked";
+        let fx = Fixture::new().await;
+        let gate = FakeGate::answering(vec![]);
+        let root = root_node_of(JOB);
+        landable_job(&fx, JOB).await;
+        fx.tick(JOB, &gate).await;
+        end_the_landing(&fx, JOB, "blocked", "dirty file a.rs").await;
+
+        fx.tick(JOB, &gate).await;
+
+        assert_eq!(land_attempts(&fx, JOB).await.unwrap_or(0), 0);
+        let questions = fx.open_questions(JOB, &root).await;
+        assert_eq!(questions, [blocked_question("dirty file a.rs")]);
+        let stored = fx.job(JOB).await;
+        assert!(!stored.manifest.extra.contains_key(LAND_BLOCKED_KEY));
+        // Unanswered, the landing is not queued again.
+        fx.tick(JOB, &gate).await;
+        assert_eq!(fx.requests().await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_finisher_does_not_hold_back_the_landing() {
+        let fx = Fixture::new().await;
+        sqlx::query(
+            "UPDATE autopilot_global SET max_concurrent_slots = 3, max_concurrent_total = 9",
+        )
+        .execute(&fx.state.pool)
+        .await
+        .unwrap();
+        landable_job(&fx, "lc-finish-class").await;
+        let mut stored = fx.job("lc-finish-class").await;
+        stored.project_id = Some("lc-finish-class-project".to_owned());
+        concurrency::note_finisher_refused("lc-finish-class-project");
+        assert_eq!(
+            concurrency::room_for(&fx.state.pool, "lc-finish-class-project")
+                .await
+                .unwrap(),
+            Some(concurrency::NoRoom::FinishersWaiting),
+            "a start is held by the waiting finisher"
+        );
+
+        assert_eq!(no_room_reason(&fx.state.pool, &stored).await, None);
     }
 }

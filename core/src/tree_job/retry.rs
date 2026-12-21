@@ -635,6 +635,15 @@ pub(super) async fn count_land_attempt(
         .extra
         .remove(super::land_resolver::FAILED_REQUEST_KEY)
         .and_then(|id| id.as_i64());
+    // Blocked by uncommitted work in the target checkout: the owner clears it, no attempt is spent.
+    if job
+        .manifest
+        .extra
+        .remove(land_conflict::LAND_BLOCKED_KEY)
+        .is_some()
+    {
+        return land_conflict::park_blocked(pool, job, reason, parks).await;
+    }
     // A red final verify is about a tip that has not changed: trying again repeats it, so the
     // landing is not counted. A fix run of the integrated tip is asked for instead, and the owner
     // only once the ladder's rungs for it are spent (`final_verify::step`).
@@ -733,9 +742,19 @@ pub(super) async fn land_allowed(
 ) -> Result<bool, String> {
     let mut record = land_record(job);
     let count = record.get("count").and_then(Value::as_i64).unwrap_or(0);
-    if count < land_cap(job) {
+    // A landing the queue blocked waits for the owner whatever its count; the park is asked again
+    // with the blocked question while it is lost.
+    let blocked = record.get("blocked").and_then(Value::as_bool) == Some(true);
+    if count < land_cap(job) && !blocked {
         return Ok(!super::final_verify::land_backing_off(job));
     }
+    let ask = |count: i64, reason: &str| {
+        if blocked {
+            land_conflict::blocked_question(reason)
+        } else {
+            land_question(count, reason)
+        }
+    };
     let reason = record
         .get("reason")
         .and_then(Value::as_str)
@@ -767,7 +786,7 @@ pub(super) async fn land_allowed(
                     .extra
                     .insert(LAND_ATTEMPTS_KEY.to_owned(), Value::Object(record));
                 persist(pool, job).await?;
-                parks.push((job.root_node_id.clone(), land_question(count, &reason)));
+                parks.push((job.root_node_id.clone(), ask(count, &reason)));
             }
         }
         return Ok(false);
@@ -802,7 +821,7 @@ pub(super) async fn land_allowed(
             _ => {}
         }
     }
-    parks.push((job.root_node_id.clone(), land_question(count, &reason)));
+    parks.push((job.root_node_id.clone(), ask(count, &reason)));
     Ok(false)
 }
 
@@ -898,8 +917,8 @@ pub(super) async fn after_settle(
                         held = held.as_deref().unwrap_or_default(),
                         "a landing waits on a held conflict resolver; its grace restarts"
                     );
-                    land_conflict::start_grace(job);
-                    persist(pool, job).await
+                    let held = held.as_deref().unwrap_or_default();
+                    land_conflict::on_held(pool, job, held, &reason, parks).await
                 }
                 Some(since) if overdue(&since, RESOLVER_GRACE) => {
                     land_conflict::on_overdue(state, job, &reason, parks).await

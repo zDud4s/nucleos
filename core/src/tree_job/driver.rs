@@ -528,6 +528,12 @@ pub(super) async fn persist(pool: &SqlitePool, job: &mut TreeJob) -> Result<(), 
     store::update(pool, job).await.map_err(|e| e.to_string())
 }
 
+/// [`persist`] for a wait that is not progress: `updated_at` stays, so a job that only waits does
+/// not look fresh to the stale detectors.
+pub(super) async fn persist_wait(pool: &SqlitePool, job: &mut TreeJob) -> Result<(), String> {
+    store::update(pool, job).await.map_err(|e| e.to_string())
+}
+
 /// A branch at work whose node's run is over. Reported `done`: a docs branch is done, a `root`
 /// branch with no diff is dropped, anything else is gated. Reported `blocked` or `failed`: the
 /// branch is parked on a question for the owner. The report belongs to the run, so the new run an
@@ -1222,6 +1228,13 @@ async fn landing_step(
                 job.manifest.extra.insert(
                     super::land_resolver::FAILED_REQUEST_KEY.to_owned(),
                     Value::from(request),
+                );
+            }
+            // Blocked by uncommitted work in the target checkout: the owner clears it.
+            if landing::request_status(pool, request).await.as_deref() == Some("blocked") {
+                job.manifest.extra.insert(
+                    super::land_conflict::LAND_BLOCKED_KEY.to_owned(),
+                    Value::from(reason.as_str()),
                 );
             }
         }

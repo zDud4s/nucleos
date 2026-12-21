@@ -471,6 +471,16 @@ pub(super) async fn request_is_live(pool: &SqlitePool, id: i64) -> Result<bool, 
     Ok(status.is_some_and(|status| LIVE_REQUEST_STATUSES.contains(&status.as_str())))
 }
 
+/// The queue's status of request `id`, or `None` when the row is gone.
+pub(super) async fn request_status(pool: &SqlitePool, id: i64) -> Option<String> {
+    sqlx::query_scalar("SELECT status FROM vcs_requests WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+}
+
 /// The id of a request still in the queue for exactly this operation, if any: what a daemon that
 /// died between the INSERT and the store write has left behind.
 pub(super) async fn live_request_for(
