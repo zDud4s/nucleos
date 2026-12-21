@@ -136,6 +136,7 @@ def load_trees(db, project_id):
         return []
     cols = db.columns("tree_jobs")
     sel = "id, root_node_id, created_at" + (", state" if "state" in cols else ", NULL AS state")
+    sel += ", updated_at" if "updated_at" in cols else ", NULL AS updated_at"
     sel += ", manifest" if "manifest" in cols else ", NULL AS manifest"
     trees = [dict(r) for r in db.rows(f"SELECT {sel} FROM tree_jobs WHERE project_id = ?", (project_id,))]
     if not trees:
@@ -143,34 +144,173 @@ def load_trees(db, project_id):
     return trees
 
 
-def metric_total_time(db, trees):
-    """tree_jobs.created_at -> latest `close` of the root node in tree_journal."""
-    out = {"per_tree": [], "total_seconds": None}
+TERMINAL_TREE_STATES = ("finished", "failed", "abandoned", "closed", "done")
+# Journal kinds that end a node's own work (its agent closed, or its run ended); a merge, a park or a
+# decision that comes after is the owner's or the daemon's time, not the node's.
+WORK_END_KINDS = ("close", "run_closed")
+VCS_FAILED = ("failed", "blocked", "rejected", "cancelled", "interrupted")
+IDENTITY_MARKERS = ("author identity unknown", "please tell me who you are", "unable to auto-detect email",
+                    "empty ident name", "user.email")
+
+
+def union(intervals):
+    """Merged, sorted [(start, end)] of the intervals with both ends; touching ones merge."""
+    spans = sorted((s, e) for s, e in intervals if s is not None and e is not None and e >= s)
+    merged = []
+    for s, e in spans:
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def length(merged):
+    return sum((e - s).total_seconds() for s, e in merged)
+
+
+def overlap(a, b):
+    """Seconds shared by two merged interval lists."""
+    total = 0.0
+    for s1, e1 in a:
+        for s2, e2 in b:
+            lo, hi = max(s1, s2), min(e1, e2)
+            if hi > lo:
+                total += (hi - lo).total_seconds()
+    return total
+
+
+def load_journal(db, trees):
+    """tree_journal rows of the trees: [{tree_job_id, node_id, kind, at, payload}]."""
+    if not trees or not db.need("journal", "tree_journal", "tree_job_id", "node_id", "kind", "at"):
+        return []
+    payload = "payload" if "payload" in db.columns("tree_journal") else "NULL AS payload"
+    ids = [t["id"] for t in trees]
+    return [dict(r) for r in db.rows(
+        f"SELECT tree_job_id, node_id, kind, at, {payload} FROM tree_journal "
+        f"WHERE tree_job_id IN ({marks(len(ids))})", ids)]
+
+
+def merge_end_of(db, project_id):
+    """Latest finish of a succeeded VCS merge of the project (the landing), or None."""
+    if not db.need("landing", "vcs_requests", "project_id", "op", "status", "finished_at"):
+        return None
+    row = db.rows("SELECT MAX(finished_at) AS at FROM vcs_requests "
+                  "WHERE project_id = ? AND op = 'merge' AND status = 'succeeded'", (project_id,))
+    return parse_ts(row[0]["at"]) if row else None
+
+
+def tree_end(tree, nodes, journal):
+    """(end, source): the last of the tree's node closes, journal events and (when terminal) its row.
+
+    `tree_jobs.updated_at` and a root `close` entry both come early or late of the real finish: the
+    root's `close` is the planner's, the node's closed_at is the landing's, so no single one is used.
+    """
+    cands = []
+    for n in nodes:
+        if n["root_id"] == tree["root_node_id"] and parse_ts(n["closed_at"]):
+            cands.append((parse_ts(n["closed_at"]), "node_closed_at"))
+    for j in journal:
+        if j["tree_job_id"] == tree["id"] and parse_ts(j["at"]):
+            cands.append((parse_ts(j["at"]), "journal_" + str(j["kind"])))
+    if tree.get("state") in TERMINAL_TREE_STATES and parse_ts(tree.get("updated_at")):
+        cands.append((parse_ts(tree["updated_at"]), "tree_updated_at"))
+    return max(cands, key=lambda c: c[0]) if cands else (None, None)
+
+
+def decision_id_of(entry):
+    try:
+        return (json.loads(entry["payload"]) or {}).get("decision_id")
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def load_owner_waits(db, trees, journal, ends):
+    """Intervals an owner decision stood open: [{decision_id, tree_id, node_id, status, start, end}].
+
+    Start is the journal's `decision_asked` (a decision row's `at` is rewritten when it is answered).
+    End is the answer; an unanswered decision the daemon closed and re-asked (`orphan_decision`) keeps
+    waiting until the next decision of the tree; one still open waits until the tree's end.
+    """
+    if not trees or not db.need("owner_wait", "decisions", "id", "tree_id", "status", "at"):
+        return []
+    cols = db.columns("decisions")
+    opt = ", ".join(c if c in cols else f"NULL AS {c}" for c in ("node_id", "answered_at", "closed_at"))
+    ids = [t["id"] for t in trees]
+    rows = [dict(r) for r in db.rows(
+        f"SELECT id, tree_id, status, at, {opt} FROM decisions WHERE tree_id IN ({marks(len(ids))})", ids)]
+    asked, answered = {}, {}
+    for j in journal:
+        did = decision_id_of(j)
+        if did is None:
+            continue
+        if j["kind"] == "decision_asked":
+            asked[did] = min(asked.get(did, j["at"]), j["at"])
+        elif j["kind"] == "decision_answered":
+            answered[did] = max(answered.get(did, j["at"]), j["at"])
+    for r in rows:
+        r["start"] = parse_ts(asked.get(r["id"]) or r["at"])
+    out = []
+    for r in rows:
+        if r["start"] is None:
+            continue
+        end = parse_ts(answered.get(r["id"]) or r["answered_at"])
+        if end is None:
+            later = sorted(o["start"] for o in rows
+                           if o["tree_id"] == r["tree_id"] and o["start"] and o["start"] > r["start"])
+            if r["status"] == "open":
+                end = ends.get(r["tree_id"])
+            elif later:
+                end = later[0]
+            else:
+                end = parse_ts(r["closed_at"]) or ends.get(r["tree_id"])
+        if end is None or end < r["start"]:
+            continue
+        out.append({"decision_id": r["id"], "tree_id": r["tree_id"], "node_id": r["node_id"],
+                    "status": r["status"], "start": r["start"], "end": end})
+    return out
+
+
+def metric_total_time(db, project_id, trees, nodes, journal, merge_end, waits):
+    """Tree creation to the last node close / journal event / landing / tree close, plus owner wait.
+
+    `total_seconds` is the length of the union of the trees' intervals (an auto-fix tree that runs
+    beside the main one is not added twice); `owner_wait.seconds` is the union of the decision waits
+    inside it, and `compute_seconds` the rest.
+    """
+    out = {"per_tree": [], "total_seconds": None, "span_seconds": None, "compute_seconds": None,
+           "extra_trees": [], "owner_wait": {"seconds": None, "decisions": 0, "intervals": []}}
     if not trees:
         return out
-    journal_ok = db.need("total_time", "tree_journal", "tree_job_id", "node_id", "kind", "at")
-    starts, ends = [], []
+    main = next((t for t in trees if t["id"] == project_id), trees[0])
+    spans, ends = [], {}
     for tree in trees:
         start = parse_ts(tree["created_at"])
-        end = None
-        if journal_ok:
-            row = db.rows(
-                "SELECT MAX(at) AS at FROM tree_journal WHERE tree_job_id = ? AND kind = 'close' AND node_id = ?",
-                (tree["id"], tree["root_node_id"]),
-            )
-            end = parse_ts(row[0]["at"]) if row else None
-            if end is None:
-                db.gap("total_time", f"tree {tree['id']} has no close entry for its root node")
-        out["per_tree"].append(
-            {"tree_id": tree["id"], "created_at": tree["created_at"],
-             "closed_at": end.isoformat() if end else None, "seconds": seconds(start, end)}
-        )
-        if start:
-            starts.append(start)
-        if end:
-            ends.append(end)
-    if starts and ends and all(t["seconds"] is not None for t in out["per_tree"]):
-        out["total_seconds"] = seconds(min(starts), max(ends))
+        end, source = tree_end(tree, nodes, journal)
+        if tree is main and merge_end and (end is None or merge_end > end):
+            end, source = merge_end, "vcs_merge"
+        if end is None:
+            db.gap("total_time", f"tree {tree['id']} has no node close, journal entry or terminal state")
+        ends[tree["id"]] = end
+        row = {"tree_id": tree["id"], "created_at": tree["created_at"],
+               "closed_at": end.isoformat() if end else None, "end_source": source,
+               "seconds": seconds(start, end), "extra": tree is not main}
+        out["per_tree"].append(row)
+        if row["extra"]:
+            out["extra_trees"].append({"tree_id": tree["id"], "seconds": row["seconds"]})
+        spans.append((start, end))
+    merged = union(spans)
+    if merged and all(t["seconds"] is not None for t in out["per_tree"]):
+        out["total_seconds"] = length(merged)
+        out["span_seconds"] = seconds(merged[0][0], merged[-1][1])
+    wait_merged = union((w["start"], w["end"]) for w in waits)
+    wait = overlap(wait_merged, merged)
+    out["owner_wait"] = {
+        "seconds": wait, "decisions": len(waits),
+        "intervals": [{"decision_id": w["decision_id"], "status": w["status"], "start": w["start"].isoformat(),
+                       "end": w["end"].isoformat(), "seconds": seconds(w["start"], w["end"])} for w in waits]}
+    if out["total_seconds"] is not None:
+        out["compute_seconds"] = out["total_seconds"] - wait
     return out
 
 
@@ -233,8 +373,55 @@ def load_runs(db, run_ids):
     return out
 
 
+def node_window(node, runs, journal_by_node):
+    """(start, end, source) of a node's own work.
+
+    The node's `closed_at` is the landing: it follows a merge that can wait hours on an owner
+    decision, so it is only the last resort. The end is the later of the node's last journal
+    `close` / `run_closed` and its last run's `completed_at`.
+    """
+    start = parse_ts(node["created_at"])
+    entries = journal_by_node.get(node["id"], [])
+    ends = [parse_ts(j["at"]) for j in entries if j["kind"] in WORK_END_KINDS]
+    ends += [parse_ts(runs[r]["completed_at"]) for r in node["run_ids"] if r in runs]
+    ends = [e for e in ends if e]
+    if ends:
+        return start, max(ends), "work_end"
+    if parse_ts(node["closed_at"]):
+        return start, parse_ts(node["closed_at"]), "closed_at"
+    last = [parse_ts(j["at"]) for j in entries if parse_ts(j["at"])]
+    if last:
+        return start, max(last), "last_journal_event"
+    return start, None, "none"
+
+
+def apply_windows(db, nodes, runs, journal, waits):
+    """Sets win_start / win_end / win_source / active_seconds on every node, flags the fallbacks."""
+    by_node = {}
+    for j in journal:
+        by_node.setdefault(j["node_id"], []).append(j)
+    wait_by_node = {}
+    for w in waits:
+        wait_by_node.setdefault(w["node_id"], []).append((w["start"], w["end"]))
+    fallback = []
+    for n in nodes:
+        n["win_start"], n["win_end"], n["win_source"] = node_window(n, runs, by_node)
+        raw = seconds(n["win_start"], n["win_end"])
+        if raw is not None and raw < 0:
+            n["win_end"], raw = None, None
+        n["window_seconds"] = raw
+        n["active_seconds"] = raw
+        if raw is not None and n["id"] in wait_by_node:
+            n["active_seconds"] = raw - overlap(union(wait_by_node[n["id"]]), [(n["win_start"], n["win_end"])])
+        if n["win_source"] != "work_end" and n["kind"] == "leaf":
+            fallback.append(f"{n['id'][:8]} ({n['status']}, {n['win_source']})")
+    if fallback:
+        db.gap("leaf_seconds", "no close/run_closed entry or run end, window taken from a fallback for "
+               + ", ".join(fallback))
+
+
 def node_interval(node):
-    return parse_ts(node["created_at"]), parse_ts(node["closed_at"])
+    return node["win_start"], node["win_end"]
 
 
 def parallelism(intervals):
@@ -271,9 +458,9 @@ def metric_parallelism(db, nodes):
     if not leaves:
         db.gap("parallelism", "no leaf nodes")
         return out
-    open_leaves = [n for n in leaves if not n["closed_at"]]
-    if open_leaves:
-        db.gap("parallelism", f"{len(open_leaves)} leaf node(s) have no closed_at and are skipped")
+    unmeasured = [n for n in leaves if n["win_end"] is None]
+    if unmeasured:
+        db.gap("parallelism", f"{len(unmeasured)} leaf node(s) have no end of work at all and are skipped")
     out["max"], out["mean"] = parallelism([node_interval(n) for n in leaves])
     return out
 
@@ -347,26 +534,50 @@ def metric_tokens(db, runs, price_table):
 
 
 def metric_gates(db, project_id):
-    out = {"count": None, "total_duration_ms": None, "by_status": None, "by_scope": None,
-           "by_group": None, "by_origin": None, "red": None}
+    """One verify_runs row is one test GROUP of a gate execution; a gate run is (origin, origin_id).
+
+    `count` / `red` / `by_gate_status` count gate runs; `group_runs` / `by_status` ... count rows.
+    A row with no origin_id is its own gate run.
+    """
+    out = {"count": None, "group_runs": None, "total_duration_ms": None, "wall_ms": None,
+           "by_status": None, "by_gate_status": None, "by_scope": None, "by_group": None,
+           "by_origin": None, "red": None, "red_group_runs": None}
     if not db.need("gates", "verify_runs", "project_id", "status", "scope", "duration_ms"):
         return out
     cols = db.columns("verify_runs")
     group = "group_name" if "group_name" in cols else "NULL"
     origin = "origin" if "origin" in cols else "NULL"
+    opt = ", ".join(c if c in cols else f"NULL AS {c}" for c in ("origin_id", "started_at", "finished_at"))
     if group == "NULL":
         db.gap("gates", "verify_runs.group_name is missing")
+    if "origin_id" not in cols:
+        db.gap("gates", "verify_runs.origin_id is missing: every group row counted as its own gate run")
     rows = db.rows(
-        f"SELECT status, scope, {group} AS grp, {origin} AS origin, duration_ms FROM verify_runs WHERE project_id = ?",
-        (project_id,))
-    out["count"] = len(rows)
+        f"SELECT rowid AS rid, status, scope, {group} AS grp, {origin} AS origin, duration_ms, {opt} "
+        f"FROM verify_runs WHERE project_id = ?", (project_id,))
+    gate_runs = {}
+    for r in rows:
+        key = (r["origin"], r["origin_id"]) if r["origin_id"] is not None else ("row", r["rid"])
+        gate_runs.setdefault(key, []).append(r["status"])
+    out["group_runs"] = len(rows)
+    out["count"] = len(gate_runs)
     out["total_duration_ms"] = sum(r["duration_ms"] or 0 for r in rows)
+    spans = [(parse_ts(r["started_at"]), parse_ts(r["finished_at"])) for r in rows]
+    if any(s is not None and e is not None for s, e in spans):
+        out["wall_ms"] = length(union(spans)) * 1000.0
     for key, col in (("by_status", "status"), ("by_scope", "scope"), ("by_group", "grp"), ("by_origin", "origin")):
         counts = {}
         for r in rows:
             counts[str(r[col])] = counts.get(str(r[col]), 0) + 1
         out[key] = counts
-    out["red"] = sum(1 for r in rows if r["status"] in RED_STATUSES)
+    by_gate = {}
+    for statuses in gate_runs.values():
+        red = [x for x in statuses if x in RED_STATUSES]
+        verdict = red[0] if red else ("passed" if "passed" in statuses else statuses[0])
+        by_gate[verdict] = by_gate.get(verdict, 0) + 1
+    out["by_gate_status"] = by_gate
+    out["red"] = sum(1 for st in gate_runs.values() if any(x in RED_STATUSES for x in st))
+    out["red_group_runs"] = sum(1 for r in rows if r["status"] in RED_STATUSES)
     if not rows:
         db.gap("gates", f"no verify_runs row for project_id {project_id}")
     return out
@@ -381,7 +592,7 @@ def metric_verification_fraction(db, gates, nodes):
     for n in nodes:
         if n["kind"] != "leaf":
             continue
-        d = seconds(*node_interval(n))
+        d = n.get("active_seconds")
         if d is not None and d >= 0:
             total += d
     if total <= 0:
@@ -390,8 +601,13 @@ def metric_verification_fraction(db, gates, nodes):
     return (gates["total_duration_ms"] / 1000.0) / total
 
 
-def metric_rescues(db, project_id, nodes):
-    out = {"rescue": None, "resolve": None}
+def metric_rescues(db, project_id, nodes, runs):
+    """Rescue runs = `tree_launches` rows keyed `rescue-<dead run id>`: the ledger the driver writes
+    right before it starts the run (core/src/tree_job/rescue.rs `attempt_up_to`). The journal has no
+    rescue entry (only the text of a decision may mention one), so it is no count. Each launch is
+    cross-checked against a run opened on the same node within 60 s of it.
+    """
+    out = {"rescue": None, "resolve": None, "rescue_confirmed_by_run": None, "source": "tree_launches"}
     if not db.need("rescues", "tree_launches", "node_id", "key"):
         return out
     cols = db.columns("tree_launches")
@@ -406,11 +622,33 @@ def metric_rescues(db, project_id, nodes):
     if not clauses:
         db.gap("rescues", "tree_launches has no project_id and the project has no nodes")
         return out
-    keys = [r["key"] for r in db.rows(
-        f"SELECT key FROM tree_launches WHERE {' OR '.join(clauses)}", params)]
-    out["rescue"] = sum(1 for k in keys if k.startswith(RESCUE_PREFIX))
-    out["resolve"] = sum(1 for k in keys if k.startswith(RESOLVE_PREFIX))
+    at = "created_at" if "created_at" in cols else "NULL AS created_at"
+    launches = db.rows(f"SELECT node_id, key, {at} FROM tree_launches WHERE {' OR '.join(clauses)}", params)
+    out["rescue"] = sum(1 for r in launches if r["key"].startswith(RESCUE_PREFIX))
+    out["resolve"] = sum(1 for r in launches if r["key"].startswith(RESOLVE_PREFIX))
+    starts = {n["id"]: [parse_ts(runs[r]["created_at"]) for r in n["run_ids"] if r in runs] for n in nodes}
+    rescues = [r for r in launches if r["key"].startswith(RESCUE_PREFIX)]
+    if rescues and all(parse_ts(r["created_at"]) for r in rescues):
+        confirmed = 0
+        for r in rescues:
+            when = parse_ts(r["created_at"])
+            if any(s and 0 <= (s - when).total_seconds() <= 60 for s in starts.get(r["node_id"], [])):
+                confirmed += 1
+        out["rescue_confirmed_by_run"] = confirmed
     return out
+
+
+def vcs_reason(row):
+    """A short reason for a failed or refused VCS request: the identity case is named, else the
+    recorded failure_reason, else the last line of the output tail."""
+    reason = (row["failure_reason"] or "").strip()
+    haystack = f"{reason}\n{row['output_tail'] or ''}".lower()
+    if any(m in haystack for m in IDENTITY_MARKERS):
+        return "git identity not configured (author/committer unknown)"
+    if reason:
+        return reason[:120]
+    tail = [ln.strip() for ln in (row["output_tail"] or "").splitlines() if ln.strip()]
+    return tail[-1][:120] if tail else "no reason recorded"
 
 
 def metric_conflicts(db, project_id, trees):
@@ -425,6 +663,18 @@ def metric_conflicts(db, project_id, trees):
             f"{'COALESCE(SUM(resolution_attempts), 0)' if has_res else 'NULL'} AS ra "
             f"FROM vcs_requests WHERE project_id = ?", (project_id,))[0]
         out.update(vcs_requests=r["n"], vcs_attempts=r["a"], vcs_resolution_attempts=r["ra"])
+        out.update(vcs_failed_by_reason=None, vcs_failed=None, vcs_by_status=None)
+        if db.need("vcs_failures", "vcs_requests", "status"):
+            vcols = db.columns("vcs_requests")
+            opt = ", ".join(c if c in vcols else f"NULL AS {c}" for c in ("op", "failure_reason", "output_tail"))
+            reasons, by_status, failed = {}, {}, 0
+            for v in db.rows(f"SELECT status, {opt} FROM vcs_requests WHERE project_id = ?", (project_id,)):
+                by_status[v["status"]] = by_status.get(v["status"], 0) + 1
+                if v["status"] in VCS_FAILED:
+                    failed += 1
+                    key = f"{v['op']} {v['status']}: {vcs_reason(v)}"
+                    reasons[key] = reasons.get(key, 0) + 1
+            out.update(vcs_failed=failed, vcs_failed_by_reason=reasons, vcs_by_status=by_status)
     manifests = [t["manifest"] for t in trees]
     if not trees or any(m is None for m in manifests):
         db.gap("manifest_counters", "tree_jobs.manifest unavailable")
@@ -483,28 +733,33 @@ def build_report(db, project_id, label, price_table):
     if nodes and not run_ids:
         db.gap("runs", "no run is linked to the project's nodes")
     runs = load_runs(db, run_ids)
-    total = metric_total_time(db, trees)
+    journal = load_journal(db, trees)
+    ends = {t["id"]: tree_end(t, nodes, journal)[0] for t in trees}
+    waits = load_owner_waits(db, trees, journal, ends)
+    apply_windows(db, nodes, runs, journal, waits)
+    total = metric_total_time(db, project_id, trees, nodes, journal, merge_end_of(db, project_id), waits)
     par = metric_parallelism(db, nodes)
     latency, latency_per_node = metric_dispatch_latency(db, nodes, runs)
     tokens = metric_tokens(db, runs, price_table)
     gates = metric_gates(db, project_id)
     fraction = metric_verification_fraction(db, gates, nodes)
-    rescues = metric_rescues(db, project_id, nodes)
+    rescues = metric_rescues(db, project_id, nodes, runs)
     conflicts = metric_conflicts(db, project_id, trees)
     decisions = metric_decisions(db, trees)
-    leaf_seconds = sum(
-        s for s in (seconds(*node_interval(n)) for n in nodes if n["kind"] == "leaf") if s is not None)
+    leaf_nodes = [n for n in nodes if n["kind"] == "leaf"]
+    leaf_seconds = sum(n["active_seconds"] for n in leaf_nodes if n["active_seconds"] is not None)
+    leaf_window_seconds = sum(n["window_seconds"] for n in leaf_nodes if n["window_seconds"] is not None)
     rework = None
     if gates["red"] is not None and rescues["rescue"] is not None:
         rework = gates["red"] + rescues["rescue"]
     node_rows = []
     for n in nodes:
-        start, end = node_interval(n)
         node_runs = [runs[r] for r in n["run_ids"] if r in runs]
         lat = latency_per_node.get(n["id"]) or []
         node_rows.append({
             "node_id": n["id"], "parent_id": n["parent_id"], "kind": n["kind"], "status": n["status"],
-            "created_at": n["created_at"], "closed_at": n["closed_at"], "seconds": seconds(start, end),
+            "created_at": n["created_at"], "closed_at": n["closed_at"], "seconds": n["window_seconds"],
+            "active_seconds": n["active_seconds"], "window_source": n["win_source"],
             "runs": len(node_runs), "changed_lines": n["changed_lines"],
             "input_tokens": sum_or_none(node_runs, "input_tokens"),
             "output_tokens": sum_or_none(node_runs, "output_tokens"),
@@ -519,7 +774,7 @@ def build_report(db, project_id, label, price_table):
         "total_time": total,
         "nodes": {"count": len(nodes), "leaves": par["leaves"],
                   "by_kind": count_by(nodes, "kind"), "by_status": count_by(nodes, "status"),
-                  "leaf_seconds": leaf_seconds},
+                  "leaf_seconds": leaf_seconds, "leaf_window_seconds": leaf_window_seconds},
         "parallelism": par,
         "dispatch_latency_seconds": latency,
         "tokens": tokens,
@@ -547,15 +802,16 @@ def count_by(items, key):
 
 
 RUN_COLUMNS = [
-    "label", "project_id", "collected_at", "trees", "total_seconds", "nodes", "leaves", "leaf_seconds",
+    "label", "project_id", "collected_at", "trees", "total_seconds", "owner_wait_seconds", "compute_seconds", "extra_trees", "nodes", "leaves",
+    "leaf_seconds",
     "parallelism_max", "parallelism_mean", "dispatch_latency_median_s", "input_tokens", "output_tokens",
     "cache_read_tokens", "cache_creation_tokens", "thought_tokens", "cost_usd_table", "cost_usd_ledger",
-    "gates", "gates_red", "gate_seconds", "verification_fraction", "rescues", "resolves", "vcs_requests",
+    "gates", "gate_group_runs", "gates_red", "gate_seconds", "verification_fraction", "rescues", "resolves", "vcs_requests", "vcs_failed",
     "vcs_attempts", "vcs_resolution_attempts", "conflict_attempts", "merge_retries", "start_rebases",
     "autofmt_runs", "owner_decisions", "rework", "gaps",
 ]
 NODE_COLUMNS = ["label"] + list(
-    ["node_id", "parent_id", "kind", "status", "created_at", "closed_at", "seconds", "runs", "changed_lines",
+    ["node_id", "parent_id", "kind", "status", "created_at", "closed_at", "seconds", "active_seconds", "window_source", "runs", "changed_lines",
      "input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "dispatch_latency_mean"])
 
 
@@ -565,6 +821,9 @@ def run_row(rep):
     return {
         "label": rep["label"], "project_id": rep["project_id"], "collected_at": rep["collected_at"],
         "trees": len(rep["trees"]), "total_seconds": rep["total_time"]["total_seconds"],
+        "owner_wait_seconds": rep["total_time"]["owner_wait"]["seconds"],
+        "compute_seconds": rep["total_time"]["compute_seconds"],
+        "extra_trees": len(rep["total_time"]["extra_trees"]),
         "nodes": rep["nodes"]["count"], "leaves": rep["nodes"]["leaves"],
         "leaf_seconds": rep["nodes"]["leaf_seconds"],
         "parallelism_max": rep["parallelism"]["max"], "parallelism_mean": rep["parallelism"]["mean"],
@@ -573,11 +832,12 @@ def run_row(rep):
         "cache_read_tokens": tok["cache_read"], "cache_creation_tokens": tok["cache_creation"],
         "thought_tokens": tok["thought"], "cost_usd_table": rep["tokens"]["cost_usd_table"],
         "cost_usd_ledger": rep["tokens"]["cost_usd_ledger_crosscheck"],
-        "gates": rep["gates"]["count"], "gates_red": rep["gates"]["red"],
+        "gates": rep["gates"]["count"], "gate_group_runs": rep["gates"]["group_runs"], "gates_red": rep["gates"]["red"],
         "gate_seconds": gate_ms / 1000.0 if gate_ms is not None else None,
         "verification_fraction": rep["verification_fraction"],
         "rescues": rep["launches"]["rescue"], "resolves": rep["launches"]["resolve"],
-        "vcs_requests": rep["conflicts"]["vcs_requests"], "vcs_attempts": rep["conflicts"]["vcs_attempts"],
+        "vcs_requests": rep["conflicts"]["vcs_requests"], "vcs_failed": rep["conflicts"].get("vcs_failed"),
+        "vcs_attempts": rep["conflicts"]["vcs_attempts"],
         "vcs_resolution_attempts": rep["conflicts"]["vcs_resolution_attempts"],
         "conflict_attempts": rep["conflicts"]["conflict_attempts"],
         "merge_retries": rep["conflicts"]["merge_retries"], "start_rebases": rep["conflicts"]["start_rebases"],
