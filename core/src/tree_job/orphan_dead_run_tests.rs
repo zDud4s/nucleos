@@ -30,10 +30,14 @@ async fn state() -> AppState {
 }
 
 async fn seed_job(state: &AppState) {
+    seed_job_in(state, "building").await;
+}
+
+async fn seed_job_in(state: &AppState, branch_state: &str) {
     let mut manifest = Manifest::new(JOB, "feat/odr", "Sweep dead runs", "C:/nowhere", &[]);
     manifest.state = "open".to_owned();
     let mut branch = Branch::new("branch", &["core/src/**".to_owned()], "core", None);
-    branch.state = "building".to_owned();
+    branch.state = branch_state.to_owned();
     branch.node_id = Some(TOP.to_owned());
     manifest.branches.insert(branch.name.clone(), branch);
     store::save(
@@ -183,7 +187,9 @@ async fn a_leaf_with_a_dead_run_past_grace_is_failed_and_asks() {
 #[tokio::test]
 async fn a_branch_top_node_with_a_dead_run_and_final_report_is_parked_and_asked() {
     let state = state().await;
-    seed_job(&state).await;
+    // "red": a state nothing acts on. In "building" the driver gates a final report itself, so the
+    // watchdog stays silent there.
+    seed_job_in(&state, "red").await;
     seed_launch(&state, TOP).await;
     seed_dead_run(&state, 62, Duration::hours(2)).await;
     seed_node(&state, TOP, None, Some(JOB), ROOT, 62).await;
@@ -229,7 +235,9 @@ async fn a_node_whose_run_ended_inside_the_grace_is_left_alone() {
 #[tokio::test]
 async fn a_second_sweep_over_the_same_dead_run_acts_once() {
     let state = state().await;
-    seed_job(&state).await;
+    // "red": a state nothing acts on. In "building" the driver gates a final report itself, so the
+    // watchdog stays silent there.
+    seed_job_in(&state, "red").await;
     seed_dead_run(&state, 65, Duration::hours(2)).await;
     seed_node(&state, TOP, None, Some(JOB), ROOT, 65).await;
     seed_report(&state, TOP, 65, "done").await;

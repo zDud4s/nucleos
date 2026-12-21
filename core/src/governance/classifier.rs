@@ -2575,6 +2575,9 @@ mod tests {
         let commands: Vec<&str> = gates
             .lines()
             .filter(|line| line.trim_start().starts_with("run \"core: "))
+            // The cheap pre-steps run a python script through `$cheap_py`; a node reaches those
+            // through `scripts/heavy.py`, and a bare `python script.py` is refused on purpose.
+            .filter(|line| !line.contains("core: cheap check"))
             .filter_map(|line| line.split_once(" . ").map(|(_, command)| command.trim()))
             .collect();
         assert!(

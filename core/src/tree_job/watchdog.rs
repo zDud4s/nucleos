@@ -1539,7 +1539,8 @@ mod tests {
     #[tokio::test]
     async fn a_branch_node_cut_by_a_restart_after_its_own_final_report_still_asks() {
         let state = state().await;
-        seed_dead_run(&state, "fixing", true).await;
+        // "red" is a state nothing acts on: "fixing" would leave the gate to the driver and stay silent.
+        seed_dead_run(&state, "red", true).await;
         sqlx::query("UPDATE runs SET status = 'interrupted' WHERE id = 61")
             .execute(&state.pool)
             .await
