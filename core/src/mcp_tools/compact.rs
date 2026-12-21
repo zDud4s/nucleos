@@ -332,6 +332,7 @@ pub fn summarize_tree(status: Value, node_id: Option<&str>) -> Value {
         "project_id",
         "feature_branch",
         "state",
+        "capacity",
         "created_at",
         "updated_at",
     ] {

@@ -241,6 +241,8 @@ const READ_ONLY_ROUTES: &[(Method, &str)] = &[
     (Method::GET, "/projects"),
     // How much work fits and what is in flight; changes nothing.
     (Method::GET, "/concurrency"),
+    // The host budget and the admission queue; changes nothing.
+    (Method::GET, "/capacity"),
     // The same bytes `GET /runs/{id}` already hands a read-only key in `stdout`, only sooner.
     (Method::GET, "/runs/{id}/tail"),
     // The rules in force describe the fleet and change nothing. Asking for one is Admin's.
