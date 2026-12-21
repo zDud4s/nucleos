@@ -51,6 +51,11 @@ pub(super) fn decide(facts: &Facts<'_>) -> Decision {
     if gated != head {
         return Decision::Regate;
     }
+    // A red with no test ids (invariants, clippy, a compile error) has no known signature: any delta
+    // may be the fix, so it is never held.
+    if facts.failed_ids.is_empty() && facts.reads.is_empty() {
+        return Decision::Regate;
+    }
     let in_reads = facts.delta.iter().any(|file| {
         let file = file.replace('\\', "/");
         facts
@@ -112,6 +117,10 @@ pub(super) async fn skip_reason(job: &TreeJob, name: &str, base: &str) -> Option
         .and_then(Value::as_object)
         .map(|map| map.keys().map(String::as_str).collect())
         .unwrap_or_default();
+    // No failed ids and no red groups: the failure's signature is unknown, catch up as before.
+    if groups.is_empty() && failed_ids.is_empty() {
+        return None;
+    }
     let reads: Vec<String> = match tests_map::load(std::path::Path::new(root)) {
         MapState::Valid(map) => groups
             .iter()
@@ -192,6 +201,19 @@ mod tests {
             Decision::Regate
         );
     }
+
+    #[test]
+    fn an_empty_signature_regates_whatever_the_delta() {
+        let none = v(&[]);
+        let touching = v(&["core/MODULE_MAP.md"]);
+        assert_eq!(
+            decide(&facts("aaa", &none, &none, &touching)),
+            Decision::Regate
+        );
+        assert_eq!(decide(&facts("aaa", &none, &none, &none)), Decision::Regate);
+    }
+
+    // `a_red_unchanged_branch_is_not_regated_when_master_moves` above is the known-signature skip.
 
     #[test]
     fn a_red_branch_with_a_new_commit_is_regated() {

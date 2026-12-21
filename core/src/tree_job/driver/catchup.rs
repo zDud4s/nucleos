@@ -326,7 +326,8 @@ async fn unchanged_red(job: &TreeJob, name: &str) -> Option<String> {
     let reason = red_hold::skip_reason(job, name, feature).await?;
     let (base, _) = crate::tree_job::open::project_tree_config(&job.manifest.project_root).await;
     if base != feature {
-        red_hold::skip_reason(job, name, &base).await?;
+        // The integration branch's delta is the meaningful one: report its reason.
+        return red_hold::skip_reason(job, name, &base).await;
     }
     Some(reason)
 }
