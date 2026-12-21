@@ -4,10 +4,20 @@ use crate::verify::runs::STATUS_FAILED;
 
 /// Whether a unit's stored tail says the stall watch killed it. The verify executor writes
 /// `stalled: <reason>` at both ends of the tail and the row keeps the last characters, so the last
-/// non-empty line is the one to read. A gate-anomaly stop (`gate stopped: ...`) is not a stall.
+/// non-empty line is the one to read. A gate-anomaly stop for pace alone (`gate stopped: N% of
+/// normal speed (...)`, no test failed) counts too: under a saturated broker every gate crawls, so
+/// a slow run measured the machine, not the code. A stop for failures (`... tests failed`, or a
+/// `first failure`) is a real red.
 pub(super) fn was_stalled(tail: Option<&str>) -> bool {
     tail.and_then(|t| t.lines().rev().find(|l| !l.trim().is_empty()))
-        .is_some_and(|line| line.starts_with("stalled: "))
+        .is_some_and(|line| line.starts_with("stalled: ") || pace_only_stop(line))
+}
+
+fn pace_only_stop(line: &str) -> bool {
+    line.starts_with("gate stopped: ")
+        && line.contains("% of normal speed")
+        && !line.contains("tests failed")
+        && !line.contains("first failure")
 }
 
 /// At least one tail, and every one says the stall watch killed its unit: the gate measured
@@ -112,6 +122,15 @@ mod tests {
         assert!(!was_stalled(Some("")));
         assert!(!was_stalled(Some("timeout")));
         assert!(!was_stalled(Some("gate stopped: ratio")));
+        let pace = "gate stopped: 33% of normal speed (239 against 734 tests/min, 589 tests done)";
+        assert!(was_stalled(Some(&format!("{pace}\nPASS a\n{pace}"))));
+        assert!(!was_stalled(Some(
+            "gate stopped: 40% of 600 tests failed, 30% of normal speed"
+        )));
+        assert!(!was_stalled(Some(
+            "gate stopped: 30% of normal speed (1 against 3 tests/min, 600 tests done); \
+             first failure: a::b"
+        )));
         assert!(!was_stalled(Some(
             "stalled: no output\nFAIL some::test\nerror: test run failed"
         )));
