@@ -20,8 +20,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::{
-    Step, batch_hold, cover_evidence, give_up, launch, short, target_tip, verify, verify_batch,
-    verify_postgate, watchdog,
+    Step, batch_hold, cover_evidence, give_up, launch, short, stall, target_tip, verify,
+    verify_batch, verify_postgate, watchdog,
 };
 use crate::config::AutopilotRules;
 use crate::execution::git_exec;
@@ -72,21 +72,32 @@ pub(super) async fn follow(
             },
         ),
         Some("failed") => {
-            let reason = "red while an investigation is open".to_owned();
+            // A stall-only failure measured nothing: drop it as unmeasured so the tip is gated
+            // once more, instead of being given up for good like a real red.
+            let stalled = stall::judged_status(Some("failed"), &ticket.units).is_empty();
+            let reason = if stalled {
+                format!("ticket {request}: every failed unit was stalled")
+            } else {
+                "red while an investigation is open".to_owned()
+            };
             tracing::info!(
                 project = project_id,
                 sha = short(sha),
+                stalled,
                 "postgate: tip gate beside the red failed too; the investigation carries on"
             );
-            Some(
-                match verify_postgate::abandon(pool, project_id, sha).await {
-                    Ok(_) => Step::Abandoned {
-                        sha: sha.to_owned(),
-                        reason,
-                    },
-                    Err(error) => Step::Failed(format!("cannot drop the gate for {sha}: {error}")),
+            let dropped = if stalled {
+                verify_postgate::abandon_unmeasured(pool, project_id, sha).await
+            } else {
+                verify_postgate::abandon(pool, project_id, sha).await
+            };
+            Some(match dropped {
+                Ok(_) => Step::Abandoned {
+                    sha: sha.to_owned(),
+                    reason,
                 },
-            )
+                Err(error) => Step::Failed(format!("cannot drop the gate for {sha}: {error}")),
+            })
         }
         other => {
             let reason = format!("ticket {request} ended without a verdict ({other:?})");

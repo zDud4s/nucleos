@@ -1,5 +1,7 @@
 //! Whether a post-merge gate unit was killed by the stall watch, read from its stored tail.
 
+use crate::verify::runs::STATUS_FAILED;
+
 /// Whether a unit's stored tail says the stall watch killed it. The verify executor writes
 /// `stalled: <reason>` at both ends of the tail and the row keeps the last characters, so the last
 /// non-empty line is the one to read. A gate-anomaly stop (`gate stopped: ...`) is not a stall.
@@ -18,9 +20,85 @@ pub(super) fn all_stalled<'a>(tails: impl IntoIterator<Item = Option<&'a str>>) 
     }) && any
 }
 
+/// The status a recheck or bisect probe records for a finished ticket: its verdict, except that a
+/// `failed` where every failed unit was killed by the stall watch becomes `""` (no verdict). Such a
+/// failure measured nothing about the code, so it must not confirm a red or blame a commit.
+pub(super) fn judged_status<'a>(
+    verdict: Option<&'a str>,
+    units: &'a [crate::verify::plan::UnitReport],
+) -> &'a str {
+    let status = verdict.unwrap_or("");
+    if status == STATUS_FAILED
+        && all_stalled(
+            units
+                .iter()
+                .filter(|u| u.status == STATUS_FAILED)
+                .map(|u| u.output_tail.as_deref()),
+        )
+    {
+        return "";
+    }
+    status
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::verify::plan::UnitReport;
+
+    fn unit(status: &str, tail: Option<&str>) -> UnitReport {
+        UnitReport {
+            group: None,
+            argv: Vec::new(),
+            why: String::new(),
+            status: status.to_owned(),
+            duration_ms: None,
+            exit_code: None,
+            output_tail: tail.map(str::to_owned),
+            skipped_reason: None,
+            run_id: None,
+            cached_from: None,
+            already_failing: None,
+            failed_tests: None,
+            failed_files: Vec::new(),
+            inherited: None,
+            pending: None,
+            not_inherited: None,
+        }
+    }
+
+    #[test]
+    fn a_stall_only_failure_is_judged_as_no_verdict() {
+        let stalled = "stalled: no output for 10 min";
+        let only = [unit("failed", Some(stalled)), unit("passed", None)];
+        assert_eq!(judged_status(Some("failed"), &only), "");
+        // A real failure beside a stalled one stays failed.
+        let mixed = [
+            unit("failed", Some(stalled)),
+            unit("failed", Some("FAIL x")),
+        ];
+        assert_eq!(judged_status(Some("failed"), &mixed), "failed");
+        // No failed unit to read: keep the verdict.
+        assert_eq!(judged_status(Some("failed"), &[]), "failed");
+        assert_eq!(judged_status(Some("passed"), &only), "passed");
+        assert_eq!(judged_status(None, &only), "");
+    }
+
+    #[test]
+    fn a_stalled_recheck_or_probe_is_inconclusive_not_red() {
+        use crate::verify::bisect::Probe;
+        use crate::verify::flaky::{Rerun, rerun_verdict};
+        use crate::verify::runs::STATUS_PASSED;
+        let units = [unit("failed", Some("stalled: ran past the hard ceiling"))];
+        let status = judged_status(Some("failed"), &units);
+        assert_eq!(rerun_verdict(status), Rerun::Inconclusive);
+        let probe = match status {
+            STATUS_PASSED => Probe::Green,
+            STATUS_FAILED => Probe::Red,
+            _ => Probe::Inconclusive,
+        };
+        assert_eq!(probe, Probe::Inconclusive);
+    }
 
     #[test]
     fn was_stalled_reads_the_last_line_only() {

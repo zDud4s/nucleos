@@ -871,7 +871,8 @@ async fn handle_red(
                 sha: sha.to_owned(),
             };
         }
-        let status = ticket.verdict.as_deref().unwrap_or("");
+        // A stall-only failure measured nothing: the recheck is unfinished, the probe skipped.
+        let status = stall::judged_status(ticket.verdict.as_deref(), &ticket.units);
         if matches!(phase, RedPhase::FlakeCheck)
             && verify_flaky::rerun_verdict(status) == Rerun::Red
             && !state.red_superseded()
