@@ -34,6 +34,7 @@ use crate::verify::{live, resolve};
 use crate::verify_sched::{self, Candidate};
 use crate::warm;
 
+mod gate_anomaly;
 mod orphan_reaper;
 mod stall;
 mod warm_sweep;
@@ -816,6 +817,12 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
             .and_then(|root| stall::open_log(root, claimed.id, &argv, &claimed.worktree)),
         std::time::Instant::now(),
     ));
+    // The finished logs of `gates.sh` are what a running step is compared with.
+    watch.set_gate_logs(
+        crate::tree_job::open::dev_home()
+            .join("scratch")
+            .join("gate-logs"),
+    );
     if let Some(wait) = broker_wait {
         // Queue time inside the broker is not the unit's own run time (`broker_queue_wait_secs`).
         timeout_ms = timeout_ms.saturating_add(wait.saturating_mul(1000));

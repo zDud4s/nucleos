@@ -7,12 +7,16 @@
 //! line of any kind (`heavy: admitted ...` ends it), but for at most `QUEUE_EXCUSE_MAX`, so a
 //! wedged broker cannot hold a unit forever. A compile may run outside the tree (an sccache
 //! server), so a unit whose last line is cargo's build progress gets a longer window.
+//!
+//! The same watch also stops a step that is busy but doomed, by the pace and failure ratio of its
+//! test lines (`gate_anomaly.rs`); that verdict reads `gate stopped: ...`.
 
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::gate_anomaly::Tracker;
 use crate::gate::Watch;
 use crate::resources::kinds::{Creator, Owner, OwnerKind, SiteKind, SiteSpec};
 use crate::resources::sites::ensure_dir;
@@ -87,6 +91,8 @@ struct State {
     verdict: Option<String>,
     log: Option<std::fs::File>,
     logged: usize,
+    /// The doomed-step rule (`gate_anomaly.rs`): it reads the same lines.
+    anomaly: Tracker,
 }
 
 impl State {
@@ -106,6 +112,7 @@ impl State {
                 .any(|prefix| text.starts_with(prefix))
                 .then(|| now + WAIT_CREDIT);
             self.building = BUILDING.iter().any(|prefix| text.starts_with(prefix));
+            self.anomaly.line(text, now);
         }
         self.line.clear();
     }
@@ -148,8 +155,14 @@ impl StallWatch {
                 verdict: None,
                 log,
                 logged: 0,
+                anomaly: Tracker::new(),
             }),
         }
+    }
+
+    /// Where `gates.sh` keeps the finished step logs, the baseline of the doomed-step rule.
+    pub(super) fn set_gate_logs(&self, dir: std::path::PathBuf) {
+        self.lock().anomaly.set_logs(dir);
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -186,6 +199,11 @@ impl StallWatch {
         state.last_tick = now;
         if let Some(cpu) = cpu {
             state.cpu = cpu;
+        }
+        // A step that prints and burns CPU but fails or crawls is never idle, so it is judged first.
+        if let Some(reason) = state.anomaly.check(now) {
+            state.verdict = Some(reason);
+            return true;
         }
         let queued_line = state
             .queued_since
