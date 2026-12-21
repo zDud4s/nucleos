@@ -824,6 +824,11 @@ pub(super) async fn gate_branch(
     }
     super::planned_routes::write(pool, job_id, branch, worktree).await;
     let head = head_of(worktree, ctx).await?;
+    // A migration number the integration branch already uses cannot pass: answer it as a red the
+    // branch's fix run renames, instead of queueing a test run that fails on every DB test.
+    if let Some(summary) = super::migration_precheck::refusal(pool, job_id, worktree).await {
+        return Ok(GateVerdict::Red { summary });
+    }
     let io = |key, kind, recheck| VerifyIo {
         key,
         kind,

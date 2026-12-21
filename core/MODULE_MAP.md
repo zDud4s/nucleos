@@ -1224,6 +1224,7 @@ the contract, not a snapshot.
 | `tree_job/merge_base.rs` | `POST /trees/{id}/merge-base` (MCP `tree_merge_base`): merges a held branch's base into it through the VCS queue, instead of a leaf's `git merge`. 404 unknown job/branch, 409 finished or not held; a repeat replays. |
 | `tree_job/merge_gate.rs` | Before a green branch is submitted: merges the target's tip into the leaf branch in its own worktree (a conflict returns to the same node as a resolve-conflict run) and holds a source/target pair that keeps failing in the queue. |
 | `tree_job/merge_recovery.rs` | What the driver does when a green branch does not merge: backs a passing-cause refusal off on the `Kind::Merge` ladder and resubmits, and restarts the branch's node as a resolve-conflict run for an unclaimed conflict. |
+| `tree_job/migration_precheck.rs` | Before a branch gate starts: a migration the branch adds under a version the integration branch already uses is answered as a red the fix run renames, so no doomed test run takes a broker slot. Fail-open. |
 | `tree_job/mod.rs` | Tree jobs (migration 0262): the daemon-side driver of a tree of work nodes, from manifest to landing. Module root; declares the submodules and holds no logic. |
 | `tree_job/model.rs` | The durable tree manifest: the serde port of `tree_state.py`'s branch and manifest shapes. |
 | `tree_job/nested_prompt.rs` | The preamble an orchestrator branch's agent gets on top of its task: its depth, its own node id, how to split with `tree_branch_start`, the 25% floor and the depth limit; pure text. |
