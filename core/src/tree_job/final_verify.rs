@@ -260,10 +260,12 @@ pub(super) fn wait_out_unmeasured(job: &mut TreeJob, reason: &str) -> bool {
     true
 }
 
-/// A counted landing that failed without a verdict waits the ladder's backoff before the next.
+/// A counted landing that failed without a verdict waits the gate ladder's backoff before the next,
+/// capped at ten minutes: it measured nothing about the code.
 pub(super) fn delay_next_landing(job: &mut TreeJob, count: i64) {
-    let delay =
-        AutonomyLimits::load(&job.manifest.project_root).backoff(Kind::Gate, (count - 1).max(0));
+    let limits = AutonomyLimits::load(&job.manifest.project_root);
+    let delay = super::retry::unmeasured_gate_wait(&limits, (count - 1).max(0));
+    tracing::info!(job = %job.id, count, wait_secs = delay.as_secs(), "the landing gave no verdict: waiting a capped backoff");
     let mut record = job
         .manifest
         .extra

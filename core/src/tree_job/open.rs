@@ -296,10 +296,12 @@ const REPORT_EXCLUDE: &str = "/.nucleos-*report*.md";
 /// `workflow --sync` writes, and the classifier settings a run inherits from the project root.
 /// `info/exclude` only affects UNTRACKED files, so a repository that tracks any of these (this one
 /// tracks `.claude/hooks/ask_daemon.py`) keeps seeing its changes.
-const TREE_EXCLUDES: [&str; 6] = [
+const TREE_EXCLUDES: [&str; 8] = [
     REPORT_EXCLUDE,
     "/.nucleos-planned-routes.json",
     "/.agents/",
+    "/.claude/agents/",
+    "/.claude/skills/",
     "/AGENTS.md",
     "/.claude/settings.json",
     "/.claude/hooks/ask_daemon.py",

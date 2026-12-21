@@ -543,6 +543,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "post_project_release",
     },
     RouteEntry {
+        method: "POST",
+        path: "/projects/{id}/tasks/{task}/resolve",
+        purpose: "Post project resolve.",
+        body: Body::Shapeless("ResolveBody"),
+        handler: "post_project_resolve",
+    },
+    RouteEntry {
         method: "GET",
         path: "/projects/{id}/tests-map",
         purpose: "Get project tests map.",

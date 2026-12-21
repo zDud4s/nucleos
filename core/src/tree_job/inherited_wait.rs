@@ -1,8 +1,8 @@
 //! A branch whose red gate is its base's: whose red it is, and the hold that keeps the branch waiting
 //! for the base.
 //!
-//! The red is the branch's own when a failing file is in its diff, when a failed unit names no file,
-//! or when there is no diff to compare with. Otherwise the caller's base-red evidence decides. A held
+//! The red is the branch's own when a failing file is in its diff, when a failed unit names no file
+//! and is not already red on the base, or when there is no diff to compare with. Otherwise the caller's base-red evidence decides. A held
 //! branch stays `gating` with a [`MARKER`] record: no gate, fix, rescue, decision or merge, and no
 //! slot. Removing the record makes the driver gate it again.
 
@@ -36,7 +36,10 @@ pub(super) fn own_red(ticket: &Ticket, diff: Option<&BTreeSet<String>>) -> bool 
         let tests = unit.failed_tests.as_deref().unwrap_or_default();
         let tail = unit.output_tail.as_deref().map(path_tokens);
         let tail = tail.unwrap_or_default();
-        if files.is_empty() && tests.is_empty() && tail.is_empty() {
+        // A unit that names nothing is the branch's own unless its group is already red on the base:
+        // Go test output often names no file, and the base evidence then decides.
+        if files.is_empty() && tests.is_empty() && tail.is_empty() && unit.already_failing.is_none()
+        {
             return true;
         }
         files
@@ -226,6 +229,36 @@ mod tests {
         ] {
             assert!(!own_red(&ticket, Some(&changed)));
         }
+    }
+
+    fn base_red(mut ticket: Ticket) -> Ticket {
+        for unit in &mut ticket.units {
+            unit.already_failing = Some("already failing on master@abc".into());
+        }
+        ticket
+    }
+
+    #[test]
+    fn a_base_red_that_names_no_file_is_not_the_branch_s_own() {
+        let changed = diff(&["docs/a.md"]);
+        assert!(!own_red(&base_red(red(&[], &[], "")), Some(&changed)));
+        assert!(!own_red(
+            &base_red(red(&[], &[], "something failed")),
+            Some(&changed)
+        ));
+    }
+
+    #[test]
+    fn a_nameless_red_the_base_does_not_have_is_the_branch_s_own() {
+        let changed = diff(&["docs/a.md"]);
+        assert!(own_red(&red(&[], &[], ""), Some(&changed)));
+    }
+
+    #[test]
+    fn a_diff_path_in_the_tail_is_own_red_even_when_the_base_is_red() {
+        let changed = diff(&["docs/a.md"]);
+        let ticket = base_red(red(&[], &[], "docs/a.md:3: broken reference"));
+        assert!(own_red(&ticket, Some(&changed)));
     }
 
     #[test]

@@ -351,6 +351,15 @@ pub(super) fn infra_red_step(
     }
 }
 
+/// The wait before a gate that measured nothing is run again. Such a gate says nothing about the
+/// code, so it climbs the normal gate ladder after `retries` earlier ones, but never waits more
+/// than 10 minutes (the load wait's own cap) instead of 30-60.
+pub(super) fn unmeasured_gate_wait(limits: &AutonomyLimits, retries: i64) -> Duration {
+    limits
+        .backoff(Kind::Gate, retries)
+        .min(Duration::from_secs(10 * 60))
+}
+
 fn clear_load_wait(extra: &mut BTreeMap<String, Value>) {
     extra.remove(GATE_LOAD_WAITS);
     extra.remove(GATE_BACKOFF_UNTIL);
@@ -545,8 +554,18 @@ pub(super) async fn apply_gate_answer(
                 },
             );
             match step {
-                Step::Retry { after } => {
-                    // The next gate waits minutes, so a verify queue that is down is not hammered.
+                Step::Retry { .. } => {
+                    // A gate that measured nothing says nothing about the code: it climbs the
+                    // ladder but never waits more than ten minutes.
+                    let after = unmeasured_gate_wait(&limits, count - 1);
+                    tracing::info!(
+                        branch,
+                        wait_secs = after.as_secs(),
+                        count,
+                        starved,
+                        %reason,
+                        "the gate measured nothing: gating again after a capped backoff"
+                    );
                     let until = Utc::now()
                         + chrono::Duration::from_std(after)
                             .unwrap_or_else(|_| chrono::Duration::minutes(30));
@@ -1560,6 +1579,13 @@ mod tests {
         assert!(waited <= GATE_LOAD_CAP_SECS);
         assert!(waited > GATE_LOAD_CAP_SECS - 600, "{waited}");
         assert_eq!(load_step(waits, waited), LoadStep::CapReached);
+    }
+
+    #[test]
+    fn a_gate_that_measured_nothing_climbs_the_ladder_but_never_past_ten_minutes() {
+        let limits = AutonomyLimits::default();
+        let minutes = |retries| unmeasured_gate_wait(&limits, retries).as_secs() / 60;
+        assert_eq!((0..4).map(minutes).collect::<Vec<_>>(), [1, 5, 10, 10]);
     }
 
     const AT: &str = "2026-11-24T10:00:00+00:00";

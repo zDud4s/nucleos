@@ -32,6 +32,7 @@ pub mod offers;
 pub mod probes;
 pub mod report_gate;
 pub mod reports;
+pub mod resolve_route;
 pub mod sessions;
 pub mod startup_cleanup;
 pub mod store;

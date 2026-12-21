@@ -167,6 +167,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(nodes::routes())
         .merge(tasks::routes())
         .merge(crate::task_claims::approve_merges_route::routes())
+        .merge(crate::task_claims::resolve_route::routes())
         .merge(projects::routes())
         .merge(proposals::routes())
         .merge(relay::routes())

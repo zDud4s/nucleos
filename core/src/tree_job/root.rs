@@ -628,6 +628,10 @@ mod tests {
         std::fs::create_dir_all(worktree.join(".agents")).unwrap();
         std::fs::write(worktree.join(".agents/x"), "workflow\n").unwrap();
         std::fs::write(worktree.join("AGENTS.md"), "# managed\n").unwrap();
+        std::fs::create_dir_all(worktree.join(".claude/agents")).unwrap();
+        std::fs::write(worktree.join(".claude/agents/x.md"), "agent\n").unwrap();
+        std::fs::create_dir_all(worktree.join(".claude/skills/x")).unwrap();
+        std::fs::write(worktree.join(".claude/skills/x/SKILL.md"), "skill\n").unwrap();
         let before = git_text(&worktree, &["rev-parse", "HEAD"]);
 
         let status = git_text(
@@ -639,7 +643,10 @@ mod tests {
             .unwrap();
 
         assert!(
-            !status.contains("AGENTS.md") && !status.contains(".agents"),
+            !status.contains("AGENTS.md")
+                && !status.contains(".agents")
+                && !status.contains(".claude/agents")
+                && !status.contains(".claude/skills"),
             "workflow files show as changes of the tree: {status:?}"
         );
         assert_eq!(
@@ -648,7 +655,10 @@ mod tests {
         );
         let tracked = git_text(&worktree, &["ls-files"]);
         assert!(
-            !tracked.contains("AGENTS.md") && !tracked.contains(".agents"),
+            !tracked.contains("AGENTS.md")
+                && !tracked.contains(".agents")
+                && !tracked.contains(".claude/agents")
+                && !tracked.contains(".claude/skills"),
             "{tracked:?}"
         );
     }
