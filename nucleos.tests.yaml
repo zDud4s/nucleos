@@ -74,6 +74,14 @@ tests:
         - scripts/new-migration.py
         - scripts/test-new-migration.py
       command: python scripts/test-new-migration.py
+    bench-report:
+      paths:
+        - scripts/bench_report.py
+        - scripts/test-bench-report.py
+      reads:
+        - scripts/bench_report.py
+        - scripts/test-bench-report.py
+      command: python scripts/test-bench-report.py
     gate-threads:
       paths:
         - scripts/gate_threads.py
