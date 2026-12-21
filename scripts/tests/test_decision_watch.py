@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -50,6 +51,9 @@ class Fake:
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
+                if len(query.get("kind", [])) > 1:  # the daemon refuses a repeated field
+                    json_reply(self, {"error": "duplicate field `kind`"}, 400)
+                    return
                 fake.respond(fake, self, query)
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -83,8 +87,8 @@ def sse_reply(handler, events, ping=True):
     handler.close_connection = True
 
 
-def run_script(fake, *args, token=TOKEN, timeout=30):
-    env = dict(os.environ, NUCLEOS_TOKEN=token, NUCLEOS_PORT=str(fake.port))
+def run_script(fake, *args, token=TOKEN, timeout=30, extra_env=None):
+    env = dict(os.environ, NUCLEOS_TOKEN=token, NUCLEOS_PORT=str(fake.port), **(extra_env or {}))
     return subprocess.run([sys.executable, str(SCRIPT), *args], env=env, capture_output=True,
                           text=True, timeout=timeout)
 
@@ -129,16 +133,49 @@ class LongPoll(unittest.TestCase):
         self.assertEqual(headers["Authorization"], f"Bearer {TOKEN}")
 
     def test_filters_go_to_the_server(self):
-        fake = Fake(lambda f, h, q: json_reply(h, {"events": [], "last_seq": 7}))
+        def respond(f, h, q):
+            if len(f.requests) == 1:
+                json_reply(h, {"events": [], "last_seq": 7})
+            else:
+                json_reply(h, {"events": [ev(8)], "last_seq": 8})
+
+        fake = Fake(respond)
         self.addCleanup(fake.close)
         out = run_script(fake, "--once", "--owner-only", "--kind", "gate_red", "--kind",
                          "ask_owner")
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual(out.stdout, "")
+        # --once waits for the first batch of events, not for the first (empty) answer
+        self.assertEqual([json.loads(line)["seq"] for line in out.stdout.splitlines()], [8])
         query, _ = fake.requests[0]
         self.assertEqual(query["owner_only"], ["true"])
-        self.assertEqual(query["kind"], ["gate_red", "ask_owner"])
+        self.assertEqual(query["kind"], ["gate_red,ask_owner"])
         self.assertNotIn("since", query)  # omitted: only new events
+        self.assertEqual(query["wait"], ["0"])
+        self.assertEqual(fake.requests[1][0]["since"], ["7"])
+
+    def test_non_latin_text_survives_a_narrow_console_encoding(self):
+        event = dict(ev(1), question="decisão → \U0001F680")
+        fake = Fake(lambda f, h, q: json_reply(h, {"events": [event], "last_seq": 1}))
+        self.addCleanup(fake.close)
+        out = run_script(fake, "--once", "--since", "0", extra_env={"PYTHONIOENCODING": "cp1252"})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout), event)
+
+    def test_drop_before_first_event_keeps_the_start_position(self):
+        def respond(f, h, q):
+            n = len(f.requests)
+            if n == 1:
+                json_reply(h, {"events": [], "last_seq": 7})
+            elif n == 2:
+                json_reply(h, {"error": "boom"}, 500)
+            else:
+                json_reply(h, {"events": [ev(8)], "last_seq": 8})
+
+        fake = Fake(respond)
+        self.addCleanup(fake.close)
+        lines, err = stream_script(fake, 1, "--long-poll")
+        self.assertEqual([json.loads(line)["seq"] for line in lines], [8], err)
+        self.assertEqual([q.get("since") for q, _ in fake.requests[:3]], [None, ["7"], ["7"]])
 
     def test_resumes_from_last_seq_after_an_error_without_duplicates(self):
         def respond(f, h, q):
@@ -204,6 +241,36 @@ class Triage(unittest.TestCase):
 
 
 class Sse(unittest.TestCase):
+    def test_drop_before_first_event_keeps_the_start_position(self):
+        def respond(f, h, q):
+            n = len(f.requests)
+            if n == 1:
+                json_reply(h, {"events": [], "last_seq": 7})  # the current end
+            elif n == 2:
+                sse_reply(h, [])  # drops before any event
+            else:
+                sse_reply(h, [ev(8)])
+
+        fake = Fake(respond)
+        self.addCleanup(fake.close)
+        lines, err = stream_script(fake, 1)
+        self.assertEqual([json.loads(line)["seq"] for line in lines], [8], err)
+        self.assertEqual([q.get("since") for q, _ in fake.requests[:3]], [None, ["7"], ["7"]])
+        self.assertEqual(fake.requests[2][1].get("Accept"), "text/event-stream")
+
+    def test_streams_that_end_at_once_back_off(self):
+        times = []
+
+        def respond(f, h, q):
+            times.append(time.monotonic())
+            sse_reply(h, [ev(1)] if len(f.requests) == 3 else [], ping=False)
+
+        fake = Fake(respond)
+        self.addCleanup(fake.close)
+        lines, err = stream_script(fake, 1, "--since", "0")
+        self.assertEqual(len(lines), 1, err)
+        self.assertGreaterEqual(times[2] - times[0], 2.5)  # 1s, then 2s
+
     def test_reconnect_asks_since_last_seq(self):
         def respond(f, h, q):
             if len(f.requests) == 1:
@@ -222,7 +289,7 @@ class Sse(unittest.TestCase):
     def test_falls_back_to_long_poll_when_server_sends_no_stream(self):
         fake = Fake(lambda f, h, q: json_reply(h, {"events": [ev(5)], "last_seq": 5}))
         self.addCleanup(fake.close)
-        lines, _ = stream_script(fake, 1)
+        lines, _ = stream_script(fake, 1, "--since", "0")
         self.assertEqual(json.loads(lines[0])["seq"], 5)
 
 

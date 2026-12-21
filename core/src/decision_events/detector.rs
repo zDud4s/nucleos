@@ -271,12 +271,16 @@ pub fn sweep_interval() -> Duration {
 /// Starts the detector loop (woken by [`kick::notify`], else every sweep period) and, on sweep
 /// ticks at most every ten minutes, the retention prune.
 pub fn spawn(pool: SqlitePool) {
+    spawn_every(pool, sweep_interval());
+}
+
+/// [`spawn`] with the sweep period given, so a test can make it too long to matter or very short.
+pub(super) fn spawn_every(pool: SqlitePool, interval: Duration) {
     tokio::spawn(async move {
         // Publish what the log already holds, so a reader waiting from "now" starts right.
         if let Ok(seq) = store::latest_seq(&pool).await {
             kick::publish(seq);
         }
-        let interval = sweep_interval();
         let mut last_prune: Option<tokio::time::Instant> = None;
         loop {
             let swept = tokio::select! {

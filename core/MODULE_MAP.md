@@ -408,7 +408,7 @@ the contract, not a snapshot.
 | `db/sandbox_units.rs` | The `sandbox_units` table: a unit id bound for life to a pool account name (bound or quarantined). Idempotent bind, release, lookup, list, mark quarantined and startup reconcile. |
 | `decision_events/detector.rs` | Appends the difference between `decisions` and their last events, on a kick or periodic sweep, and runs the retention prune. Imports no action module. |
 | `decision_events/kick.rs` | The wake-ups: `notify` (run the detector now, called by the decision writers after commit) and `publish`/`subscribe` (a `watch` of the latest `seq` for long-poll readers). |
-| `decision_events/mod.rs` | The decision trigger: an append-only log of `decision.created` / `decision.answered` (migration 0411) and named subscriber cursors. Documents the subscriber contract (at-least-once, advance after handling) and the invariant that the trigger knows no action. Re-exports `Event`, `Filter`, `Page`. |
+| `decision_events/mod.rs` | The decision trigger: an append-only log of `decision.created` / `decision.answered` (migration 0422) and named subscriber cursors. Documents the subscriber contract (at-least-once, advance after handling) and the invariant that the trigger knows no action. Re-exports `Event`, `Filter`, `Page`. |
 | `decision_events/store.rs` | SQL of the log and cursors: `read_since` with `Filter` (`owner_only`, `kinds`), `wait_for_events`, `cursor`/`advance` (never backwards), and `prune` (30 days and the newest 5000, never above a live subscriber cursor, keeps the last `created` of a live decision). |
 | `decision_events/tests.rs` | Tests of the detector (created, answered, reopen, bypassing UPDATE, idempotence, obsolete), the filters, cursors, long-poll wake-up and retention. |
 | `devtime.rs` | The devtime ingestion cycle and periodic loop: reads transcripts from their stored offsets, applies events, rebuilds lanes and closes due action outcomes. Owns no SQL or parse rule. |
@@ -1405,4 +1405,11 @@ the contract, not a snapshot.
 | `workflows/walk.rs` | The pure graph walker: a graph, the state of its nodes and the published facts in, the next `Step` out (run a node, fan out, merge, settle a revert, replan, wait, halt, stuck or finish). No database, worktree or subprocess. |
 | `write_pool.rs` | The write queue of the verify executor and the quota history: one connection of its own (`storage::open_background`) that `main` installs and `for_writes` hands out, so their writes no longer hold connections of the pool the runs and trees read through; without it (tests) the given pool is answered. |
 
+## Scripts and migrations
 
+Files outside the Rust tree. The module map check does not count these rows.
+
+| File | Role |
+|---|---|
+| `core/migrations/0422_decision_events.sql` | Tables `decision_events` (the append-only log, `seq` autoincrement) and `decision_event_cursors` (the detector's watermark and named subscribers). |
+| `scripts/decision_watch.py` | Follows `GET /api/decisions/events` for a Monitor, one JSON line per event: SSE, or long-poll with `--long-poll` or as fallback; resumes by `seq` after a drop; filters `--since`, `--owner-only`, `--kind`; `--once`. |

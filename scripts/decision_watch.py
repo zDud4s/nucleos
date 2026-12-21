@@ -6,9 +6,11 @@
 
 Reads `GET /decisions/events` (spec 2026-12-14, 3.5): SSE by default, long-poll with
 `--long-poll` or when the server does not answer with an event stream. stdout carries only the
-event lines (flushed), diagnostics go to stderr. The last `seq` seen is kept in memory and asked
-for again (`since=`) after every drop; the wait between attempts grows 1s -> 15s. An event whose
-`seq` is not past the last one is skipped, so a resume never repeats one.
+event lines (flushed, ASCII-escaped JSON so no console encoding can refuse one), diagnostics go to
+stderr. The last `seq` seen is kept in memory and asked for again (`since=`) after every drop; the
+wait between attempts grows 1s -> 15s. An event whose `seq` is not past the last one is skipped, so
+a resume never repeats one. Without `--since` the current end is read first (`wait=0`), so there is
+a `seq` to resume from even when the next connection drops before any event.
 
 Triage (decision.triaged events): by default the watcher follows only triaged, non-noise
 decisions, asking the server for `class=technical,owner`; each line carries `triage_class` and
@@ -20,7 +22,8 @@ The token comes from `NUCLEOS_TOKEN` or `nucleos-core --print-token` (or the che
 token, as scripts/refresh-models.py reads it); the port from `NUCLEOS_PORT`. The token is sent
 only as the Authorization header and is never printed, not even by `--verbose`.
 
-Exit: 0 after `--once` (or Ctrl+C); 2 when the daemon refuses the token or no token is found.
+Exit: 0 after `--once` printed its first batch (or Ctrl+C); 1 when `--once` hits a failure; 2 when
+the daemon refuses the token or no token is found.
 """
 from __future__ import annotations
 
@@ -87,7 +90,8 @@ def build_url(args, since: int | None, wait: int | None) -> str:
         q.append(("since", str(since)))
     if args.owner_only:
         q.append(("owner_only", "true"))
-    q += [("kind", k) for k in args.kind or []]
+    if args.kind:
+        q.append(("kind", ",".join(args.kind)))  # the server refuses a repeated `kind=`
     classes = class_filter(args)
     if classes:
         q.append(("class", ",".join(classes)))
@@ -108,7 +112,7 @@ def class_filter(args) -> list[str]:
 
 
 def emit(event: dict) -> None:
-    sys.stdout.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sys.stdout.write(json.dumps(event, separators=(",", ":")) + "\n")
     sys.stdout.flush()
 
 
@@ -138,6 +142,7 @@ class Watcher:
         self.args, self.token = args, token
         self.last: int | None = args.since  # last seq seen, or the `--since` start
         self.sse = not args.long_poll
+        self.delay = BACKOFF_MIN
 
     def take(self, event: dict) -> None:
         if self.args.include_unclassified and event.get("triage_class") == "noise":
@@ -146,15 +151,14 @@ class Watcher:
                 self.last = seq
             return
         seq = event.get("seq")
-        if isinstance(seq, int):
-            if self.last is not None and seq <= self.last:
-                return
-            self.last = seq
+        if isinstance(seq, int) and self.last is not None and seq <= self.last:
+            return
         emit(event)
+        if isinstance(seq, int):
+            self.last = seq  # only once it is out
 
-    def long_poll_once(self) -> int:
+    def long_poll_once(self, wait: int) -> int:
         """One long-poll request; returns the number of events emitted."""
-        wait = 0 if self.args.once else WAIT_S
         url = build_url(self.args, self.last, wait)
         with open_stream(url, self.token, False, wait + 20) as resp:
             body = json.loads(resp.read().decode("utf-8"))
@@ -178,6 +182,7 @@ class Watcher:
                 return False
             data: list[str] = []
             for raw in resp:
+                self.delay = BACKOFF_MIN  # the stream is alive
                 line = raw.decode("utf-8").rstrip("\r\n")
                 if line.startswith(":"):
                     continue  # ping
@@ -192,28 +197,30 @@ class Watcher:
                         if isinstance(ev, dict):
                             self.take(ev)
                     data = []
-                    if self.args.once:
-                        return True
             return True
 
+    def backoff(self) -> None:
+        time.sleep(self.delay)
+        self.delay = min(self.delay * 2, BACKOFF_MAX)
+
     def run(self) -> int:
-        delay = BACKOFF_MIN
         while True:
             try:
-                if self.sse and not self.args.once:
-                    if self.sse_session():
-                        delay = BACKOFF_MIN
-                        log("stream ended, reconnecting")
-                    else:
+                positioning = self.last is None  # no `--since`: fix the start before listening
+                if self.sse and not positioning and not self.args.once:
+                    if not self.sse_session():
                         log("server sent no event stream, using long-poll")
                         self.sse = False
                         continue
-                else:
-                    self.long_poll_once()
-                    delay = BACKOFF_MIN
-                if self.args.once:
+                    log(f"stream ended, reconnecting in {self.delay:.0f}s")
+                    self.backoff()
+                    continue
+                n = self.long_poll_once(0 if positioning else WAIT_S)
+                self.delay = BACKOFF_MIN
+                if self.args.once and n:
                     return 0
-                continue
+                if self.last is None:
+                    raise ValueError("no last_seq in the answer")
             except Refused as exc:
                 log(str(exc))
                 return 2
@@ -223,11 +230,10 @@ class Watcher:
                 # header): the token never goes in here.
                 what = str(exc) if isinstance(exc, ConnectionError) and str(exc) \
                     else type(exc).__name__
-                log(f"{what}; retrying in {delay:.0f}s")
-            if self.args.once:
-                return 1
-            time.sleep(delay)
-            delay = min(delay * 2, BACKOFF_MAX)
+                log(f"{what}; retrying in {self.delay:.0f}s")
+                if self.args.once:
+                    return 1
+                self.backoff()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -242,7 +248,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--include-unclassified", action="store_true",
                     help="no class filter: also show events with no triage class (triage "
                          "failed); noise is still hidden")
-    ap.add_argument("--once", action="store_true", help="exit after the first response")
+    ap.add_argument("--once", action="store_true", help="exit after the first batch of events")
     ap.add_argument("--long-poll", action="store_true", help="never use SSE")
     ap.add_argument("--verbose", action="store_true", help="log each connection to stderr")
     args = ap.parse_args(argv)

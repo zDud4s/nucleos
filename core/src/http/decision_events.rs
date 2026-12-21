@@ -335,4 +335,49 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(res.headers()[header::CONTENT_TYPE], "text/event-stream");
     }
+
+    #[tokio::test]
+    async fn sse_with_last_event_id_streams_only_later_events() {
+        use axum::body::HttpBody;
+
+        let state = test_state().await;
+        for id in ["d1", "d2", "d3"] {
+            put(&state.pool, id, "streamed").await;
+        }
+        let first = store::read_since(&state.pool, 0, 1, &Filter::default())
+            .await
+            .unwrap()
+            .events[0]
+            .seq;
+        // `since=0` in the URL: the header has to win over it, as on an `EventSource` reconnect.
+        let request = Request::builder()
+            .uri("/decisions/events?since=0")
+            .header("Authorization", "Bearer test-token")
+            .header("Accept", "text/event-stream")
+            .header("Last-Event-ID", first.to_string())
+            .body(Body::empty())
+            .unwrap();
+        let res = build_router(state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let mut body = res.into_body();
+        let mut text = String::new();
+        while !(text.contains("\"decision_id\":\"d3\"") && text.ends_with("\n\n")) {
+            let frame = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx));
+            let frame = tokio::time::timeout(Duration::from_secs(5), frame)
+                .await
+                .expect("the stream must deliver the later events")
+                .expect("the stream ended")
+                .unwrap();
+            if let Ok(data) = frame.into_data() {
+                text.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+        assert!(
+            text.starts_with(&format!("id: {}\n", first + 1)),
+            "{text:?}"
+        );
+        assert!(text.contains("\"decision_id\":\"d2\""));
+        assert!(!text.contains("\"decision_id\":\"d1\""), "{text:?}");
+    }
 }

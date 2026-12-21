@@ -102,6 +102,15 @@ Every landing is one single-parent commit on its target carrying `Landed-Branch`
 trailers (`git_exec::landing_message`). "Already landed" is asked of `git_exec::is_landed`, never of
 bare ancestry: a squashed branch tip is not an ancestor of its target.
 
+## The trigger does not know actions
+
+`src/decision_events/` only records and publishes decision events (`decision.created`,
+`decision.answered`). The detector imports no `session_wake`, `owner_notice`, `auto_default` or any
+other wake channel, and neither does the rest of the module. Whoever acts on an event is a
+subscriber: it reads through `read_since`, keeps its own position with `cursor`, and calls `advance`
+only after handling the event (at-least-once, so the action must be idempotent). Adding an action
+does not touch the trigger. The full contract is the rustdoc of `src/decision_events/mod.rs`.
+
 ## Constraints
 
 - **This crate is the ONLY writer of SQLite.** Sidecars never open the DB file — they talk to the local HTTP API.
