@@ -972,9 +972,9 @@ if [ "$target" = core ] || [ "$target" = all ]; then
   # Which workspace crates clippy and the tests cover. By default all four. scripts/gate-diff.sh
   # narrows it through NUCLEOS_GATE_CRATES (space-separated package names) to the crates a diff
   # touched plus everything that depends on them (nucleos-base <- nucleos-core <- nucleos-app <-
-  # nucleos-daemon), so a change to an app module does not test the 160k lines of nucleos-core.
+  # nucleos-http <- nucleos-daemon), so a change to an app module does not test the 160k lines of nucleos-core.
   # A name outside the four is a caller's mistake, and the safe answer to it is the whole set.
-  gate_crates_all="nucleos-base nucleos-core nucleos-app nucleos-daemon"
+  gate_crates_all="nucleos-base nucleos-core nucleos-app nucleos-http nucleos-daemon"
   gate_crates="$gate_crates_all"
   if [ -n "${NUCLEOS_GATE_CRATES:-}" ]; then
     gate_bad=""
@@ -1037,10 +1037,11 @@ if [ "$target" = core ] || [ "$target" = all ]; then
   else
     run "core: clippy" . cargo clippy ${gate_args[@]+"${gate_args[@]}"} ${gate_clippy_pkgs[@]+"${gate_clippy_pkgs[@]}"} --all-targets -- -D warnings
   fi
-  # Every target (lib, bin, tests/): `--lib` alone would skip the binary's http.rs tests. And every
+  # Every target (lib, bin, tests/): `--lib` alone would skip the binary's tests. And every
   # selected workspace crate under core/ (all four unless NUCLEOS_GATE_CRATES narrowed it, see
   # above): `-p nucleos-core` alone would skip the modules moved down to core/crates/nucleos-base,
-  # the ones moved up to core/crates/nucleos-app, and the daemon binary (core/crates/nucleos-daemon).
+  # the ones moved up to core/crates/nucleos-app, the HTTP layer (core/crates/nucleos-http) and the
+  # daemon binary (core/crates/nucleos-daemon).
   # A narrowed set always keeps every crate above the changed one, so what it leaves out are crates
   # that do not compile the change. The file-reading guards that read every crate's sources at run
   # time (core/tests/file_size.rs, module_map.rs, no_legacy_telegram.rs, routes_still_used.rs) are

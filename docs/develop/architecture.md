@@ -24,8 +24,8 @@ Each agent CLI reaches the daemon through `nucleos-core --mcp-tools`, a stdio MC
 ### The daemon
 
 The daemon is the `nucleos-core` executable, built by the `nucleos-daemon` package in
-`core/crates/nucleos-daemon`. Its entry point is `core/src/main.rs`, which is startup
-orchestration only. In order it:
+`core/crates/nucleos-daemon`; the HTTP router comes from the `nucleos-http` package. Its entry
+point is `core/src/main.rs`, which is startup orchestration only. In order it:
 
 1. sets up logging;
 2. exits with code 20 if something already answers on its port, then takes an exclusive lock on the

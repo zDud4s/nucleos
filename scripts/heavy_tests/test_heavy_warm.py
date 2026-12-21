@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """RED tests for `python scripts/heavy.py warm [--cwd PATH] [-- <argv>]`: an idle-priority,
-detached pre-build of a worktree (default `cargo test -p nucleos-core -p nucleos-app -p nucleos-daemon --no-run`, kind cargo,
+detached pre-build of a worktree (default `cargo test -p nucleos-core -p nucleos-app -p nucleos-http -p nucleos-daemon --no-run`, kind cargo,
 weight 2) that is queued at priority 3, so it never delays any real request (prio <= 2),
 runs at below-normal CPU priority, is deduped per worktree, is skipped when the worktree is
 already warm (fingerprint registry hit), holds no worktree lock while queued, does nothing
@@ -324,7 +324,7 @@ class WarmTests(unittest.TestCase):
         self.assert_started("no-run")
         self.assertEqual(self.log_rows(), [], "warm returned before the build ended")
         self.assertEqual((self.d / "no-run.argv").read_text(),
-                         f"test --target-dir {self.td} -p nucleos-core -p nucleos-app -p nucleos-daemon --no-run")
+                         f"test --target-dir {self.td} -p nucleos-core -p nucleos-app -p nucleos-http -p nucleos-daemon --no-run")
         self.assertTrue(same_path((self.d / "no-run.cwd").read_text(), self.repo_a),
                         "the build must run in the --cwd worktree")
         self.assertEqual(self.log_rows(), [], "the row is written when the build ends")
@@ -462,7 +462,7 @@ class WarmTests(unittest.TestCase):
         prime = subprocess.run(
             [sys.executable, str(HEAVY), "--kind", "cargo", "--",
              "cargo", "test", "-p", "nucleos-core", "-p", "nucleos-app",
-             "-p", "nucleos-daemon", "--no-run"],
+             "-p", "nucleos-http", "-p", "nucleos-daemon", "--no-run"],
             env=self.env(FAKE_FAST="1"), cwd=str(self.repo_a),
             capture_output=True, text=True, timeout=60,
         )
@@ -485,7 +485,7 @@ class WarmTests(unittest.TestCase):
         subprocess.run(
             [sys.executable, str(HEAVY), "--kind", "cargo", "--",
              "cargo", "test", "-p", "nucleos-core", "-p", "nucleos-app",
-             "-p", "nucleos-daemon", "--no-run"],
+             "-p", "nucleos-http", "-p", "nucleos-daemon", "--no-run"],
             env=self.env(FAKE_FAST="1"), cwd=str(self.repo_a),
             capture_output=True, text=True, timeout=60, check=True,
         )

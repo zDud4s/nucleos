@@ -4,6 +4,7 @@ members = [
     "core",
     "core/crates/nucleos-base",
     "core/crates/nucleos-app",
+    "core/crates/nucleos-http",
     "core/crates/nucleos-daemon",
 ]
 # The Tauri shell's Rust side (shell/src-tauri) is a standalone package, deliberately

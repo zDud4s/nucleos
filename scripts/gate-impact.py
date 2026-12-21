@@ -445,7 +445,7 @@ def gate_diff_info(root, changes):
         m = re.match(r"gate-diff: core crates: (.*)", line)
         if m:
             text = m.group(1)
-            crates = ["nucleos-base", "nucleos-core", "nucleos-app", "nucleos-daemon"] if text.startswith("all four") \
+            crates = ["nucleos-base", "nucleos-core", "nucleos-app", "nucleos-http", "nucleos-daemon"] if text.startswith("all four") \
                 else text.split()
     return {"targets": targets, "crates": crates}
 

@@ -1,0 +1,50 @@
+[package]
+name = "nucleos-http"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+# The daemon's HTTP layer: `http.rs`, `http/**` and `route_index`, on top of `nucleos-core` and
+# `nucleos-app`. Split out of `nucleos-daemon` so an edit to a route does not recompile the rest of
+# the binary. The sources stay in `core/src` (see `src/http_lib.rs` there): only the manifest lives
+# here, so no file moved and no path inside one changed.
+autotests = false
+
+[lib]
+name = "nucleos_http"
+path = "../../src/http_lib.rs"
+doctest = false
+
+[features]
+testkit = ["nucleos-core/testkit", "nucleos-app/testkit"]
+
+[dependencies]
+nucleos-core = { path = "../.." }
+nucleos-app = { path = "../nucleos-app" }
+async-trait = "0.1.89"
+axum = "0.8.9"
+base64 = "0.23.0"
+chrono = { version = "0.4.45", features = ["serde"] }
+directories = "6.0.0"
+notify = "8"
+# `http/accounts/token.rs`: the random suffix of a token account's id. Same version as
+# `nucleos-core`'s, already in the lock file.
+rand = "0.10.2"
+# Same features as `nucleos-core`'s, which explains why `native-tls` must stay.
+reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "native-tls"] }
+schemars = "1.2"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+sqlx = { version = "0.9.0", features = ["runtime-tokio", "sqlite"] }
+tokio = { version = "1.53.0", features = ["full"] }
+tokio-util = { version = "0.7.19", features = ["io"] }
+tower = { version = "0.5.3", features = ["util"] }
+tower-http = { version = "0.7.0", features = ["cors"] }
+tracing = "0.1.44"
+
+[dev-dependencies]
+nucleos-core = { path = "../..", features = ["testkit"] }
+nucleos-app = { path = "../nucleos-app", features = ["testkit"] }
+tempfile = "3.27.0"
+sqlx = { version = "0.9.0", features = ["sqlite-deserialize"] }
+tokio = { version = "1.53.0", features = ["test-util"] }

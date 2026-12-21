@@ -2,7 +2,8 @@
 
 The núcleo library crate (`nucleos-core`), with its binary in the `nucleos-daemon` package
 (`crates/nucleos-daemon`, the exe is still `nucleos-core`) and the top modules nothing here reads in
-`nucleos-app` (`crates/nucleos-app`, root `src/app.rs`). Owns the local HTTP API, the SQLite datastore,
+`nucleos-app` (`crates/nucleos-app`, root `src/app.rs`) and the HTTP layer in `nucleos-http`
+(`crates/nucleos-http`, root `src/http_lib.rs`). Owns the local HTTP API, the SQLite datastore,
 secrets access, sidecar supervision, and the CLI-wrap agent loop. Entrypoint: `src/main.rs`
 (pure startup orchestration — no domain logic of its own).
 
@@ -11,7 +12,7 @@ secrets access, sidecar supervision, and the CLI-wrap agent loop. Entrypoint: `s
 Manager / Task Scheduler; run with `-- --include-ignored` on an interactive desktop session).
 > A count in a document is a claim that goes stale without anybody editing it — this line read
 > `276 passed + 2 ignored` for long enough that four times as many tests had been written under it.
-> Treat it as the order of magnitude it is, and `cargo test -p nucleos-core --lib` (plus `-p nucleos-app`, `-p nucleos-daemon`) as the authority.
+> Treat it as the order of magnitude it is, and `cargo test -p nucleos-core --lib` (plus `-p nucleos-app`, `-p nucleos-http`, `-p nucleos-daemon`) as the authority.
 
 
 ## Module map — the structural invariant
@@ -114,13 +115,14 @@ On Windows, keep the Rust toolchain on a path without spaces: a user profile wit
 breaks the GNU linker, so point `RUSTUP_HOME` and `CARGO_HOME` at a space-free directory and put its
 `bin` on PATH. Then, from the repo root:
 
-- Gate: `cargo nextest run -p nucleos-base -p nucleos-core -p nucleos-app -p nucleos-daemon --no-fail-fast` (every target of all four;
+- Gate: `cargo nextest run -p nucleos-base -p nucleos-core -p nucleos-app -p nucleos-http -p nucleos-daemon --no-fail-fast` (every target of all five;
   `scripts/gates.sh core` falls back to `cargo test` without nextest). One test, one target:
   `-p nucleos-base <name>` for a module under `crates/nucleos-base/src`, `--lib <name>` for one in the
   core library (every other module but those below), `-p nucleos-app <name>` for one of the moved modules (`hooks`,
   `fleet`, `devtime`, `analytics`, `analytics_pipeline`, `price_refresh`, `verify_cli`, `presets`,
   `assistant`, `channels::{commands, ingest, media}`, `consolidate`, `map` but `map::intent`),
-  `-p nucleos-daemon <name>` for one in `http.rs`, `main.rs`, `cli.rs` or `startup.rs` — each builds only that test binary.
+  `-p nucleos-http <name>` for one in `http.rs` or `route_index`,
+  `-p nucleos-daemon <name>` for one in `main.rs`, `cli.rs` or `startup.rs` — each builds only that test binary.
 - `cargo build` · `cargo fmt --all` (check: `cargo fmt --all -- --check`) · `cargo clippy --all-targets`
 - After a `claude update`: run `node scripts/tool-surface.mjs`. It measures the CLI's own advertised
   tool set against `runner.rs`'s `BUILTIN_TOOLS` blocklist and exits non-zero naming any tool the CLI

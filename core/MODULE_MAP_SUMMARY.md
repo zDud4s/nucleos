@@ -10,7 +10,8 @@ Paths are under `core/src/`. `x.rs` + `x/` means `x.rs` is the parent of the fil
 - `core/src/lib.rs`: root of the library crate `nucleos-core`; declares most modules.
 - `core/crates/nucleos-base`: base modules below the library.
 - `core/crates/nucleos-app` (root `src/app.rs`): top modules the library never reads (hooks, fleet, devtime, analytics, assistant, consolidate, map, presets).
-- `core/crates/nucleos-daemon`: the binary (`main.rs`, `http.rs`, `cli.rs`, `startup.rs`, `supervisor.rs`).
+- `core/crates/nucleos-http` (root `src/http_lib.rs`): the HTTP layer (`http.rs`, `http/`, `route_index/`).
+- `core/crates/nucleos-daemon`: the binary (`main.rs`, `cli.rs`, `startup.rs`, `supervisor.rs`).
 - `core/migrations/`: numbered SQLite migrations, DDL only.
 
 ## Transport, state, storage

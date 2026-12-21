@@ -6,8 +6,8 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 
-# The daemon executable: `main.rs`, `http.rs` and what `main.rs` declares, on top of `nucleos-core`
-# and `nucleos-app`. Its own package since 2026-10-22, because a crate between the library and the
+# The daemon executable: `main.rs` and what `main.rs` declares, on top of `nucleos-core`,
+# `nucleos-app` and `nucleos-http` (the HTTP layer, split out). Its own package since 2026-10-22, because a crate between the library and the
 # binary cannot be a dependency of a binary that shares the library's package (cargo refuses the
 # cycle). The sources stay in `core/src`; the executable keeps its name.
 autotests = false
@@ -17,11 +17,12 @@ name = "nucleos-core"
 path = "../../src/main.rs"
 
 [features]
-testkit = ["nucleos-core/testkit", "nucleos-app/testkit"]
+testkit = ["nucleos-core/testkit", "nucleos-app/testkit", "nucleos-http/testkit"]
 
 [dependencies]
 nucleos-core = { path = "../.." }
 nucleos-app = { path = "../nucleos-app" }
+nucleos-http = { path = "../nucleos-http" }
 async-trait = "0.1.89"
 axum = "0.8.9"
 base64 = "0.23.0"

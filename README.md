@@ -114,7 +114,7 @@ merge queue, so every feature above is exercised daily on this repository.
 - The local API binds to localhost and requires a bearer token.
 - Each integration is its own process and fails on its own.
 
-The daemon is a Cargo workspace: `core/` plus the `nucleos-base`, `nucleos-app` and `nucleos-daemon`
+The daemon is a Cargo workspace: `core/` plus the `nucleos-base`, `nucleos-app`, `nucleos-http` and `nucleos-daemon`
 crates under `core/crates/`. The `nucleos-daemon` package builds the `nucleos-core` executable.
 
 The module map and extension points are in [`core/MODULE_MAP.md`](core/MODULE_MAP.md) and

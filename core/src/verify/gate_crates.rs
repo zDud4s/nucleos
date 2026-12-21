@@ -9,7 +9,7 @@
 //! and not a unit of the postgate or integration worktrees (`gates.sh` runs those with
 //! `NUCLEOS_HEAVY_FULL=1`). They exist to doubt an earlier green, so they measure all four crates.
 //! Any doubt (no project root, a script that differs from the root's, a failure, a timeout, an
-//! unreadable line, a name outside the four) sets nothing, and `gates.sh` gates all four.
+//! unreadable line, a name outside the known set) sets nothing, and `gates.sh` gates all four.
 //!
 //! The daemon runs this outside the unit's sandbox, so the script it executes must not be one the
 //! branch rewrote: the worktree's `gate-diff.sh` runs only when its bytes equal the project root's.
@@ -33,10 +33,11 @@ pub const GATE_CRATES_ENV: &str = "NUCLEOS_GATE_CRATES";
 
 const SCRIPT: &str = "scripts/gate-diff.sh";
 const CRATES_PREFIX: &str = "gate-diff: core crates: ";
-const KNOWN: [&str; 4] = [
+const KNOWN: [&str; 5] = [
     "nucleos-base",
     "nucleos-core",
     "nucleos-app",
+    "nucleos-http",
     "nucleos-daemon",
 ];
 /// The script reads git and a few sources; a minute is generous, and a timeout means all four.
@@ -236,10 +237,10 @@ mod tests {
 
     #[test]
     fn the_crate_line_of_a_narrowed_diff_is_read() {
-        let out = "gate-diff: core <- core/src/map.rs\ngate-diff: core crates: nucleos-app nucleos-daemon\ngate-diff: would run: core\n";
+        let out = "gate-diff: core <- core/src/map.rs\ngate-diff: core crates: nucleos-app nucleos-http nucleos-daemon\ngate-diff: would run: core\n";
         assert_eq!(
             parse_crates(out).as_deref(),
-            Some("nucleos-app nucleos-daemon")
+            Some("nucleos-app nucleos-http nucleos-daemon")
         );
     }
 
@@ -247,8 +248,7 @@ mod tests {
     fn an_unknown_path_or_any_doubt_widens_to_all_four() {
         let all = "gate-diff: core crates: all four (a core/Cargo.toml change)\n";
         assert_eq!(parse_crates(all), None);
-        let every =
-            "gate-diff: core crates: nucleos-base nucleos-core nucleos-app nucleos-daemon\n";
+        let every = "gate-diff: core crates: nucleos-base nucleos-core nucleos-app nucleos-http nucleos-daemon\n";
         assert_eq!(parse_crates(every), None);
         assert_eq!(parse_crates("gate-diff: nothing to gate\n"), None);
         assert_eq!(parse_crates(""), None);

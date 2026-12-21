@@ -1862,6 +1862,7 @@ dependencies = [
  "notify",
  "nucleos-app",
  "nucleos-core",
+ "nucleos-http",
  "rand",
  "reqwest",
  "schemars",
@@ -1875,6 +1876,32 @@ dependencies = [
  "tower-http 0.7.0",
  "tracing",
  "winresource",
+]
+
+[[package]]
+name = "nucleos-http"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.23.0",
+ "chrono",
+ "directories",
+ "notify",
+ "nucleos-app",
+ "nucleos-core",
+ "rand",
+ "reqwest",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tower-http 0.7.0",
+ "tracing",
 ]
 
 [[package]]

@@ -174,8 +174,8 @@ RECORD_RETENTION_S = 7 * 86400.0
 SWEEP_STAMP = "sweep.stamp"
 WARM_PRIO = 3
 # The packages whose sources live under core/ and share its target dir.
-CORE_WORKSPACE_PKGS = frozenset({"nucleos-core", "nucleos-app", "nucleos-daemon", "nucleos-base"})
-WARM_ARGV = ["cargo", "test", "-p", "nucleos-core", "-p", "nucleos-app", "-p", "nucleos-daemon", "--no-run"]
+CORE_WORKSPACE_PKGS = frozenset({"nucleos-core", "nucleos-app", "nucleos-http", "nucleos-daemon", "nucleos-base"})
+WARM_ARGV = ["cargo", "test", "-p", "nucleos-core", "-p", "nucleos-app", "-p", "nucleos-http", "-p", "nucleos-daemon", "--no-run"]
 
 
 # --------------------------------------------------------------------------- liveness

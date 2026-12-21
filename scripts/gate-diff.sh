@@ -104,10 +104,11 @@ if [ -n "${why[all]:-}" ]; then
   crates_all_reason="${crates_all_reason:-${why[all]%% *} selects every target}"
 fi
 
-# --- Which of the four core crates `core` gates (NUCLEOS_GATE_CRATES for gates.sh) -------------------
-# nucleos-base <- nucleos-core <- nucleos-app <- nucleos-daemon: a changed crate is gated with every
-# crate above it. nucleos-core, nucleos-app and nucleos-daemon share core/src, so a path's crate is
-# read from the module declarations of their roots (lib.rs, app.rs, main.rs) at gate time, not from
+# --- Which of the five core crates `core` gates (NUCLEOS_GATE_CRATES for gates.sh) -------------------
+# nucleos-base <- nucleos-core <- nucleos-app <- nucleos-http <- nucleos-daemon: a changed crate is
+# gated with every crate above it. nucleos-core, nucleos-app, nucleos-http and nucleos-daemon share
+# core/src, so a path's crate is read from the module declarations of their roots (lib.rs, app.rs,
+# http_lib.rs, main.rs) at gate time, not from
 # its directory: core/src/<mod>.rs and core/src/<mod>/... belong to the root that declares `mod
 # <mod>`, and an inline `mod m { mod c; }` gives core/src/m/c to its root (longest match wins, so
 # lib.rs's `map { intent }` beats app.rs's `map`). Two more facts widen that, never narrow it: a
@@ -118,7 +119,7 @@ fi
 # Whatever is not confidently one crate (a root itself, a manifest, the lockfile, toolchain,
 # .config/, core/hooks, core/assets, a core/tests file no `#[path]` names, migrations, any unknown
 # path, the no-merge-base fallback, an `all` trigger) gates all four.
-gate_crates_all="nucleos-base nucleos-core nucleos-app nucleos-daemon"
+gate_crates_all="nucleos-base nucleos-core nucleos-app nucleos-http nucleos-daemon"
 declare -A mod_owner=()   # module key under core/src (e.g. `fleet`, `map/intent`) -> crate names
 declare -A path_owner=()  # exact file a `#[path]` names -> crate names
 declare -A incl_owner=()  # exact file an include_str!/include_bytes! names -> crate names
@@ -179,6 +180,7 @@ owners_of() {
   case "$p" in
     core/src/lib.rs) owners="nucleos-core"; return ;;
     core/src/app.rs) owners="nucleos-app"; return ;;
+    core/src/http_lib.rs) owners="nucleos-http"; return ;;
     core/src/main.rs) owners="nucleos-daemon"; return ;;
     core/build.rs) owners="nucleos-core"; return ;;
     core/crates/nucleos-base/src/*|core/crates/nucleos-base/tests/*) owners="nucleos-base"; return ;;
@@ -205,6 +207,7 @@ gate_crates="$gate_crates_all"
 if [ -n "${why[core]:-}" ] && [ -z "${crates_all_reason:-}" ]; then
   [ -f core/src/lib.rs ] && while read -r k c; do add_owner mod_owner "$k" "$c"; done < <(root_modules core/src/lib.rs nucleos-core)
   [ -f core/src/app.rs ] && while read -r k c; do add_owner mod_owner "$k" "$c"; done < <(root_modules core/src/app.rs nucleos-app)
+  [ -f core/src/http_lib.rs ] && while read -r k c; do add_owner mod_owner "$k" "$c"; done < <(root_modules core/src/http_lib.rs nucleos-http)
   [ -f core/src/main.rs ] && while read -r k c; do add_owner mod_owner "$k" "$c"; done < <(root_modules core/src/main.rs nucleos-daemon)
   # `#[path]` first (it decides where a file compiles), then the includes, which read owners_of.
   refs="$(grep -rHoE --include='*.rs' '(#\[path[[:space:]]*=[[:space:]]*|include_(str|bytes)!\()"[^"]+"' core/src core/crates 2>/dev/null)"
@@ -224,7 +227,7 @@ if [ -n "${why[core]:-}" ] && [ -z "${crates_all_reason:-}" ]; then
   sel=""
   for p in ${why[core]}; do
     case "$p" in
-      core/src/lib.rs|core/src/app.rs|core/src/main.rs|*Cargo.toml|Cargo.lock) crates_all_reason="$p is not one crate's"; break ;;
+      core/src/lib.rs|core/src/app.rs|core/src/http_lib.rs|core/src/main.rs|*Cargo.toml|Cargo.lock) crates_all_reason="$p is not one crate's"; break ;;
     esac
     owners_of "$p"
     # Unknown by declaration = all four, even if something includes it (core/hooks, core/assets,
@@ -237,8 +240,9 @@ if [ -n "${why[core]:-}" ] && [ -z "${crates_all_reason:-}" ]; then
     # The reverse-dependency closure, in the order of $gate_crates_all.
     case " $sel " in
       *" nucleos-base "*) gate_crates="$gate_crates_all" ;;
-      *" nucleos-core "*) gate_crates="nucleos-core nucleos-app nucleos-daemon" ;;
-      *" nucleos-app "*) gate_crates="nucleos-app nucleos-daemon" ;;
+      *" nucleos-core "*) gate_crates="nucleos-core nucleos-app nucleos-http nucleos-daemon" ;;
+      *" nucleos-app "*) gate_crates="nucleos-app nucleos-http nucleos-daemon" ;;
+      *" nucleos-http "*) gate_crates="nucleos-http nucleos-daemon" ;;
       *) gate_crates="nucleos-daemon" ;;
     esac
   fi

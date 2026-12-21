@@ -28,6 +28,7 @@ const WORKSPACE_PACKAGES: &[(&str, &str)] = &[
     ("nucleos-core", "core"),
     ("nucleos-base", "core/crates/nucleos-base"),
     ("nucleos-app", "core/crates/nucleos-app"),
+    ("nucleos-http", "core/crates/nucleos-http"),
     ("nucleos-daemon", "core/crates/nucleos-daemon"),
 ];
 
