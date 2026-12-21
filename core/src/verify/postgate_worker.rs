@@ -652,6 +652,14 @@ async fn machine_idle(command: &str, root: &Path) -> Result<(), String> {
     }
 }
 
+/// Whether a unit's stored tail says the stall watch killed it. The verify executor writes
+/// `stalled: <reason>` at both ends of the tail and the row keeps the last characters, so the last
+/// non-empty line is the one to read. A gate-anomaly stop (`gate stopped: ...`) is not a stall.
+fn was_stalled(tail: Option<&str>) -> bool {
+    tail.and_then(|t| t.lines().rev().find(|l| !l.trim().is_empty()))
+        .is_some_and(|line| line.starts_with("stalled: "))
+}
+
 /// Reads the ticket of the gate running for `sha` and records its verdict once it is done.
 ///
 /// No rules are read here: the targets a green covers were stored at submit time
@@ -679,8 +687,27 @@ async fn follow(pool: &sqlx::SqlitePool, project_id: &str, sha: &str, request: i
             Err(error) => Step::Failed(format!("cannot record the green: {error}")),
         },
         Some("failed") => {
+            let failed: Vec<_> = ticket
+                .units
+                .iter()
+                .filter(|u| u.status == "failed")
+                .collect();
+            // Every failed unit was killed by the stall watch: nothing was measured about the code.
+            if !failed.is_empty() && failed.iter().all(|u| was_stalled(u.output_tail.as_deref())) {
+                let reason = format!("ticket {request}: every failed unit was stalled");
+                tracing::warn!(project = project_id, sha, %reason, "postgate: gate measured nothing");
+                return match verify_postgate::abandon_unmeasured(pool, project_id, sha).await {
+                    Ok(_) => Step::Abandoned {
+                        sha: sha.to_owned(),
+                        reason,
+                    },
+                    Err(error) => {
+                        Step::Failed(format!("cannot abandon the gate for {sha}: {error}"))
+                    }
+                };
+            }
             let mut groups: Vec<String> = Vec::new();
-            for unit in ticket.units.iter().filter(|u| u.status == "failed") {
+            for unit in failed {
                 let name = unit.group.clone().unwrap_or_else(|| GATE_UNIT.to_owned());
                 if !groups.contains(&name) {
                     groups.push(name);
@@ -2389,6 +2416,56 @@ mod tests {
         .execute(&f.pool)
         .await
         .unwrap();
+    }
+
+    /// Like `end_queued_units`, but stores `tail` as the units' output tail.
+    async fn end_queued_units_with_tail(f: &Fixture, status: &str, tail: &str) {
+        sqlx::query(
+            "UPDATE verify_runs SET status = ?, finished_at = ?, output_tail = ? \
+             WHERE status = 'queued'",
+        )
+        .bind(status)
+        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(tail)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stalled_tip_gate_is_unmeasured_not_red() {
+        let f = fixture(Some(GATE_ON)).await;
+        tick_until(&f, |s| matches!(s, Step::Started { .. })).await;
+        let reason = "stalled: ran past the hard ceiling of 60 min";
+        end_queued_units_with_tail(&f, "failed", &format!("{reason}\nx\n{reason}")).await;
+        tick_until(&f, |s| matches!(s, Step::Abandoned { .. })).await;
+
+        let s = verify_postgate::load(&f.pool, "alpha")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.red_phase, None);
+        assert!(s.red_groups.is_empty());
+        assert_eq!(s.last_green_sha, None);
+        assert_eq!(s.unmeasured_runs, 1);
+        assert_eq!(count(&f.pool, "task_claims").await, 0);
+
+        let step = tick_until(&f, |s| matches!(s, Step::Started { .. })).await;
+        assert!(matches!(step, Step::Started { ref sha, .. } if *sha == f.tip));
+    }
+
+    #[test]
+    fn was_stalled_reads_the_last_line_only() {
+        let stalled = "stalled: ran past the hard ceiling of 60 min\nx\n\
+                       stalled: ran past the hard ceiling of 60 min\n";
+        assert!(was_stalled(Some(stalled)));
+        assert!(!was_stalled(None));
+        assert!(!was_stalled(Some("")));
+        assert!(!was_stalled(Some("timeout")));
+        assert!(!was_stalled(Some("gate stopped: ratio")));
+        assert!(!was_stalled(Some(
+            "stalled: no output\nFAIL some::test\nerror: test run failed"
+        )));
     }
 
     #[tokio::test]
