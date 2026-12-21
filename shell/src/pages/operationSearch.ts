@@ -13,6 +13,8 @@ export interface OperationSearch {
   /** With `layer=stage`: the root circle opened (`inbox`, `gate`, `queue` or `master`; Build is `layer=trees`). */
   stage?: string;
   tree?: string;
+  /** With `tree`: one branch's lane. */
+  branch?: string;
   project?: string;
   node?: string;
   job?: number;
@@ -37,7 +39,8 @@ export function validateOperationSearch(search: Record<string, unknown>): Operat
   const job = Number(text(search.job));
   const filter = project === "" ? {} : { project };
   const drawer = node !== "" ? { node } : Number.isInteger(job) && job > 0 ? { job } : {};
-  if (tree !== "") return { tree, ...filter, ...drawer };
+  const branch = text(search.branch);
+  if (tree !== "") return { tree, ...(branch === "" ? {} : { branch }), ...filter, ...drawer };
   if (search.layer === "trees" || search.layer === "agents") return { layer: search.layer, ...filter, ...drawer };
   if (search.layer === "machine") return { layer: "machine", ...drawer };
   const stage = text(search.stage);
@@ -47,6 +50,10 @@ export function validateOperationSearch(search: Record<string, unknown>): Operat
 
 /** The layer above; the system has none. An open drawer stays open. */
 export function layerAbove(search: OperationSearch): OperationSearch | null {
+  if (search.tree !== undefined && search.branch !== undefined) {
+    const filter = search.project === undefined ? {} : { project: search.project };
+    return { tree: search.tree, ...filter, ...drawerOf(search) };
+  }
   if (search.tree !== undefined) {
     const filter = search.project === undefined ? {} : { project: search.project };
     return { layer: "trees", ...filter, ...drawerOf(search) };

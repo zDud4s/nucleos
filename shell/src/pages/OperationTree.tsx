@@ -4,7 +4,6 @@ import { useState } from "react";
 import { ApiRefusal } from "../data/client";
 import { fenceParkFiles, useAnswerOwnerDecision } from "../data/owner-decisions";
 import {
-  composeCost,
   composeWaiting,
   isQueuedTree,
   useAbandonTree,
@@ -14,62 +13,21 @@ import {
   type TreeBranch,
   type TreeWaiting,
 } from "../data/trees";
-import type { OpsStore } from "../diagrams/common/opsStore";
-import { useTreeJob } from "../diagrams/tree/data";
-import { TreeDiagram } from "../diagrams/tree/TreeDiagram";
-import { Button, Disclosure, ErrorNote, Tip } from "../ui";
+import { Button, Disclosure, ErrorNote } from "../ui";
 import { ConfirmButton } from "../ui/ConfirmButton";
-import { NO_PROJECT } from "./operationSearch";
 
 const INPUT = "min-w-0 flex-1 rounded-sm border border-border bg-transparent px-2 text-sm";
 
-export function TreeDetail({
-  tree,
-  store,
-  onViewDiff,
-}: {
-  tree: Tree;
-  store: OpsStore;
-  onViewDiff: (branch: string) => void;
-}) {
-  const job = useTreeJob(tree.id);
+/** What the owner can do to one tree, in the room's detail pane: move it, abandon it, answer its question, read its branches. */
+export function TreePane({ tree, onViewDiff }: { tree: Tree; onViewDiff: (branch: string) => void }) {
   return (
     <div className="flex flex-col gap-3">
-      <header data-own className="flex flex-wrap items-baseline justify-between gap-2">
-        <h2 className="text-base font-medium">{tree.title}</h2>
-        <div className="flex items-center gap-3">
-          {job.data === undefined ? null : (
-            <span className="text-xs text-text-faint">{job.data.project_id ?? NO_PROJECT}</span>
-          )}
-          <span className="text-sm font-medium" data-testid={`tree-state-${tree.id}`}>
-            {tree.waiting === null ? tree.state : "Waiting for you"}
-          </span>
-          <Tip tip="Runs and measured spend for this tree.">
-            <span className="text-xs text-text-faint">{composeCost(tree.cost)}</span>
-          </Tip>
-        </div>
-      </header>
-
+      {tree.waiting === null ? null : (
+        <TreeDecision key={tree.waiting.decision_id} title={tree.title} waiting={tree.waiting} onViewDiff={onViewDiff} />
+      )}
       {isQueuedTree(tree) ? <MoveToFront treeId={tree.id} /> : null}
       {tree.state === "finished" ? null : <Abandon treeId={tree.id} />}
-      {tree.waiting === null ? null : (
-        <Parked
-          key={tree.waiting.decision_id}
-          title={tree.title}
-          waiting={tree.waiting}
-          onViewDiff={onViewDiff}
-        />
-      )}
-
-      <TreeDiagram
-        treeId={tree.id}
-        cost={tree.cost}
-        store={store}
-        onViewDiff={onViewDiff}
-        journalSeq={Math.max(0, ...tree.branches.flatMap((branch) => branch.journal.map((entry) => entry.seq)))}
-      />
-
-      <ul data-own className="flex flex-col gap-3">
+      <ul className="flex flex-col gap-3">
         {tree.branches.map((branch) => (
           <li key={branch.name} data-testid={`branch-${tree.id}-${branch.name}`}>
             <BranchSection branch={branch} onViewDiff={() => onViewDiff(branch.name)} />
@@ -141,8 +99,8 @@ function Abandon({ treeId }: { treeId: string }) {
   );
 }
 
-/** The question the tree is parked on, answered in place. */
-function Parked({
+/** The question the tree is parked on, drawn as the room's yellow decision card and answered in place. */
+export function TreeDecision({
   title,
   waiting,
   onViewDiff,
@@ -153,16 +111,75 @@ function Parked({
 }) {
   const answer = useAnswerOwnerDecision();
   const [text, setText] = useState("");
+  // A choice is armed by one click and sent by the next, as in the prototype.
+  const [armed, setArmed] = useState<string | null>(null);
   const files = fenceParkFiles(waiting.why);
   const branch = waiting.branch;
+  const choices: { key: string; label: string; then: string; send: () => void }[] = [
+    ...(files === null
+      ? []
+      : [
+          {
+            key: "widen",
+            label: "Widen",
+            then: "adds the files to the paths this branch may touch",
+            send: () => answer.mutate({ id: waiting.decision_id, answer: "widen", widen_paths: files }),
+          },
+        ]),
+    {
+      key: "drop",
+      label: "Drop branch",
+      then: "the parent merges without it",
+      send: () => answer.mutate({ id: waiting.decision_id, answer: "", drop: true }),
+    },
+  ];
 
   return (
-    <section data-own aria-label="Waiting for you" className="flex flex-col gap-2">
-      <p className="text-sm">{composeWaiting(title, waiting.wait_human)}</p>
+    <section data-own aria-label="Waiting for you" className="q">
+      <div className="qh">
+        <span className="pill" style={{ color: "var(--pending)" }}>
+          Tree decision
+        </span>
+        <span className="a" style={{ marginLeft: "auto" }}>
+          {waiting.wait_human}
+        </span>
+      </div>
+      <div className="qt">{composeWaiting(title, waiting.wait_human)}</div>
+      <div className="kv">
+        {branch === null ? null : (
+          <>
+            <span>branch</span>
+            <span>{branch}</span>
+          </>
+        )}
+        {files === null ? null : (
+          <>
+            <span>wants</span>
+            <span>{files.join(", ")}</span>
+          </>
+        )}
+      </div>
       <Disclosure label="Why">
         <pre className="whitespace-pre-wrap text-sm">{waiting.why}</pre>
       </Disclosure>
-      <p className="text-sm text-text-muted">{waiting.what_to_do}</p>
+      <div className="opts">
+        {choices.map((c) => (
+          <button
+            key={c.key}
+            type="button"
+            className={"opt" + (armed === c.key ? " sel" : "")}
+            title={"→ " + c.then}
+            disabled={answer.isPending}
+            onClick={() => {
+              if (armed === c.key) c.send();
+              else setArmed(c.key);
+            }}
+          >
+            <b>{c.label}</b>
+            {armed === c.key ? <span className="a">→ {c.then} · click again to confirm</span> : null}
+          </button>
+        ))}
+      </div>
       {answer.isError ? <ErrorNote>The answer could not be sent.</ErrorNote> : null}
       <form
         className="flex flex-wrap gap-2"
@@ -173,6 +190,7 @@ function Parked({
       >
         <input
           aria-label="Your answer"
+          placeholder={waiting.what_to_do}
           className={INPUT}
           value={text}
           onChange={(event) => setText(event.target.value)}
@@ -180,17 +198,6 @@ function Parked({
         <Button type="submit" disabled={answer.isPending || text.trim() === ""}>
           Answer
         </Button>
-        {files === null ? null : (
-          <Tip tip="Adds the files it changed to the paths this branch may touch.">
-            <Button
-              variant="primary"
-              disabled={answer.isPending}
-              onClick={() => answer.mutate({ id: waiting.decision_id, answer: "widen", widen_paths: files })}
-            >
-              Authorize
-            </Button>
-          </Tip>
-        )}
         {branch === null ? null : <Button onClick={() => onViewDiff(branch)}>View diff</Button>}
       </form>
     </section>

@@ -14,7 +14,8 @@ const dir = fileURLToPath(new URL("../", moduleUrl));
 
 const sources = readdirSync(dir, { recursive: true, encoding: "utf8" })
   .map((name) => name.replace(/\\/g, "/"))
-  .filter((name) => /\.(ts|tsx|css)$/.test(name) && !/\.test\./.test(name))
+  // room/ is the owner-approved camadas v18 prototype ported as is (its own glow, motion and size), not a diagram of this scan.
+  .filter((name) => /\.(ts|tsx|css)$/.test(name) && !/\.test\./.test(name) && !name.startsWith("room/"))
   .map((name) => ({ name, text: readFileSync(join(dir, name), "utf8") }));
 
 /** Source with comments removed, so prose that names a forbidden thing is not a violation. */
@@ -39,7 +40,7 @@ describe("prohibitions (source scan)", () => {
     for (const expected of ["encoding.ts", "encoding.tsx", "motion.css", "Comet.tsx", "Pause.tsx", "StaleBadge.tsx", "useOps.ts"]) {
       expect(names).toContain(`common/${expected}`);
     }
-    expect(names).toContain("tree/TreeDiagram.tsx");
+    expect(names).toContain("tree/model.ts");
     expect(names.some((n) => /\.test\./.test(n))).toBe(false);
   });
 

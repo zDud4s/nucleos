@@ -2,7 +2,6 @@
  * The living tree, as pure data: hierarchy from the work nodes, paint from the BRANCH state.
  * A node is not a branch (its close is deferred), so a node's own status never picks a colour.
  */
-import type { ProjectStates, StateMachine } from "../../data/project-states";
 import { effectiveState, type StateKey } from "../common/encoding";
 import type { JobBranch, Ladder, NodeTree, OpenDecision, TreeJob, WorkNode } from "./data";
 
@@ -29,9 +28,9 @@ const WORKING = new Set(["building", "gating", "reviewing", "fixing"]);
 const SETTLED = new Set(["merged", "done", "dropped"]);
 const FINAL_FIX = new Set(["requested", "running", "parked"]);
 /** A working branch with no recorded progress for this long is stuck. */
-export const STUCK_AFTER_MS = 60 * 60 * 1000;
+const STUCK_AFTER_MS = 60 * 60 * 1000;
 /** How long a parked question waits before its default is taken. */
-export const DEADLINE_MS = 2 * 60 * 60 * 1000;
+const DEADLINE_MS = 2 * 60 * 60 * 1000;
 
 export type WaitReason = "decision" | "waits_for" | "after" | "pending start" | "merge queue" | "final verification";
 
@@ -62,7 +61,7 @@ export interface TreeNodeModel {
   events: LaneEvent[];
 }
 
-export function msOf(at: string | null | undefined): number | null {
+function msOf(at: string | null | undefined): number | null {
   if (!at) return null;
   const ms = Date.parse(at);
   return Number.isFinite(ms) ? ms : null;
@@ -110,27 +109,6 @@ export function deadlineOf(decision: OpenDecision | null): number | null {
   return start === null ? null : start + DEADLINE_MS;
 }
 
-/** `attempt k/N → next step`, in the daemon ladder's words. */
-export function ladderLine({ fixes, fix_cap, rescued }: Ladder): string {
-  const next = rescued ? "park" : fixes >= fix_cap ? "rescue" : "fix";
-  return `attempt ${Math.min(fixes, fix_cap)}/${fix_cap} → ${next}`;
-}
-
-/** The arc: one tick per fix attempt, then the rescue tick. */
-export function ladderTicks({ fixes, fix_cap, rescued }: Ladder): { phases: number; done: number } {
-  return { phases: fix_cap + 1, done: rescued ? fix_cap + 1 : Math.min(fixes, fix_cap) };
-}
-
-/** The one state word on screen; a number stays when it is the meaning, and a wait names its cause. */
-export function stepWord({ branch, word, wait, waitDetail, ladder }: TreeNodeModel): string {
-  if ((wait === "waits_for" || wait === "after") && waitDetail !== null) return `${wait} ${waitDetail}`;
-  if (wait === null && branch?.state === "fixing" && ladder !== null) {
-    return `fix ${Math.min(ladder.fixes, ladder.fix_cap)}/${ladder.fix_cap}`;
-  }
-  if (wait === null && branch?.state === "parked") return `parked · ${branch.park?.reason || "cause not recorded"}`;
-  return word;
-}
-
 function siblings(waits: string | string[] | null | undefined): string | null {
   if (waits === null || waits === undefined) return null;
   const list = Array.isArray(waits) ? waits : [waits];
@@ -163,11 +141,6 @@ function ladderOf(job: TreeJob, branch: JobBranch): Ladder | null {
     fix_cap: cap,
     rescued: Boolean(branch.rescue) || (sent?.rescued ?? false),
   };
-}
-
-/** The merge link is blocked by a red branch or by an open conflict with its parent. */
-export function linkBlocked({ state, branch }: TreeNodeModel): boolean {
-  return state === "red" || Boolean(branch?.conflict_request_id && !SETTLED.has(branch.state));
 }
 
 type Paint = Omit<TreeNodeModel, "key" | "nodeId" | "parentKey" | "label">;
@@ -263,12 +236,4 @@ export function buildTree(job: TreeJob, nodes: NodeTree, now: number = Date.now(
     });
   }
   return out;
-}
-
-/**
- * The extracted machine that describes branches, or `null`. The skeleton is never hand-drawn: when
- * the extractor has no such machine, nothing is drawn.
- */
-export function branchMachine(states: ProjectStates | undefined): StateMachine | null {
-  return states?.machines.find((m) => m.states.includes("gating") && m.states.includes("merged")) ?? null;
 }

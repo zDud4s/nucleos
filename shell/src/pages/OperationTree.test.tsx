@@ -14,9 +14,6 @@ vi.mock("../diagrams/common/useOps", () => ({
   useOpsLive: () => ({ snapshot: null, recent: [], store: undefined, seq: 0 }),
   useOpsSnapshot: () => ({ snapshot: null }),
 }));
-vi.mock("../diagrams/tree/TreeDiagram", () => ({
-  TreeDiagram: ({ treeId }: { treeId: string }) => <div>map of {treeId}</div>,
-}));
 
 import { ApiRefusal } from "../data/client";
 import type { Briefing, Tree } from "../data/trees";
@@ -27,7 +24,7 @@ const FENCE =
   "Branch api changed files outside its declared paths [src/a.rs]: src/b.rs, src/c.rs. Move that change to the branch that owns those paths";
 
 // Tip wraps its child in a span with role="button", so match the real <button>.
-function realButton(root: Pick<typeof screen, "getAllByRole">, name: string): HTMLElement {
+function realButton(root: Pick<typeof screen, "getAllByRole">, name: string | RegExp): HTMLElement {
   const found = root.getAllByRole("button", { name }).find((el) => el.tagName === "BUTTON");
   if (!found) throw new Error(`no <button> named ${name}`);
   return found;
@@ -129,46 +126,61 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
+const jobOf = (id: string, project: string | null) => ({
+  id,
+  root_node_id: "r",
+  project_id: project,
+  feature_branch: `spec/${id}`,
+  state: "running",
+  waiting_after: null,
+  manifest: { branches: {} },
+  pending_starts: [],
+  open_decisions: [],
+});
+// The room draws a tree as a circle keyed `it-<id>`.
+const circle = (id: string) => document.querySelector(`g[data-key="it-${id}"]`);
+
 describe("Operation trees by project", () => {
   const serveProjects = () => {
     serve([tree(), tree({ id: "t2", title: "Tidy docs" })]);
     const base = daemon.apiFetch.getMockImplementation()!;
     daemon.apiFetch.mockImplementation(async (path: string) => {
-      if (path === "/trees/t1") return { id: "t1", project_id: "nucleos" };
-      if (path === "/trees/t2") return { id: "t2", project_id: null };
+      if (path === "/trees/t1") return jobOf("t1", "nucleos");
+      if (path === "/trees/t2") return jobOf("t2", null);
       return base(path);
     });
   };
 
-  it("names each tree's project, or that it has none", async () => {
+  it("offers each tree's project, or that it has none, in the filter", async () => {
     serveProjects();
     await openTrees();
-    await waitFor(() => expect(screen.getByTestId("tree-project-t1").textContent).toBe("nucleos"));
-    await waitFor(() => expect(screen.getByTestId("tree-project-t2").textContent).toBe("no project"));
+    await screen.findByRole("option", { name: "no project" });
+    expect(screen.getByRole("option", { name: "nucleos" })).toBeTruthy();
   });
 
   it("filters the trees by project, including those with none", async () => {
     serveProjects();
     await openTrees();
     await screen.findByRole("option", { name: "no project" });
+    await waitFor(() => expect(circle("t1")).not.toBeNull());
     fireEvent.change(screen.getByRole("combobox", { name: "Project" }), { target: { value: "no project" } });
-    await waitFor(() => expect(screen.queryByText("Fix login")).toBeNull());
-    expect(screen.getByText("Tidy docs")).toBeTruthy();
+    await waitFor(() => expect(circle("t1")).toBeNull());
+    expect(circle("t2")).not.toBeNull();
   });
 });
 
 describe("Operation trees layer", () => {
-  it("says there are no trees when the list is empty", async () => {
-    serve([]);
+  it("draws a circle for each open tree and none for a finished one", async () => {
+    serve([tree(), tree({ id: "t2", title: "Done tree", state: "finished" })]);
     await openTrees();
-    expect(await screen.findByText("No trees.")).toBeTruthy();
+    await waitFor(() => expect(circle("t1")).not.toBeNull());
+    expect(circle("t2")).toBeNull();
   });
 
-  it("shows each tree's state and cost", async () => {
+  it("marks a tree waiting for you", async () => {
     serve([waitingTree]);
     await openTrees();
-    expect((await screen.findByTestId("tree-state-t1")).textContent).toBe("Waiting for you");
-    expect(screen.getByText("3 runs · $1.20")).toBeTruthy();
+    await waitFor(() => expect(circle("t1")?.textContent).toContain("waiting"));
   });
 
   it("opens the briefing, lists who waits, and marks it Seen", async () => {
@@ -211,7 +223,9 @@ describe("Operation tree layer", () => {
     const parked = await screen.findByRole("region", { name: "Waiting for you" });
     expect(within(parked).getByText("Fix login has been waiting for you for 17h")).toBeTruthy();
 
-    fireEvent.click(realButton(within(parked), "Authorize"));
+    fireEvent.click(realButton(within(parked), "Widen"));
+    // Armed by the first click, the choice names what it will do and is sent by the second.
+    fireEvent.click(realButton(within(parked), /^Widen/));
     await waitFor(() =>
       expect(daemon.apiFetch).toHaveBeenCalledWith(
         "/decisions/d1",
@@ -246,7 +260,7 @@ describe("Operation tree layer", () => {
 
     serve([tree()]);
     await openTree();
-    await screen.findByTestId("tree-state-t1");
+    await screen.findByRole("button", { name: "Abandon" });
     expect(screen.queryByRole("button", { name: "Move to front" })).toBeNull();
   });
 

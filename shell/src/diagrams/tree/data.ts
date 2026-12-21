@@ -87,8 +87,17 @@ const jobQuery = (treeId: string) => ({
   retry: false,
 });
 
-export function useTreeJob(treeId: string) {
-  return useQuery(jobQuery(treeId));
+export function useTreeJob(treeId: string | null) {
+  return useQuery({ ...jobQuery(treeId ?? ""), enabled: treeId !== null });
+}
+
+/** Every listed tree's job, read once each: the room's Build scene needs what each waits after. */
+export function useTreeJobs(treeIds: readonly string[]) {
+  const reads = useQueries({ queries: treeIds.map((id) => ({ ...jobQuery(id), staleTime: Infinity })) });
+  return {
+    jobs: new Map(treeIds.map((id, i) => [id, reads[i].data] as const)),
+    failed: reads.some((read) => read.isError),
+  };
 }
 
 /**
@@ -96,58 +105,11 @@ export function useTreeJob(treeId: string) {
  * carry it, so it is read from each job, once.
  */
 export function useTreeProjects(treeIds: readonly string[]) {
-  const reads = useQueries({ queries: treeIds.map((id) => ({ ...jobQuery(id), staleTime: Infinity })) });
+  const { jobs, failed } = useTreeJobs(treeIds);
   return {
-    projects: new Map(
-      treeIds.map((id, i) => {
-        const job = reads[i].data;
-        return [id, job === undefined ? undefined : (job.project_id ?? null)] as const;
-      }),
-    ),
-    failed: reads.some((read) => read.isError),
+    projects: new Map(treeIds.map((id) => [id, jobs.get(id) === undefined ? undefined : (jobs.get(id)?.project_id ?? null)] as const)),
+    failed,
   };
-}
-
-/** The part of a tree journal entry that says which run a node opened or ended. */
-export interface RunFact {
-  node_id: string | null;
-  kind: string;
-  payload: { run_id?: number; cost_usd?: number } | null;
-}
-
-/** One node's own runs: what the ended ones cost, and the ones the journal has not closed. */
-export interface NodeRuns {
-  closed: number;
-  usd: number;
-  open: number[];
-}
-
-const journalKey = (treeId: string) => ["tree-diagram", "journal", treeId] as const;
-
-export function useTreeJournal(treeId: string) {
-  return useQuery({
-    queryKey: journalKey(treeId),
-    queryFn: () => apiFetch<{ entries: RunFact[] }>(`/trees/${encodeURIComponent(treeId)}/journal`),
-    retry: false,
-  });
-}
-
-export function runsByNode(entries: readonly RunFact[]): Map<string, NodeRuns> {
-  const closedIds = new Set(entries.filter((e) => e.kind === "run_closed").map((e) => e.payload?.run_id));
-  const out = new Map<string, NodeRuns>();
-  for (const { node_id, kind, payload } of entries) {
-    const runId = payload?.run_id;
-    if (node_id === null || runId === undefined || (kind !== "run_opened" && kind !== "run_closed")) continue;
-    const runs = out.get(node_id) ?? { closed: 0, usd: 0, open: [] };
-    out.set(node_id, runs);
-    if (kind === "run_closed") {
-      runs.closed += 1;
-      runs.usd += payload?.cost_usd ?? 0;
-    } else if (!closedIds.has(runId)) {
-      runs.open.push(runId);
-    }
-  }
-  return out;
 }
 
 export function useNodeTree(rootId: string | null) {
@@ -170,7 +132,6 @@ export function useRefreshOnSeq(treeId: string, rootId: string | null, opsSeq: n
     seen.current = mark;
     if (first) return;
     void client.invalidateQueries({ queryKey: jobKey(treeId) }, { cancelRefetch: false });
-    void client.invalidateQueries({ queryKey: journalKey(treeId) }, { cancelRefetch: false });
     if (rootId !== null) {
       void client.invalidateQueries({ queryKey: nodesKey(rootId) }, { cancelRefetch: false });
     }

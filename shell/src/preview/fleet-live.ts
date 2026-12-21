@@ -1,5 +1,5 @@
 import type { Capabilities, FleetEvent, FleetNode, NodeMetrics, TermKind, TermLine, TranscriptPage } from "../fleet/types";
-import { NOW } from "./daemon";
+import { NOW, OPS_SNAPSHOT, opsLiveRows } from "./daemon";
 
 /**
  * A fleet made of fixtures, for `node scripts/preview-why.mjs /fleet`. An orchestrating session with
@@ -144,6 +144,24 @@ export function answerFleet(path: string): Response | null {
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(enc.encode(JSON.stringify(previewSnapshot()) + "\n"));
+        timer = setInterval(() => controller.enqueue(enc.encode('{"t":"heartbeat"}\n')), 15_000);
+      },
+      cancel() {
+        clearInterval(timer);
+      },
+    });
+    return new Response(body, { status: 200, headers: { "content-type": "application/x-ndjson" } });
+  }
+
+  // The operation room's ledger: one snapshot, the newest transitions, then a heartbeat.
+  if (route === "/ops/live") {
+    const enc = new TextEncoder();
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const line = (v: unknown) => controller.enqueue(enc.encode(JSON.stringify(v) + "\n"));
+        line({ t: "snapshot", snapshot: { ...OPS_SNAPSHOT, seq: 1043 } }); // the transitions after it carry seq 1044..1053
+        for (const transition of opsLiveRows(Date.now())) line({ t: "transition", transition });
         timer = setInterval(() => controller.enqueue(enc.encode('{"t":"heartbeat"}\n')), 15_000);
       },
       cancel() {

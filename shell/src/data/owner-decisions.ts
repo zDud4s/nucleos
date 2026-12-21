@@ -267,6 +267,8 @@ export interface AnswerOwnerDecisionInput {
   answer: string;
   /** Files to add to the branch's declared paths; sent only when present. */
   widen_paths?: string[];
+  /** Drop the branch parked on this decision instead of relaunching its node. */
+  drop?: boolean;
 }
 
 export interface AcceptProposalsResult {
@@ -298,10 +300,14 @@ export function useAcceptProposals() {
 export function useAnswerOwnerDecision() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, answer, widen_paths }: AnswerOwnerDecisionInput) =>
+    mutationFn: ({ id, answer, widen_paths, drop }: AnswerOwnerDecisionInput) =>
       apiFetch<void>(`/decisions/${encodeURIComponent(id)}`, {
         method: "POST",
-        body: JSON.stringify(widen_paths === undefined ? { answer } : { answer, widen_paths }),
+        body: JSON.stringify({
+          answer,
+          ...(widen_paths === undefined ? {} : { widen_paths }),
+          ...(drop ? { drop: true } : {}),
+        }),
       }),
     retry: false,
     onSuccess: () => {

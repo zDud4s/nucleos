@@ -4,16 +4,11 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { NodeTree, TreeJob } from "./data";
-import { metroLayout, xAt } from "./metro";
 import {
   BRANCH_HUE,
-  branchMachine,
   buildTree,
   deadlineOf,
-  ladderLine,
-  ladderTicks,
   laneEvents,
-  linkBlocked,
 } from "./model";
 
 const moduleUrl = import.meta.url.startsWith("file:") ? import.meta.url : `file://${import.meta.url}`;
@@ -74,8 +69,6 @@ describe("the living tree model", () => {
       ["a", "o"],
       ["branch:ui", "o"],
     ]);
-    const lanes = Object.fromEntries(metroLayout(built, Date.now()).map((p) => [p.node.key, p.lane]));
-    expect(lanes).toEqual({ r: 0, o: 1, a: 2, "branch:ui": 3 });
   });
 
   it("names each wait on its own", () => {
@@ -99,14 +92,6 @@ describe("the living tree model", () => {
     expect(find(job({ manifest: parked }), "a").state).toBe("neutral");
     const question = { id: "d1", branch: "api", node_id: "a", question: "?" };
     expect(find(job({ manifest: parked, open_decisions: [question] }), "a").state).toBe("waiting");
-  });
-
-  it("counts the ladder in the daemon's words, rescue as the fifth tick", () => {
-    expect(ladderLine({ fixes: 1, fix_cap: 4, rescued: false })).toBe("attempt 1/4 → fix");
-    expect(ladderLine({ fixes: 4, fix_cap: 4, rescued: false })).toBe("attempt 4/4 → rescue");
-    expect(ladderLine({ fixes: 4, fix_cap: 4, rescued: true })).toBe("attempt 4/4 → park");
-    expect(ladderTicks({ fixes: 2, fix_cap: 4, rescued: false })).toEqual({ phases: 5, done: 2 });
-    expect(ladderTicks({ fixes: 4, fix_cap: 4, rescued: true })).toEqual({ phases: 5, done: 5 });
   });
 
   it("gives no attempt number when the daemon sends no ladder", () => {
@@ -158,37 +143,11 @@ describe("the living tree model", () => {
     );
   });
 
-  it("places forks at their real time on one shared map", () => {
-    const now = Date.parse("2026-12-16T12:00:00Z");
-    const created: Record<string, string> = {
-      r: "2026-12-15T12:00:00Z",
-      o: "2026-12-16T11:00:00Z",
-      a: "2026-12-16T11:00:00Z",
-    };
-    const timed = { ...nodes, nodes: nodes.nodes.map((n) => ({ ...n, created_at: created[n.id] })) };
-    const placed = metroLayout(buildTree(job(), timed, now), now);
-    const forks = Object.fromEntries(placed.map((p) => [p.node.key, p.forkX]));
-    expect(forks.o).toBe(xAt(Date.parse(created.o), now));
-    expect(forks.a).toBe(forks.o);
-    expect(forks.r).toBeLessThan(forks.o);
-  });
-
   it("reads the merge queue, the final fix and a conflict from the manifest", () => {
     const branch = (state: string, extra = {}) => ({ branches: { api: { name: "api", state, node_id: "a", ...extra } } });
     expect(find(job({ manifest: branch("gating", { merge_request_id: 7 }) }), "a").wait).toBe("merge queue");
     const fixing = { ...branch("red"), final_fix: { state: "running" } };
     expect(find(job({ manifest: fixing }), "r").wait).toBe("final verification");
-    expect(linkBlocked(find(job({ manifest: branch("gating", { conflict_request_id: 8 }) }), "a"))).toBe(true);
-    expect(linkBlocked(find(job({ manifest: branch("gating") }), "a"))).toBe(false);
-  });
-
-  it("takes the branch machine from the extracted skeleton only", () => {
-    const base = { root: "/x", files_read: 1 };
-    const other = { table: "jobs", column: "state", states: ["running"], transitions: [] };
-    const branches = { table: "manifest", column: "state", states: ["gating", "merged"], transitions: [] };
-    expect(branchMachine(undefined)).toBeNull();
-    expect(branchMachine({ ...base, machines: [other] })).toBeNull();
-    expect(branchMachine({ ...base, machines: [other, branches] })).toBe(branches);
   });
 
   it("keeps the diagram prohibitions in its own sources", () => {

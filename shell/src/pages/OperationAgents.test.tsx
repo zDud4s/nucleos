@@ -13,7 +13,6 @@ vi.mock("../diagrams/common/useOps", () => ({
   useOpsSnapshot: () => ({ snapshot: null }),
 }));
 vi.mock("../diagrams/journey/JourneyStrip", () => ({ JourneyStrip: () => <span>journey</span> }));
-vi.mock("../diagrams/capacity/Capacity", () => ({ Capacity: () => <span>queues</span> }));
 
 import { GROUP_THRESHOLD } from "../fleet/limits";
 import { child, line, metricsOf, ndjson, node, snapshot } from "../fleet/test-fixtures";
@@ -67,7 +66,7 @@ describe("Operation agents", () => {
     const { router } = await open("/operation?layer=agents", snapshot([root, child("cc:k", root, { label: "chunk 2", state: "idle" })]));
     expect(await screen.findByRole("button", { name: "alpha, running" })).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: "chunk 2, waiting for you" }));
-    expect(await screen.findByRole("dialog", { name: "Node chunk 2" })).toBeDefined();
+    expect(await screen.findByRole("region", { name: "Node chunk 2" })).toBeDefined();
     expect(router.state.location.search).toEqual({ layer: "agents", node: "cc:k" });
   });
 
@@ -94,7 +93,7 @@ describe("Operation node drawer", () => {
   it("shows what a fleet card shows, with its actions, and closes", async () => {
     const one = node("a", { label: "alpha", role: "reviewer", run_id: 4, capabilities: ALL });
     const { router } = await open("/operation?node=a", snapshot([one], { a: [line("tool", "Read x.rs")] }, [metricsOf("a")]));
-    const drawer = await screen.findByRole("dialog", { name: "Node alpha" });
+    const drawer = await screen.findByRole("region", { name: "Node alpha" });
     expect(within(drawer).getByText("reviewer")).toBeDefined();
     expect(within(drawer).getByText("claude-code · sonnet-5.5")).toBeDefined();
     expect(within(drawer).getByText("ctx 96k")).toBeDefined();
@@ -109,7 +108,7 @@ describe("Operation node drawer", () => {
 
   it("opens the session of a job's run", async () => {
     await open("/operation?job=7", snapshot([node("a", { label: "other" }), node("daemon:run-12", { label: "job step", run_id: 12 })]));
-    expect(await screen.findByRole("dialog", { name: "Node job step" })).toBeDefined();
+    expect(await screen.findByRole("region", { name: "Node job step" })).toBeDefined();
   });
 
   it("says so when the named session is not listed", async () => {
@@ -185,7 +184,7 @@ describe("Operation fleet stream", () => {
 describe("Operation node drawer, live", () => {
   it("shows the lines of its own session only", async () => {
     const { pipe } = await open("/operation?node=a", snapshot([node("a", { label: "alpha" }), node("b", { label: "beta" })]));
-    const drawer = await screen.findByRole("dialog", { name: "Node alpha" });
+    const drawer = await screen.findByRole("region", { name: "Node alpha" });
     await act(async () => pipe.send({ t: "lines", node_id: "b", lines: [line("tool", "Read y.rs")] }));
     await act(async () => pipe.send({ t: "lines", node_id: "a", lines: [line("tool", "Read x.rs")] }));
     expect(within(drawer).getByText("Read x.rs")).toBeDefined();
@@ -205,8 +204,8 @@ describe("Operation node drawer, live", () => {
     expect(await screen.findByText("from the page")).toBeDefined();
     expect(screen.getByRole("complementary", { name: "Transcript of nucleos-37" })).toBeDefined();
     fireEvent.keyDown(document, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("complementary")).toBeNull());
-    expect(screen.getByRole("dialog", { name: "Node nucleos-37" })).toBeDefined();
+    await waitFor(() => expect(screen.queryByRole("complementary", { name: /Transcript of/ })).toBeNull());
+    expect(screen.getByRole("region", { name: "Node nucleos-37" })).toBeDefined();
   });
 
   it("closes the transcript panel when its session leaves the tree", async () => {
@@ -215,7 +214,7 @@ describe("Operation node drawer, live", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Open the full transcript" }));
     expect(await screen.findByRole("complementary", { name: "Transcript of leaver" })).toBeDefined();
     await act(async () => pipe.send({ t: "removed", node_id: "cc:r" }));
-    await waitFor(() => expect(screen.queryByRole("complementary")).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("complementary", { name: /Transcript of/ })).toBeNull());
     expect(screen.getByText("This session is no longer listed")).toBeDefined();
   });
 
@@ -223,19 +222,19 @@ describe("Operation node drawer, live", () => {
     const root = node("cc:r", { label: "nucleos-37", capabilities: ALL, run_id: 7 });
     const kid = child("cc:k", root, { label: "kid", capabilities: { ...ALL, pin: false } });
     const { pipe } = await open("/operation?node=cc:r", snapshot([root, kid]));
-    const drawer = await screen.findByRole("dialog", { name: "Node nucleos-37" });
+    const drawer = await screen.findByRole("region", { name: "Node nucleos-37" });
     fireEvent.click(within(drawer).getByRole("button", { name: "Pin this tree" }));
     await waitFor(() => expect(daemon.apiFetch).toHaveBeenCalledWith("/fleet/pins/cc%3Ar", { method: "POST" }));
     await act(async () => pipe.send({ t: "node", node: { ...root, pinned: true } }));
     expect(within(drawer).getByRole("button", { name: "Pin this tree" }).getAttribute("aria-pressed")).toBe("true");
     fireEvent.click(within(drawer).getByRole("button", { name: "kid" }));
-    const kidDrawer = await screen.findByRole("dialog", { name: "Node kid" });
+    const kidDrawer = await screen.findByRole("region", { name: "Node kid" });
     expect(within(kidDrawer).queryByRole("button", { name: "Pin this tree" })).toBeNull();
   });
 
   it("offers only what the session's capabilities say, whatever its harness", async () => {
     await open("/operation?node=x:1", snapshot([node("x:1", { label: "stranger", harness: "brand-new-harness", capabilities: { ...ALL, stop: false } })]));
-    const drawer = await screen.findByRole("dialog", { name: "Node stranger" });
+    const drawer = await screen.findByRole("region", { name: "Node stranger" });
     expect(within(drawer).queryByRole("button", { name: /^Stop / })).toBeNull();
     expect(within(drawer).getByRole("button", { name: "Open the full transcript" })).toBeDefined();
   });

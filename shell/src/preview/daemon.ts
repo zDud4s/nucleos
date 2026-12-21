@@ -4033,6 +4033,141 @@ const LOADOUT_TOOLS: LoadoutTool[] = [
     reason: "The finding has to reach the supplier before the 20th.", run_id: "431", created_at: ago(2 * HOUR), decided_at: null },
 ];
 
+/*
+  The operation room (/operation): the ops snapshot, the heavy broker, and four trees with their
+  jobs and work nodes, so the root, Build, a tree's metro, a branch and the Machine all draw.
+*/
+const opsItem = (id: string, kind: string, state: string, ageMin: number, label: string, extra: object = {}) => ({
+  id, kind, state, age_s: ageMin * 60, label, ...extra,
+});
+export const OPS_SNAPSHOT = {
+  seq: 1053,
+  stages: [
+    { stage: "request", count: 2, oldest_age_s: 55 * 60, items: [
+      opsItem("p7", "proposal", "queued", 55, "Show spend per tree"),
+      opsItem("p8", "proposal", "queued", 12, "Retry a failed sidecar"),
+    ] },
+    { stage: "work", count: 4, oldest_age_s: 190 * 60, items: [
+      opsItem("t-login", "tree", "running", 190, "Fix login"),
+      opsItem("t-ledger", "tree", "running", 75, "Ledger export"),
+      opsItem("t-docs", "tree", "held", 40, "Tidy docs"),
+      opsItem("21", "run", "running", 6, "api: token refresh"),
+    ] },
+    { stage: "gate", count: 5, oldest_age_s: 25 * 60, items: [
+      opsItem("v31", "verify", "running", 4, "verify api"),
+      opsItem("v32", "verify", "running", 2, "verify export"),
+      opsItem("v33", "verify", "queued", 9, "verify ui", { priority: 1 }),
+      opsItem("v34", "verify", "queued", 14, "verify docs", { priority: 2 }),
+      opsItem("v35", "verify", "queued", 25, "verify cache", { priority: 3 }),
+    ] },
+    { stage: "merge", count: 3, oldest_age_s: 18 * 60, items: [
+      opsItem("m9", "vcs", "running", 3, "merge api"),
+      opsItem("m10", "vcs", "queued", 11, "merge export"),
+      opsItem("m11", "vcs", "queued", 18, "merge ui"),
+    ] },
+    { stage: "master", count: 1, items: [opsItem("master", "master", "green", 30, "master")] },
+    { stage: "waiting", count: 1, oldest_age_s: 17 * 60 * 60, items: [
+      opsItem("d1", "decision", "awaiting owner", 17 * 60, "api left its paths: widen them?"),
+    ] },
+  ],
+};
+/** The ledger behind the room: the newest transitions, oldest first, ending at the snapshot's seq. */
+export const opsLiveRows = (now: number) =>
+  [
+    ["tree", "t-login", "request", "work", "branch area opened", null, 540],
+    ["vcs", "m8", "gate", "merge", "merge ui", "run-19", 300],
+    ["run", "20", "work", "gate", "verify export queued", "run-20", 255],
+    ["verify", "v32", "work", "gate", "gate started", "run-20", 210],
+    ["vcs", "m8", "merge", "master", "merged to master", "run-19", 170],
+    ["verify", "v31", "gate", "work", "api red: 3 tests", "run-21", 120],
+    ["run", "21", "gate", "work", "ladder: catch-up, fix attempt 1", "run-21", 95],
+    ["proposal", "p8", "request", "request", "queued by owner", null, 70],
+    ["decision", "d1", "work", "waiting", "api left its paths", "run-21", 45],
+    ["tree", "t-login", "work", "waiting", "branch api parked on a fence", null, 30],
+    ["vcs", "m9", "gate", "merge", "merge api", "run-22", 12],
+  ].map(([entity_kind, id, from, to, cause, run_id, ago], i) => ({
+    seq: 1044 + i,
+    entity_kind,
+    id,
+    from,
+    to,
+    cause,
+    run_id,
+    at: new Date(now - (ago as number) * 1000).toISOString(),
+  }));
+const OPS_HEAVY = {
+  capacity: 4,
+  slots: { total: 4, free: 1 },
+  queue: 3,
+  locks: [
+    { hash: "a1f3", worktree: "C:/nucleos-dev/wt/api", acquired: 1_760_000_000, alive: true },
+    { hash: "b772", worktree: "C:/nucleos-dev/wt/export", acquired: 1_760_000_300, alive: true },
+    { hash: "c0d1", worktree: "C:/nucleos-dev/wt/ui", acquired: 1_760_000_600, alive: true },
+  ],
+};
+const stamp = (ms: number) => new Date(Date.now() - ms).toISOString();
+const treeJob = (id: string, root: string, project: string | null, branches: object, extra: object = {}) => ({
+  id, root_node_id: root, project_id: project, feature_branch: `spec/${id}`, state: "running",
+  created_at: stamp(4 * HOUR), waiting_after: null, manifest: { branches }, pending_starts: [], open_decisions: [], ...extra,
+});
+const TREE_JOBS: Record<string, unknown> = {
+  "t-login": treeJob("t-login", "r1", "nucleos", {
+    area: { name: "area", state: "open", node_id: "o1" },
+    api: { name: "api", state: "parked", node_id: "n-api", parent: "area",
+      park: { decision_id: "d1", question: "api left its paths: widen them?" },
+      gates: [{ at: stamp(70 * MINUTE), verdict: "red", failed_tests: ["token::refresh", "token::expiry"] }],
+      fix_attempts: [{ at: stamp(55 * MINUTE), k: 1, cap: 3 }] },
+    ui: { name: "ui", state: "merged", node_id: "n-ui", parent: "area", merged_at: stamp(50 * MINUTE),
+      gates: [{ at: stamp(80 * MINUTE), verdict: "green" }] },
+    docs: { name: "docs", state: "gating", node_id: "n-docs", parent: "area", gates: [] },
+  }, {
+    pending_starts: [{ name: "e2e", since: stamp(20 * MINUTE), reason: "after api" }],
+    open_decisions: [{ id: "d1", branch: "api", node_id: "n-api", question: "api left its paths: widen them?", created_at: stamp(17 * HOUR) }],
+  }),
+  "t-ledger": treeJob("t-ledger", "r2", "nucleos", {
+    export: { name: "export", state: "fixing", node_id: "n-exp", parent: null,
+      gates: [{ at: stamp(30 * MINUTE), verdict: "red", failed_tests: ["csv::quote"] }],
+      fix_attempts: [{ at: stamp(22 * MINUTE), k: 1, cap: 3 }] },
+    schema: { name: "schema", state: "done", node_id: "n-sch", parent: null, merged_at: stamp(45 * MINUTE) },
+  }),
+  "t-docs": treeJob("t-docs", "r3", null, {
+    pages: { name: "pages", state: "queued", node_id: "n-pg", parent: null },
+  }, { waiting_after: { tree: "t-login", reason: "same files" } }),
+  "t-old": treeJob("t-old", "r4", "nucleos", {}, { state: "finished" }),
+};
+const wnode = (id: string, parent: string | null, depth: number, kind: string, title: string, status: string, ageMin: number) => ({
+  id, parent_id: parent, depth, kind, title, status, created_at: stamp(ageMin * MINUTE), updated_at: stamp(Math.max(1, ageMin / 4) * MINUTE),
+});
+const NODE_TREES: Record<string, unknown> = {
+  r1: { root_id: "r1", nodes: [
+    wnode("r1", null, 0, "root", "Fix login", "active", 190),
+    wnode("o1", "r1", 1, "orchestrator", "area", "active", 185),
+    wnode("n-api", "o1", 2, "leaf", "api", "active", 120),
+    wnode("n-ui", "o1", 2, "leaf", "ui", "done", 110),
+    wnode("n-docs", "o1", 2, "leaf", "docs", "active", 40),
+  ] },
+  r2: { root_id: "r2", nodes: [
+    wnode("r2", null, 0, "root", "Ledger export", "active", 75),
+    wnode("n-exp", "r2", 1, "leaf", "export", "active", 60),
+    wnode("n-sch", "r2", 1, "leaf", "schema", "done", 70),
+  ] },
+  r3: { root_id: "r3", nodes: [wnode("r3", null, 0, "root", "Tidy docs", "active", 40), wnode("n-pg", "r3", 1, "leaf", "pages", "queued", 38)] },
+};
+const treeRow = (id: string, title: string, state: string, ageMin: number, waiting: object | null, branches: string[]) => ({
+  id, title, has_title: true, purpose: null, state, created_at: stamp(ageMin * MINUTE), waiting,
+  cost: { runs: branches.length * 3, usd: branches.length * 1.35, unmeasured_runs: 0 },
+  branches: branches.map((name) => ({ name, state: null, node_id: null, purpose: null, what_it_did: null, what_changes_for_you: null, journal: [], gates: [] })),
+});
+const TREE_ROWS = [
+  treeRow("t-login", "Fix login", "running", 190, {
+    since: stamp(17 * HOUR), wait_secs: 61_200, wait_human: "17h", why: "Branch api changed files outside its declared paths [src/api/**]: src/pages/Waiting.tsx, src/ui/Tip.tsx. Move that change to the branch that owns those paths, or widen the fence.",
+    decision_id: "d1", branch: "api", what_to_do: "Answer: api left its paths",
+  }, ["area", "api", "ui", "docs"]),
+  treeRow("t-ledger", "Ledger export", "running", 75, null, ["export", "schema"]),
+  treeRow("t-docs", "Tidy docs", "queued", 40, null, ["pages"]),
+  treeRow("t-old", "Old cleanup", "finished", 3000, null, []),
+];
+
 export function answer(path: string, init?: RequestInit): unknown {
   /*
     The house's capacity, with nobody holding a slot. It is here so the Codigo
@@ -4042,6 +4177,16 @@ export function answer(path: string, init?: RequestInit): unknown {
     empty screen is exactly the one worth looking at, because the door into the
     inspector is drawn in it.
   */
+  if (path === "/ops/snapshot") return OPS_SNAPSHOT;
+  if (path === "/ops/heavy") return OPS_HEAVY;
+  if (path === "/journal/trees") return { trees: TREE_ROWS };
+  const treeRoute = /^\/trees\/([^/?]+)(\/journal)?$/.exec(path);
+  if (treeRoute !== null && init?.method === undefined) {
+    return treeRoute[2] === undefined ? (TREE_JOBS[treeRoute[1]] ?? null) : { entries: [] };
+  }
+  const nodeRoute = /^\/nodes\/tree\/([^/?]+)/.exec(path);
+  if (nodeRoute !== null) return NODE_TREES[nodeRoute[1]] ?? { root_id: nodeRoute[1], nodes: [] };
+
   if (path === "/concurrency") {
     return {
       house: { limit: 4, held: 1 },

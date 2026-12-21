@@ -69,11 +69,7 @@ export function NodeDrawer({ node, job, onOpen, onClose }: NodeDrawerProps) {
 
   return (
     <FleetUiContext.Provider value={ui}>
-      <div
-        role="dialog"
-        aria-label={entry === undefined ? "Node" : `Node ${entry.node.label}`}
-        className="fixed inset-y-0 right-0 z-[var(--z-overlay)] flex w-full max-w-md flex-col border-l border-current/20 bg-[var(--surface)] text-sm"
-      >
+      <div role="region" aria-label={entry === undefined ? "Node" : `Node ${entry.node.label}`} className="flex min-h-0 flex-col text-sm">
         {/* The scrolling is in here, so the transcript panel covers the drawer and does not scroll away. */}
         <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4">
         <div className="flex justify-end">

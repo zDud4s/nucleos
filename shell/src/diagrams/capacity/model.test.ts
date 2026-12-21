@@ -1,7 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isOctilinear } from "../common/encoding";
 import type { OpsSnapshot, OpsTransition } from "../common/opsTypes";
-import { lanePoints, returnPoints } from "./layout";
 import { buildLanes, parseHeavy, parsePriorities, returnReason } from "./model";
 
 const snapshot: OpsSnapshot = {
@@ -85,12 +83,5 @@ describe("returnReason", () => {
     expect(returnReason("requeue_infra")).toBe("infra");
     expect(returnReason("requeue_interrupted")).toBe("daemon restart");
     expect(returnReason(null)).toBe("requeued");
-  });
-});
-
-describe("geometry", () => {
-  it("keeps every link octilinear", () => {
-    expect(isOctilinear(lanePoints(1))).toBe(true);
-    expect(isOctilinear(returnPoints(2, 3))).toBe(true);
   });
 });
