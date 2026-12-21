@@ -58,6 +58,9 @@ use gate_task::spawn_gate;
 
 mod catchup;
 mod conflict;
+mod fresh_gate;
+#[cfg(test)]
+mod fresh_gate_tests;
 mod red_hold;
 pub(super) mod red_streak;
 use conflict::{conflict_attempts, park_if_unclaimed};
@@ -423,6 +426,17 @@ async fn branch_step(
             if let Some(gate) = gate
                 && !backing_off
             {
+                // A merge queued or running for the branch spends the tick: the gate starts on the
+                // fresh head. Any failure here leaves the gate to run as it would have.
+                if !gate_in_flight(&job.id, name) {
+                    match fresh_gate::before_gate(state, job, name, parks).await {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::warn!(job = %job.id, branch = name, %error, "the pre-gate catch-up failed: the gate runs without it");
+                        }
+                    }
+                }
                 spawn_gate(state, gate, &job.id, name);
             }
             Ok(())

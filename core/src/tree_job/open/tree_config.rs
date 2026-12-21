@@ -41,6 +41,24 @@ pub(crate) async fn project_tree_config(root: &str) -> (String, Vec<String>) {
     (base, links)
 }
 
+/// Whether a branch is brought up to the last green integration branch before its gate starts:
+/// `fresh_before_gate` in the same `tree:` blocks as `base_branch` (`project.yaml` first, then
+/// `speed.yaml`). Off unless a file says `true`.
+pub(crate) async fn project_fresh_before_gate(root: &str) -> bool {
+    let project =
+        state_dir_for(Path::new(root)).and_then(|dir| tree_block(&dir.join("project.yaml")));
+    let speed = tree_block(&Path::new(root).join(".nucleos/workflow/speed.yaml"));
+    [&project, &speed]
+        .into_iter()
+        .flatten()
+        .find_map(|tree| {
+            tree.get("fresh_before_gate")
+                .filter(|value| !value.is_null())
+        })
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// The `tree:` block of the YAML file at `path`.
 fn tree_block(path: &Path) -> Option<Value> {
     let text = std::fs::read_to_string(path).ok()?;
@@ -74,6 +92,20 @@ mod tests {
 
     async fn read(dir: &tempfile::TempDir) -> (String, Vec<String>) {
         project_tree_config(&dir.path().to_string_lossy()).await
+    }
+
+    #[tokio::test]
+    async fn fresh_before_gate_is_off_unless_a_file_turns_it_on() {
+        let root = |dir: &tempfile::TempDir| dir.path().to_string_lossy().into_owned();
+        let off = project(None, Some("tree:\n  base_branch: dev\n"));
+        assert!(!project_fresh_before_gate(&root(&off)).await);
+        let speed = project(None, Some("tree:\n  fresh_before_gate: true\n"));
+        assert!(project_fresh_before_gate(&root(&speed)).await);
+        let overridden = project(
+            Some("tree:\n  fresh_before_gate: false\n"),
+            Some("tree:\n  fresh_before_gate: true\n"),
+        );
+        assert!(!project_fresh_before_gate(&root(&overridden)).await);
     }
 
     #[tokio::test]

@@ -36,7 +36,7 @@ use crate::state::AppState;
 pub use super::machine_dirs::dev_home;
 
 mod tree_config;
-pub(super) use tree_config::project_tree_config;
+pub(super) use tree_config::{project_fresh_before_gate, project_tree_config};
 
 /// Where a project's tree worktrees live, relative to its root.
 pub const WORKTREES_DIR: &str = ".claude/worktrees";

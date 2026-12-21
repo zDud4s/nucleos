@@ -109,7 +109,11 @@ async fn tip(job: &TreeJob, branch: &str) -> Result<String, String> {
 }
 
 /// Whether nothing recorded says the branch's base is red.
-async fn base_green(state: &AppState, job: &TreeJob, name: &str) -> Result<bool, String> {
+pub(super) async fn base_green(
+    state: &AppState,
+    job: &TreeJob,
+    name: &str,
+) -> Result<bool, String> {
     let pool = &state.pool;
     if let Some(project) = job.project_id.as_deref() {
         let ticket = claims::live_by_key(pool, project, &TaskKey::master_red(), Utc::now())

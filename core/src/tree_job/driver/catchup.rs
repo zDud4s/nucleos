@@ -36,7 +36,7 @@ use crate::tree_job::store::TreeJob;
 const REQUEST_KEY: &str = "catchup_request_id";
 const ATTEMPTS_KEY: &str = "catchup_attempts";
 /// The queued merge of the integration branch into the feature branch, and the tries spent on it.
-const BASE_REQUEST_KEY: &str = "catchup_base_request_id";
+pub(super) const BASE_REQUEST_KEY: &str = "catchup_base_request_id";
 const BASE_ATTEMPTS_KEY: &str = "catchup_base_attempts";
 /// The integration sha [`follow_integration`] last acted on.
 const FOLLOWED_KEY: &str = "resync_integration_sha";
@@ -86,7 +86,7 @@ pub(super) async fn behind_feature(job: &TreeJob, branch: &Branch) -> bool {
 
 /// The integration branch's name when it exists, differs from the feature branch and has commits the
 /// feature branch lacks. Fails open (`None`) on a missing ref or a git error.
-async fn base_ahead_of_feature(job: &TreeJob) -> Option<String> {
+pub(super) async fn base_ahead_of_feature(job: &TreeJob) -> Option<String> {
     let feature = job.manifest.feature_branch.as_str();
     if feature.is_empty() {
         return None;
@@ -386,16 +386,37 @@ pub(super) async fn catch_up(
     if !behind_feature(job, branch).await {
         return Ok(Outcome::Proceed);
     }
+    if queue_feature_merge(state, job, name, REQUEST_KEY).await? {
+        Ok(Outcome::Handled)
+    } else {
+        Ok(Outcome::Proceed)
+    }
+}
+
+/// Queues the merge of the feature branch into the branch, as the daemon, and stores its request id
+/// under `request_key`. The branch's worktree is checkpointed first, and the merge spends one of the
+/// branch's `MAX_CATCHUPS`. `Ok(false)` = nothing queued: the allowance is spent or the branch has no
+/// git name.
+pub(super) async fn queue_feature_merge(
+    state: &AppState,
+    job: &mut TreeJob,
+    name: &str,
+    request_key: &str,
+) -> Result<bool, String> {
+    let pool = &state.pool;
+    let Some(branch) = job.manifest.branches.get(name) else {
+        return Ok(false);
+    };
     let attempts = branch
         .extra
         .get(ATTEMPTS_KEY)
         .and_then(Value::as_i64)
         .unwrap_or(0);
     if attempts >= MAX_CATCHUPS {
-        return Ok(Outcome::Proceed);
+        return Ok(false);
     }
     let Some(git_branch) = branch.git_branch.clone() else {
-        return Ok(Outcome::Proceed);
+        return Ok(false);
     };
     let worktree = branch.worktree.clone();
     let repo = super::repo_of(pool, job).await?;
@@ -420,10 +441,10 @@ pub(super) async fn catch_up(
                 .map_err(|e| e.to_string())?
         }
     };
-    set_extra(job, name, REQUEST_KEY, Some(json!(id)));
+    set_extra(job, name, request_key, Some(json!(id)));
     set_extra(job, name, ATTEMPTS_KEY, Some(json!(attempts + 1)));
     persist(pool, job).await?;
-    Ok(Outcome::Handled)
+    Ok(true)
 }
 
 async fn settle(

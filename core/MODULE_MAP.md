@@ -1182,6 +1182,8 @@ the contract, not a snapshot.
 | `tree_job/driver/catchup.rs` | A red branch catches up before it is fixed: when the feature head is not an ancestor, `red()` merges it in through the VCS queue (no fix counted). Also parks when the same tests fail twice outside the fix's diff. |
 | `tree_job/driver/catchup_tests.rs` | Test-only: the catch-up merge answering a red branch behind the feature branch (fix counter unchanged), and the repeated-red park, over a real repository and queue. |
 | `tree_job/driver/conflict.rs` | Conflict bookkeeping of a branch merge: `conflict_attempts`, `note_unclaimed_conflict` (the grace stamp) and `park_if_unclaimed` (resolve in the tree after `RESOLVER_GRACE`, else park for the owner). |
+| `tree_job/driver/fresh_gate.rs` | With `fresh_before_gate` on, brings a branch up to the last green integration tip through the VCS queue before its gate, once per sha; a predicted merge conflict or a dirty worktree skips it. |
+| `tree_job/driver/fresh_gate_tests.rs` | Test-only: the pre-gate catch-up off by config, once per master sha, waiting on a red or unjudged tip, skipping on conflict or a dirty worktree, and spending a catch-up. |
 | `tree_job/driver/gate_task.rs` | The gate task of one branch: started in its own task, at most one per `(job, branch)`, its verdict recorded under the job's lock and an ungated branch parked outside it. |
 | `tree_job/driver/red_hold.rs` | TODO: say what this file is responsible for. |
 | `tree_job/driver/red_streak.rs` | Three gate reds in a row with one failure signature (fixer runs that end with no new commit count as reds) park the branch once with a triage question (no fixer relaunch); `note` words the streak for the watchdog's dead-run question. |
