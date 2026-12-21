@@ -129,7 +129,7 @@ the policy decides what an agent may call after reading untrusted text.
 
 State is one SQLite file, `nucleos.db`, in WAL mode, opened by `core/crates/nucleos-base/src/storage.rs`.
 That module knows the mechanism only; each table is owned by one domain module that holds its own
-SQL. Schema changes are numbered migrations under `core/migrations`, embedded in the binary. Settings
+SQL. Schema changes are migrations under `core/migrations` (new ones get a timestamp id from `python scripts/new-migration.py <name>`), embedded in the binary. Settings
 documents, runs, vcs requests, verify units, tree manifests, work nodes and the feed all live there.
 
 ### The data directory

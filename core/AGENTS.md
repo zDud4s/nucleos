@@ -32,8 +32,9 @@ build against them, don't reshape them:
   the rules are the stored `autopilot` document, read from the settings snapshot (`project/rules.rs`), driven by
   `scheduler.rs` / `repo_trigger.rs`, + the `project_id` / `cwd` columns on `runs`.
   The untyped `discover_autopilot_config` this line used to name was superseded and is gone.
-- **New tables** (`feed`, `proposals`, `budget_ledger`, …) → a new numbered migration under
-  `migrations/` **and a new domain module each, owning its own SQL** (the `runs.rs` pattern) — never
+- **New tables** (`feed`, `proposals`, `budget_ledger`, …) → a new migration under
+  `migrations/` — create it with `python scripts/new-migration.py <name>` (a UTC timestamp id,
+  never `max+1`; the legacy 4-digit files keep their numbers) — **and a new domain module each, owning its own SQL** (the `runs.rs` pattern) — never
   bloat `storage.rs`, which stays table-agnostic.
 - **Data backfills** → **migrations carry DDL only; data backfills go through the background backfill
   runner with a done marker.** A migration never `UPDATE`s / `DELETE`s / `INSERT … SELECT`s existing

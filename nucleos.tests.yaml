@@ -66,6 +66,14 @@ tests:
         - scripts/gate-diff.sh
         - nucleos.tests.yaml
       command: python scripts/test-gate-impact.py
+    new-migration:
+      paths:
+        - scripts/new-migration.py
+        - scripts/test-new-migration.py
+      reads:
+        - scripts/new-migration.py
+        - scripts/test-new-migration.py
+      command: python scripts/test-new-migration.py
     gate-threads:
       paths:
         - scripts/gate_threads.py

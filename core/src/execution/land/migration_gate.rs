@@ -1,5 +1,6 @@
 //! The land gate of repeated migration numbers. A branch that adds
-//! `core/migrations/NNNN_x.sql` when the target already has a different file numbered NNNN is refused
+//! `core/migrations/NNNN_x.sql` (4 digits, or a 14-digit timestamp id) when the target already has a
+//! different file with the same version is refused
 //! with a `migration:<target>:<NNNN>` ticket, owned by whoever renumbers. Fail-open like `claim_gate`:
 //! a git or database error lets the landing through.
 
@@ -112,7 +113,7 @@ pub async fn check(
             }
         };
         parts.push(format!(
-            "branch {source} adds {branch_file} but {target} already has {} with the same number; ticket #{} `{}` is yours to renumber (the branch owner). Renumber to the next free number and land again.",
+            "branch {source} adds {branch_file} but {target} already has {} with the same number; ticket #{} `{}` is yours to renumber (the branch owner). Give it a fresh id (create it with python scripts/new-migration.py <name>) and land again.",
             collision.target_file, ticket.id, key
         ));
     }

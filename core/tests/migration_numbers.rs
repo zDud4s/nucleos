@@ -1,8 +1,10 @@
-//! Guard: no two files in `core/migrations/` share a numeric prefix.
+//! Guard: no two files in `core/migrations/` share a numeric version.
 //!
 //! Two branches can each add `0305_*.sql`; git merges them cleanly (different file names) and then
-//! sqlx fails every DB test with an opaque error. This test fails first, naming the files and the
-//! next free number. It reads only file names, so it needs no database.
+//! sqlx fails every DB test with an opaque error. This test fails first, naming the files. The
+//! prefix is the legacy 4-digit number (`0305`) or a 14-digit UTC timestamp id
+//! (`20261221103005`, from `scripts/new-migration.py`); versions compare as numbers, so `0427` and
+//! `427` collide. It reads only file names, so it needs no database.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -17,13 +19,11 @@ fn prefix(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-/// One message per prefix shared by two or more names, plus the next free number.
+/// One message per prefix shared by two or more names.
 fn collisions(names: &[String]) -> Vec<String> {
     let mut by_prefix: BTreeMap<u64, Vec<&str>> = BTreeMap::new();
-    let mut max = 0;
     for name in names {
         if let Some(p) = prefix(name) {
-            max = max.max(p);
             by_prefix.entry(p).or_default().push(name);
         }
     }
@@ -32,9 +32,27 @@ fn collisions(names: &[String]) -> Vec<String> {
         .filter(|(_, files)| files.len() > 1)
         .map(|(p, files)| {
             format!(
-                "migration number {p:04} is used by {}; renumber one (next free number: {:04})",
-                files.join(", "),
-                max + 1
+                "migration number {p:04} is used by {}; rename one with a fresh id: create it with python scripts/new-migration.py <name>",
+                files.join(", ")
+            )
+        })
+        .collect()
+}
+
+/// The highest legacy 4-digit migration number; the numbering is frozen here.
+const LEGACY_MAX: u64 = 430;
+
+/// One message per file with a 4-digit prefix above `LEGACY_MAX`.
+fn above_legacy(names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|name| {
+            let digits = name.chars().take_while(char::is_ascii_digit).count();
+            digits == 4 && prefix(name).is_some_and(|p| p > LEGACY_MAX)
+        })
+        .map(|name| {
+            format!(
+                "{name} uses the retired 4-digit numbering (frozen at {LEGACY_MAX:04}); create it with python scripts/new-migration.py <name>"
             )
         })
         .collect()
@@ -48,7 +66,7 @@ fn migrations_dir() -> Option<PathBuf> {
 }
 
 #[test]
-fn collisions_name_the_files_and_the_next_free_number() {
+fn collisions_name_the_files_and_the_generator() {
     let names: Vec<String> = [
         "0304_a.sql",
         "0305_decision_answered_obsolete.sql",
@@ -60,7 +78,22 @@ fn collisions_name_the_files_and_the_next_free_number() {
     assert_eq!(found.len(), 1);
     assert!(found[0].contains("0305_decision_answered_obsolete.sql"));
     assert!(found[0].contains("0305_proposal_culprit.sql"));
-    assert!(found[0].contains("next free number: 0306"));
+    assert!(found[0].contains("python scripts/new-migration.py <name>"));
+}
+
+#[test]
+fn timestamp_ids_are_read_and_compared_as_numbers() {
+    let distinct = ["0428_a.sql", "20261221103005_b.sql", "20261221103006_c.sql"].map(String::from);
+    assert!(collisions(&distinct).is_empty());
+
+    let same = ["20261221103005_b.sql", "20261221103005_c.sql"].map(String::from);
+    let found = collisions(&same);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].contains("20261221103005_b.sql"));
+
+    // The numeric version is what counts: `0427` and `427` are one version.
+    let padded = ["0427_a.sql", "427_b.sql"].map(String::from);
+    assert_eq!(collisions(&padded).len(), 1);
 }
 
 #[test]
@@ -70,15 +103,40 @@ fn distinct_numbers_have_no_collision() {
 }
 
 #[test]
-fn migration_numbers_are_unique() {
+fn legacy_numbering_is_frozen() {
+    let names = [
+        "0430_a.sql",
+        "0431_b.sql",
+        "20261221103005_c.sql",
+        "0001_d.sql",
+        "9999_notes.txt",
+    ]
+    .map(String::from);
+    let found = above_legacy(&names);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].contains("0431_b.sql"));
+    assert!(found[0].contains("python scripts/new-migration.py <name>"));
+}
+
+fn real_names() -> Vec<String> {
     let Some(dir) = migrations_dir() else {
         panic!("no migrations/ directory found above the working directory");
     };
-    let names: Vec<String> = fs::read_dir(&dir)
+    fs::read_dir(&dir)
         .expect("migrations/ should be readable")
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
-        .collect();
-    let found = collisions(&names);
+        .collect()
+}
+
+#[test]
+fn migration_numbers_are_unique() {
+    let found = collisions(&real_names());
+    assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+#[test]
+fn no_new_migration_uses_the_legacy_numbering() {
+    let found = above_legacy(&real_names());
     assert!(found.is_empty(), "{}", found.join("\n"));
 }

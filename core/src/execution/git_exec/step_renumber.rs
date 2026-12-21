@@ -481,6 +481,8 @@ mod tests {
         assert_eq!(pattern.parts("0042_add.sql"), Some((42, 0..4)));
         assert_eq!(pattern.parts("42_add.sql"), None);
         assert_eq!(pattern.parts("0042_add.txt"), None);
+        // A 14-digit timestamp id is not a `{N:4}` number: it is never a candidate or occupied.
+        assert_eq!(pattern.parts("20261221103005_add.sql"), None);
         let prefixed = NumberPattern::parse("v{N:2}-*.md").expect("pattern");
         assert_eq!(prefixed.parts("v07-notes.md"), Some((7, 1..3)));
     }

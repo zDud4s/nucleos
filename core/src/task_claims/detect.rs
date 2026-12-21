@@ -3,17 +3,18 @@
 /// Two migration files that carry the same number under different names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Collision {
-    /// The four digits shared by both files.
+    /// The digits (4, or 14 for a timestamp id) shared by both files.
     pub number: String,
     pub branch_file: String,
     pub target_file: String,
 }
 
-/// The `NNNN` of a migration file name (`^\d{4}_`), if it has one.
+/// The version of a migration file name (`^\d{4}_` legacy number or `^\d{14}_` timestamp id), if it
+/// has one.
 fn number_of(name: &str) -> Option<&str> {
-    let prefix = name.get(..4)?;
-    let underscore = name.as_bytes().get(4)?;
-    (prefix.bytes().all(|b| b.is_ascii_digit()) && *underscore == b'_').then_some(prefix)
+    let digits = name.bytes().take_while(u8::is_ascii_digit).count();
+    let underscore = name.as_bytes().get(digits)?;
+    (matches!(digits, 4 | 14) && *underscore == b'_').then(|| &name[..digits])
 }
 
 /// The numbers used by one file on the branch and a DIFFERENT file on the target. File NAMES, not
@@ -83,6 +84,15 @@ mod tests {
     fn a_file_only_on_one_side_is_not_a_collision() {
         assert!(colliding_numbers(&names(&["0275_a.sql"]), &names(&["0276_new.sql"])).is_empty());
         assert!(colliding_numbers(&names(&["0276_new.sql"]), &names(&["0275_a.sql"])).is_empty());
+    }
+
+    #[test]
+    fn a_timestamp_id_collides_only_with_the_same_id() {
+        let target = names(&["0428_a.sql", "20261221103005_t.sql"]);
+        assert!(colliding_numbers(&target, &names(&["20261221103006_b.sql"])).is_empty());
+        let found = colliding_numbers(&target, &names(&["20261221103005_b.sql"]));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].number, "20261221103005");
     }
 
     #[test]

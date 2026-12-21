@@ -76,7 +76,7 @@ pub(super) fn check_leaf_diff(
     }
     if !duplicates.is_empty() {
         reasons.push(format!(
-            "it adds a migration whose number the parent already has: {}. Renumber it to the next free number under core/migrations",
+            "it adds a migration whose number the parent already has: {}. Give it a fresh id: create it with python scripts/new-migration.py <name>",
             duplicates.join(", ")
         ));
     }
@@ -721,7 +721,17 @@ mod tests {
         let parent = s(&["core/migrations/0302_theirs.sql"]);
         let reason = check_leaf_diff(&owned(), &changed, &parent).unwrap_err();
         assert!(reason.contains("0302_mine.sql"), "{reason}");
-        assert!(reason.contains("next free number"), "{reason}");
+        assert!(reason.contains("scripts/new-migration.py"), "{reason}");
+    }
+
+    #[test]
+    fn a_timestamp_migration_is_new_and_never_a_duplicate() {
+        let changed = s(&["core/migrations/20261221103005_mine.sql"]);
+        let parent = s(&["core/migrations/0428_theirs.sql"]);
+        assert!(check_leaf_diff(&owned(), &changed, &parent).is_ok());
+        let clash = s(&["core/migrations/20261221103005_theirs.sql"]);
+        let reason = check_leaf_diff(&owned(), &changed, &clash).unwrap_err();
+        assert!(reason.contains("20261221103005_mine.sql"), "{reason}");
     }
 
     #[test]

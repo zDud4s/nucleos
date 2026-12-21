@@ -11,7 +11,7 @@
 //! | `file:<path>` | a bug localised in a file |
 //! | `spec-item:<spec>#<n>` | an item of a spec checklist |
 //! | `topic:<slug>` | last resort |
-//! | `migration:<target>:<NNNN>` | two files with one migration number (daemon only) |
+//! | `migration:<target>:<NNNN>` | two files with one migration number, 4 or 14 digits (daemon only) |
 //! | `fmt:<target>:<crate>` | red formatting on the target (daemon only) |
 //! | `conflict:<source>-><target>` | a branch that no longer merges (daemon only) |
 //! | `direct-write:<target>` | the target advanced outside the queue (daemon only) |
@@ -189,7 +189,8 @@ pub fn normalize(raw: &str, project_root: &Path) -> Result<TaskKey, KeyError> {
                 .rsplit_once(':')
                 .ok_or_else(|| malformed("migration", SHAPE))?;
             let target = target.trim();
-            let number: u32 = number
+            // u64: a 14-digit timestamp id does not fit a u32.
+            let number: u64 = number
                 .trim()
                 .parse()
                 .map_err(|_| malformed("migration", SHAPE))?;
@@ -479,6 +480,10 @@ mod tests {
         assert_eq!(
             key("MIGRATION: master : 276").unwrap(),
             "migration:master:0276"
+        );
+        assert_eq!(
+            key("migration:master:20261221103005").unwrap(),
+            "migration:master:20261221103005"
         );
         assert_eq!(key("fmt:master:Core").unwrap(), "fmt:master:core");
         assert_eq!(
