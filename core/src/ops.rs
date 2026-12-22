@@ -28,6 +28,8 @@
 pub mod heavy;
 pub mod hub;
 pub mod machine;
+pub mod machine_answers;
+pub mod postgate_strip;
 mod route;
 pub mod snapshot;
 pub mod waiting;

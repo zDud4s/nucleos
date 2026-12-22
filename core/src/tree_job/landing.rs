@@ -281,11 +281,14 @@ pub fn apply_gate_verdict(
             json!({"at": at, "verdict": "green", "exit": 0}),
         ),
         ScopeVerdict::Measured(GateOutcome::Failed { exit_code, output }) => {
+            let failed = super::gate_summary::failed_tests(output);
+            // `failed_count` is the structured number the metro reads, so it never counts text.
             let mut entry = json!({"at": at, "verdict": "red", "exit": exit_code,
                    "log_tail": tail(output),
                    "failures": super::gate_summary::failure_digest(output),
                    "passed": super::gate_summary::passed_tests(output),
-                   "failed_tests": super::gate_summary::failed_tests(output)});
+                   "failed_count": failed.len(),
+                   "failed_tests": failed});
             // What the park reads, so it does not parse the text again; absent when the output
             // names nothing recognisable.
             let failure = super::gate_summary::parse_gate_failure(output);
@@ -1593,6 +1596,22 @@ mod tests {
                     .contains("boom at the end")
             );
         }
+    }
+
+    #[test]
+    fn a_red_gate_entry_carries_the_structured_failed_count() {
+        let mut branch = branch_at("api", "building");
+        let verdict = ScopeVerdict::Measured(GateOutcome::Failed {
+            exit_code: 101,
+            output: "test a::one ... FAILED\ntest a::two ... FAILED\ntest a::ok ... ok\n"
+                .to_owned(),
+        });
+
+        apply_gate_verdict(&mut branch, &verdict).unwrap();
+
+        let entry = &branch.gates[0];
+        let listed = entry["failed_tests"].as_array().unwrap().len();
+        assert_eq!(entry["failed_count"], listed);
     }
 
     /// `apply_transition` refuses `green` to `green` and `red` to `red`, and a repeated verdict is

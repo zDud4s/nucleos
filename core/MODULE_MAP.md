@@ -917,6 +917,8 @@ the contract, not a snapshot.
 | `ops/heavy.rs` | `heavy.py status --json` run through `python` with a timeout, behind `HeavyCache` (3 s TTL, single-flight, failures cached too). Finds the script as the capacity probe does. |
 | `ops/hub.rs` | `OpsHub`: the single task behind `GET /ops/live`, started by the first subscriber and stopped by the last. It publishes `state_transitions` rows by `seq`; a new client replays from `since` or gets a snapshot, and one that fell behind gets a fresh snapshot. |
 | `ops/machine.rs` | TODO: say what this file is responsible for. |
+| `ops/machine_answers.rs` | Who answered when a machine did: folds `decisions.origin` and `chat_asks.answered_by` into judge / auto_default / auto_resolve / selector, newest first; people are not listed. |
+| `ops/postgate_strip.rs` | The post-merge commit strip (data for the postgate strip): per project last green, red since, running and tip shas, with `covered_sha` and `held_note` kept apart and bisection probes as green / red / inconclusive. |
 | `ops/route.rs` | `GET /ops/live[?since=]` (NDJSON pumped through an in-memory pipe, 15 s heartbeat), `GET /ops/snapshot`, `GET /ops/heavy` (503 when `heavy.py` cannot answer). The hub and the cache hang off the router as an `Extension`. Admin-only for remote devices. |
 | `ops/snapshot.rs` | The one-transaction aggregate for the journey diagram: count, oldest age and items per stage from runs, jobs, tree branches, vcs_requests, postgate_state and task_claims, with a one-word cause for stopped items. |
 | `ops/waiting.rs` | What waits on a person, the five families each counted once, listed for `GET /waiting/*` and the `waiting` stage of `GET /ops/snapshot`. |
