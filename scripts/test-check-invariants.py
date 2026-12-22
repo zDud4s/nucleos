@@ -349,6 +349,20 @@ class TxIo(unittest.TestCase):
             self.assertEqual(len(ci.tx_io_problems(root)), 1)
 
 
+class ConflictBlocks(unittest.TestCase):
+    def test_a_whole_block_is_found(self):
+        self.assertTrue(ci.has_conflict_block("a\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> topic\nb\n"))
+
+    def test_a_lone_marker_or_underline_is_not(self):
+        self.assertFalse(ci.has_conflict_block("Title\n=======\n"))
+        self.assertFalse(ci.has_conflict_block("x\n>>>>>>> theirs\n"))
+        self.assertFalse(ci.has_conflict_block("    <<<<<<< ours\n=======\n>>>>>>> t\n"))
+
+    def test_a_clean_tree_outside_git_fails_open(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(ci.conflict_marker_problems(root), [])
+
+
 class RealRepo(unittest.TestCase):
     def test_this_checkout_passes(self):
         out = io.StringIO()

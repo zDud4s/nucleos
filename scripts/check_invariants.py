@@ -22,6 +22,7 @@ Exit 0 = OK. Exit 1 = one line per violation, each ending with the fix.
 """
 
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -634,6 +635,46 @@ def bare_bash_problems(root):
     return problems
 
 
+CONFLICT_SCAN_SUFFIXES = {
+    ".rs", ".go", ".py", ".ts", ".tsx", ".js", ".mjs", ".json", ".toml", ".yml", ".yaml",
+    ".sql", ".sh", ".ps1", ".css", ".html",
+}
+
+
+def has_conflict_block(text):
+    """True when the text holds a whole conflict block: a line starting `<<<<<<<`, later a line that
+    is exactly `=======`, later a line starting `>>>>>>>`. A lone marker literal (a test fixture, a
+    doc underline) is not a block; the daemon's merge scan (`git_exec/marker_scan.rs`) uses the same rule."""
+    seen = 0
+    for line in text.splitlines():
+        if seen == 0 and line.startswith("<<<<<<<"):
+            seen = 1
+        elif seen == 1 and line.rstrip() == "=======":
+            seen = 2
+        elif seen == 2 and line.startswith(">>>>>>>"):
+            return True
+    return False
+
+
+def conflict_marker_problems(root):
+    """No tracked source file may hold a whole conflict block: a merge resolved by committing the
+    markers breaks the build far from where it happened. Fails open outside a git checkout."""
+    try:
+        listing = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z"], capture_output=True, check=True, timeout=60
+        ).stdout.decode("utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return []
+    problems = []
+    for rel in filter(None, listing.split("\0")):
+        path = Path(root) / rel
+        if path.suffix not in CONFLICT_SCAN_SUFFIXES or not path.is_file():
+            continue
+        if has_conflict_block(path.read_text(encoding="utf-8", errors="replace")):
+            problems.append(f"{rel}: holds a whole conflict block (<<<<<<< ... ======= ... >>>>>>>): resolve the merge and remove the markers")
+    return problems
+
+
 def main(root=ROOT):
     core = Path(root) / "core"
     problems = (
@@ -645,6 +686,7 @@ def main(root=ROOT):
         + retried_write_problems(root)
         + data_migration_problems(root)
         + bare_bash_problems(root)
+        + conflict_marker_problems(root)
     )
     for problem in problems:
         print(problem)
