@@ -1067,6 +1067,7 @@ the contract, not a snapshot.
 | `spec_backlog/audit/evidence.rs` | The audit by evidence: the gate proves named test criteria, uncited or refuted ones go back to the tree for a bounded number of rounds, the rest reach the reviewer. |
 | `spec_backlog/audit/evidence_tests.rs` | Tests of the evidence audit: gate proof, evidence rounds, citations that must exist, the legacy path. |
 | `spec_backlog/audit_memo.rs` | Runs an audit once per: the persisted audit record of that pair is returned without verify or reviewer; a held audit is never recorded. |
+| `spec_backlog/audit_outcome.rs` | What an audit report says about a finish's next step: whether verify measured nothing, the owner reason of an inconclusive audit, and whether doubt alone keeps a spec from done. |
 | `spec_backlog/backoff.rs` | The sweep's per-project backoff after a failed finish pass, on `backoff_store` (kind `spec_backlog`, key project id): 60 s doubling to 1 h, so a restart keeps it. |
 | `spec_backlog/cancel.rs` | Cancelling a finish and lifting the cancel on a new request; re-exported by `finish`. |
 | `spec_backlog/criteria.rs` | Validation of what the extraction agent returns: a spec's kind, criteria, dependencies and open questions. |
@@ -1076,6 +1077,8 @@ the contract, not a snapshot.
 | `spec_backlog/estado.rs` | A spec's `Estado:` line, generated from the database (owner decision (a), migration 0304): the line left out of `content_sha`, its pure rewrite, the landing recorded on a landed tree's specs and the line written from that record. |
 | `spec_backlog/extract.rs` | Criteria extraction over registered, immutable spec files. |
 | `spec_backlog/finish.rs` | Finishing the backlog: one tree per spec, in dependency order, audited as each tree closes. |
+| `spec_backlog/finish_claim.rs` | The per-project claim (`claim_project`, `FinishClaim`) that keeps two finishes from deciding for one project at once; re-exported by `finish`. |
+| `spec_backlog/finish_feed.rs` | The feed lines a finish writes: one per spec that ended, and the line for a finish that could not run; `announce_failure` is re-exported by `finish`. |
 | `spec_backlog/gate.rs` | Overlapping finish passes (#587): the project claim given back while a pass waits, the per-spec drive lock, the queue of single-spec requests (`spec_finish_spec_intents`) and the bound on transient tree-resume failures. |
 | `spec_backlog/gate_tests.rs` | Tests of overlapping finish passes, queued single-spec requests and resume retries. |
 | `spec_backlog/http.rs` | HTTP routes for the spec backlog. |
@@ -1088,6 +1091,7 @@ the contract, not a snapshot.
 | `spec_backlog/rekey_tests.rs` | Tests of the re-key of legacy backlog items: move, collisions with and without children, idempotency and claims. |
 | `spec_backlog/review.rs` | The independent reviewer of a spec's criteria: the files or cited ranges it is shown under size caps, its prompts, and reading its JSON answer back. |
 | `spec_backlog/scan.rs` | Discovery of spec files, which are read-only inputs to the backlog. |
+| `spec_backlog/scope_ticket.rs` | The stored scope ticket of an audit waiting on verify (`spec_scope_tickets`): what it was submitted for, reuse of a matching one, and settling a poll of it. |
 | `spec_backlog/stale_park_landed.rs` | The triage rule `stale_park_landed`: closes (`tree_work_landed`) the open `stale-park-*` decision of a tree whose feature branch is already an ancestor of the integration branch; any doubt leaves it open. Run by `triage_rules::run_rules`. |
 | `spec_backlog/store.rs` | The spec backlog's storage: reads and writes over the registry tables and the owner's decisions. |
 | `spec_backlog/stuck_audit.rs` | `reaudit_if_stuck`: before `finish` waits on an adopted tree that is stuck, audits its spec again (no `last_audited_sha` shortcut); a clean `Done` supersedes the tree and says so in the feed (`spec_tree_superseded`), anything else leaves the wait as it was. |

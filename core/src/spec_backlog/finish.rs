@@ -16,7 +16,6 @@ use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Mutex, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -24,13 +23,17 @@ use rand::RngExt;
 use sqlx::SqlitePool;
 
 use super::audit::{AuditReport, SpecLineage};
+use super::audit_outcome::{inconclusive_reason, only_doubts_left, unmeasured_inconclusive};
 pub use super::cancel::{CancelReport, CancelTarget, cancel_finish, lift_cancel};
 use super::deps::{Cycle, topological_order};
+pub use super::finish_claim::{FinishClaim, claim_project};
+use super::finish_feed::announce;
+pub use super::finish_feed::announce_failure;
 use super::gate;
-use super::model::{CriterionStatus, Spec, SpecKind, SpecStatus};
+use super::model::{Spec, SpecKind, SpecStatus};
 use super::scan::ScanRoots;
 use super::store::{self, StoreError};
-use super::verdict::{NotDoneReason, Verdict, VerifyState};
+use super::verdict::{Verdict, VerifyState};
 use crate::work_nodes::sets_overlap;
 
 /// Which specs to finish.
@@ -544,45 +547,6 @@ async fn goal_for(
     Ok(goal)
 }
 
-/// An inconclusive audit whose verify measured nothing: a retry, not an owner matter.
-fn unmeasured_inconclusive(report: &AuditReport) -> bool {
-    report.verify == VerifyState::Unknown && matches!(report.verdict, Verdict::Inconclusive(_))
-}
-
-/// The `needs_owner` reason of a spec whose audit is inconclusive.
-fn inconclusive_reason(report: &AuditReport) -> String {
-    format!(
-        "the audit is inconclusive ({:?}): every unsettled criterion is in doubt, so no tree is \
-         opened; the owner decides whether the spec is done",
-        report.verdict
-    )
-}
-
-/// How many criteria are in doubt when doubt is all that keeps the spec from done.
-///
-/// Another tree cannot settle a doubt, so a round is only worth paying for when a criterion is
-/// unmet (or still unreviewed) or verify is red. `None` means another round is warranted.
-fn only_doubts_left(report: &AuditReport) -> Option<usize> {
-    if report.verify == VerifyState::Red {
-        return None;
-    }
-    let Verdict::NotDone(reasons) = &report.verdict else {
-        return None;
-    };
-    let mut doubts = 0;
-    for reason in reasons {
-        match reason {
-            NotDoneReason::VerifyNotGreen => {}
-            NotDoneReason::Unresolved {
-                status: CriterionStatus::Doubt,
-                ..
-            } => doubts += 1,
-            _ => return None,
-        }
-    }
-    (doubts > 0).then_some(doubts)
-}
-
 /// Waits on the tries of one tree wait that may hit infrastructure before the spec is parked (spec G2).
 const INFRA_WAIT_ATTEMPTS: u32 = 4;
 /// The first pause between those tries; each next one is three times longer (5 s, 15 s, 45 s).
@@ -937,7 +901,7 @@ pub async fn finish_with<'a>(
         // An extracted spec whose audit waits on a stored scope ticket is prepared again to poll it.
         let needs_prepare = match spec.status {
             SpecStatus::Discovered | SpecStatus::Extracting => true,
-            SpecStatus::Extracted => super::daemon::has_scope_ticket(pool, &spec.id)
+            SpecStatus::Extracted => super::scope_ticket::has_scope_ticket(pool, &spec.id)
                 .await
                 .unwrap_or(false),
             _ => false,
@@ -1288,99 +1252,6 @@ pub async fn finish_with<'a>(
     }
     announce(pool, &report).await;
     Ok(report)
-}
-
-/// Says on the feed how each spec ended in this run; one line per spec, none for a spec that was
-/// already done. A feed that cannot be written to only warns: the finish itself is not undone.
-async fn announce(pool: &SqlitePool, report: &FinishReport) {
-    let ended = report.done.iter().map(|id| (id, "spec_done")).chain(
-        report
-            .needs_owner
-            .iter()
-            .chain(&report.refused)
-            .chain(&report.blocked)
-            .map(|id| (id, "spec_blocked")),
-    );
-    for (id, kind) in ended {
-        let spec = match store::get_spec(pool, id).await {
-            Ok(spec) => spec,
-            Err(error) => {
-                tracing::warn!(%error, spec_id = %id, "could not read a spec to announce it");
-                None
-            }
-        };
-        let title = spec
-            .as_ref()
-            .map_or(id.as_str(), |spec| spec.title.as_str());
-        let summary = if kind == "spec_done" {
-            format!("Spec done: {title}")
-        } else {
-            let reason = if report.refused.contains(id) {
-                "its branch is the integration branch, so no tree was started".to_owned()
-            } else {
-                spec.as_ref()
-                    .and_then(|spec| spec.status_reason.clone())
-                    .unwrap_or_else(|| "it did not finish".to_owned())
-            };
-            format!("Spec not finished: {title} ({reason})")
-        };
-        post_feed(pool, kind, &summary, id).await;
-    }
-}
-
-/// One feed line; a failure only warns.
-async fn post_feed(pool: &SqlitePool, kind: &str, summary: &str, subject: &str) {
-    let result = sqlx::query(
-        "INSERT INTO feed (kind, summary, run_id, subject, created_at) VALUES (?, ?, NULL, ?, ?)",
-    )
-    .bind(kind)
-    .bind(summary)
-    .bind(subject)
-    .bind(chrono::Utc::now().to_rfc3339())
-    .execute(pool)
-    .await;
-    if let Err(error) = result {
-        tracing::warn!(%error, kind, "could not write a spec feed line");
-    }
-}
-
-/// Writes the feed line the owner sees when a finish could not even run.
-pub async fn announce_failure(pool: &SqlitePool, subject: &str, error: &str) {
-    post_feed(pool, "spec_blocked", error, subject).await;
-}
-
-/// Projects with a finish deciding what to do in this process; a pass that only waits on its trees
-/// holds no claim (`gate`).
-static CLAIMS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-
-/// Held while a finish decides for a project; released on drop.
-#[derive(Debug)]
-pub struct FinishClaim {
-    project_id: String,
-}
-
-impl FinishClaim {
-    pub(super) fn project_id(&self) -> &str {
-        &self.project_id
-    }
-}
-
-impl Drop for FinishClaim {
-    fn drop(&mut self) {
-        // A poisoned lock still holds a valid set: take it and release the claim.
-        CLAIMS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.project_id);
-    }
-}
-
-/// Claims a project for one finish; `None` when one is already running.
-pub fn claim_project(project_id: &str) -> Option<FinishClaim> {
-    let mut claims = CLAIMS.lock().unwrap_or_else(PoisonError::into_inner);
-    claims.insert(project_id.to_owned()).then(|| FinishClaim {
-        project_id: project_id.to_owned(),
-    })
 }
 
 #[cfg(test)]
