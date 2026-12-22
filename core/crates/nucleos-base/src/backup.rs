@@ -526,7 +526,18 @@ async fn compact_database(
 
     // `VACUUM` is atomic, so a failure leaves the database as it was and this run's copy is only
     // dead weight: remove it, or every failed retry would leave another full-size file behind.
-    if let Err(error) = sqlx::query(vacuum).execute(pool).await {
+    // SQLite changes `auto_vacuum` from NONE to INCREMENTAL only when the pragma is set on the
+    // connection that runs the `VACUUM`, so both go through the same single connection.
+    let mut connection = pool.acquire().await?;
+    let switched = sqlx::query("PRAGMA auto_vacuum = INCREMENTAL")
+        .execute(&mut *connection)
+        .await;
+    let vacuumed = match switched {
+        Ok(_) => sqlx::query(vacuum).execute(&mut *connection).await,
+        Err(error) => Err(error),
+    };
+    drop(connection);
+    if let Err(error) = vacuumed {
         let _ = remove_if_exists(&safety_path);
         return Err(BackupError::Database(error));
     }
@@ -1396,6 +1407,28 @@ mod tests {
                 .is_none(),
             "with no marker there is nothing to do"
         );
+    }
+
+    #[tokio::test]
+    async fn a_compaction_switches_the_file_to_incremental_auto_vacuum() {
+        let db = TempDb::new().await;
+        let db_path = db.path().join("nucleos.db");
+        seed_free_pages(&db.pool, 40).await;
+        stage_compaction(&db.pool).await.unwrap();
+        db.pool.close().await;
+
+        apply_pending_compaction(&db_path, |_| Ok(u64::MAX))
+            .await
+            .unwrap()
+            .expect("a compaction was pending");
+
+        let pool = open_read_only(&db_path).await;
+        let mode: i64 = sqlx::query_scalar("PRAGMA auto_vacuum")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        assert_eq!(mode, 2, "2 is INCREMENTAL");
     }
 
     #[tokio::test]
