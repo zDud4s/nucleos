@@ -1054,6 +1054,15 @@ the contract, not a snapshot.
 | `sidecar.rs` | Generic sidecar supervisor (spawn/wait/restart), reusable for any Go sidecar. Owns the process-global registry of what it last saw of each child, which `GET /sidecars` lists and `health.rs` grades from. Reports the OS `ErrorKind`, never a `FailureCategory`. |
 | `source_scan.rs` | Where the core's Rust sources live, for the tests that scan them: `source_roots()` (`core/src` plus each `core/crates/*/src`), `rust_files()` / `top_level_rust_files()` and `is_top_level`. Compiled only for tests and the `testkit` feature. |
 | `spec_backlog/accept.rs` | The one path an owner's answer takes (`answer_one`, shared with `POST /decisions/{id}`) and `POST /decisions/accept-proposals`, which answers every open decision of one subject or id list with its proposed answer. |
+| `spec_backlog/answer_check/decide.rs` | The safety gate: `verify_quote` (whitespace-normalised substring, >= 20 useful chars), `section_hash`, and `decide`, which closes only on `ANSWERED` + high + verified quote; `SUPERSEDED` only proposes. |
+| `spec_backlog/answer_check/eval_tests.rs` | Test-only precision eval over the hand-labelled resource-manager questions with stubbed classifiers and a lexical baseline. |
+| `spec_backlog/answer_check/mod.rs` | Answer check (rules 2 and 4): `check_question` classifies one spec question with a `Classifier` and returns a `Checked` (`Decision` Close/Propose/Leave); every failure leaves the question open. |
+| `spec_backlog/answer_check/request.rs` | The haiku classifier request (one question, strict JSON schema) and `parse_reply`, where anything out of schema is `UNSURE`. |
+| `spec_backlog/answer_check/sections.rs` | Splits a spec by `##`/`###`, scores sections by lexical overlap with the question and keeps the top 3 under a 6000-char cap; no overlap means no model call. |
+| `spec_backlog/answer_check/settings.rs` | Shadow/live mode, per-spec cap (60) and daily call cap (`CallBudget`) of the answer check. |
+| `spec_backlog/answered_in_spec.rs` | Wires the answer check into the backlog: rule 2 (classify the open questions of a spec the scan marked changed; shadow/live), rule 4 (check a question before it is published), and the phase switches in `answer_check_settings`. |
+| `spec_backlog/answered_in_spec_host.rs` | The daemon's `AnswerHost`: the no-tools model call, the spec file read and the shared daily call budget. |
+| `spec_backlog/answered_in_spec_tests.rs` | Tests of the answer-check wiring: rule 2 phases, caps, reopen hash gate, idempotence, and rule 4 outcomes. |
 | `spec_backlog/audit.rs` | Independent review and verification of extracted specs. |
 | `spec_backlog/audit/evidence.rs` | The audit by evidence: the gate proves named test criteria, uncited or refuted ones go back to the tree for a bounded number of rounds, the rest reach the reviewer. |
 | `spec_backlog/audit/evidence_tests.rs` | Tests of the evidence audit: gate proof, evidence rounds, citations that must exist, the legacy path. |

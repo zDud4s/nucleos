@@ -480,7 +480,14 @@ struct TriageRunRequest {
 async fn post_triage_rules_run(State(state): State<AppState>, body: axum::body::Bytes) -> Answer {
     // An empty or null body is the plain run.
     let request: TriageRunRequest = serde_json::from_slice(&body).unwrap_or_default();
-    match crate::spec_backlog::triage_rules::run_rules(&state.pool, request.backlog_cleanup).await {
+    let host = crate::spec_backlog::answered_in_spec_host::DaemonAnswerHost::new(&state);
+    match crate::spec_backlog::triage_rules::run_rules_with(
+        &state.pool,
+        request.backlog_cleanup,
+        Some(&host),
+    )
+    .await
+    {
         Ok(report) => (StatusCode::OK, Json(json!(report))),
         Err(error) => failed("could not run the triage rules", error),
     }

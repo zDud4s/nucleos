@@ -2,6 +2,11 @@
 
 mod accept;
 pub(crate) use accept::{AnswerError, accept_ids, answer_one};
+pub mod answer_check;
+pub mod answered_in_spec;
+pub mod answered_in_spec_host;
+#[cfg(test)]
+mod answered_in_spec_tests;
 pub mod audit;
 mod audit_memo;
 mod backoff;

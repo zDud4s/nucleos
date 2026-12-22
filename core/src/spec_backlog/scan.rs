@@ -185,7 +185,10 @@ pub async fn scan(
         match previous {
             None => report.new += 1,
             Some(old) if old.content_sha == sha => report.unchanged += 1,
-            Some(_) => report.changed += 1,
+            Some(_) => {
+                report.changed += 1;
+                super::answered_in_spec::mark_pending(pool, &spec.id).await?;
+            }
         }
         report.specs.push(spec);
     }

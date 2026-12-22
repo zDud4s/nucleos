@@ -19,6 +19,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
+use super::answered_in_spec::{self, AnswerHost};
 use super::dep_path;
 use super::model::SpecStatus;
 use super::orphan_decision;
@@ -41,6 +42,7 @@ pub enum Reason {
     BranchDropped,
     TreeWorkLanded,
     OrphanDecision,
+    AnsweredInSpec,
 }
 
 impl Reason {
@@ -58,6 +60,7 @@ impl Reason {
             Reason::BranchDropped => "branch_dropped",
             Reason::TreeWorkLanded => "tree_work_landed",
             Reason::OrphanDecision => "orphan_decision",
+            Reason::AnsweredInSpec => "answered_in_spec",
         }
     }
 
@@ -282,6 +285,16 @@ pub async fn close_questions_of_spec(
 /// One pass of every rule. Idempotent: a second pass over the same rows closes nothing. With
 /// `backlog_cleanup`, decisions with no stored cause are also classified from their text.
 pub async fn run_rules(pool: &SqlitePool, backlog_cleanup: bool) -> Result<RunReport, StoreError> {
+    run_rules_with(pool, backlog_cleanup, None).await
+}
+
+/// `run_rules` with a host for rule 2 (answered in the spec): without one, the specs marked "to
+/// classify" keep their mark and no model is called.
+pub async fn run_rules_with(
+    pool: &SqlitePool,
+    backlog_cleanup: bool,
+    host: Option<&dyn AnswerHost>,
+) -> Result<RunReport, StoreError> {
     let mut report = RunReport {
         run_id: new_run_id(),
         ..RunReport::default()
@@ -289,6 +302,9 @@ pub async fn run_rules(pool: &SqlitePool, backlog_cleanup: bool) -> Result<RunRe
     close_questions_of_finished_specs(pool, &mut report).await?;
     dep_path::close_resolved(pool, &mut report).await?;
     dedup_questions(pool, &mut report).await?;
+    if let Some(host) = host {
+        answered_in_spec::classify_marked(pool, host, &mut report).await?;
+    }
     if has_decisions(pool).await? {
         for _ in 0..branch_dropped::close_dropped(pool, &report.run_id).await? {
             report.closed(Reason::BranchDropped);
