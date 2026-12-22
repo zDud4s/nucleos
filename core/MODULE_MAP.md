@@ -1197,6 +1197,7 @@ the contract, not a snapshot.
 | `tree_job/decision_triage_engine.rs` | TODO: say what this file is responsible for. |
 | `tree_job/decision_triage_tests.rs` | TODO: say what this file is responsible for. |
 | `tree_job/decisions.rs` | Parking a branch on an owner decision (`park`), resuming it on the answer (`answer`, state only; call `open::answer_and_relaunch` to also restart the node), and the decision list. `ask_ownerless` opens a decision tied to no tree job. |
+| `tree_job/decisions_backfill.rs` | Background fill of `decisions.created_at` (copies `at` into unanswered rows that predate the column), registered with `backfill::register`. |
 | `tree_job/decisions_page.rs` | TODO: say what this file is responsible for. |
 | `tree_job/decisions_view.rs` | The open decisions of a tree as `GET /trees/{id}` shows them: each parked branch's question (and last run) put into the manifest, and the open decisions listed. |
 | `tree_job/docs_paths.rs` | The rules of a docs branch: the paths it may write under the state dir's specs, spikes, plans and notes folders and the states it may end in. No database. |

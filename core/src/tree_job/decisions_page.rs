@@ -58,7 +58,7 @@ pub async fn page_by_class(
     };
     let sql = format!(
         "SELECT id, tree_id, node_id, question, answer, origin, at, status, triage_class, \
-         proposed_answer FROM decisions \
+         proposed_answer, created_at, answered_at FROM decisions \
          {filter}ORDER BY at DESC, id DESC LIMIT ?"
     );
     // Audited: `sql` is built only from the literal fragments above; every value is bound.

@@ -45,6 +45,7 @@ pub struct Decision {
     pub answer: Option<String>,
     pub origin: Option<String>,
     /// RFC 3339 text: the time of the question until there is an answer, then of the answer.
+    /// Use `created_at` for when the question was opened.
     pub at: String,
     pub status: String,
     /// The class a triage run gave it (`noise`, `technical`, `owner`, or `unclassified`); `None`
@@ -54,6 +55,13 @@ pub struct Decision {
     /// What the triage run proposed. Only ever a proposal: nothing applies it.
     #[sqlx(default)]
     pub proposed_answer: Option<String>,
+    /// RFC 3339 text: when the question was opened; an answer never changes it. `None` for a row
+    /// answered before the column existed.
+    #[sqlx(default)]
+    pub created_at: Option<String>,
+    /// RFC 3339 text: when it was answered; `None` while open. Who answered is `origin`.
+    #[sqlx(default)]
+    pub answered_at: Option<String>,
 }
 
 /// Origins that never stand for the owner: the row's own default until somebody answers, and the
@@ -193,7 +201,7 @@ macro_rules! select_decisions {
     ($tail:literal) => {
         concat!(
             "SELECT id, tree_id, node_id, question, answer, origin, at, status, triage_class, \
-             proposed_answer FROM decisions ",
+             proposed_answer, created_at, answered_at FROM decisions ",
             $tail
         )
     };
@@ -297,6 +305,7 @@ async fn park_inner(
         }
         None => None,
     };
+    let opened = now();
     let decision = Decision {
         id: reused.clone().unwrap_or_else(new_id),
         tree_id: Some(tree_id.to_owned()),
@@ -304,10 +313,12 @@ async fn park_inner(
         question: question.to_owned(),
         answer: None,
         origin: Some(ORIGIN_AGENT.to_owned()),
-        at: now(),
+        at: opened.clone(),
         status: STATUS_OPEN.to_owned(),
         triage_class: None,
         proposed_answer: None,
+        created_at: Some(opened),
+        answered_at: None,
     };
     branch.park = Some(json!({ "prev_state": prev_state, "decision_id": decision.id }));
     // The tail is the wording of `work_nodes::feed_line`, whose `blocked` lines this one joins.
@@ -322,13 +333,14 @@ async fn park_inner(
     if reused.is_some() {
         sqlx::query(
             "UPDATE decisions SET question = ?, answer = NULL, origin = ?, at = ?, status = ?,
-                                  payload = ?
+                                  created_at = ?, answered_at = NULL, payload = ?
              WHERE id = ?",
         )
         .bind(&decision.question)
         .bind(&decision.origin)
         .bind(&decision.at)
         .bind(&decision.status)
+        .bind(&decision.created_at)
         .bind(payload)
         .bind(&decision.id)
         .execute(&mut *tx)
@@ -453,6 +465,7 @@ async fn ask_pending_inner(
     if let Some(twin) = open_twin(pool, tree_id, node_id, question).await? {
         return Ok(twin);
     }
+    let opened = now();
     let decision = Decision {
         id: id.to_owned(),
         tree_id: Some(tree_id.to_owned()),
@@ -460,10 +473,12 @@ async fn ask_pending_inner(
         question: question.to_owned(),
         answer: None,
         origin: Some(ORIGIN_AGENT.to_owned()),
-        at: now(),
+        at: opened.clone(),
         status: STATUS_OPEN.to_owned(),
         triage_class: None,
         proposed_answer: None,
+        created_at: Some(opened),
+        answered_at: None,
     };
     let line = format!(
         "{}: waiting — node {node_id}, decision {} — {question}",
@@ -533,6 +548,7 @@ async fn ask_ownerless_inner(
     question: &str,
     payload: Option<&str>,
 ) -> Result<Decision, DecisionError> {
+    let opened = now();
     let decision = Decision {
         id: id.to_owned(),
         tree_id: None,
@@ -540,10 +556,12 @@ async fn ask_ownerless_inner(
         question: question.to_owned(),
         answer: None,
         origin: Some(ORIGIN_AGENT.to_owned()),
-        at: now(),
+        at: opened.clone(),
         status: STATUS_OPEN.to_owned(),
         triage_class: None,
         proposed_answer: None,
+        created_at: Some(opened),
+        answered_at: None,
     };
     let line = format!("decision {} — {question}", decision.id);
 
@@ -688,6 +706,7 @@ async fn ask_root_inner(
     }) {
         return Ok(None);
     }
+    let opened = now();
     let decision = Decision {
         id: new_id(),
         tree_id: Some(tree_id.to_owned()),
@@ -695,10 +714,12 @@ async fn ask_root_inner(
         question: question.to_owned(),
         answer: None,
         origin: Some(ORIGIN_AGENT.to_owned()),
-        at: now(),
+        at: opened.clone(),
         status: STATUS_OPEN.to_owned(),
         triage_class: None,
         proposed_answer: None,
+        created_at: Some(opened),
+        answered_at: None,
     };
     job.manifest.extra.insert(
         ROOT_PARK_KEY.to_owned(),
@@ -930,6 +951,7 @@ pub(super) async fn record_answer(
 
     decision.answer = Some(text.to_owned());
     decision.origin = Some(origin.to_owned());
+    decision.answered_at = Some(at.clone());
     decision.at = at;
     decision.status = STATUS_ANSWERED.to_owned();
     Ok((decision, widened))
@@ -1047,6 +1069,7 @@ pub async fn answer_dropping(
 
     decision.answer = Some(text.to_owned());
     decision.origin = Some(origin.to_owned());
+    decision.answered_at = Some(at.clone());
     decision.at = at;
     decision.status = STATUS_ANSWERED.to_owned();
     Ok(decision)
@@ -1386,14 +1409,11 @@ mod tests {
 
     /// The row as the database holds it, read past the module's own `list` and `open`.
     async fn stored(pool: &SqlitePool, id: &str) -> Decision {
-        sqlx::query_as(
-            "SELECT id, tree_id, node_id, question, answer, origin, at, status \
-             FROM decisions WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_one(pool)
-        .await
-        .unwrap()
+        sqlx::query_as(select_decisions!("WHERE id = ?"))
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
     }
 
     async fn decision_rows(pool: &SqlitePool) -> i64 {
@@ -1436,6 +1456,8 @@ mod tests {
             status: status.to_owned(),
             triage_class: None,
             proposed_answer: None,
+            created_at: Some(at.to_owned()),
+            answered_at: None,
         }
     }
 
@@ -1548,6 +1570,8 @@ mod tests {
             ("payload", 0, 0),
             // The class a decision triage run gave it (noise, technical, owner, unclassified).
             ("triage_class", 0, 0),
+            // When it was opened; an answer leaves it alone.
+            ("created_at", 0, 0),
         ]
         .into_iter()
         .map(|(name, not_null, pk)| (name.to_owned(), "TEXT".to_owned(), not_null, pk))
@@ -2119,6 +2143,48 @@ mod tests {
                 .await
                 .unwrap();
         assert!(chrono::DateTime::parse_from_rfc3339(&stored_at.unwrap()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn answer_keeps_created_at_and_records_who_answered() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_one_branch(&pool, "building").await;
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+        assert_eq!(parked.created_at.as_deref(), Some(parked.at.as_str()));
+        assert_eq!(parked.answered_at, None);
+        // Pretend the question was opened long ago.
+        sqlx::query("UPDATE decisions SET created_at = ?, at = ? WHERE id = ?")
+            .bind(OLD)
+            .bind(OLD)
+            .bind(&parked.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let answered = answer(&pool, &parked.id, ANSWER, ORIGIN_CONDUCTOR)
+            .await
+            .unwrap();
+
+        assert_eq!(answered.created_at.as_deref(), Some(OLD));
+        let answered_at = answered.answered_at.as_deref().expect("answered_at set");
+        assert!(instant(answered_at) > instant(OLD), "{answered_at}");
+        assert_eq!(answered.origin.as_deref(), Some(ORIGIN_CONDUCTOR));
+        assert_eq!(stored(&pool, &parked.id).await, answered);
+    }
+
+    #[tokio::test]
+    async fn insert_without_created_at_gets_it_from_at() {
+        let pool = crate::testdb::fresh_pool().await;
+        sqlx::query(
+            "INSERT INTO decisions (id, question, origin, at, status) VALUES ('d-x', 'q', 'agent', ?, 'open')",
+        )
+        .bind(T1)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let row = get(&pool, "d-x").await.unwrap().unwrap();
+        assert_eq!(row.created_at.as_deref(), Some(T1));
+        assert_eq!(row.answered_at, None);
     }
 
     #[tokio::test]

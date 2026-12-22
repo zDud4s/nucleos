@@ -27,6 +27,7 @@ pub mod decision_tools;
 pub mod decision_triage;
 pub mod decision_triage_engine;
 pub mod decisions;
+pub mod decisions_backfill;
 mod decisions_page;
 mod decisions_view;
 pub mod docs_paths;
