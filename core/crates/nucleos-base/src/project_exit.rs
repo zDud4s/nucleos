@@ -160,6 +160,9 @@ const VIA_PARENT: &[(&str, &str, &str)] = &[
     ("run_knowledge", "run_id", "runs"),
     // The CASCADE would take it anyway; listing it keeps the forget explicit.
     ("run_loadout", "run_id", "runs"),
+    // A spec's stored scope ticket (migration 20261222020000), owned through its spec. The CASCADE
+    // would take it too; listing it keeps the forget explicit.
+    ("spec_scope_tickets", "spec_id", "specs"),
     // The owner's path approvals on a ticket (migration 0383). The CASCADE would take them too.
     ("task_approved_merges", "task_id", "task_claims"),
     ("task_approved_paths", "task_id", "task_claims"),
