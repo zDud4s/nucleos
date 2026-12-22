@@ -780,9 +780,10 @@ pub(crate) async fn begin_write_at(
 pub fn begin_measured(
     pool: &SqlitePool,
 ) -> impl std::future::Future<Output = Result<sqlx::Transaction<'static, sqlx::Sqlite>, sqlx::Error>>
-{
++ use<> {
     let site = std::panic::Location::caller();
-    // An owned handle, so the future does not borrow a pool the caller built on the spot.
+    // An owned handle, and `use<>` so the opaque type captures no lifetime: the future does not
+    // borrow a pool the caller built on the spot.
     let pool = pool.clone();
     async move { begin_measured_at(&pool, site, load::LOCK_HOLD_WARN).await }
 }

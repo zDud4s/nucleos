@@ -359,7 +359,7 @@ pub fn writer(pool: &SqlitePool) -> SqlitePool {
 #[track_caller]
 pub fn begin_chunk(
     pool: &SqlitePool,
-) -> impl std::future::Future<Output = sqlx::Result<Transaction<'static, Sqlite>>> {
+) -> impl std::future::Future<Output = sqlx::Result<Transaction<'static, Sqlite>>> + use<> {
     crate::storage::begin_measured(&writer(pool))
 }
 
@@ -1755,10 +1755,10 @@ mod tests {
             .await
             .unwrap();
         for op in ["INSERT", "UPDATE", "DELETE"] {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "CREATE TRIGGER span_{op} AFTER {op} ON devtime_spans
                  BEGIN INSERT INTO span_writes VALUES ('{op}'); END"
-            ))
+            )))
             .execute(&pool)
             .await
             .unwrap();
