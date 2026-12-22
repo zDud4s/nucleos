@@ -280,6 +280,12 @@ pub(super) async fn gate_item(
     gate_item_with(state, job, ordinal, items, crate::verify::installed()).await
 }
 
+/// How long one tick waits on a scope ticket before moving on to the next job.
+#[cfg(not(test))]
+const SCOPE_POLL_SLICE: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(test)]
+const SCOPE_POLL_SLICE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// `gate_item` with the verify executor handed in, so a test can drive both gate paths without the
 /// process-wide install that only `main` performs.
 pub(super) async fn gate_item_with(
@@ -288,6 +294,28 @@ pub(super) async fn gate_item_with(
     ordinal: usize,
     items: usize,
     installed: Option<std::sync::Arc<crate::verify::exec::Executor>>,
+) -> Pass {
+    gate_item_timed(
+        state,
+        job,
+        ordinal,
+        items,
+        installed,
+        SCOPE_POLL_SLICE,
+        crate::state::DEFAULT_GATE_TIMEOUT,
+    )
+    .await
+}
+
+/// `gate_item_with` with the scope poll slice and the running-time limit chosen by the caller.
+pub(super) async fn gate_item_timed(
+    state: &AppState,
+    job: &JobRow,
+    ordinal: usize,
+    items: usize,
+    installed: Option<std::sync::Arc<crate::verify::exec::Executor>>,
+    slice: std::time::Duration,
+    run_limit: std::time::Duration,
 ) -> Pass {
     let pool = &state.pool;
     let last = ordinal + 1 == items;
@@ -359,14 +387,41 @@ pub(super) async fn gate_item_with(
         if matches!(job_is_live(pool, job.id).await, Ok(false)) {
             return Pass::Stopped;
         }
-        // The timeout counts from the submit, so time queued behind other work is part of it.
-        let verdict = crate::verify::gate_job_scope(
-            &executor,
-            job.id,
-            &worktree,
-            crate::state::DEFAULT_GATE_TIMEOUT,
-        )
-        .await;
+        // Queue time never ends the item: the ticket is submitted once and kept on the job row, a tick
+        // that finds it unanswered returns without blocking the serial job tick, and the timeout runs
+        // only from the first unit that left the queue.
+        let stored = match load_scope_gate(pool, job.id).await {
+            Some(stored) if stored.ordinal == ordinal => Some(stored.pending),
+            _ => None,
+        };
+        let polled = match stored {
+            Some(pending) => {
+                crate::verify::poll_job_scope(&executor, pending, &worktree, slice, run_limit).await
+            }
+            None => match crate::verify::submit_job_scope(&executor, job.id, &worktree).await {
+                Ok(pending) => {
+                    crate::verify::poll_job_scope(&executor, pending, &worktree, slice, run_limit)
+                        .await
+                }
+                Err(verdict) => crate::verify::ScopePoll::Done(verdict),
+            },
+        };
+        let verdict = match polled {
+            crate::verify::ScopePoll::Pending(pending) => {
+                if let Err(error) =
+                    save_scope_gate(pool, job.id, Some(&StoredScope { ordinal, pending })).await
+                {
+                    tracing::warn!(job_id = job.id, %error, "cannot store the scope ticket");
+                }
+                return Pass::Stopped;
+            }
+            crate::verify::ScopePoll::Done(verdict) => {
+                if let Err(error) = save_scope_gate(pool, job.id, None).await {
+                    tracing::warn!(job_id = job.id, %error, "cannot clear the scope ticket");
+                }
+                verdict
+            }
+        };
         if matches!(job_is_live(pool, job.id).await, Ok(false)) {
             tracing::info!(
                 job_id = job.id,

@@ -1610,3 +1610,143 @@ mod tests {
         assert_eq!(live[0].node, detail.job.node);
     }
 }
+
+/// The scope ticket a job's item gate is waiting on, with the item it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct StoredScope {
+    pub ordinal: usize,
+    pub pending: crate::verify::PendingScope,
+}
+
+/// The stored scope ticket of `job_id`, `None` when there is none or it cannot be read.
+pub(super) async fn load_scope_gate(pool: &SqlitePool, job_id: i64) -> Option<StoredScope> {
+    let text: Option<String> = sqlx::query_scalar("SELECT scope_gate FROM jobs WHERE id = ?")
+        .bind(job_id)
+        .fetch_one(pool)
+        .await
+        .ok()
+        .flatten();
+    serde_json::from_str(&text?).ok()
+}
+
+/// Stores (`Some`) or clears (`None`) the scope ticket of `job_id`.
+///
+/// A ticket with no unit started yet is a capacity wait, so it opens `capacity_wait_since` (kept if
+/// already open) and the life ceiling does not count that time. Once a unit starts, or the ticket
+/// is cleared, the open window folds into `waited_secs`, exactly as `resume` does.
+pub(super) async fn save_scope_gate(
+    pool: &SqlitePool,
+    job_id: i64,
+    stored: Option<&StoredScope>,
+) -> sqlx::Result<()> {
+    let text = stored.and_then(|stored| serde_json::to_string(stored).ok());
+    let queued = stored.is_some_and(|stored| stored.pending.started_ms.is_none());
+    sqlx::query(
+        "UPDATE jobs
+         SET scope_gate = ?1,
+             waited_secs = waited_secs + CASE WHEN ?3 = 0 AND capacity_wait_since IS NOT NULL
+                 THEN MAX(0, CAST(strftime('%s','now') AS INTEGER)
+                             - CAST(strftime('%s', capacity_wait_since) AS INTEGER))
+                 ELSE 0 END,
+             capacity_wait_since = CASE WHEN ?3 = 1
+                 THEN COALESCE(capacity_wait_since, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+                 ELSE NULL END
+         WHERE id = ?2",
+    )
+    .bind(text)
+    .bind(job_id)
+    .bind(queued as i64)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod scope_wait_tests {
+    use super::*;
+
+    fn ticket(started_ms: Option<i64>) -> StoredScope {
+        StoredScope {
+            ordinal: 0,
+            pending: crate::verify::PendingScope {
+                ticket: 1,
+                tree: None,
+                trusted: true,
+                started_ms,
+            },
+        }
+    }
+
+    async fn since_and_waited(pool: &SqlitePool, id: i64) -> (Option<String>, i64) {
+        sqlx::query_as("SELECT capacity_wait_since, waited_secs FROM jobs WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_fully_queued_scope_ticket_is_a_capacity_wait_that_folds_on_start() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = insert_job(
+            &pool,
+            &NewJob {
+                project_id: "p",
+                project_root: "/project/a",
+                rule_name: None,
+                prompt: "x",
+                max_items: 5,
+                gate_each: true,
+                review: true,
+                gate_retries: 0,
+                head_sha: None,
+                max_rounds: None,
+                budget_usd: None,
+                team_id: None,
+                graph: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        save_scope_gate(&pool, id, Some(&ticket(None)))
+            .await
+            .unwrap();
+        let (since, _) = since_and_waited(&pool, id).await;
+        assert!(since.is_some(), "a queued ticket opens the window");
+
+        // Age the window by ten hours: a second queued save keeps it, and the ceiling check
+        // (`age - capacity_waited`) sees the wait as excluded.
+        sqlx::query(
+            "UPDATE jobs SET capacity_wait_since = strftime('%Y-%m-%dT%H:%M:%SZ','now','-10 hours')
+             WHERE id = ?",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        save_scope_gate(&pool, id, Some(&ticket(None)))
+            .await
+            .unwrap();
+        let waited = capacity_waited(&pool, id, Utc::now()).await;
+        assert!(
+            waited >= chrono::Duration::hours(10),
+            "queued time is excluded: {waited}"
+        );
+
+        save_scope_gate(&pool, id, Some(&ticket(Some(1))))
+            .await
+            .unwrap();
+        let (since, folded) = since_and_waited(&pool, id).await;
+        assert!(since.is_none(), "a started unit closes the window");
+        assert!(
+            folded >= 10 * 3600,
+            "the window folds into waited_secs: {folded}"
+        );
+        assert!(capacity_waited(&pool, id, Utc::now()).await >= chrono::Duration::hours(10));
+
+        // Clearing with no window open leaves the total alone.
+        save_scope_gate(&pool, id, None).await.unwrap();
+        assert_eq!(since_and_waited(&pool, id).await.1, folded);
+    }
+}

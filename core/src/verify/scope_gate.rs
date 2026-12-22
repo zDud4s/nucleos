@@ -189,7 +189,8 @@ pub fn scoped_final_note(subject: &str, verdict: &ScopeVerdict) -> String {
 /// cached, at autonomous priority. A ticket that does not finish within `wait` is an `Errored`
 /// outcome, never a pass; the units it queued keep running and may still fill the cache. A request
 /// that cannot be submitted at all is `Unavailable`, and the caller measures without the daemon instead.
-/// `wait` counts from the submit, so time spent queued behind other work eats into it.
+/// `wait` counts from the submit, so time spent queued behind other work eats into it. The job gate no
+/// longer uses this: it submits once and polls (`poll_job_scope`), so queue time never ends a job.
 pub async fn gate_job_scope(
     executor: &Arc<Executor>,
     job_id: i64,
@@ -237,6 +238,55 @@ pub async fn gate_scope_with_files(
 ) -> (Option<i64>, ScopeVerdict) {
     use crate::gate::GateOutcome;
 
+    let pending = match submit_scope(executor, caller, worktree, extra_files).await {
+        Ok(pending) => pending,
+        Err(()) => return (None, ScopeVerdict::Unavailable),
+    };
+    let id = pending.ticket;
+    let verdict = match wait_ticket(&executor.pool, id, wait).await {
+        Ok(Some((ticket, _))) => {
+            confirm_done(executor, &pending, &ticket, worktree).await;
+            scope_outcome(&ticket)
+        }
+        Ok(None) => ScopeVerdict::Measured(GateOutcome::Errored {
+            reason: format!("scope verification ticket {id} vanished"),
+        }),
+        Err(error) => ScopeVerdict::Measured(GateOutcome::Errored {
+            reason: format!("could not read scope verification ticket {id}: {error}"),
+        }),
+    };
+    (Some(id), verdict)
+}
+
+/// A scope ticket submitted and not yet answered. A job gate keeps it on its row (`jobs.scope_gate`,
+/// as JSON) so a later tick, or a restarted daemon, polls the same ticket instead of submitting again.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PendingScope {
+    pub ticket: i64,
+    /// The tree the worktree held when the ticket was submitted, for `confirm_measured_tree`.
+    pub tree: Option<String>,
+    /// Whether the plan came from a map the daemon could vouch for at submit time.
+    pub trusted: bool,
+    /// When (epoch ms) a unit first left the queue; `None` while the whole ticket is still queued.
+    pub started_ms: Option<i64>,
+}
+
+/// What one poll of a [`PendingScope`] found.
+#[derive(Debug)]
+pub enum ScopePoll {
+    /// Not answered yet; carries the ticket with its clock updated, to be stored again.
+    Pending(PendingScope),
+    Done(ScopeVerdict),
+}
+
+/// Submits the `scope` request of `gate_scope_with_files` and returns its ticket without waiting.
+/// `Err(())` is `Unavailable`: nothing was queued.
+async fn submit_scope(
+    executor: &Arc<Executor>,
+    caller: Caller,
+    worktree: &Path,
+    extra_files: &[String],
+) -> Result<PendingScope, ()> {
     let args = VerifyArgs {
         kind: Kind::Test,
         scope: ScopeArg::Scope,
@@ -264,33 +314,99 @@ pub async fn gate_scope_with_files(
                 reason = error.message(),
                 "scope verification could not be submitted; the caller takes the full gate"
             );
-            return (None, ScopeVerdict::Unavailable);
+            return Err(());
         }
     };
     if let Err(error) = super::doomed::mark_run_gate(&executor.pool, id, &caller.label()).await {
         tracing::warn!(%error, ticket = id, "verify: cannot mark the run gate");
     }
-    let verdict = match wait_ticket(&executor.pool, id, wait).await {
-        Ok(Some((ticket, _))) => {
-            // Only a map that was the root's at submit time may be vouched for later; see
-            // `submit_checked`.
-            if ticket.done
-                && map_trusted
-                && let Some(tree) = before
-            {
-                confirm_measured_tree(executor.pool.clone(), id, worktree.to_path_buf(), tree)
-                    .await;
+    Ok(PendingScope {
+        ticket: id,
+        tree: before,
+        trusted: map_trusted,
+        started_ms: None,
+    })
+}
+
+/// Records the tree a finished ticket measured. Only a map that was the root's at submit time may be
+/// vouched for later; see `submit_checked`.
+async fn confirm_done(
+    executor: &Arc<Executor>,
+    pending: &PendingScope,
+    ticket: &Ticket,
+    worktree: &Path,
+) {
+    if ticket.done
+        && pending.trusted
+        && let Some(tree) = pending.tree.clone()
+    {
+        confirm_measured_tree(
+            executor.pool.clone(),
+            pending.ticket,
+            worktree.to_path_buf(),
+            tree,
+        )
+        .await;
+    }
+}
+
+/// Submits the job's `scope` request and returns its ticket without waiting for it.
+/// `Err(verdict)` is `Unavailable`.
+pub async fn submit_job_scope(
+    executor: &Arc<Executor>,
+    job_id: i64,
+    worktree: &Path,
+) -> Result<PendingScope, ScopeVerdict> {
+    submit_scope(executor, Caller::Job(job_id), worktree, &[])
+        .await
+        .map_err(|()| ScopeVerdict::Unavailable)
+}
+
+/// Reads a job's stored scope ticket for up to `slice` and says whether it answered. Queue time never
+/// ends the gate: the `run_limit` clock starts when the first unit leaves the queue and is kept in
+/// `started_ms`, so a ticket still fully queued stays `Pending` for as long as it takes. A ticket that
+/// cannot be read on this tick (a busy database) stays `Pending` too; a missing one is an
+/// `Errored` outcome.
+pub async fn poll_job_scope(
+    executor: &Arc<Executor>,
+    mut pending: PendingScope,
+    worktree: &Path,
+    slice: Duration,
+    run_limit: Duration,
+) -> ScopePoll {
+    use crate::gate::GateOutcome;
+
+    let began = Instant::now();
+    loop {
+        match read_ticket_with(&executor.pool, Some(executor), pending.ticket, true).await {
+            Ok(Some((ticket, _))) => {
+                if ticket.done {
+                    confirm_done(executor, &pending, &ticket, worktree).await;
+                    return ScopePoll::Done(scope_outcome(&ticket));
+                }
+                if ticket.progress.finished > 0 || !ticket.progress.running.is_empty() {
+                    let now = now_ms();
+                    let since = *pending.started_ms.get_or_insert(now);
+                    let ran = u128::try_from(now.saturating_sub(since)).unwrap_or(0);
+                    if ran >= run_limit.as_millis() {
+                        return ScopePoll::Done(scope_outcome(&ticket));
+                    }
+                }
             }
-            scope_outcome(&ticket)
+            Ok(None) => {
+                return ScopePoll::Done(ScopeVerdict::Measured(GateOutcome::Errored {
+                    reason: format!("scope verification ticket {} vanished", pending.ticket),
+                }));
+            }
+            Err(error) => {
+                tracing::warn!(%error, ticket = pending.ticket, "verify: cannot read a scope ticket");
+            }
         }
-        Ok(None) => ScopeVerdict::Measured(GateOutcome::Errored {
-            reason: format!("scope verification ticket {id} vanished"),
-        }),
-        Err(error) => ScopeVerdict::Measured(GateOutcome::Errored {
-            reason: format!("could not read scope verification ticket {id}: {error}"),
-        }),
-    };
-    (Some(id), verdict)
+        if began.elapsed() >= slice {
+            return ScopePoll::Pending(pending);
+        }
+        tokio::time::sleep(poll_delay(WAIT_POLL, began.elapsed())).await;
+    }
 }
 
 /// Ends the still-queued units a verification ticket created, so they stop competing with a

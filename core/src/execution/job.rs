@@ -10257,6 +10257,12 @@ tests:
 
     /// `scope_job` with the machine's `autopilot.yaml` text chosen by the test.
     async fn scope_job_with(rostered: bool, rules: &str) -> ScopeJob {
+        scope_job_opts(rostered, rules, true).await
+    }
+
+    /// `scope_job_with`; `run` says whether the verify executor's worker loop is started. Without
+    /// it a submitted ticket stays fully queued.
+    async fn scope_job_opts(rostered: bool, rules: &str, run: bool) -> ScopeJob {
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path();
         std::fs::create_dir_all(root.join("core")).unwrap();
@@ -10340,7 +10346,9 @@ tests:
             crate::config::VerifyConfig::default(),
             Some(machine.path().to_path_buf()),
         );
-        tokio::spawn(crate::verify::exec::run_executor(executor.clone()));
+        if run {
+            tokio::spawn(crate::verify::exec::run_executor(executor.clone()));
+        }
         let job = load_job(&pool, job_id).await.unwrap();
         ScopeJob {
             pool,
@@ -10404,6 +10412,92 @@ tests:
         assert_eq!(scope_requests(&f.pool).await, Vec::<String>::new());
         assert_eq!(full_gate_rows(&f.pool).await, 1);
         assert_eq!(item_statuses(&f.pool, f.job.id).await[0], "passed");
+    }
+
+    async fn stored_scope_gate(pool: &sqlx::SqlitePool, job_id: i64) -> Option<String> {
+        sqlx::query_scalar("SELECT scope_gate FROM jobs WHERE id = ?")
+            .bind(job_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// A ticket still fully queued past the running-time limit does not end the job: the pass is
+    /// pending, the item is untouched, the ticket id is stored, and later ticks poll the same ticket
+    /// instead of submitting another.
+    #[tokio::test]
+    async fn a_queued_scope_ticket_past_the_timeout_leaves_the_job_waiting() {
+        let f = scope_job_opts(true, "gate_command: git --version\n", false).await;
+        let zero = std::time::Duration::ZERO;
+
+        for _ in 0..2 {
+            let pass =
+                gate_item_timed(&f.state, &f.job, 0, 2, Some(f.executor.clone()), zero, zero).await;
+            assert_eq!(pass, Pass::Stopped);
+        }
+
+        assert_eq!(item_statuses(&f.pool, f.job.id).await[0], "implemented");
+        assert_eq!(
+            scope_requests(&f.pool).await,
+            vec![format!("job:{}", f.job.id)],
+            "the stored ticket is polled, not submitted again"
+        );
+        let stored = stored_scope_gate(&f.pool, f.job.id).await.unwrap();
+        assert!(stored.contains("\"ordinal\":0"), "{stored}");
+    }
+
+    /// A later tick that finds the stored ticket done records its verdict, clears the stored id, and
+    /// does not submit again.
+    #[tokio::test]
+    async fn a_later_tick_records_the_verdict_of_the_stored_scope_ticket() {
+        let f = scope_job_opts(true, "gate_command: git --version\n", false).await;
+        let zero = std::time::Duration::ZERO;
+        let limit = crate::state::DEFAULT_GATE_TIMEOUT;
+        gate_item_timed(
+            &f.state,
+            &f.job,
+            0,
+            2,
+            Some(f.executor.clone()),
+            zero,
+            limit,
+        )
+        .await;
+        assert!(stored_scope_gate(&f.pool, f.job.id).await.is_some());
+
+        tokio::spawn(crate::verify::exec::run_executor(f.executor.clone()));
+        let pass = gate_item_timed(
+            &f.state,
+            &f.job,
+            0,
+            2,
+            Some(f.executor.clone()),
+            std::time::Duration::from_secs(30),
+            limit,
+        )
+        .await;
+
+        assert_eq!(pass, Pass::Continued);
+        assert_eq!(item_statuses(&f.pool, f.job.id).await[0], "passed");
+        assert_eq!(scope_requests(&f.pool).await.len(), 1);
+        assert_eq!(stored_scope_gate(&f.pool, f.job.id).await, None);
+    }
+
+    /// Units that started running and then outlast the limit still end the item as errored.
+    #[tokio::test]
+    async fn a_scope_ticket_running_past_the_timeout_still_errors() {
+        let f = scope_job_opts(true, "gate_command: git --version\n", false).await;
+        let zero = std::time::Duration::ZERO;
+        gate_item_timed(&f.state, &f.job, 0, 2, Some(f.executor.clone()), zero, zero).await;
+        sqlx::query("UPDATE verify_runs SET status = 'running' WHERE status = 'queued'")
+            .execute(&f.pool)
+            .await
+            .unwrap();
+
+        gate_item_timed(&f.state, &f.job, 0, 2, Some(f.executor.clone()), zero, zero).await;
+
+        assert_eq!(item_statuses(&f.pool, f.job.id).await[0], "gate_errored");
+        assert_eq!(stored_scope_gate(&f.pool, f.job.id).await, None);
     }
 
     const SCOPED_FINAL_RULES: &str =
