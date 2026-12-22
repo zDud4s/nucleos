@@ -15,6 +15,7 @@ mod excused_land;
 mod finished;
 mod gate_infra;
 mod gate_retry;
+mod governance;
 mod inherited;
 mod merge_scope;
 mod moot;
@@ -846,6 +847,9 @@ async fn launch_candidate(state: &AppState, candidate: &Candidate) -> ControlFlo
     // what the target gained since; anything else starts cold, as it always did.
     let prior = continuation::find(&state.pool, &candidate.project_id, &candidate.args).await;
     let prompt = match &prior {
+        Some(prior) if prior.state == continuation::TreeState::MidMerge => {
+            prompt::unfinished_merge_prompt(source.as_str(), target.as_str())
+        }
         Some(prior) => {
             let work =
                 prompt::gather_new_work(&candidate.project_root, &prior.branch, target.as_str())
@@ -855,6 +859,13 @@ async fn launch_candidate(state: &AppState, candidate: &Candidate) -> ControlFlo
         None => {
             let facts =
                 prompt::gather(&candidate.project_root, source.as_str(), target.as_str()).await;
+            // A governance file cannot be edited by a resolution tree: no agent is spent on it.
+            let governed = governance::governed(&facts.conflicted);
+            if !governed.is_empty() {
+                return ControlFlow::Break(
+                    governance::escalate(&state.pool, candidate, &governed).await,
+                );
+            }
             resolution_prompt(
                 source.as_str(),
                 target.as_str(),

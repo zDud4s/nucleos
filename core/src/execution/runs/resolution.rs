@@ -61,11 +61,23 @@ pub(super) async fn adopt_prior_tree(
 
 /// Brings the target's new commits into a continued resolution's worktree. Unlike
 /// `worktree::stage_conflict`, a clean merge is not an error: the earlier resolution simply holds
-/// the new commits as well, and the agent is told so and only checks them.
+/// the new commits as well, and the agent is told so and only checks them. A tree that stopped with
+/// its merge still open (`MERGE_HEAD` set; the resolver checked it is the same merge) is left as it
+/// is: the retry carries on from the partial resolution, and a second merge could not start anyway.
 pub(super) async fn stage_new_commits(
     worktree: &std::path::Path,
     target: &str,
 ) -> std::io::Result<()> {
+    let merging = crate::execution::worktree::git()
+        .arg("-C")
+        .arg(worktree)
+        .args(["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+        .output()
+        .await
+        .is_ok_and(|output| output.status.success());
+    if merging {
+        return Ok(());
+    }
     crate::execution::worktree::catch_up(worktree, target)
         .await
         .map(|_| ())

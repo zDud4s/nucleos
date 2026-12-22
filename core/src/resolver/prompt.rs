@@ -129,6 +129,16 @@ pub(super) fn resolution_prompt(
             .map(|file| format!("  - {file}\n"))
             .collect::<String>()
     };
+    let governed = super::governance::governed(&facts.conflicted);
+    let governed = if governed.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Governance files you CANNOT edit (a hook refuses every edit to them in this tree): \
+             {}. Do not try; leave them conflicted and say so.\n\n",
+            governed.join(", ")
+        )
+    };
     let base = facts
         .merge_base
         .clone()
@@ -143,6 +153,7 @@ pub(super) fn resolution_prompt(
          The conflicted files (`git diff --name-only --diff-filter=U`):\n\
          {files}\
          \n\
+         {governed}\
          Where the two sides forked:\n\
          \n\
          - merge-base: {base}\n\
@@ -258,6 +269,24 @@ pub(super) async fn gather_new_work(project_root: &str, branch: &str, target: &s
             .map(conflicted_from_merge_tree)
             .unwrap_or_default(),
     }
+}
+
+/// PURE: what a session is told when its worktree still holds the merge the last attempt left open.
+/// Nothing new was merged: the files it had resolved stay resolved.
+pub(super) fn unfinished_merge_prompt(source: &str, target: &str) -> String {
+    format!(
+        "Your last attempt at merging {source} into {target} stopped before the merge was \
+         committed. Your session is continued in the same worktree with the merge still open and \
+         your partial resolution in place: do not start over and do not redo what you resolved.\n\
+         \n\
+         Run `git diff --name-only --diff-filter=U` and `git diff --check` (each as its own \
+         command) to see what is left, resolve those files with the Edit tool, `git add` them, \
+         and `git commit`. No conflict marker (`<<<<<<<`, `=======`, `>>>>>>>`) may remain in any \
+         file: run `git diff --cached --check` before the commit.\n\
+         \n\
+         Do not run `git merge` yourself, `cargo fmt` or the tests: the daemon formats and gates \
+         the result."
+    )
 }
 
 /// PURE: what a CONTINUED resolution session is told. The session already holds the first

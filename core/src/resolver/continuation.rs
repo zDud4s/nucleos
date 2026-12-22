@@ -6,7 +6,9 @@
 //! resumed in its own worktree instead, with only the new target commits merged on top.
 //!
 //! Anything that makes the session unusable (wrong runner, transcript too full, a successor, a
-//! worktree that is gone or dirty, the cap below) falls back to the cold start.
+//! worktree that is gone or dirty with something other than the open merge, the cap below) falls
+//! back to the cold start. A run that stopped mid-merge (`MERGE_HEAD` still the branch being
+//! resolved, only that merge's files dirty) is continued from where it stopped.
 
 use std::path::Path;
 
@@ -29,6 +31,8 @@ pub(super) struct Continuation {
     pub session_id: String,
     /// The branch the earlier resolution committed on, which the new run keeps working on.
     pub branch: String,
+    /// Whether the earlier tree is clean or stopped mid-merge.
+    pub state: TreeState,
 }
 
 type RunRow = (
@@ -100,33 +104,82 @@ pub(super) async fn find(pool: &SqlitePool, project_id: &str, args: &str) -> Opt
     .fetch_optional(pool)
     .await
     .ok()??;
-    tree_is_usable(Path::new(&cwd))
-        .await
-        .then_some(Continuation {
-            run_id,
-            session_id,
-            branch,
-        })
+    let Ok(crate::execution::vcs::Op::Merge { source, .. }) =
+        crate::execution::vcs::Op::from_stored("merge", args)
+    else {
+        return None;
+    };
+    let state = tree_state(Path::new(&cwd), source.as_str()).await?;
+    Some(Continuation {
+        run_id,
+        session_id,
+        branch,
+        state,
+    })
 }
 
-/// Whether the earlier worktree can take the new target commits: it exists, no merge is half
-/// done in it and nothing tracked is uncommitted. A run interrupted mid-resolution leaves exactly
-/// that, and the new merge would refuse to start over it, so it restarts cold.
-async fn tree_is_usable(path: &Path) -> bool {
+/// What the earlier worktree holds, when it can be continued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TreeState {
+    /// No merge is open and nothing tracked is uncommitted: the target's new commits are merged in.
+    Clean,
+    /// The merge of the branch being resolved is still open and the dirty files are its own: the
+    /// last attempt stopped part-way, and the retry carries on from there.
+    MidMerge,
+}
+
+/// Stdout of `git -C path args` when it succeeded.
+async fn git_stdout(path: &Path, args: &[&str]) -> Option<String> {
+    let mut command = tokio::process::Command::new("git");
+    command
+        .arg("-C")
+        .arg(path)
+        .args(["-c", "core.quotepath=false"])
+        .args(args)
+        .kill_on_drop(true);
+    let out = command.output().await.ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The paths a `git status --porcelain` listing names (both sides of a rename).
+fn dirty_paths(porcelain: &str) -> Vec<&str> {
+    porcelain
+        .lines()
+        .filter_map(|line| line.get(3..))
+        .flat_map(|rest| rest.split(" -> "))
+        .collect()
+}
+
+/// How the earlier worktree can be continued, or `None` when it cannot: it is gone, a merge is open
+/// that is not the one of `source` (a different `MERGE_HEAD`), or tracked files changed that the
+/// open merge does not account for. A merge of `source` counts only while `MERGE_HEAD` is still
+/// `source`'s tip and every dirty path is one the merge brings in (a path that differs between
+/// `HEAD` and `MERGE_HEAD`): those are partial resolutions of it.
+async fn tree_state(path: &Path, source: &str) -> Option<TreeState> {
     if !path.join(".git").exists() {
-        return false;
+        return None;
     }
-    let git = |args: &[&str]| {
-        let mut command = tokio::process::Command::new("git");
-        command.arg("-C").arg(path).args(args).kill_on_drop(true);
-        command
+    let status = git_stdout(path, &["status", "--porcelain", "-uno"]).await?;
+    let Some(merge_head) = git_stdout(path, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).await
+    else {
+        return status.is_empty().then_some(TreeState::Clean);
     };
-    let clean = git(&["status", "--porcelain", "-uno"]).output().await;
-    let merging = git(&["rev-parse", "-q", "--verify", "MERGE_HEAD"])
-        .output()
-        .await;
-    matches!(clean, Ok(out) if out.status.success() && out.stdout.is_empty())
-        && matches!(merging, Ok(out) if !out.status.success())
+    let tip = git_stdout(
+        path,
+        &["rev-parse", "--verify", &format!("{source}^{{commit}}")],
+    )
+    .await?;
+    if merge_head.trim() != tip.trim() {
+        return None;
+    }
+    let brought = git_stdout(path, &["diff", "--name-only", "HEAD", "MERGE_HEAD"]).await?;
+    let brought: Vec<&str> = brought.lines().collect();
+    dirty_paths(&status)
+        .iter()
+        .all(|dirty| brought.contains(dirty))
+        .then_some(TreeState::MidMerge)
 }
 
 /// Marks a started run as a continuation, so the cap counts it.
@@ -265,6 +318,7 @@ mod tests {
                 run_id: 11,
                 session_id: "sess-1".to_owned(),
                 branch: "nucleos/run-1".to_owned(),
+                state: TreeState::Clean,
             })
         );
         // An interrupted run continues too.
@@ -360,6 +414,63 @@ mod tests {
                 .unwrap();
         assert_eq!(attempts, 1);
         assert!(attempts < super::super::MAX_RESOLUTION_ATTEMPTS);
+    }
+
+    /// A repo on `master` whose merge of `feat/x` stopped on a conflict in `a.txt`, with a tracked
+    /// `z.txt` that neither side touches.
+    fn stopped_mid_merge() -> (tempfile::TempDir, std::path::PathBuf) {
+        let container = space_free_tempdir("nucleos-midmerge-");
+        let repo = container.path().join("repo");
+        initialize_repo(&repo);
+        git_ok(&repo, &["branch", "-M", "master"]);
+        for file in ["a.txt", "z.txt"] {
+            std::fs::write(repo.join(file), "base\n").unwrap();
+            git_ok(&repo, &["add", file]);
+        }
+        git_ok(&repo, &["commit", "-qm", "base"]);
+        git_ok(&repo, &["checkout", "-qb", "feat/x"]);
+        std::fs::write(repo.join("a.txt"), "feature\n").unwrap();
+        git_ok(&repo, &["commit", "-qam", "feature"]);
+        git_ok(&repo, &["checkout", "-q", "master"]);
+        std::fs::write(repo.join("a.txt"), "master\n").unwrap();
+        git_ok(&repo, &["commit", "-qam", "master"]);
+        let merged = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["merge", "--no-edit", "feat/x"])
+            .output()
+            .unwrap();
+        assert!(!merged.status.success(), "the merge must conflict");
+        (container, repo)
+    }
+
+    #[tokio::test]
+    async fn a_tree_left_mid_merge_is_continued_when_it_is_the_same_merge() {
+        let (_container, repo) = stopped_mid_merge();
+        // Partly resolved: the conflicted file is edited.
+        std::fs::write(repo.join("a.txt"), "half resolved\n").unwrap();
+
+        assert_eq!(tree_state(&repo, "feat/x").await, Some(TreeState::MidMerge));
+    }
+
+    #[tokio::test]
+    async fn a_tree_mid_merge_of_another_tip_or_with_unrelated_changes_restarts_cold() {
+        let (_container, repo) = stopped_mid_merge();
+        // Another branch is not the merge that is open.
+        git_ok(&repo, &["branch", "feat/other", "master"]);
+        assert_eq!(tree_state(&repo, "feat/other").await, None);
+
+        // A tracked file the merge does not bring in is somebody else's change.
+        std::fs::write(repo.join("z.txt"), "unrelated\n").unwrap();
+        assert_eq!(tree_state(&repo, "feat/x").await, None);
+    }
+
+    #[test]
+    fn dirty_paths_read_both_sides_of_a_rename() {
+        assert_eq!(
+            dirty_paths("UU a.txt\nR  old.txt -> new.txt\n M dir/b.txt\n"),
+            vec!["a.txt", "old.txt", "new.txt", "dir/b.txt"]
+        );
     }
 
     #[tokio::test]
