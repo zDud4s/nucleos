@@ -69,6 +69,34 @@ async fn a_tip_that_lands_during_a_red_is_gated_beside_the_investigation() {
 }
 
 #[tokio::test]
+async fn a_held_tip_gate_leaves_the_tick_to_the_red_investigation() {
+    let f = fixture(Some(
+        "gate_command: \"git --version\"\ngate_after_land: true\n\
+         postgate_min_interval_mins: 120\n",
+    ))
+    .await;
+    assert!(
+        verify_postgate::start(&f.pool, "alpha", "main", &f.tip, None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        verify_postgate::finish_red(&f.pool, "alpha", &f.tip, &["gate_command".to_owned()])
+            .await
+            .unwrap()
+    );
+    // A newer tip needs a gate, but the interval since the last start holds it back.
+    commit_file(&f.root, "b.txt", "b\n", "newer");
+    let step = step_of(&f).await.expect("a pass for alpha");
+    assert!(
+        matches!(&step, Step::Recheck { sha, .. } if *sha == f.tip),
+        "the hold must not starve the red investigation: {step:?}"
+    );
+    let (state, _) = held(&f).await;
+    assert_eq!(state.running_sha, None, "no tip gate started");
+}
+
+#[tokio::test]
 async fn the_tip_gate_never_adds_a_second_unit_to_the_investigation() {
     let f = fixture(Some(GATE_ON)).await;
     assert!(

@@ -180,7 +180,13 @@ pub(super) async fn start(
     )
     .await
     {
-        return Some(held);
+        // A calm-rule hold (already logged and written to the feed by `batch_hold`) only defers
+        // this tip gate: returning it would starve the investigation of every tick. A failure to
+        // read the state is still the tick's step.
+        return match held {
+            Step::Held { .. } => None,
+            other => Some(other),
+        };
     }
     match verify_postgate::start_beside_red(pool, project_id, target.as_str(), &batch.tip).await {
         Ok(true) => Some(

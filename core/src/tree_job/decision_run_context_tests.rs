@@ -194,6 +194,8 @@ fn the_rendered_context_reaches_the_prompt_bounded() {
         status: "answered".to_owned(),
         triage_class: None,
         proposed_answer: None,
+        created_at: Some(AT.to_owned()),
+        answered_at: Some(AT.to_owned()),
     };
     let context = render("Parent node p", "abc123 fix thing", Some(&precedent));
     let prompt = crate::tree_job::auto_default::decision_prompt(
