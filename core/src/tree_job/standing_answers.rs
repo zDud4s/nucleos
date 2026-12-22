@@ -6,7 +6,8 @@
 //!
 //! - a path-fence refusal: widen the branch's paths to the files it touched, unless a sibling
 //!   branch that is still working declares one of them (then the owner keeps the question);
-//! - "produced no change": drop the branch;
+//! - "produced no change": drop the branch, unless another branch of the tree waits on it as its
+//!   base (the drop would cascade; the owner keeps the question);
 //! - "ticket launched twice": keep the most recent launch, when no older launch of the ticket is
 //!   still unfinished (otherwise the owner keeps the question).
 //!
@@ -20,7 +21,7 @@ use super::decision_kind::is_governance_path;
 use super::decisions::{self, STATUS_OPEN};
 use super::docs_paths::owns;
 use super::fence_scope::AUTO_WIDEN_MAX;
-use super::model::Branch;
+use super::model::{Branch, Manifest};
 use super::path_fence::files_named_in;
 use super::retry::FROM_BASE_MARK;
 use super::store;
@@ -76,6 +77,26 @@ pub(super) fn owned_by_working_sibling<'a>(
         })
         .cloned()
         .collect()
+}
+
+/// Whether a branch of the tree that is not yet merged or dropped has `name` as its base, or a
+/// queued start waits for `name` to merge. Dropping `name` would drop all of them in cascade.
+fn has_waiting_dependents(manifest: &Manifest, name: &str) -> bool {
+    let in_manifest = manifest.branches.values().any(|branch| {
+        branch.name != name
+            && branch.base.as_deref() == Some(name)
+            && !matches!(branch.state.as_str(), "merged" | "dropped")
+    });
+    in_manifest
+        || manifest
+            .extra
+            .get("pending_starts")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|pending| {
+                pending
+                    .values()
+                    .any(|record| record["waits_for_base"].as_str() == Some(name))
+            })
 }
 
 /// An open decision as the sweep reads it: id, tree id, node id, question.
@@ -138,6 +159,19 @@ async fn settle(
                 return Ok(());
             }
             if kind == Standing::NoChange {
+                let name = job
+                    .manifest
+                    .branches
+                    .values()
+                    .find(|branch| branch.node_id.as_deref() == Some(node_id.as_str()))
+                    .map(|branch| branch.name.as_str());
+                if name.is_some_and(|name| has_waiting_dependents(&job.manifest, name)) {
+                    tracing::info!(
+                        decision = id,
+                        "no-change drop left to the owner: other branches wait on this one"
+                    );
+                    return Ok(());
+                }
                 let text =
                     "Drop the branch: it produced no change (standing answer, auto_default).";
                 return answer(decisions::answer_dropping(pool, id, text, ORIGIN).await);
@@ -222,6 +256,39 @@ mod tests {
         branch.node_id = Some(node.to_owned());
         branch.state = state.to_owned();
         branch
+    }
+
+    fn manifest_of(branches: Vec<Branch>) -> Manifest {
+        let mut manifest = Manifest::new("t", "feat/t", "goal", "C:/p", &[]);
+        for branch in branches {
+            manifest.branches.insert(branch.name.clone(), branch);
+        }
+        manifest
+    }
+
+    #[test]
+    fn a_no_change_branch_with_a_waiting_dependent_is_not_auto_dropped() {
+        let mut child = branch("child", "nc", "pending", &["c/**"]);
+        child.base = Some("empty".to_owned());
+        let manifest = manifest_of(vec![branch("empty", "ne", "parked", &["e/**"]), child]);
+        assert!(has_waiting_dependents(&manifest, "empty"));
+
+        let mut queued = manifest_of(vec![branch("empty", "ne", "parked", &["e/**"])]);
+        queued.extra.insert(
+            "pending_starts".to_owned(),
+            serde_json::json!({"later": {"waits_for_base": "empty"}}),
+        );
+        assert!(has_waiting_dependents(&queued, "empty"));
+    }
+
+    #[test]
+    fn a_no_change_branch_without_waiting_dependents_is_still_auto_dropped() {
+        let mut done = branch("done", "nd", "merged", &["d/**"]);
+        done.base = Some("empty".to_owned());
+        let mut gone = branch("gone", "ng", "dropped", &["g/**"]);
+        gone.base = Some("empty".to_owned());
+        let manifest = manifest_of(vec![branch("empty", "ne", "parked", &["e/**"]), done, gone]);
+        assert!(!has_waiting_dependents(&manifest, "empty"));
     }
 
     #[test]
