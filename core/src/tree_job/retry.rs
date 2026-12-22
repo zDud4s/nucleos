@@ -721,8 +721,18 @@ async fn decision_status(pool: &SqlitePool, id: &str) -> Result<Option<String>, 
         .map_err(|e| e.to_string())
 }
 
-/// Whether the job's root node has branches and every one of them is `dropped`.
-pub(super) fn root_branch_dropped(job: &TreeJob) -> bool {
+/// Whether the job's root node has branches, every one of them is `dropped`, and no branch of the
+/// job is `merged`: a root that only orchestrates is dropped as changing nothing while its
+/// children's merged work still has to land.
+pub(super) fn nothing_to_land(job: &TreeJob) -> bool {
+    if job
+        .manifest
+        .branches
+        .values()
+        .any(|branch| branch.state == "merged")
+    {
+        return false;
+    }
     let mut mine = job
         .manifest
         .branches
@@ -772,9 +782,10 @@ pub(super) async fn land_allowed(
                 reset_land_allowance(pool, job).await?;
                 return Ok(true);
             }
-            // Closed by a rule because the root's branch was dropped: there is nothing left to
-            // land, and asking again would only be closed the same way a minute later.
-            Some("closed") if root_branch_dropped(job) => {
+            // Closed by a rule because the root's branch was dropped and no branch merged: there
+            // is nothing to land, and asking again would only be closed the same way a minute
+            // later.
+            Some("closed") if nothing_to_land(job) => {
                 tracing::info!(job = %job.id, "root branch dropped: ending the landing");
                 super::driver::finish_held(pool, job).await?;
             }
@@ -1205,6 +1216,33 @@ mod tests {
         .unwrap();
         assert_eq!(land_limit(&job), 5);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_dropped_root_branch_leaves_nothing_to_land_only_without_merged_branches() {
+        use super::super::driver::tests::code_branch;
+        let manifest = super::super::model::Manifest::new("j", "feat/x", "goal", "root", &[]);
+        let mut job = TreeJob {
+            id: "j".to_owned(),
+            root_node_id: "r".to_owned(),
+            project_id: None,
+            feature_branch: Some("feat/x".to_owned()),
+            goal: "goal".to_owned(),
+            state: "open".to_owned(),
+            manifest,
+            contract: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        job.manifest
+            .branches
+            .insert("root".to_owned(), code_branch("root", "dropped", Some("r")));
+        assert!(nothing_to_land(&job));
+
+        job.manifest
+            .branches
+            .insert("api".to_owned(), code_branch("api", "merged", Some("n1")));
+        assert!(!nothing_to_land(&job));
     }
 
     #[test]

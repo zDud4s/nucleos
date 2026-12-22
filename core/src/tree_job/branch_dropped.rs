@@ -39,6 +39,10 @@ pub(crate) async fn close_dropped(pool: &SqlitePool, run_id: &str) -> Result<usi
         };
         let dropped = if stale_tree.is_some() {
             stale_park_dropped(&job.manifest, &question)
+        } else if node_id.as_deref() == Some(job.root_node_id.as_str()) {
+            // A question on the root node is the job's own (its landing, its start): the root
+            // branch is dropped once the root changed nothing, and the job still waits on it.
+            false
         } else {
             decision_dropped(&job.manifest, &id, node_id.as_deref())
         };
@@ -96,6 +100,7 @@ mod tests {
     use super::super::driver::tests::{Fixture, code_branch};
     use crate::spec_backlog::triage_rules::{reopen, run_rules};
     use crate::tree_job::model::JOB_TERMINAL_STATE;
+    use crate::tree_job::store;
     use sqlx::SqlitePool;
 
     async fn raw_decision(pool: &SqlitePool, id: &str, tree: &str, node: Option<&str>, text: &str) {
@@ -179,5 +184,34 @@ mod tests {
 
         assert_eq!(row(pool, "d-00000002").await.0, "open");
         assert_eq!(row(pool, &park).await.0, "open");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_root_branch_keeps_the_root_question_open() {
+        let fx = Fixture::new().await;
+        let job = "job-root-land";
+        fx.seed_job(job, vec![], None).await;
+        let pool = &fx.state.pool;
+        let root = store::load(pool, job).await.unwrap().unwrap().root_node_id;
+        let mut root_branch = code_branch("root", "dropped", Some(&root));
+        root_branch.paths.clear();
+        let mut loaded = store::load(pool, job).await.unwrap().unwrap();
+        loaded.manifest.branches.insert("root".into(), root_branch);
+        store::update(pool, &loaded).await.unwrap();
+        raw_decision(
+            pool,
+            "d-00000003",
+            job,
+            Some(&root),
+            "The landing did not go through",
+        )
+        .await;
+
+        run_rules(pool, false).await.unwrap();
+
+        assert_eq!(
+            row(pool, "d-00000003").await,
+            ("open".to_owned(), None, None)
+        );
     }
 }

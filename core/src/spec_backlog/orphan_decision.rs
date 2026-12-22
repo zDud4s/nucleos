@@ -33,9 +33,11 @@ pub(super) async fn close_orphans(pool: &SqlitePool, run_id: &str) -> Result<usi
         };
         let orphan = job.state == JOB_TERMINAL_STATE
             || job.manifest.state == JOB_TERMINAL_STATE
-            || node_id
-                .as_deref()
-                .is_some_and(|node| branch_left(&job.manifest, node, &id));
+            // A question on the root node is the job's own (its landing, its start): the root
+            // branch is dropped once the root changed nothing, and the job still waits on it.
+            || node_id.as_deref().is_some_and(|node| {
+                node != job.root_node_id && branch_left(&job.manifest, node, &id)
+            });
         if orphan && close_decision_by_rule(pool, run_id, &id, Reason::OrphanDecision).await? {
             closed += 1;
         }

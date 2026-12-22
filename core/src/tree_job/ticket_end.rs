@@ -267,7 +267,7 @@ async fn deliver_conflict(pool: &SqlitePool, job: &TreeJob) {
     };
     if !job.manifest.goal.contains(delivery::DELIVERY_MARK)
         || super::landing::check_may_land(&job.manifest).is_err()
-        || super::retry::root_branch_dropped(job)
+        || super::retry::nothing_to_land(job)
     {
         return;
     }
