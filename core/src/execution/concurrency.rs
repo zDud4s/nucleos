@@ -48,6 +48,19 @@ pub enum Class {
     Start,
 }
 
+/// Project slots only a `Class::Finish` request may take, above the project's own limit. Finishing
+/// work never waits behind new work, however long that runs. The house limit still binds: the
+/// reserve lifts the per-project check, not the machine's ceiling.
+pub(crate) const FINISH_RESERVE: i64 = 2;
+
+/// The slots a request of `class` may hold beyond the project limit.
+fn reserve_for(class: Class) -> i64 {
+    match class {
+        Class::Finish => FINISH_RESERVE,
+        Class::Start => 0,
+    }
+}
+
 /// How long a refused finisher keeps the project's new starts waiting without refusing again.
 ///
 /// Three times the resolver's slowest retry cadence (`resolver::POLL_INTERVAL`, 60 s; its launch
@@ -256,7 +269,7 @@ pub async fn claim_on_as(
         return Ok(ClaimOutcome::Full(full));
     }
 
-    let limit = slots_limit_on(conn, project_id).await?;
+    let limit = slots_limit_on(conn, project_id).await? + reserve_for(class);
     let claimed_at = chrono::Utc::now().to_rfc3339();
     for slot in 0..limit {
         let attempt = sqlx::query(
@@ -329,7 +342,7 @@ async fn room_for_on(
     if slots_in_flight_on(conn).await? >= house {
         return Ok(Some(NoRoom::House { limit: house }));
     }
-    let limit = slots_limit_on(conn, project_id).await?;
+    let limit = slots_limit_on(conn, project_id).await? + reserve_for(class);
     let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM project_slots WHERE project_id = ?")
         .bind(project_id)
         .fetch_one(&mut *conn)
@@ -1221,12 +1234,6 @@ mod tests {
         let project = "finisher-drain";
         claim(&pool, project, Owner::Run(1)).await.unwrap();
         claim(&pool, project, Owner::Run(2)).await.unwrap();
-        assert_eq!(
-            claim_as(&pool, project, Owner::Run(3), Class::Finish)
-                .await
-                .unwrap(),
-            ClaimOutcome::Full(NoRoom::Project { limit: 2 })
-        );
         note_finisher_refused(project);
 
         release(&pool, Owner::Run(1)).await.unwrap();
@@ -1299,13 +1306,7 @@ mod tests {
         for owner in 1..=3 {
             claim(&pool, project, Owner::Run(owner)).await.unwrap();
         }
-        for finisher in 11..=13 {
-            assert_eq!(
-                claim_as(&pool, project, Owner::Run(finisher), Class::Finish)
-                    .await
-                    .unwrap(),
-                ClaimOutcome::Full(NoRoom::Project { limit: 3 })
-            );
+        for _ in 11..=13 {
             note_finisher_refused(project);
         }
 
@@ -1332,6 +1333,79 @@ mod tests {
                 .await
                 .unwrap(),
             ClaimOutcome::Claimed(1)
+        );
+    }
+
+    /// A project full of new work still has room for finishing work, up to the reserve.
+    #[tokio::test]
+    async fn the_finish_reserve_admits_a_finisher_to_a_project_full_of_starts() {
+        let pool = test_pool().await;
+        set_limits(&pool, 2, 20).await;
+        let project = "reserve-admits";
+        for owner in 1..=2 {
+            claim(&pool, project, Owner::Run(owner)).await.unwrap();
+        }
+
+        assert_eq!(
+            claim_as(&pool, project, Owner::Run(3), Class::Start)
+                .await
+                .unwrap(),
+            ClaimOutcome::Full(NoRoom::Project { limit: 2 })
+        );
+        assert_eq!(
+            claim_as(&pool, project, Owner::Run(4), Class::Finish)
+                .await
+                .unwrap(),
+            ClaimOutcome::Claimed(2)
+        );
+        assert_eq!(
+            claim_as(&pool, project, Owner::Run(5), Class::Finish)
+                .await
+                .unwrap(),
+            ClaimOutcome::Claimed(3)
+        );
+    }
+
+    /// The reserve is bounded: past the project limit plus the reserve, a finisher waits too.
+    #[tokio::test]
+    async fn a_finisher_beyond_the_project_limit_and_reserve_is_refused() {
+        let pool = test_pool().await;
+        set_limits(&pool, 2, 20).await;
+        let project = "reserve-bounded";
+        for owner in 1..=(2 + FINISH_RESERVE) {
+            assert!(matches!(
+                claim_as(&pool, project, Owner::Run(owner), Class::Finish)
+                    .await
+                    .unwrap(),
+                ClaimOutcome::Claimed(_)
+            ));
+        }
+
+        assert_eq!(
+            claim_as(&pool, project, Owner::Run(99), Class::Finish)
+                .await
+                .unwrap(),
+            ClaimOutcome::Full(NoRoom::Project {
+                limit: 2 + FINISH_RESERVE
+            })
+        );
+    }
+
+    /// The reserve lifts the project check only; a full house refuses a finisher as well.
+    #[tokio::test]
+    async fn the_house_limit_still_refuses_a_finisher() {
+        let pool = test_pool().await;
+        set_limits(&pool, 2, 2).await;
+        let project = "reserve-house";
+        for owner in 1..=2 {
+            claim(&pool, project, Owner::Run(owner)).await.unwrap();
+        }
+
+        assert_eq!(
+            claim_as(&pool, project, Owner::Run(3), Class::Finish)
+                .await
+                .unwrap(),
+            ClaimOutcome::Full(NoRoom::House { limit: 2 })
         );
     }
 

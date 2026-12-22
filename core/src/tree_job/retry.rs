@@ -928,8 +928,7 @@ pub(super) async fn after_settle(
                         held = held.as_deref().unwrap_or_default(),
                         "a landing waits on a held conflict resolver; its grace restarts"
                     );
-                    let held = held.as_deref().unwrap_or_default();
-                    land_conflict::on_held(pool, job, held, &reason, parks).await
+                    land_conflict::on_held(pool, job).await
                 }
                 Some(since) if overdue(&since, RESOLVER_GRACE) => {
                     land_conflict::on_overdue(state, job, &reason, parks).await

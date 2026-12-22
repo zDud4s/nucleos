@@ -39,11 +39,9 @@ fn land_id(job: &TreeJob) -> Option<i64> {
     job.manifest.extra.get("land_id").and_then(Value::as_i64)
 }
 
-/// The key of `Manifest.extra` counting how often the grace restarted because the resolver was held.
-pub(super) const LAND_GRACE_RESTARTS_KEY: &str = "land_grace_restarts";
-
-/// How many times the grace restarts on a held resolver before the owner is asked.
-pub(super) const HELD_GRACE_RESTARTS: u32 = 2;
+/// Legacy key of `Manifest.extra`: an older build counted held-grace restarts under it. Nothing
+/// writes it now; `clear_grace` only removes it from manifests that still carry it.
+const LAND_GRACE_RESTARTS_KEY: &str = "land_grace_restarts";
 
 /// The key of `Manifest.extra` set (with the reason) when the queue ended the landing as blocked
 /// by uncommitted work in the target checkout; `retry::count_land_attempt` parks on it.
@@ -72,57 +70,11 @@ pub(super) fn clear_grace(job: &mut TreeJob) -> bool {
 }
 
 /// The grace of a landing whose resolver is held restarts, without touching `updated_at` (a wait is
-/// not progress). Past [`HELD_GRACE_RESTARTS`] restarts the owner is asked instead.
-pub(super) async fn on_held(
-    pool: &SqlitePool,
-    job: &mut TreeJob,
-    held: &str,
-    queue_reason: &str,
-    parks: &mut Vec<Park>,
-) -> Result<(), String> {
-    let restarts = job
-        .manifest
-        .extra
-        .get(LAND_GRACE_RESTARTS_KEY)
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    if restarts >= u64::from(HELD_GRACE_RESTARTS) {
-        return park_held(pool, job, held, queue_reason, parks).await;
-    }
-    job.manifest
-        .extra
-        .insert(LAND_GRACE_RESTARTS_KEY.to_owned(), json!(restarts + 1));
+/// not progress). A held resolver is a capacity wait, not a failure: the queue starts the resolver
+/// when a slot frees, so nobody is asked and nothing is counted, however long it lasts.
+pub(super) async fn on_held(pool: &SqlitePool, job: &mut TreeJob) -> Result<(), String> {
     start_grace(job);
     persist_wait(pool, job).await
-}
-
-/// The resolver stayed held through every grace restart: the request is claimed (so a late
-/// resolver never spends on it), the allowance is spent and the owner is asked.
-pub(super) async fn park_held(
-    pool: &SqlitePool,
-    job: &mut TreeJob,
-    held: &str,
-    queue_reason: &str,
-    parks: &mut Vec<Park>,
-) -> Result<(), String> {
-    match claim_land(pool, job).await.map_err(|e| e.to_string())? {
-        LandSettlement::NotLanded { .. } => {
-            clear_grace(job);
-            let reason = format!(
-                "the landing conflicts and its conflict resolver stayed held through {HELD_GRACE_RESTARTS} grace restarts ({held}): {queue_reason}"
-            );
-            let cap = land_cap(job);
-            set_land_record(job, cap, &reason);
-            persist(pool, job).await?;
-            parks.push((job.root_node_id.clone(), land_question(cap, &reason)));
-            Ok(())
-        }
-        // The resolver claimed it first, or it landed meanwhile.
-        LandSettlement::Pending | LandSettlement::Finished { .. } => {
-            clear_grace(job);
-            persist(pool, job).await
-        }
-    }
 }
 
 /// What the owner is asked when the queue blocked the landing on uncommitted work.
@@ -444,21 +396,33 @@ mod tests {
             .execute(&fx.state.pool)
             .await
             .unwrap();
-        sqlx::query(
-            "INSERT INTO runs (id, prompt, status, created_at)
-             VALUES (9001, 'other work', 'running', ?)",
-        )
-        .bind(Utc::now().to_rfc3339())
-        .execute(&fx.state.pool)
-        .await
-        .unwrap();
-        crate::execution::concurrency::claim(
-            &fx.state.pool,
-            &project,
-            crate::execution::worktree::Owner::Run(9001),
-        )
-        .await
-        .unwrap();
+        // Full past the finishers' reserve too: one start fills the project
+        // limit, and finishers fill the reserve above it.
+        use crate::execution::concurrency::{Class, FINISH_RESERVE, claim_as};
+        for run in 9001..=9001 + FINISH_RESERVE {
+            sqlx::query(
+                "INSERT INTO runs (id, prompt, status, created_at)
+                 VALUES (?, 'other work', 'running', ?)",
+            )
+            .bind(run)
+            .bind(Utc::now().to_rfc3339())
+            .execute(&fx.state.pool)
+            .await
+            .unwrap();
+            let class = if run == 9001 {
+                Class::Start
+            } else {
+                Class::Finish
+            };
+            claim_as(
+                &fx.state.pool,
+                &project,
+                crate::execution::worktree::Owner::Run(run),
+                class,
+            )
+            .await
+            .unwrap();
+        }
         age_the_grace(&fx, JOB, id).await;
 
         for _ in 0..2 {
@@ -896,90 +860,63 @@ mod tests {
     }
 
     /// Restarts the grace of a stored landable job once, `restarts` times in a row.
-    async fn restart_grace(fx: &Fixture, job: &str, restarts: usize) -> (TreeJob, Vec<Park>) {
+    async fn restart_grace(fx: &Fixture, job: &str, restarts: usize) -> TreeJob {
         landable_job(fx, job).await;
         let mut stored = fx.job(job).await;
         stored.updated_at = "2026-01-01T00:00:00+00:00".to_owned();
         store::update(&fx.state.pool, &stored).await.unwrap();
-        let mut parks = Vec::new();
         for _ in 0..restarts {
-            on_held(
-                &fx.state.pool,
-                &mut stored,
-                "budget",
-                "conflict",
-                &mut parks,
-            )
-            .await
-            .unwrap();
+            on_held(&fx.state.pool, &mut stored).await.unwrap();
         }
-        (fx.job(job).await, parks)
+        fx.job(job).await
     }
 
     #[tokio::test]
     async fn a_grace_restart_does_not_change_updated_at() {
         let fx = Fixture::new().await;
-        let (stored, parks) = restart_grace(&fx, "lc-wait-stamp", 1).await;
+        let stored = restart_grace(&fx, "lc-wait-stamp", 1).await;
         assert_eq!(stored.updated_at, "2026-01-01T00:00:00+00:00");
         assert!(stored.manifest.extra.contains_key(LAND_ESCALATED_SINCE));
-        assert!(parks.is_empty());
     }
 
     #[tokio::test]
-    async fn the_grace_restart_counter_increments_per_restart() {
-        let fx = Fixture::new().await;
-        let (stored, parks) = restart_grace(&fx, "lc-restarts", HELD_GRACE_RESTARTS as usize).await;
-        assert_eq!(
-            stored.manifest.extra[LAND_GRACE_RESTARTS_KEY].as_u64(),
-            Some(u64::from(HELD_GRACE_RESTARTS))
-        );
-        assert!(parks.is_empty(), "the cap is not reached yet");
-    }
-
-    #[tokio::test]
-    async fn the_held_grace_parks_the_job_at_the_restart_cap() {
-        const JOB: &str = "lc-held-cap";
+    async fn a_held_resolver_never_asks_the_owner() {
+        const JOB: &str = "lc-held-never-asks";
         let fx = Fixture::new().await;
         let gate = FakeGate::answering(vec![]);
+        let root = root_node_of(JOB);
         let id = escalated(&fx, JOB, &gate).await;
         let mut stored = fx.job(JOB).await;
-        stored.manifest.extra.insert(
-            LAND_GRACE_RESTARTS_KEY.to_owned(),
-            json!(HELD_GRACE_RESTARTS),
-        );
-        let mut parks = Vec::new();
 
-        on_held(
-            &fx.state.pool,
-            &mut stored,
-            "budget",
-            "conflict",
-            &mut parks,
-        )
-        .await
-        .unwrap();
+        for _ in 0..5 {
+            on_held(&fx.state.pool, &mut stored).await.unwrap();
+        }
 
-        assert_eq!(parks.len(), 1, "{parks:?}");
-        assert!(parks[0].1.contains("did not go through"), "{}", parks[0].1);
         let stored = fx.job(JOB).await;
-        assert_eq!(
-            land_record(&stored)["count"].as_i64(),
-            Some(land_cap(&stored))
-        );
+        assert!(stored.manifest.extra.contains_key(LAND_ESCALATED_SINCE));
         assert!(!stored.manifest.extra.contains_key(LAND_GRACE_RESTARTS_KEY));
+        assert_eq!(land_attempts(&fx, JOB).await.unwrap_or(0), 0);
+        assert!(fx.open_questions(JOB, &root).await.is_empty());
         let settled: Option<String> =
             sqlx::query_scalar("SELECT settled_reason FROM vcs_requests WHERE id = ?")
                 .bind(id)
                 .fetch_one(&fx.state.pool)
                 .await
                 .unwrap();
-        assert!(settled.is_some(), "the request was claimed");
+        assert!(
+            settled.is_none(),
+            "the request is still waiting in the queue"
+        );
     }
 
     #[tokio::test]
-    async fn clear_grace_removes_the_restart_counter() {
+    async fn clear_grace_removes_the_legacy_restart_counter() {
         let fx = Fixture::new().await;
-        let (mut stored, _) = restart_grace(&fx, "lc-clear", 1).await;
+        let mut stored = restart_grace(&fx, "lc-clear", 1).await;
+        stored
+            .manifest
+            .extra
+            .insert(LAND_GRACE_RESTARTS_KEY.to_owned(), json!(2));
         assert!(clear_grace(&mut stored));
         assert!(!stored.manifest.extra.contains_key(LAND_GRACE_RESTARTS_KEY));
         assert!(!stored.manifest.extra.contains_key(LAND_ESCALATED_SINCE));
