@@ -139,7 +139,7 @@ The module map and file-size checks have a fallback that needs no compile: `scri
 
 ### Current rules (2026-12-16)
 
-**The alert volume of these rules has not been measured.** `python scripts/dev_anomalies.py replay --since 30d` was not run after the last changes (the hook refused the command), so whether they meet the target of about 1 alert/day, each recognisable as real, is unknown. Run it before building anything that pushes alerts.
+**The alert volume of these rules has not been measured.** `python scripts/dev_anomalies.py replay --since 30d` was not run after the last changes (the hook refused the command). It was tried again on 2026-12-22 from the audit leaf of the anomalies-finish tree, bare and through `heavy.py --agent leaf-...`; the autonomous tree hook refused both (script execution needs an approval nobody can give there), so no alert count exists. The owner must run it from an interactive session. The sccache hits/misses fields that build_drift and sccache_cold read were checked against `heavy.sccache_delta` and match. So whether they meet the target of about 1 alert/day, each recognisable as real, is unknown. Run it before building anything that pushes alerts.
 
 - **Baseline:** the last 30 valid samples of the series that are at most 30 days old. Samples that judge Firing join it like any other, so a permanent regression speaks and then becomes the normal level.
 - **Calibration thresholds** (on top of the spec's engine):
