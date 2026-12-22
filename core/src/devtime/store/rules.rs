@@ -189,7 +189,7 @@ pub async fn write_rule_results(
     write: &RuleWrite,
     fingerprint: &str,
 ) -> sqlx::Result<()> {
-    let mut tx = super::writer(pool).begin().await?;
+    let mut tx = super::begin_chunk(pool).await?;
     sqlx::query("DELETE FROM devtime_findings WHERE session_id = ? AND scope = 'session'")
         .bind(&head.session_id)
         .execute(&mut *tx)
@@ -197,14 +197,49 @@ pub async fn write_rule_results(
     for finding in &write.findings {
         insert_finding(&mut tx, finding).await?;
     }
-    sqlx::query(
-        "UPDATE devtime_spans SET waste = NULL, rule_id = NULL, lever = NULL, finding_key = NULL
-         WHERE session_id = ?",
+    // Only the spans whose annotation changes are written: a session holds tens of thousands of
+    // spans and the rules mark a few, so clearing every row first would rewrite them all (and their
+    // indexes) under the write lock.
+    type Annotation = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    type AnnotatedSpan = (
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let annotated: Vec<AnnotatedSpan> = sqlx::query_as(
+        "SELECT id, waste, rule_id, lever, finding_key FROM devtime_spans
+             WHERE session_id = ?
+               AND (waste IS NOT NULL OR rule_id IS NOT NULL OR lever IS NOT NULL
+                    OR finding_key IS NOT NULL)",
     )
     .bind(&head.session_id)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    let mut current: std::collections::HashMap<i64, Annotation> = annotated
+        .into_iter()
+        .map(|(id, waste, rule_id, lever, finding_key)| (id, (waste, rule_id, lever, finding_key)))
+        .collect();
     for mark in &write.span_marks {
+        let want: Annotation = (
+            mark.waste.clone(),
+            mark.rule_id.clone(),
+            mark.lever.clone(),
+            mark.finding_key.clone(),
+        );
+        let unchanged = match current.remove(&mark.span_id) {
+            Some(have) => have == want,
+            None => want == Annotation::default(),
+        };
+        if unchanged {
+            continue;
+        }
         sqlx::query(
             "UPDATE devtime_spans SET waste = ?, rule_id = ?, lever = ?, finding_key = ?
              WHERE id = ? AND session_id = ?",
@@ -214,6 +249,17 @@ pub async fn write_rule_results(
         .bind(&mark.lever)
         .bind(&mark.finding_key)
         .bind(mark.span_id)
+        .bind(&head.session_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    // What is left was annotated before and is not marked now.
+    for id in current.keys() {
+        sqlx::query(
+            "UPDATE devtime_spans SET waste = NULL, rule_id = NULL, lever = NULL, finding_key = NULL
+             WHERE id = ? AND session_id = ?",
+        )
+        .bind(id)
         .bind(&head.session_id)
         .execute(&mut *tx)
         .await?;
@@ -286,7 +332,7 @@ pub async fn replace_cross_findings(
     rule_ids: &[&str],
     rows: &[FindingRow],
 ) -> sqlx::Result<()> {
-    let mut tx = super::writer(pool).begin().await?;
+    let mut tx = super::begin_chunk(pool).await?;
     for rule_id in rule_ids {
         sqlx::query(
             "DELETE FROM devtime_findings WHERE project_id = ? AND scope = 'cross' AND rule_id = ?",

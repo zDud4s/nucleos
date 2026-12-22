@@ -768,6 +768,41 @@ pub(crate) async fn begin_write_at(
     Ok(tx)
 }
 
+/// Opens a `BEGIN IMMEDIATE` transaction on `pool` exactly as given, with the same hold measure as
+/// [`begin_write`] and none of its routing, gate or retry.
+///
+/// For a caller that already holds the pool it must write on (a background writer's own
+/// single-connection pool, outside the main write queue): the transaction is timed against its
+/// caller (`#[track_caller]`) from `BEGIN IMMEDIATE` to the commit or rollback, and held longer than
+/// [`load::LOCK_HOLD_WARN`] it is logged at WARN with the caller and the time. The wait for the
+/// connection is recorded per pool in [`load`].
+#[track_caller]
+pub fn begin_measured(
+    pool: &SqlitePool,
+) -> impl std::future::Future<Output = Result<sqlx::Transaction<'static, sqlx::Sqlite>, sqlx::Error>>
+{
+    let site = std::panic::Location::caller();
+    // An owned handle, so the future does not borrow a pool the caller built on the spot.
+    let pool = pool.clone();
+    async move { begin_measured_at(&pool, site, load::LOCK_HOLD_WARN).await }
+}
+
+/// [`begin_measured`] for a given call site and hold threshold (tests pass a tiny one).
+pub(crate) async fn begin_measured_at(
+    pool: &SqlitePool,
+    site: &'static std::panic::Location<'static>,
+    threshold: std::time::Duration,
+) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, sqlx::Error> {
+    let label = load::pool_label(pool);
+    let waiting = std::time::Instant::now();
+    let result = pool.begin_with("BEGIN IMMEDIATE").await;
+    load::note_wait(label, site, waiting.elapsed(), result.as_ref().err());
+    let mut tx = result?;
+    load::global().record_write(label, load::now_minute());
+    load::arm_hold(&mut tx, label, site, threshold).await;
+    Ok(tx)
+}
+
 /// How many writers may be inside [`begin_write`]'s `BEGIN IMMEDIATE` (waiting for, or taking,
 /// SQLite's single write lock) at once, per database. Writers beyond it wait on an async semaphore
 /// WITHOUT a pool connection, so a burst of writers queued on the one WAL writer pins at most this
@@ -1692,6 +1727,27 @@ mod tests {
         let snapshot = load::global().snapshot_now();
         assert_eq!(snapshot.sites[&key].holds_over_threshold, 1);
         assert!(snapshot.sites[&key].longest_hold_ms >= 5);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_measured_transaction_on_a_given_pool_warns_with_its_caller_when_held_long() {
+        captured_logs();
+        let db = TempDb::new().await;
+        let site = std::panic::Location::caller();
+        let key = load::site_key(site);
+        let tx = begin_measured_at(&db.pool, site, std::time::Duration::from_millis(5))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        tx.commit().await.unwrap();
+
+        let logged = logged();
+        let line = logged
+            .lines()
+            .find(|l| l.contains(&key) && l.contains("held the write lock"))
+            .unwrap_or_else(|| panic!("no hold warning for {key}: {logged}"));
+        assert!(line.contains("commit"), "{line}");
         db.close().await;
     }
 
