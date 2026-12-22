@@ -42,16 +42,12 @@ pub(super) fn parse_disk_refusal(error: &str) -> Option<DiskRefusal> {
     })
 }
 
-/// Whether a start's error text is an admission refusal by a live-leaf cap
-/// (`the branch is not admitted: max_live_...: N leaves are live in the project, the limit is M`),
-/// whether it is the only reason or one of several joined with `; `.
-pub(super) fn is_cap_refusal(error: &str) -> bool {
-    let Some(at) = error.find("not admitted: ") else {
-        return false;
-    };
-    error[at + "not admitted: ".len()..]
-        .split("; ")
-        .any(|reason| reason.trim_start().starts_with("max_live"))
+/// Whether a start's error text is an admission refusal of any kind (`the branch is not admitted:
+/// <reasons>`: a live-leaf cap, held finishers, no free unit, the disk). The live path types this
+/// (`root::StartFailure::wait`, from `OpenError::NotAdmitted`); this reads the text only for a
+/// record that was already flattened to a string (one written before the typed `wait` mark).
+pub(super) fn is_admission_refusal(error: &str) -> bool {
+    error.contains("not admitted: ")
 }
 
 /// Failed starts allowed before the owner is asked, for this last error.
@@ -60,7 +56,7 @@ pub(super) fn start_cap(error: &str, default_cap: u64) -> u64 {
     // the first failure instead of repeating it every sweep.
     if super::retry::is_permanent_spawn_error(error) {
         1
-    } else if parse_disk_refusal(error).is_some() || is_cap_refusal(error) {
+    } else if parse_disk_refusal(error).is_some() || is_admission_refusal(error) {
         // Deferred, not capped: the disk frees, or a slot opens, by itself and the start goes on.
         DISK_START_CAP
     } else {
@@ -125,17 +121,20 @@ mod tests {
     }
 
     #[test]
-    fn a_cap_refusal_never_asks_the_owner() {
+    fn an_admission_refusal_never_asks_the_owner() {
         let texts = [
             "the branch is not admitted: max_live_branches_global: 9 leaves are live in the \
              project, the limit is 8",
             "the branch is not admitted: max_live_vip: 9 leaves are live in the project, the \
              limit is 8",
+            "the branch is not admitted: a conflict resolution is waiting for a slot; new \
+             branches wait",
+            "the branch is not admitted: no free slot: all 8 admission units are held",
             "the branch is not admitted: disk: 1.0 GB free minus 8.0 GB cost is below the 15.0 GB \
              floor; max_live_branches: 4 branches are live, the limit is 4",
         ];
         for text in texts {
-            assert!(is_cap_refusal(text), "{text}");
+            assert!(is_admission_refusal(text), "{text}");
             for default_cap in [1, 5] {
                 assert_eq!(start_cap(text, default_cap), DISK_START_CAP, "{text}");
             }
@@ -144,10 +143,13 @@ mod tests {
 
     #[test]
     fn another_error_keeps_the_default_cap() {
-        assert!(!is_cap_refusal("the branch is not admitted: units 8/8"));
-        assert!(!is_cap_refusal("max_live_vip: 9 leaves are live"));
+        assert!(!is_admission_refusal("max_live_vip: 9 leaves are live"));
         assert_eq!(start_cap("git failed: not a repository", 5), 5);
-        assert_eq!(start_cap("the branch is not admitted: units 8/8", 5), 5);
+        assert_eq!(
+            start_cap("the branch is not admitted: units 8/8", 5),
+            DISK_START_CAP,
+            "any admission refusal is a wait"
+        );
     }
 
     #[test]

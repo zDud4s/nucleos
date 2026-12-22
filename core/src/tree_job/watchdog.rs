@@ -75,17 +75,20 @@ pub(super) fn backoff(failures: i64) -> Duration {
 /// before its next try. Only an admission refusal waits (the cause, a full disk say, does not go
 /// away in a tick); any other failure is retried at once.
 pub(super) fn root_start_waits(record: &Value) -> bool {
-    let refused = record["error"]
-        .as_str()
-        .is_some_and(|error| error.contains("not admitted"));
-    let attempts = record["attempts"].as_u64().unwrap_or(0) as i64;
+    // `wait` is the typed mark `root::note_start` writes; the text is for older records.
+    let refused = record["wait"].as_bool() == Some(true)
+        || record["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("not admitted"));
+    // A wait does not count as an attempt, so its backoff starts from the first step.
+    let attempts = (record["attempts"].as_u64().unwrap_or(0) as i64).max(1);
     let Some(at) = record["at"]
         .as_str()
         .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
     else {
         return false;
     };
-    refused && attempts > 0 && Utc::now() < at.with_timezone(&Utc) + backoff(attempts)
+    refused && Utc::now() < at.with_timezone(&Utc) + backoff(attempts)
 }
 
 /// Marks `node_id` alive now: its lease is renewed.

@@ -168,23 +168,44 @@ const ROOT_START_CAP: u64 = 5;
 pub async fn start(state: &AppState, job: &TreeJob) -> Result<i64, String> {
     let outcome = start_steps(state, job).await;
     note_start(state, &job.id, &outcome).await;
-    outcome
+    outcome.map_err(|failure| failure.message)
+}
+
+/// Why a root start failed. `wait` is set for an admission refusal (`OpenError::NotAdmitted`: a
+/// short disk, a full cap, held finishers, no free unit): the room frees by itself, so it is a wait
+/// and never a failed attempt. It is decided on the typed error, not on the message text.
+struct StartFailure {
+    message: String,
+    wait: bool,
+}
+
+impl From<String> for StartFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            wait: false,
+        }
+    }
 }
 
 /// Records a failed start on the job, one attempt more, or removes the record after a success.
 /// Best effort: a failed write is logged, and the start's own outcome stays the answer.
-async fn note_start(state: &AppState, job_id: &str, outcome: &Result<i64, String>) {
+async fn note_start(state: &AppState, job_id: &str, outcome: &Result<i64, StartFailure>) {
     edit_start_record(state, job_id, |extra| match outcome {
         Ok(_) => extra.remove(ROOT_START_KEY).is_some(),
-        Err(error) => {
+        Err(failure) => {
+            let error = &failure.message;
             let record = extra
                 .entry(ROOT_START_KEY.to_owned())
                 .or_insert_with(|| json!({}));
             if !record.is_object() {
                 *record = json!({});
             }
-            let attempts = record["attempts"].as_u64().unwrap_or(0) + 1;
-            record["attempts"] = json!(attempts);
+            // A wait (an admission refusal) is no failed attempt: the count stays, and `wait`
+            // tells the cap and the backoff that the last outcome was only a wait.
+            let attempts = record["attempts"].as_u64().unwrap_or(0);
+            record["attempts"] = json!(if failure.wait { attempts } else { attempts + 1 });
+            record["wait"] = json!(failure.wait);
             record["error"] = json!(error);
             record["at"] = json!(chrono::Utc::now().to_rfc3339());
             true
@@ -251,6 +272,16 @@ pub(super) fn start_exhausted(job: &TreeJob) -> bool {
     if record.get("decision_id").is_some() {
         return true;
     }
+    exhausted(record)
+}
+
+/// Whether the attempts in a start record reached the cap for its last error. Never while the last
+/// outcome was a wait (`wait`, written by `note_start`); the text check in `start_cap` covers records
+/// written before that flag existed.
+fn exhausted(record: &Value) -> bool {
+    if record["wait"].as_bool() == Some(true) {
+        return false;
+    }
     let attempts = record["attempts"].as_u64().unwrap_or(0);
     let error = record["error"].as_str().unwrap_or("unknown");
     attempts >= super::root_disk::start_cap(error, ROOT_START_CAP)
@@ -314,7 +345,7 @@ async fn retry_failed_start(state: &AppState, job: &TreeJob, record: &Value) -> 
     } else {
         let attempts = record["attempts"].as_u64().unwrap_or(0);
         let error = record["error"].as_str().unwrap_or("unknown");
-        if attempts >= super::root_disk::start_cap(error, ROOT_START_CAP) {
+        if exhausted(record) {
             let question = super::root_disk::question(&job.id, attempts, error);
             let asked = decisions::park_or_ask(pool, &job.id, &job.root_node_id, &question)
                 .await
@@ -341,7 +372,7 @@ async fn retry_failed_start(state: &AppState, job: &TreeJob, record: &Value) -> 
     start(state, job).await.map(|_| ())
 }
 
-async fn start_steps(state: &AppState, job: &TreeJob) -> Result<i64, String> {
+async fn start_steps(state: &AppState, job: &TreeJob) -> Result<i64, StartFailure> {
     let id = job.id.as_str();
     add_root_branch(state, id).await?;
     let config = open::open_config(&job.manifest.project_root).await;
@@ -362,7 +393,10 @@ async fn start_steps(state: &AppState, job: &TreeJob) -> Result<i64, String> {
         Ok(opened) => opened,
         Err(error) => {
             drop_unopened_root_branch(state, id).await;
-            return Err(error.to_string());
+            return Err(StartFailure {
+                wait: matches!(error, open::OpenError::NotAdmitted(_)),
+                message: error.to_string(),
+            });
         }
     };
     let worktree = opened
@@ -384,7 +418,7 @@ async fn start_steps(state: &AppState, job: &TreeJob) -> Result<i64, String> {
         "worktree",
     )
     .await
-    .map_err(|error| error.to_string())
+    .map_err(|error| StartFailure::from(error.to_string()))
 }
 
 #[cfg(test)]
@@ -1066,5 +1100,35 @@ mod tests {
             crate::tree_job::wrap::tick(&state).await;
         }
         assert!(super::start_exhausted(&load().await), "owner asked");
+    }
+
+    /// Owner rule: a pure admission wait is never a failed attempt and never raises the question,
+    /// however many times it repeats, and a stale count from earlier real errors cannot ask on it.
+    #[test]
+    fn admission_waits_never_exhaust_the_allowance() {
+        let wait = "the branch is not admitted: no free slot: all 8 admission units are held";
+        let mut record = serde_json::json!({"attempts": 2, "error": "boom", "wait": false});
+        for _ in 0..10 {
+            record["wait"] = serde_json::json!(true);
+            record["error"] = serde_json::json!(wait);
+            assert!(!super::exhausted(&record), "{record}");
+            assert_eq!(record["attempts"], 2, "a wait adds no attempt");
+            assert!(
+                crate::tree_job::watchdog::root_start_waits(&serde_json::json!({
+                    "wait": true,
+                    "attempts": 0,
+                    "at": chrono::Utc::now().to_rfc3339(),
+                })),
+                "a fresh wait backs off"
+            );
+        }
+        // Stale count from real errors, then a typed wait: still no ask.
+        let stale =
+            serde_json::json!({"attempts": super::ROOT_START_CAP, "error": wait, "wait": true});
+        assert!(!super::exhausted(&stale));
+        // A real error at the cap does ask.
+        let real =
+            serde_json::json!({"attempts": super::ROOT_START_CAP, "error": "boom", "wait": false});
+        assert!(super::exhausted(&real));
     }
 }
