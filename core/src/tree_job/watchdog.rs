@@ -556,6 +556,10 @@ async fn settle_dead_run(
         let why = format!("its run {run_id} ended and the leaf was never closed");
         return end_and_ask(pool, job, node_id, &why, true).await;
     }
+    // A run whose final report was already acted on is not asked about again.
+    if top && !restart && super::final_report_answer::is_settled(pool, node_id, run_id).await? {
+        return Ok(());
+    }
     let standing = top && super::driver::has_standing_done_report(pool, node_id).await?;
     if restart {
         // The gate or the merge is in the driver's hands, and a root that reported waits for the
@@ -581,6 +585,16 @@ async fn settle_dead_run(
             "gating" | "green" | "building" | "fixing" | "reviewing"
         ) || super::driver::gate_in_flight(&job.id, &branch.name)
         {
+            return Ok(());
+        }
+        // A red branch whose run's own report is `done` goes to its gate again, as an answer to the
+        // question would send it; the question is asked only when that move fails.
+        if report.as_deref() == Some("done")
+            && branch.state == "red"
+            && super::final_report_answer::regate_red_branch(pool, &job.id, node_id).await
+        {
+            super::final_report_answer::mark_settled(pool, node_id, run_id).await;
+            crate::conductor::sweep::wake();
             return Ok(());
         }
         let mut why = format!(
@@ -1436,6 +1450,11 @@ mod tests {
     async fn a_dead_run_with_a_report_on_a_state_nothing_acts_on_still_raises_a_decision() {
         let state = state().await;
         seed_dead_run(&state, "red", true).await;
+        sqlx::query("UPDATE tree_transitions SET result = 'blocked' WHERE node_id = ?")
+            .bind(NODE)
+            .execute(&state.pool)
+            .await
+            .unwrap();
 
         sweep(&state).await;
 
@@ -1545,6 +1564,11 @@ mod tests {
         let state = state().await;
         // "red" is a state nothing acts on: "fixing" would leave the gate to the driver and stay silent.
         seed_dead_run(&state, "red", true).await;
+        sqlx::query("UPDATE tree_transitions SET result = 'blocked' WHERE node_id = ?")
+            .bind(NODE)
+            .execute(&state.pool)
+            .await
+            .unwrap();
         sqlx::query("UPDATE runs SET status = 'interrupted' WHERE id = 61")
             .execute(&state.pool)
             .await

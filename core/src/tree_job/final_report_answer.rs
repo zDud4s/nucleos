@@ -14,6 +14,76 @@ use crate::state::AppState;
 /// The part of the watchdog's question that names this case; the answer handler matches on it.
 pub(super) const FINAL_REPORT_MARK: &str = "ended with a final report that nothing acted on";
 
+/// The `tree_transitions` kind that records a dead run whose final report was acted on, keyed by
+/// run id. The watchdog never asks about a settled run again.
+const SETTLED: &str = "settled";
+
+/// Whether the final report of `run_id` was already acted on.
+pub(super) async fn is_settled(
+    pool: &sqlx::SqlitePool,
+    node_id: &str,
+    run_id: &str,
+) -> Result<bool, String> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM tree_transitions \
+         WHERE node_id = ? AND transition = ? AND key = ?)",
+    )
+    .bind(node_id)
+    .bind(SETTLED)
+    .bind(run_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Records that the final report of `run_id` was acted on; recording it twice is harmless.
+pub(super) async fn mark_settled(pool: &sqlx::SqlitePool, node_id: &str, run_id: &str) {
+    let written = sqlx::query(
+        "INSERT OR IGNORE INTO tree_transitions (node_id, transition, key, result, created_at) \
+         VALUES (?, ?, ?, NULL, ?)",
+    )
+    .bind(node_id)
+    .bind(SETTLED)
+    .bind(run_id)
+    .bind(driver::now())
+    .execute(pool)
+    .await;
+    if let Err(error) = written {
+        tracing::warn!(node = node_id, run = run_id, %error, "could not record the run as settled");
+    }
+}
+
+/// Moves the red branch topped by `node_id` to its gate, under the job's lock. `false` when the
+/// branch is not red any more or the move could not be stored.
+pub(super) async fn regate_red_branch(
+    pool: &sqlx::SqlitePool,
+    tree_id: &str,
+    node_id: &str,
+) -> bool {
+    let lock = super::http::job_lock(tree_id);
+    let _guard = lock.lock().await;
+    let Ok(Some(mut job)) = store::load(pool, tree_id).await else {
+        return false;
+    };
+    let Some(branch) = job
+        .manifest
+        .branches
+        .values_mut()
+        .find(|branch| branch.node_id.as_deref() == Some(node_id))
+    else {
+        return false;
+    };
+    if branch.state != "red" || apply_transition(branch, "gating").is_err() {
+        return false;
+    }
+    job.updated_at = driver::now();
+    if let Err(error) = store::update(pool, &job).await {
+        tracing::warn!(node = node_id, %error, "could not send the reported branch to its gate");
+        return false;
+    }
+    true
+}
+
 /// Acts on the standing `done` report of the node a final-report decision is about. `true` when
 /// the decision is that kind and the report was acted on, so the caller starts no agent.
 pub(super) async fn act_on_standing_report(state: &AppState, decision: &Decision) -> bool {
@@ -31,6 +101,12 @@ pub(super) async fn act_on_standing_report(state: &AppState, decision: &Decision
     ) {
         return false;
     }
+    let run_id: Option<Option<String>> =
+        sqlx::query_scalar("SELECT run_id FROM work_nodes WHERE id = ?")
+            .bind(node_id)
+            .fetch_optional(pool)
+            .await
+            .unwrap_or(None);
     let lock = super::http::job_lock(tree_id);
     let _guard = lock.lock().await;
     let Ok(Some(mut job)) = store::load(pool, tree_id).await else {
@@ -58,6 +134,11 @@ pub(super) async fn act_on_standing_report(state: &AppState, decision: &Decision
             tracing::warn!(node = node_id, %error, "could not send the reported branch to its gate");
             return false;
         }
+    }
+    // The node's run is the one that ended with this report: the watchdog does not ask about it
+    // again, whatever the gate then does to the branch.
+    if let Some(run_id) = run_id.flatten() {
+        mark_settled(pool, node_id, &run_id).await;
     }
     crate::conductor::sweep::wake();
     true
@@ -184,6 +265,59 @@ mod tests {
             "no agent is started over a report"
         );
         assert_eq!(branch_state(&state).await, "gating");
+    }
+
+    async fn decision_count(state: &AppState) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM decisions WHERE tree_id = ?")
+            .bind(JOB)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn make_red(state: &AppState) {
+        let mut job = store::load(&state.pool, JOB).await.unwrap().unwrap();
+        job.manifest.branches.get_mut("branch").unwrap().state = "red".to_owned();
+        store::update(&state.pool, &job).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn final_report_answer_marks_run_settled() {
+        let state = state().await;
+        let id = seed(&state, "red", Some("done")).await;
+
+        crate::tree_job::relaunch::answer_and_relaunch(&state, &id, "Noted", "owner")
+            .await
+            .unwrap();
+
+        assert!(is_settled(&state.pool, NODE, "81").await.unwrap());
+        // The gate failed again: the answered run raises no second question.
+        make_red(&state).await;
+        crate::tree_job::watchdog::sweep(&state).await;
+        assert_eq!(decision_count(&state).await, 1);
+    }
+
+    #[tokio::test]
+    async fn final_report_decision_is_raised_once_per_dead_run() {
+        let state = state().await;
+        let id = seed(&state, "red", Some("done")).await;
+        sqlx::query("DELETE FROM decisions WHERE id = ?")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        // The watchdog sends the red branch to its gate itself and asks nothing.
+        crate::tree_job::watchdog::sweep(&state).await;
+        assert_eq!(branch_state(&state).await, "gating");
+        assert_eq!(decision_count(&state).await, 0);
+        assert!(is_settled(&state.pool, NODE, "81").await.unwrap());
+
+        // The gate fails and the branch is red again: the same dead run is not asked about.
+        make_red(&state).await;
+        crate::tree_job::watchdog::sweep(&state).await;
+        assert_eq!(decision_count(&state).await, 0);
+        assert_eq!(branch_state(&state).await, "red");
     }
 
     #[tokio::test]
