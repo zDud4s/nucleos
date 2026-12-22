@@ -50,6 +50,33 @@ pub(super) fn is_admission_refusal(error: &str) -> bool {
     error.contains("not admitted: ")
 }
 
+/// Whether a start step failed only because the database was busy (`storage::is_busy`: SQLite
+/// code 5 or a pool timeout). The lock frees by itself, so it is a wait like an admission refusal,
+/// decided on the typed error and never on its text.
+pub(super) fn is_busy_open(error: &super::open::OpenError) -> bool {
+    use super::open::OpenError;
+    match error {
+        OpenError::Db(error) => crate::storage::is_busy(error),
+        OpenError::Store(error) => is_busy_store(error),
+        _ => false,
+    }
+}
+
+/// [`is_busy_open`] for a job-store error.
+pub(super) fn is_busy_store(error: &super::store::StoreError) -> bool {
+    matches!(error, super::store::StoreError::Db(error) if crate::storage::is_busy(error))
+}
+
+/// [`is_busy_open`] for a launch error.
+pub(super) fn is_busy_run(error: &super::node_run::NodeRunError) -> bool {
+    use super::node_run::NodeRunError;
+    match error {
+        NodeRunError::Db(error) => crate::storage::is_busy(error),
+        NodeRunError::Store(error) => is_busy_store(error),
+        _ => false,
+    }
+}
+
 /// Failed starts allowed before the owner is asked, for this last error.
 pub(super) fn start_cap(error: &str, default_cap: u64) -> u64 {
     // A spawn that Windows refuses (`os error 206`/`267`) fails the same way on every try: ask at
@@ -173,5 +200,21 @@ mod tests {
     fn the_question_for_another_error_names_the_error() {
         let text = question("job-1", 5, "no such repository");
         assert!(text.contains("last error: no such repository"), "{text}");
+    }
+
+    #[test]
+    fn a_busy_database_is_a_wait_and_another_error_is_not() {
+        use super::super::open::OpenError;
+        use super::super::store::StoreError;
+        assert!(is_busy_open(&OpenError::Db(sqlx::Error::PoolTimedOut)));
+        assert!(is_busy_open(&OpenError::Store(StoreError::Db(
+            sqlx::Error::PoolTimedOut
+        ))));
+        assert!(is_busy_store(&StoreError::Db(sqlx::Error::PoolTimedOut)));
+        assert!(is_busy_run(&super::super::node_run::NodeRunError::Db(
+            sqlx::Error::PoolTimedOut
+        )));
+        assert!(!is_busy_open(&OpenError::Db(sqlx::Error::RowNotFound)));
+        assert!(!is_busy_open(&OpenError::Git("database is locked".into())));
     }
 }

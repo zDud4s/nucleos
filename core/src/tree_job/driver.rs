@@ -2186,7 +2186,7 @@ pub(crate) mod tests {
         fx.add_node(JOB, NODE, "orchestrator").await;
         fx.run_ended(NODE, Some("done")).await;
         let gate = FakeGate::scripted(vec![Err(NotMeasured::Failed(
-            "database is locked".to_owned(),
+            "failed to spawn cargo".to_owned(),
         ))]);
 
         fx.tick(JOB, &gate).await;
@@ -2196,7 +2196,7 @@ pub(crate) mod tests {
         let questions = fx.open_questions(JOB, NODE).await;
         assert_eq!(questions.len(), 1, "{questions:?}");
         assert!(
-            questions[0].contains("database is locked"),
+            questions[0].contains("failed to spawn cargo"),
             "{:?}",
             questions[0]
         );
@@ -2687,6 +2687,7 @@ pub(crate) mod tests {
     }
 
     const BROKER_RED: &str = "the broker gave up its queue wait (exit 75)";
+    const STALLED_RED: &str = "the broker killed a stalled command (exit 76)";
 
     #[tokio::test]
     async fn an_infrastructure_red_spends_no_fix_and_no_rescue_and_gates_again_after_a_backoff() {
@@ -2743,7 +2744,7 @@ pub(crate) mod tests {
         fx.add_node(JOB, NODE, "orchestrator").await;
         fx.run_ended(NODE, Some("done")).await;
         fx.save_launch(NODE).await;
-        let gate = FakeGate::answering(vec![red(BROKER_RED)]);
+        let gate = FakeGate::answering(vec![red(STALLED_RED)]);
 
         fx.tick(JOB, &gate).await;
         wait_calls(&gate, 1).await;
@@ -2758,7 +2759,7 @@ pub(crate) mod tests {
             "{:?}",
             questions[0]
         );
-        assert!(questions[0].contains(BROKER_RED), "{:?}", questions[0]);
+        assert!(questions[0].contains(STALLED_RED), "{:?}", questions[0]);
         assert_eq!(fx.launches(NODE, "fix-").await, 0);
         assert_eq!(fx.launches(NODE, "rescue-").await, 0);
         let parked = fx.branch(JOB, "api").await;

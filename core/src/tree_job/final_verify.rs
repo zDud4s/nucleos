@@ -38,7 +38,8 @@ use super::relaunch::{
 };
 use super::rescue::{self, tail};
 use super::retry::{
-    LoadStep, is_load_reason, land_limit, land_question, load_step, set_land_record,
+    LoadStep, is_load_reason, land_limit, land_question, load_step_for, set_land_record,
+    waited_after,
 };
 use super::store::TreeJob;
 use crate::state::AppState;
@@ -247,12 +248,12 @@ pub(super) fn wait_out_unmeasured(job: &mut TreeJob, reason: &str) -> bool {
             .unwrap_or(0)
     };
     let (waits, waited) = (read("waits"), read("waited_secs"));
-    let LoadStep::Wait(delay) = load_step(waits, waited) else {
+    let LoadStep::Wait(delay) = load_step_for(reason, waits, waited) else {
         tracing::warn!(job = %job.id, waited, %reason, "the final verify waited its cap on infrastructure: counting it");
         return false;
     };
     tracing::info!(job = %job.id, wait_secs = delay.as_secs(), %reason, "the final verify was not measured: waiting");
-    let waited = waited + i64::try_from(delay.as_secs()).unwrap_or(0);
+    let waited = waited_after(reason, waited, delay);
     job.manifest.extra.insert(
         LAND_INFRA_KEY.to_owned(),
         json!({"waits": waits + 1, "waited_secs": waited, NOT_BEFORE: stamp_after(delay)}),
@@ -625,7 +626,16 @@ mod tests {
             LAND_INFRA_KEY.to_owned(),
             json!({"waits": 50, "waited_secs": crate::tree_job::ladder::LOAD_CAP_SECS}),
         );
-        assert!(!wait_out_unmeasured(&mut job, "database is locked"));
+        // A fault of the infrastructure keeps the cap; a capacity wait never reaches it.
+        assert!(!wait_out_unmeasured(&mut job, "failed to spawn cargo"));
+        assert!(wait_out_unmeasured(&mut job, "database is locked"));
+        let record = &job.manifest.extra[LAND_INFRA_KEY];
+        assert_eq!(record["waits"], 51);
+        assert_eq!(
+            record["waited_secs"],
+            crate::tree_job::ladder::LOAD_CAP_SECS,
+            "a capacity wait adds nothing to the total"
+        );
     }
 
     #[tokio::test]

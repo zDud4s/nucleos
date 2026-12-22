@@ -157,6 +157,68 @@ pub(super) fn is_load_reason(reason: &str) -> bool {
     .any(|marker| reason.contains(marker))
 }
 
+/// Whether a load reason is a capacity or ordering wait (a full broker or queue, a busy database or
+/// pool, disk pressure, a queue wait that ran out): the room frees by itself, so it is waited out
+/// with a capped backoff for as long as it takes, never added to the 6 h cap and never counted.
+/// A fault of the infrastructure itself (a process that cannot be spawned, sccache, a stalled or
+/// errored command) is not one: it keeps the cap. A reason that names both is a fault.
+pub(super) fn is_capacity_wait(reason: &str) -> bool {
+    if !is_load_reason(reason) {
+        return false;
+    }
+    let reason = reason.to_ascii_lowercase();
+    let fault = [
+        "failed to spawn",
+        "spawn failure",
+        "sccache",
+        "infrastructure failure",
+        "broker killed a stalled command",
+        "ended errored",
+        "without a verdict",
+        crate::verify::TIME_CEILING_MARKER,
+    ];
+    let capacity = [
+        "pool timed out",
+        "broker is full",
+        "broker full",
+        "queue full",
+        "queue is full",
+        "disk pressure",
+        "disk-pressure",
+        "broker gave up its queue wait",
+        "(exit 75)",
+        "heavy: queue timeout",
+        "scope verification did not finish in time",
+        "database is locked",
+        "queue exhausted",
+        "queue is exhausted",
+    ];
+    !fault.iter().any(|marker| reason.contains(marker))
+        && capacity.iter().any(|marker| reason.contains(marker))
+}
+
+/// [`load_step`] for `reason`: a capacity wait ([`is_capacity_wait`]) has no accumulated total, so
+/// it never reaches the cap.
+pub(super) fn load_step_for(reason: &str, waits: i64, waited_secs: i64) -> LoadStep {
+    load_step(
+        waits,
+        if is_capacity_wait(reason) {
+            0
+        } else {
+            waited_secs
+        },
+    )
+}
+
+/// The accumulated wait after one more `delay` for `reason`: a capacity wait adds nothing.
+pub(super) fn waited_after(reason: &str, waited_secs: i64, delay: Duration) -> i64 {
+    if is_capacity_wait(reason) {
+        waited_secs
+    } else {
+        waited_secs + i64::try_from(delay.as_secs()).unwrap_or(0)
+    }
+}
+
 /// The failed steps under the `gates FAILED:` header, each as its label and evidence text joined
 /// (label at two spaces of indent, evidence at six; the section ends at the first unindented line).
 /// Empty when the output has no such header.
@@ -281,7 +343,7 @@ pub(super) fn infra_red_step(
     };
     let waits = get(extra, GATE_LOAD_WAITS);
     let waited = get(extra, GATE_LOAD_WAITED_SECS);
-    match load_step(waits, waited) {
+    match load_step_for(findings, waits, waited) {
         LoadStep::Wait(delay) => {
             let until = Utc::now()
                 + chrono::Duration::from_std(delay)
@@ -289,7 +351,7 @@ pub(super) fn infra_red_step(
             extra.insert(GATE_LOAD_WAITS.to_owned(), json!(waits + 1));
             extra.insert(
                 GATE_LOAD_WAITED_SECS.to_owned(),
-                json!(waited + i64::try_from(delay.as_secs()).unwrap_or(0)),
+                json!(waited_after(findings, waited, delay)),
             );
             extra.insert(
                 GATE_BACKOFF_UNTIL.to_owned(),
@@ -356,7 +418,8 @@ pub(super) fn load_step(waits: i64, waited_secs: i64) -> LoadStep {
 fn past_load_cap(extra: &BTreeMap<String, Value>, reason: &str) -> bool {
     let get = |key: &str| extra.get(key).and_then(Value::as_i64).unwrap_or(0);
     crate::verify::parse_time_ceiling(reason).is_none()
-        && load_step(get(GATE_LOAD_WAITS), get(GATE_LOAD_WAITED_SECS)) == LoadStep::CapReached
+        && load_step_for(reason, get(GATE_LOAD_WAITS), get(GATE_LOAD_WAITED_SECS))
+            == LoadStep::CapReached
 }
 
 /// Whether the branch's gate is still inside a load backoff.
@@ -458,7 +521,7 @@ pub(super) async fn apply_gate_answer(
                 held.extra
                     .insert(GATE_CEILING_UNITS.to_owned(), json!(units));
             }
-            match load_step(waits, waited) {
+            match load_step_for(&reason, waits, waited) {
                 LoadStep::Wait(delay) => {
                     let until = Utc::now()
                         + chrono::Duration::from_std(delay)
@@ -467,7 +530,7 @@ pub(super) async fn apply_gate_answer(
                         .insert(GATE_LOAD_WAITS.to_owned(), json!(waits + 1));
                     held.extra.insert(
                         GATE_LOAD_WAITED_SECS.to_owned(),
-                        json!(waited + i64::try_from(delay.as_secs()).unwrap_or(0)),
+                        json!(waited_after(&reason, waited, delay)),
                     );
                     held.extra.insert(
                         GATE_BACKOFF_UNTIL.to_owned(),
@@ -1185,6 +1248,7 @@ mod tests {
     use super::*;
 
     const BROKER_RED: &str = "the broker gave up its queue wait (exit 75)";
+    const STALLED_RED: &str = "the broker killed a stalled command (exit 76)";
 
     /// B1 migration: the project's `speed.yaml` sets the landing allowance the code here uses, and
     /// the old value (5) gives the old limit back.
@@ -1419,15 +1483,51 @@ mod tests {
         );
         extra.insert(GATE_LOAD_WAITS.to_owned(), json!(40));
 
-        let step = infra_red_step("api", &mut extra, BROKER_RED);
+        let step = infra_red_step("api", &mut extra, STALLED_RED);
 
         let InfraRed::Park(question) = step else {
             panic!("expected a park, got {step:?}");
         };
         assert!(question.starts_with("Infrastructure"), "{question}");
-        assert!(question.contains(BROKER_RED), "{question}");
+        assert!(question.contains(STALLED_RED), "{question}");
         assert!(!extra.contains_key(GATE_LOAD_WAITS));
         assert!(!extra.contains_key(GATE_LOAD_WAITED_SECS));
+    }
+
+    #[test]
+    fn a_capacity_wait_never_accumulates_and_never_reaches_the_cap() {
+        for reason in [
+            BROKER_RED,
+            "database is locked",
+            "pool timed out",
+            "the verify queue is full",
+        ] {
+            assert!(is_capacity_wait(reason), "{reason}");
+        }
+        for reason in [
+            "failed to spawn cargo",
+            "the broker killed a stalled command (exit 76)",
+            "scope verification ended errored",
+            "sccache: failed to spawn; database is locked",
+            "the scope gate could not be submitted",
+        ] {
+            assert!(!is_capacity_wait(reason), "{reason}");
+        }
+        let mut extra = BTreeMap::new();
+        extra.insert(GATE_LOAD_WAITS.to_owned(), json!(500));
+        extra.insert(GATE_LOAD_WAITED_SECS.to_owned(), json!(GATE_LOAD_CAP_SECS));
+        assert_eq!(
+            infra_red_step("api", &mut extra, BROKER_RED),
+            InfraRed::Retry
+        );
+        assert_eq!(extra.get(GATE_LOAD_WAITS), Some(&json!(501)));
+        assert_eq!(
+            extra.get(GATE_LOAD_WAITED_SECS),
+            Some(&json!(GATE_LOAD_CAP_SECS)),
+            "a capacity wait adds nothing to the total"
+        );
+        assert!(!past_load_cap(&extra, "database is locked"));
+        assert!(past_load_cap(&extra, "failed to spawn cargo"));
     }
 
     #[test]

@@ -110,12 +110,12 @@ async fn workflow_sync(worktree: &str) {
 }
 
 /// Adds the `root` branch (layer `code`, no paths, `queued`) unless the manifest has it already.
-async fn add_root_branch(state: &AppState, job_id: &str) -> Result<(), String> {
+async fn add_root_branch(state: &AppState, job_id: &str) -> Result<(), StartFailure> {
     let lock = job_lock(job_id);
     let _guard = lock.lock().await;
     let mut job = store::load(&state.pool, job_id)
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(StartFailure::from_store)?
         .ok_or_else(|| format!("tree job {job_id} not found"))?;
     if job.manifest.branches.contains_key(ROOT_BRANCH) {
         return Ok(());
@@ -127,7 +127,7 @@ async fn add_root_branch(state: &AppState, job_id: &str) -> Result<(), String> {
     job.updated_at = chrono::Utc::now().to_rfc3339();
     store::update(&state.pool, &job)
         .await
-        .map_err(|error| error.to_string())
+        .map_err(StartFailure::from_store)
 }
 
 /// Takes the `root` branch out again when it is still `queued` and unbound, so that a failed open
@@ -172,11 +172,30 @@ pub async fn start(state: &AppState, job: &TreeJob) -> Result<i64, String> {
 }
 
 /// Why a root start failed. `wait` is set for an admission refusal (`OpenError::NotAdmitted`: a
-/// short disk, a full cap, held finishers, no free unit): the room frees by itself, so it is a wait
-/// and never a failed attempt. It is decided on the typed error, not on the message text.
+/// short disk, a full cap, held finishers, no free unit) or a busy database: both free by
+/// themselves, so they are a wait and never a failed attempt. It is decided on the typed error, not on the message text.
+#[derive(Debug)]
 struct StartFailure {
     message: String,
     wait: bool,
+}
+
+impl StartFailure {
+    /// A wait for an admission refusal or a busy database, decided on the typed error.
+    fn from_open(error: &open::OpenError) -> Self {
+        Self {
+            wait: matches!(error, open::OpenError::NotAdmitted(_))
+                || super::root_disk::is_busy_open(error),
+            message: error.to_string(),
+        }
+    }
+
+    fn from_store(error: store::StoreError) -> Self {
+        Self {
+            wait: super::root_disk::is_busy_store(&error),
+            message: error.to_string(),
+        }
+    }
 }
 
 impl From<String> for StartFailure {
@@ -393,10 +412,7 @@ async fn start_steps(state: &AppState, job: &TreeJob) -> Result<i64, StartFailur
         Ok(opened) => opened,
         Err(error) => {
             drop_unopened_root_branch(state, id).await;
-            return Err(StartFailure {
-                wait: matches!(error, open::OpenError::NotAdmitted(_)),
-                message: error.to_string(),
-            });
+            return Err(StartFailure::from_open(&error));
         }
     };
     let worktree = opened
@@ -407,7 +423,7 @@ async fn start_steps(state: &AppState, job: &TreeJob) -> Result<i64, StartFailur
     }
     open::bind_branch(&state.pool, id, ROOT_BRANCH, &job.root_node_id)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| StartFailure::from_open(&error))?;
     store::launch_recovering(
         state,
         &job.root_node_id,
@@ -418,7 +434,10 @@ async fn start_steps(state: &AppState, job: &TreeJob) -> Result<i64, StartFailur
         "worktree",
     )
     .await
-    .map_err(|error| StartFailure::from(error.to_string()))
+    .map_err(|error| StartFailure {
+        wait: super::root_disk::is_busy_run(&error),
+        message: error.to_string(),
+    })
 }
 
 #[cfg(test)]
