@@ -272,6 +272,43 @@ async fn tree_of(pool: &sqlx::SqlitePool, project_id: &str, branch: &str) -> Opt
     })
 }
 
+/// The spec the newest tree on `branch` carries out: the file stem of its path when that is a plain
+/// slug, else its id. `None` for a branch with no tree, no linked spec or an unanswerable query.
+pub(super) async fn landing_spec(
+    pool: Option<&sqlx::SqlitePool>,
+    project_id: &str,
+    branch: &str,
+) -> Option<String> {
+    let found: Result<Option<(String, String)>, sqlx::Error> = sqlx::query_as(
+        "SELECT s.id, s.path FROM specs s WHERE s.project_id = ? AND s.tree_id = \
+         (SELECT t.id FROM tree_jobs t WHERE t.project_id = ? AND t.feature_branch = ? \
+          ORDER BY t.rowid DESC LIMIT 1) \
+         ORDER BY s.updated_at DESC, s.id LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(project_id)
+    .bind(branch)
+    .fetch_optional(pool?)
+    .await;
+    let (id, path) = found.ok().flatten()?;
+    Some(spec_ref(&id, &path))
+}
+
+/// How a trailer names a spec: the stem of `path` when it is `[a-z0-9._-]+`, else `id`.
+fn spec_ref(id: &str, path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    let stem = name.strip_suffix(".md").unwrap_or(name);
+    let plain = !stem.is_empty()
+        && stem
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c));
+    if plain {
+        stem.to_owned()
+    } else {
+        id.to_owned()
+    }
+}
+
 fn first_line(text: Option<String>) -> Option<String> {
     text?
         .lines()
@@ -506,6 +543,21 @@ fn is_typed(line: &str) -> bool {
     })
 }
 
+/// How significant the type of a work subject is, `0` the most (`feat`, `fix`, `perf`, `security`,
+/// `refactor`, `test`, `docs`, `build`, `ci`, `chore`); an unknown type ranks last.
+fn type_rank(line: &str) -> usize {
+    const ORDER: [&str; 10] = [
+        "feat", "fix", "perf", "security", "refactor", "test", "docs", "build", "ci", "chore",
+    ];
+    let head = line.split_once(": ").map_or(line, |(head, _)| head);
+    let kind = head.split_once('(').map_or(head, |(kind, _)| kind);
+    let kind = kind.strip_suffix('!').unwrap_or(kind);
+    ORDER
+        .iter()
+        .position(|known| *known == kind)
+        .unwrap_or(ORDER.len())
+}
+
 /// `text` as a whole subject followed by `suffix`; the suffix is dropped when the two together pass
 /// no check but the text alone does. `None` when nothing fits uncut.
 fn whole(text: &str, suffix: &str, scope: &str) -> Option<String> {
@@ -519,8 +571,8 @@ fn whole(text: &str, suffix: &str, scope: &str) -> Option<String> {
         .find(|subject| is_acceptable_subject(subject))
 }
 
-/// The newest typed work subject, else (unless `typed_only`) the newest other one, counting the
-/// rest once each. A candidate is tried whole first, then cut (`english`); one that passes no check
+/// The typed work subject of the most significant type (`type_rank`), the earliest on a tie, else
+/// (unless `typed_only`) the newest other one, counting the rest once each. A candidate is tried whole first, then cut (`english`); one that passes no check
 /// gives way to the next older one.
 fn from_work(work: &[String], typed_only: bool, scope: &str) -> Option<String> {
     let mut seen = HashSet::new();
@@ -534,8 +586,15 @@ fn from_work(work: &[String], typed_only: bool, scope: &str) -> Option<String> {
         more => format!(" (+{more} more)"),
     };
     let newest_first = || lines.iter().rev().copied();
-    let candidates: Vec<&str> = newest_first()
+    // The most significant type names the landing; among equals the earliest commit does.
+    let mut typed: Vec<&str> = lines
+        .iter()
+        .copied()
         .filter(|line| is_typed(line))
+        .collect();
+    typed.sort_by_key(|line| type_rank(line));
+    let candidates: Vec<&str> = typed
+        .into_iter()
         .chain(newest_first().filter(|line| !typed_only && !is_typed(line)))
         .collect();
     candidates
@@ -641,6 +700,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_spec_tree_names_its_spec_for_the_trailer() {
+        let pool = crate::testdb::fresh_pool().await;
+        assert_eq!(landing_spec(Some(&pool), "alpha", "feat/x").await, None);
+        assert_eq!(landing_spec(None, "alpha", "feat/x").await, None);
+        tree(&pool, "Tree title here").await;
+        assert_eq!(landing_spec(Some(&pool), "alpha", "feat/x").await, None);
+        sqlx::query(
+            "INSERT INTO specs (id, project_id, path, title, content_sha, tree_id, created_at, \
+             updated_at) VALUES ('s1', 'alpha', 'docs/specs/2026-12-14-x-design.md', 'T', 'sha', \
+             't1', 'now', 'now')",
+        )
+        .execute(&pool)
+        .await
+        .expect("spec");
+        assert_eq!(
+            landing_spec(Some(&pool), "alpha", "feat/x")
+                .await
+                .as_deref(),
+            Some("2026-12-14-x-design")
+        );
+        assert_eq!(landing_spec(Some(&pool), "alpha", "feat/y").await, None);
+    }
+
+    #[test]
+    fn a_spec_path_that_is_not_a_plain_slug_is_named_by_its_id() {
+        assert_eq!(spec_ref("s1", "docs/specs/a-b.md"), "a-b");
+        assert_eq!(spec_ref("s1", "docs\\specs\\a-b.md"), "a-b");
+        assert_eq!(spec_ref("s1", "docs/specs/Corre\u{e7}\u{e3}o.md"), "s1");
+        assert_eq!(spec_ref("s1", ""), "s1");
+    }
+
+    #[tokio::test]
     async fn a_tree_without_a_spec_uses_its_title() {
         let pool = crate::testdb::fresh_pool().await;
         tree(&pool, "Name landings in English\nsecond line").await;
@@ -710,7 +801,7 @@ mod tests {
     }
 
     #[test]
-    fn a_branch_without_a_tree_takes_the_newest_feat_or_fix_and_counts_the_rest() {
+    fn a_branch_without_a_tree_takes_the_most_significant_type_and_counts_the_rest() {
         let listed = work(&[
             "tidy the module",
             "feat(core): add a test",
@@ -720,8 +811,38 @@ mod tests {
         ]);
         assert_eq!(
             choose(None, "fix/x", &listed, S),
-            "fix(api): answer 404 (+3 more)"
+            "feat(core): add a test (+3 more)"
         );
+    }
+
+    #[test]
+    fn a_fix_outranks_the_formatting_chore_that_followed_it() {
+        let lines = work(&[
+            "fix(spec_backlog): resume stranded and unblocked specs on their own",
+            "chore(spec_backlog): apply rustfmt to auto resume",
+        ]);
+        assert_eq!(
+            choose(None, "fix/x", &lines, S),
+            // The count would pass the cap, so the subject goes without it.
+            "fix(spec_backlog): resume stranded and unblocked specs on their own"
+        );
+    }
+
+    #[test]
+    fn types_rank_and_the_earliest_wins_a_tie() {
+        let lines = work(&[
+            "chore(core): tidy the module",
+            "perf(core): read less under the lock",
+            "refactor(core): split the module",
+            "perf(core): cache the second read",
+        ]);
+        assert_eq!(
+            choose(None, "fix/x", &lines, S),
+            "perf(core): read less under the lock (+3 more)"
+        );
+        assert!(type_rank("feat(a): b c") < type_rank("fix(a): b c"));
+        assert!(type_rank("security!: b c") < type_rank("refactor: b c"));
+        assert!(type_rank("ci: b c") < type_rank("chore: b c"));
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! steps committed on top) is then re-committed with the old target as the only parent, before the gate
 //! so the measured sha is the published one. The landed branch is never rewritten.
 
-use super::squash_subject::landing_subject;
+use super::squash_subject::{landing_spec, landing_subject};
 use super::*;
 
 /// Tree branches are `tree/<tree>`, and a leaf's is `tree/<tree>/<leaf>`.
@@ -104,7 +104,8 @@ pub(super) async fn squash_landing(
         Vec::new()
     };
     let subject = landing_subject(pool, project_id, source, &work, &paths).await;
-    let message = landing_message(&subject, &work, source, tip);
+    let spec = landing_spec(pool, project_id, source).await;
+    let message = landing_message_for(&subject, &work, source, tip, spec.as_deref());
 
     let tree = format!("{}^{{tree}}", computed.new);
     let made = git(

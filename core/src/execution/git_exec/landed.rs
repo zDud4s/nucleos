@@ -9,6 +9,8 @@ use super::*;
 use std::collections::HashSet;
 
 pub const LANDED_BRANCH_TRAILER: &str = "Landed-Branch";
+/// The trailer naming the spec a landed branch carries out.
+const SPEC_TRAILER: &str = "Spec";
 pub const LANDED_TIP_TRAILER: &str = "Landed-Tip";
 
 /// How many squashes inside squashes are followed below the target's own first-parent line.
@@ -198,6 +200,17 @@ pub async fn own_work_subjects(
 /// the work it squashes (autoformat and merge commits, daemon fallbacks and lines naming a ref left
 /// out), and the two trailers.
 pub fn landing_message(subject: &str, work_subjects: &[String], branch: &str, tip: &str) -> String {
+    landing_message_for(subject, work_subjects, branch, tip, None)
+}
+
+/// `landing_message`, with a `Spec: <name>` trailer when the landed branch belongs to a spec.
+pub fn landing_message_for(
+    subject: &str,
+    work_subjects: &[String],
+    branch: &str,
+    tip: &str,
+    spec: Option<&str>,
+) -> String {
     let mut seen = HashSet::new();
     let work: Vec<String> = work_subjects
         .iter()
@@ -229,6 +242,9 @@ pub fn landing_message(subject: &str, work_subjects: &[String], branch: &str, ti
         .find_map(super::squash_subject::ticket_number);
     if let Some(number) = ticket {
         message.push_str(&format!("Ticket: #{number}\n"));
+    }
+    if let Some(spec) = spec {
+        message.push_str(&format!("{SPEC_TRAILER}: {spec}\n"));
     }
     message.push_str(&format!(
         "{LANDED_BRANCH_TRAILER}: {branch}\n{LANDED_TIP_TRAILER}: {tip}\n"
@@ -604,6 +620,10 @@ mod tests {
         assert_eq!(
             landing_message("subject", &noisy, "b", "t"),
             "subject\n\n- fix(core): keep a\n\nLanded-Branch: b\nLanded-Tip: t\n"
+        );
+        assert_eq!(
+            landing_message_for("subject", &[], "b", "t", Some("2026-12-14-x-design")),
+            "subject\n\nSpec: 2026-12-14-x-design\nLanded-Branch: b\nLanded-Tip: t\n"
         );
         let ticketed = ["nucleos(9): slug: Fix ticket #1044: merge it".to_owned()];
         assert_eq!(
