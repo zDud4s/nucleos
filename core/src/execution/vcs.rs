@@ -4231,6 +4231,45 @@ mod tests {
         assert_eq!(status_of(&pool, id).await, "queued");
     }
 
+    /// The reap reads only the statuses it can touch, so a finished request of the same ended run
+    /// stays as it was and the reaped one is logged from its real state.
+    #[tokio::test]
+    async fn the_reap_cancels_the_queued_request_and_leaves_finished_history_alone() {
+        let pool = test_pool().await;
+        insert_run(&pool, 7, "cancelled").await;
+        let queued = queued_request_for_run(&pool, 7).await;
+        let mut finished = Vec::new();
+        for status in ["succeeded", "failed", "cancelled"] {
+            let id = queued_request_for_run(&pool, 7).await;
+            sqlx::query("UPDATE vcs_requests SET status = ? WHERE id = ?")
+                .bind(status)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            finished.push((id, status));
+        }
+
+        assert_eq!(
+            reap_requests_of_ended_runs(&pool, "alpha").await.unwrap(),
+            1
+        );
+
+        assert_eq!(status_of(&pool, queued).await, "cancelled");
+        for (id, status) in finished {
+            assert_eq!(status_of(&pool, id).await, status);
+        }
+        let from: Option<String> = sqlx::query_scalar(
+            "SELECT from_state FROM state_transitions WHERE entity_kind = ? AND entity_id = ? AND cause = 'run_ended'",
+        )
+        .bind("vcs_request")
+        .bind(queued.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(from.as_deref(), Some("queued"));
+    }
+
     /// A request nobody's run owns is nobody's to reap.
     #[tokio::test]
     async fn a_humans_request_is_never_reaped() {

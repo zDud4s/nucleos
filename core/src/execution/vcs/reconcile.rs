@@ -313,8 +313,11 @@ pub async fn reap_requests_of_ended_runs(
         query = query.bind(*status);
     }
     let mut tx = crate::storage::begin_write(pool).await?;
+    // Only the statuses the UPDATE can reap: a read of every historical request of the repository
+    // is a full scan while the write lock is held.
     let before: std::collections::HashMap<i64, String> = sqlx::query_as::<_, (i64, String)>(
-        "SELECT id, status FROM vcs_requests WHERE repo_key = ? AND run_id IS NOT NULL",
+        "SELECT id, status FROM vcs_requests
+          WHERE repo_key = ? AND status IN ('queued', 'awaiting_approval') AND run_id IS NOT NULL",
     )
     .bind(repo_key)
     .fetch_all(&mut *tx)
