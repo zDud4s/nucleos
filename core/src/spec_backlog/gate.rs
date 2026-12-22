@@ -331,6 +331,12 @@ where
         if super::backoff::backing_off(&state.pool, &project_id).await {
             continue;
         }
+        if crate::governance::project_pause::project_paused(&state.pool, &project_id)
+            .await
+            .unwrap_or(true)
+        {
+            continue;
+        }
         let Some(in_flight) = spec_pass(&state.pool, &spec_id) else {
             continue;
         };

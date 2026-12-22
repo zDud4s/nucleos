@@ -1220,7 +1220,8 @@ pub(super) async fn resolve_open_parks(state: &AppState, job_id: &str) {
 pub(super) async fn resolve_all_open_parks(state: &AppState) {
     let jobs: Result<Vec<String>, _> = sqlx::query_scalar(
         "SELECT DISTINCT d.tree_id FROM decisions d JOIN tree_jobs j ON j.id = d.tree_id \
-         WHERE d.status = ? AND j.state <> ?",
+         WHERE d.status = ? AND j.state <> ? \
+         AND (j.project_id IS NULL OR j.project_id NOT IN (SELECT project_id FROM project_pauses))",
     )
     .bind(STATUS_OPEN)
     .bind(JOB_TERMINAL_STATE)

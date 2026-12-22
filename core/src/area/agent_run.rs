@@ -102,6 +102,9 @@ impl AgentText for RunsAgentText {
             Err(CreateRunError::AccountLimit(message)) => {
                 return Err(AgentRunError::Deferred(message));
             }
+            Err(paused @ CreateRunError::Paused) => {
+                return Err(AgentRunError::Deferred(paused.to_string()));
+            }
             Err(other) => return Err(AgentRunError::Failed(other.to_string())),
         };
 

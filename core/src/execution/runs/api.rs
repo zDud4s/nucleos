@@ -376,6 +376,9 @@ pub enum CreateRunError {
     /// would only be refused by the provider. Like `NoRoomOnDisk` it is a condition that passes, so
     /// no caller counts it as an attempt or a failure.
     AccountLimit(String),
+    /// The owner paused the project. Like `AccountLimit` a condition that passes: nothing was
+    /// claimed or written, and no caller counts it as an attempt or a failure.
+    Paused,
     Worktree(std::io::Error),
     Db(sqlx::Error),
 }
@@ -413,7 +416,8 @@ pub fn create_run_status(error: &CreateRunError) -> StatusCode {
         // one should retry on the other. What tells them apart is the sentence below.
         CreateRunError::Busy
         | CreateRunError::NoRoomOnDisk(_)
-        | CreateRunError::AccountLimit(_) => StatusCode::CONFLICT,
+        | CreateRunError::AccountLimit(_)
+        | CreateRunError::Paused => StatusCode::CONFLICT,
         CreateRunError::Worktree(_) | CreateRunError::Db(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -440,6 +444,9 @@ pub fn create_run_reason(error: &CreateRunError) -> String {
                 "the account's usage limit holds new claude runs, so nothing was started: {message}"
             )
         }
+        CreateRunError::Paused => {
+            "project_paused: this project is paused, so nothing was started".to_owned()
+        }
         CreateRunError::Worktree(_) => {
             "the run's checkout could not be provisioned; the daemon logged why".to_owned()
         }
@@ -454,6 +461,7 @@ impl std::fmt::Display for CreateRunError {
             Self::Busy => formatter.write_str("run creation is busy"),
             Self::NoRoomOnDisk(refusal) => formatter.write_str(refusal),
             Self::AccountLimit(message) => formatter.write_str(message),
+            Self::Paused => formatter.write_str("project_paused"),
             Self::Worktree(error) => write!(formatter, "worktree provisioning failed: {error}"),
             Self::Db(error) => write!(formatter, "database error: {error}"),
         }
@@ -465,7 +473,11 @@ impl std::error::Error for CreateRunError {
         match self {
             Self::Worktree(error) => Some(error),
             Self::Db(error) => Some(error),
-            Self::Invalid(_) | Self::Busy | Self::NoRoomOnDisk(_) | Self::AccountLimit(_) => None,
+            Self::Invalid(_)
+            | Self::Busy
+            | Self::NoRoomOnDisk(_)
+            | Self::AccountLimit(_)
+            | Self::Paused => None,
         }
     }
 }
@@ -974,6 +986,9 @@ mod agnostic_matrix_tests;
 
 #[cfg(test)]
 mod phase_tests;
+
+#[cfg(test)]
+mod pause_tests;
 
 #[cfg(test)]
 mod account_search_tests {

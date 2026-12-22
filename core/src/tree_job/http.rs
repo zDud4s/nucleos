@@ -100,7 +100,8 @@ fn run_refusal(error: NodeRunError) -> Refusal {
         NodeRunError::Create(
             CreateRunError::Busy
             | CreateRunError::NoRoomOnDisk(_)
-            | CreateRunError::AccountLimit(_),
+            | CreateRunError::AccountLimit(_)
+            | CreateRunError::Paused,
         ) => StatusCode::CONFLICT,
         _ => {
             tracing::warn!(%error, "tree job node run failed");

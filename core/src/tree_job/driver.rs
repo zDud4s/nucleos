@@ -141,6 +141,8 @@ pub async fn tick(state: &AppState) {
         }
     };
     let gate = production_gate(state);
+    // A paused project's jobs hold: nothing is advanced or marked.
+    let jobs = super::pause::unpaused(&state.pool, jobs).await;
     let ids: Vec<String> = jobs.into_iter().map(|job| job.id).collect();
     // Jobs advance side by side, a few at a time: one slow job (a gate, a git call) does not hold
     // the rest of the pass. Each pass still runs under its own job's lock, and `advance` shares

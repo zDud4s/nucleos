@@ -323,7 +323,9 @@ pub async fn sweep(state: &AppState) {
     adopt_unbound(&state.pool).await;
     let rows: Result<Vec<(String, String)>, _> = sqlx::query_as(
         "SELECT n.id, n.tree_job_id FROM work_nodes n JOIN tree_jobs j ON j.id = n.tree_job_id \
-         WHERE n.status = 'running' AND j.state <> ? ORDER BY n.created_at, n.id",
+         WHERE n.status = 'running' AND j.state <> ? \
+         AND (j.project_id IS NULL OR j.project_id NOT IN (SELECT project_id FROM project_pauses)) \
+         ORDER BY n.created_at, n.id",
     )
     .bind(JOB_TERMINAL_STATE)
     .fetch_all(&state.pool)
@@ -469,6 +471,7 @@ async fn relaunch_orphan(
             record_success(pool, node_id).await;
             Ok(())
         }
+        Err(error) if super::pause::is_hold(&error) => Ok(()),
         Err(error) => record_failure(pool, job_id, node_id, &error).await,
     }
 }
@@ -649,11 +652,13 @@ async fn settle_dead_run(
         .fetch_optional(pool)
         .await
         .map_err(|e| e.to_string())?;
+        // A pause's cut is the owner's doing: it never counts as the restart that already resumed it.
         if began_as.is_some_and(|key| {
             [ORPHAN_DEAD_PREFIX, RESUME_PREFIX, DIED_PREFIX]
                 .iter()
                 .any(|prefix| key.starts_with(prefix))
-        }) {
+        }) && !super::pause::cut_by_pause(pool, node_id, run_id).await
+        {
             let why = format!(
                 "its run {run_id} was interrupted by a daemon restart again after a restart had already resumed it once"
             );
@@ -707,6 +712,7 @@ async fn settle_dead_run(
     }
     match relaunch_node(state, node_id, run_id, &key, None).await {
         Ok(_) => Ok(()),
+        Err(error) if super::pause::is_hold(&error) => Ok(()),
         Err(error) => record_failure(pool, &job.id, node_id, &error).await,
     }
 }

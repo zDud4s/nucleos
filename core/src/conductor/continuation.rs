@@ -82,6 +82,8 @@ pub(crate) async fn awaiting_continuation(pool: &SqlitePool) -> sqlx::Result<Vec
          JOIN work_nodes p ON p.id = n.parent_id
          LEFT JOIN work_nodes c ON c.continues_node_id = n.id
          WHERE n.status = 'handoff' AND j.state != ?
+           AND (j.project_id IS NULL
+                OR j.project_id NOT IN (SELECT project_id FROM project_pauses))
            AND p.status NOT IN ('done', 'failed', 'handoff', 'blocked')
            AND (c.id IS NULL OR (c.run_id IS NULL AND c.status = 'running'))
          ORDER BY n.created_at, n.id",

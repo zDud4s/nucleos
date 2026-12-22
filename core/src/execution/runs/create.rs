@@ -477,6 +477,15 @@ async fn create_run_with_policy(
     )
     .await
     .map_err(CreateRunError::AccountLimit)?;
+    // The owner's pause on the project: a condition that passes, asked before anything is claimed
+    // or written. A flag that cannot be read holds the run.
+    if let Some(project) = project_id.as_deref()
+        && crate::governance::project_pause::project_paused(&state.pool, project)
+            .await
+            .unwrap_or(true)
+    {
+        return Err(CreateRunError::Paused);
+    }
     sandbox_gate(&crate::sandbox::status())?;
     let node = provisioning.as_ref().and_then(Provisioning::node);
     let resolution = provisioning.as_ref().and_then(Provisioning::resolution);

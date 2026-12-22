@@ -62,6 +62,7 @@ mod map;
 mod map_flows;
 mod map_states;
 mod nodes;
+mod project_pause;
 mod projects;
 mod proposals;
 mod relay;
@@ -169,6 +170,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::task_claims::approve_merges_route::routes())
         .merge(crate::task_claims::resolve_route::routes())
         .merge(projects::routes())
+        .merge(project_pause::routes())
         .merge(proposals::routes())
         .merge(relay::routes())
         .merge(remote::routes())

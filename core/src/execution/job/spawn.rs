@@ -535,6 +535,16 @@ pub(super) async fn spawn_node(
             );
             Pass::Stopped
         }
+        // The owner paused the project: the work is untouched, so the item goes back and the next
+        // tick asks again once the pause is lifted. Nothing is parked or failed.
+        Err(crate::execution::runs::CreateRunError::Paused) => {
+            release_item(pool, job, item).await;
+            tracing::info!(
+                job_id = job.id,
+                "the project is paused; the {stage} node's run waits for the next tick"
+            );
+            Pass::Stopped
+        }
         // A database error is the store hiccuping, not the work being wrong: the item goes back and
         // the next tick asks again, rather than failing a job whose worktree and gated items are
         // untouched. Nothing is parked, because no wait reason describes it.

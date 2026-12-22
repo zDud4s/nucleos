@@ -266,7 +266,7 @@ pub struct Pass {
 pub async fn tick(executor: &Arc<Executor>) -> Vec<Pass> {
     let roster: Vec<(String, String)> = match sqlx::query_as(
         "SELECT project_id, project_root FROM autopilot_state WHERE project_root IS NOT NULL \
-         ORDER BY project_id",
+         AND project_id NOT IN (SELECT project_id FROM project_pauses) ORDER BY project_id",
     )
     .fetch_all(&executor.pool)
     .await

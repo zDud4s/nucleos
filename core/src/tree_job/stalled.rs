@@ -435,6 +435,10 @@ pub(super) async fn check(
         let Some(mut job) = store::load(pool, job_id).await.map_err(|e| e.to_string())? else {
             return Ok(());
         };
+        // A paused tree is quiet by the owner's choice, not stalled.
+        if super::pause::project_held(pool, job.project_id.as_deref()).await {
+            return Ok(());
+        }
         if job.state != JOB_TERMINAL_STATE {
             forget_orphaned_tickets(state, &mut job).await?;
         }

@@ -156,6 +156,7 @@ async fn wrap_running_nodes(state: &AppState) {
         "SELECT n.id, n.tree_job_id, n.run_id, n.handoff_path \
          FROM work_nodes n JOIN tree_jobs j ON j.id = n.tree_job_id \
          WHERE n.status = 'running' AND j.state <> ? \
+         AND (j.project_id IS NULL OR j.project_id NOT IN (SELECT project_id FROM project_pauses)) \
          ORDER BY n.created_at, n.id",
     )
     .bind(JOB_TERMINAL_STATE)
@@ -183,6 +184,8 @@ async fn wrap_running_nodes(state: &AppState) {
                 handled += 1;
                 super::watchdog::record_success(&state.pool, &node_id).await;
             }
+            // A pause that came back while relaunching holds the node: no failure is recorded.
+            Err(error) if super::pause::is_hold(&error) => {}
             Err(error) => {
                 handled += 1;
                 tracing::warn!(node = %node_id, %error, "tree wrap-up failed for the node");
@@ -307,6 +310,10 @@ async fn wrap_node(
         // An earlier run of the node already reported `done` (a successor replaced it and died
         // without a report): the node is finished, so it is the driver's to gate, not to relaunch.
         (false, None) if super::driver::has_standing_done_report(pool, node_id).await? => Ok(false),
+        // A run an owner's pause cut: continued after the unpause, on no chain and under no cap.
+        (false, None) if super::pause::cut_by_pause(pool, node_id, &run_id).await => {
+            super::pause::relaunch(state, &job.id, node_id, &run_id).await
+        }
         (false, None) if super::watchdog::ended_by_watchdog(pool, node_id, &run_id).await => {
             relaunch_or_stop(state, limits, &job.id, node_id, &run_id, &WATCHDOG, None).await
         }

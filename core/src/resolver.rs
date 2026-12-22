@@ -987,6 +987,16 @@ async fn launch_candidate(state: &AppState, candidate: &Candidate) -> ControlFlo
             );
             ControlFlow::Break(None)
         }
+        // The owner paused the project: refused before any claim is written, so no attempt is
+        // spent. Only this project is held, so the pass goes on to the others.
+        Err(crate::execution::runs::CreateRunError::Paused) => {
+            tracing::debug!(
+                vcs_request_id = candidate.id,
+                project_id = %candidate.project_id,
+                "resolver: the project is paused; its conflict waits"
+            );
+            ControlFlow::Continue(())
+        }
         // The merge came out clean when it was staged: the conflict is gone, which is neither a
         // failed resolution nor a question for a person. The claim counted an attempt and
         // `fail_provisioning` ended the run; the row is settled and the attempt given back, and
@@ -1268,6 +1278,7 @@ async fn land_finished_with(
             AND c.resolved_by IS NULL
             AND r.status IN ('completed', 'failed')
             AND r.successor_run_id IS NULL
+            AND c.project_id NOT IN (SELECT project_id FROM project_pauses)
             AND NOT EXISTS (SELECT 1 FROM vcs_requests s
                              WHERE s.project_id = c.project_id AND s.args = c.args
                                AND s.status = 'succeeded' AND s.id > c.id)

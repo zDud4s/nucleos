@@ -130,7 +130,10 @@ pub(super) const RESUME_PREFIX: &str = "resume-";
 pub(super) const RESTART_MARK: &str = "interrupted by a daemon restart";
 /// The relaunch of a node whose run ended with nothing closing it (the watchdog's `settle_dead_run`).
 pub(super) const ORPHAN_DEAD_PREFIX: &str = "orphan-dead-";
-const SUFFIXED_KEY_PREFIXES: [&str; 10] = [
+/// The relaunch of a run an owner's project pause cut (`pause`): it continues the cut session.
+pub(super) const PAUSE_PREFIX: &str = "pause-";
+const SUFFIXED_KEY_PREFIXES: [&str; 11] = [
+    PAUSE_PREFIX,
     QUOTA_PREFIX,
     WRAP_PREFIX,
     DIED_PREFIX,
@@ -281,7 +284,7 @@ async fn start_again_resuming(
         resume,
     )
     .await
-    .map_err(|error| error.to_string())
+    .map_err(super::pause::launch_error)
 }
 
 /// What an interrupted node's session is given when it is continued rather than restarted: the
@@ -302,6 +305,7 @@ fn resumes_interrupted(key: &str) -> bool {
     key.starts_with(RESUME_PREFIX)
         || key.starts_with(DIED_PREFIX)
         || key.starts_with(ORPHAN_DEAD_PREFIX)
+        || key.starts_with(PAUSE_PREFIX)
 }
 
 /// What a continued fix, rescue or wrap session is told before the relaunch's own sentence.

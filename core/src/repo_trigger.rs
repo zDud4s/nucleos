@@ -318,6 +318,12 @@ pub async fn fire_configured_trigger(
                 stop_tick: false,
             }
         }
+        // The owner paused the project: the SHA stays unrecorded, so the trigger fires again once
+        // the pause is lifted. Deferred, not Failed.
+        Err(crate::execution::runs::CreateRunError::Paused) => TriggerFireOutcome::Deferred {
+            reason: "the project is paused".to_owned(),
+            stop_tick: false,
+        },
         Err(error) => TriggerFireOutcome::Failed(error.to_string()),
     }
 }

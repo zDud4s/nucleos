@@ -404,6 +404,9 @@ pub async fn scheduler_tick(state: &AppState, now: DateTime<Utc>) {
         if crate::governance::autopilot::scoped_kill_engaged(&state.pool, "project", &project_id)
             .await
             .unwrap_or(true)
+            || crate::governance::project_pause::project_paused(&state.pool, &project_id)
+                .await
+                .unwrap_or(true)
         {
             continue;
         }
@@ -890,6 +893,7 @@ pub async fn scheduler_tick(state: &AppState, now: DateTime<Utc>) {
                     error @ (CreateRunError::Busy
                     | CreateRunError::NoRoomOnDisk(_)
                     | CreateRunError::AccountLimit(_)
+                    | CreateRunError::Paused
                     | CreateRunError::Invalid(_)),
                 ) => {
                     release_window(
@@ -2632,6 +2636,26 @@ mod tests {
         let old = timestamp("2026-07-20T10:00:00Z").to_rfc3339();
         seed_project(&state, project.path(), "shadow", &old).await;
         crate::governance::autopilot::set_scoped_kill(&state.pool, "project", "proj", true)
+            .await
+            .unwrap();
+
+        scheduler_tick(&state, now).await;
+
+        let run_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(run_count, 0);
+    }
+
+    #[tokio::test]
+    async fn a_paused_project_gets_no_scheduled_run() {
+        let project = tempfile::tempdir().expect("create shadow project");
+        let (state, _home) = test_state(None).await;
+        let now = timestamp("2026-07-20T10:10:00Z");
+        let old = timestamp("2026-07-20T10:00:00Z").to_rfc3339();
+        seed_project(&state, project.path(), "shadow", &old).await;
+        crate::governance::project_pause::set_paused(&state.pool, "proj", None)
             .await
             .unwrap();
 

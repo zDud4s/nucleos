@@ -85,6 +85,7 @@ mod owner_notice;
 mod park_heal;
 pub mod partition;
 pub(crate) mod path_fence;
+pub(crate) mod pause;
 mod pending_deletions;
 mod pending_order;
 mod pending_rebase;

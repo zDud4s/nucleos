@@ -520,14 +520,17 @@ pub async fn tag_task(pool: &SqlitePool, request_id: i64, task_id: &str) -> sqlx
     .rows_affected())
 }
 
-/// Every queued row, oldest first, for the scheduler to choose from.
+/// Every queued row, oldest first, for the scheduler to choose from. A paused project's rows stay
+/// queued and are left out.
 pub async fn queued(pool: &SqlitePool) -> sqlx::Result<Vec<Queued>> {
     // The tuple is the `SELECT`'s own shape and lives only until the `map` below builds `Queued`;
     // a named struct would repeat the column order in two places.
     #[allow(clippy::type_complexity)]
     let rows: Vec<(i64, Option<String>, i64, i64, Option<i64>, String, String)> = sqlx::query_as(
         "SELECT id, project_id, priority, weight, enqueued_ms, worktree, argv FROM verify_runs \
-         WHERE status = 'queued' ORDER BY enqueued_ms, id",
+         WHERE status = 'queued' \
+         AND (project_id IS NULL OR project_id NOT IN (SELECT project_id FROM project_pauses)) \
+         ORDER BY enqueued_ms, id",
     )
     .fetch_all(pool)
     .await?;
@@ -996,6 +999,21 @@ pub async fn requeue_queue_timeout(pool: &SqlitePool, id: i64) -> sqlx::Result<b
     )
     .bind(id);
     let done = record_on(pool, Watch::verify_run(id), "exit_75", query)
+        .await?
+        .rows_affected();
+    Ok(done > 0)
+}
+
+/// Puts a `running` row back in the queue because its project was paused. Spends no interruption
+/// and keeps `enqueued_ms`, so the unit resumes in its place once the pause is lifted. `true` when
+/// it was requeued.
+pub async fn requeue_paused(pool: &SqlitePool, id: i64) -> sqlx::Result<bool> {
+    let query = sqlx::query(
+        "UPDATE verify_runs SET status = 'queued', started_at = NULL \
+         WHERE id = ? AND status = 'running'",
+    )
+    .bind(id);
+    let done = record_on(pool, Watch::verify_run(id), "paused", query)
         .await?
         .rows_affected();
     Ok(done > 0)
@@ -1916,6 +1934,38 @@ mod tests {
             causes,
             [requeue("exit_75"), requeue("infra"), requeue("interrupted")]
         );
+    }
+
+    #[tokio::test]
+    async fn queued_omits_paused_projects() {
+        let pool = test_pool().await;
+        let id = enqueue(&pool, &request(None, 1), 100).await.unwrap().id;
+        let project = "alpha";
+        assert_eq!(queued(&pool).await.unwrap().len(), 1);
+
+        crate::governance::project_pause::set_paused(&pool, project, None)
+            .await
+            .unwrap();
+        assert!(queued(&pool).await.unwrap().is_empty());
+        assert_eq!(get(&pool, id).await.unwrap().unwrap().status, STATUS_QUEUED);
+
+        crate::governance::project_pause::clear_paused(&pool, project)
+            .await
+            .unwrap();
+        assert_eq!(queued(&pool).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn requeue_paused_spends_no_interruption() {
+        let pool = test_pool().await;
+        let id = enqueue(&pool, &request(None, 1), 100).await.unwrap().id;
+        claim(&pool, id).await.unwrap().unwrap();
+        assert!(requeue_paused(&pool, id).await.unwrap());
+        let state = get(&pool, id).await.unwrap().unwrap();
+        assert_eq!(state.status, STATUS_QUEUED);
+        assert_eq!(state.interruptions, 0);
+        // No longer running: nothing moves.
+        assert!(!requeue_paused(&pool, id).await.unwrap());
     }
 
     #[tokio::test]

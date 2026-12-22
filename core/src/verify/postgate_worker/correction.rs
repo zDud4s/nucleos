@@ -315,7 +315,8 @@ pub async fn open_corrections(state: &crate::state::AppState) -> Vec<i64> {
             Err(
                 crate::execution::runs::CreateRunError::Busy
                 | crate::execution::runs::CreateRunError::NoRoomOnDisk(_)
-                | crate::execution::runs::CreateRunError::AccountLimit(_),
+                | crate::execution::runs::CreateRunError::AccountLimit(_)
+                | crate::execution::runs::CreateRunError::Paused,
             ) => {
                 if let Err(error) = set_fix_run(pool, &row, None).await {
                     tracing::warn!(

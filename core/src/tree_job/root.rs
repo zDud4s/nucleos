@@ -285,7 +285,7 @@ pub async fn retry_failed_starts(state: &AppState) {
             return;
         }
     };
-    for job in jobs {
+    for job in super::pause::unpaused(&state.pool, jobs).await {
         let Some(record) = job.manifest.extra.get(ROOT_START_KEY).cloned() else {
             continue;
         };

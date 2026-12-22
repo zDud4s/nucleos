@@ -296,6 +296,8 @@ pub async fn sweep(state: &AppState) {
     let due: Result<Vec<Expired>, _> = sqlx::query_as(
         "SELECT id, tree_id, node_id, question, default_action, default_evidence FROM decisions
          WHERE status = ? AND default_action IS NOT NULL AND default_due <= ?
+         AND (tree_id IS NULL OR tree_id NOT IN \
+              (SELECT j.id FROM tree_jobs j JOIN project_pauses p ON p.project_id = j.project_id))
          ORDER BY default_due, id",
     )
     .bind(decisions::STATUS_OPEN)
@@ -669,7 +671,10 @@ async fn launch_decision_run(
         // The account's plan limit holds claude runs: nothing started, so the claim is given back.
         // Leaving the row would be counted by `runs_spent` and burn the decision's budget on a run
         // that never existed; the next tick asks again.
-        Err(crate::execution::runs::CreateRunError::AccountLimit(message)) => {
+        Err(
+            held @ (crate::execution::runs::CreateRunError::AccountLimit(_)
+            | crate::execution::runs::CreateRunError::Paused),
+        ) => {
             sqlx::query(
                 "DELETE FROM tree_transitions WHERE node_id = ? AND transition = ? AND key = ?",
             )
@@ -682,8 +687,8 @@ async fn launch_decision_run(
             tracing::info!(
                 node_id,
                 decision = id,
-                %message,
-                "decision run held back by the account limit; trying again later"
+                reason = %held,
+                "decision run held back by the account limit or a project pause; trying again later"
             );
             Ok(())
         }

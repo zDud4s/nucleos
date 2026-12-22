@@ -1665,6 +1665,46 @@ mod tests {
         assert_eq!(siblings, 0);
     }
 
+    /// A paused project's handed-off node stays waiting and is picked up once the pause is lifted.
+    #[tokio::test]
+    async fn a_paused_projects_handoff_waits_for_the_pause_to_lift() {
+        let state = runner_state().await;
+        let now = Utc::now();
+        let run = seed_run(&state, "interrupted", now - minutes(5)).await;
+        seed_node(&state, "pause-parent", "orchestrator", "running", None).await;
+        seed_node(&state, "pause-node", "orchestrator", "running", Some(run)).await;
+        sqlx::query("UPDATE work_nodes SET parent_id = 'pause-parent' WHERE id = 'pause-node'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        seed_branch_job(
+            &state,
+            "sweep-pause",
+            Some("sweep-paused-project"),
+            "C:/Projects/nucleos",
+            "building",
+            None,
+        )
+        .await;
+        bind_to_job(&state, "pause-node", "sweep-pause").await;
+        sqlx::query("UPDATE work_nodes SET status = 'handoff' WHERE id = 'pause-node'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        crate::governance::project_pause::set_paused(&state.pool, "sweep-paused-project", None)
+            .await
+            .unwrap();
+        assert!(awaiting_continuation(&state.pool).await.unwrap().is_empty());
+
+        crate::governance::project_pause::clear_paused(&state.pool, "sweep-paused-project")
+            .await
+            .unwrap();
+        assert_eq!(
+            awaiting_continuation(&state.pool).await.unwrap(),
+            vec!["pause-node".to_owned()]
+        );
+    }
+
     #[tokio::test]
     async fn a_refused_continuation_reaches_the_feed_once() {
         let state = runner_state().await;

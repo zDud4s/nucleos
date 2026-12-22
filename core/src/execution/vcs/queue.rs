@@ -256,6 +256,7 @@ pub async fn claim_next(
           WHERE id = (
               SELECT id FROM vcs_requests
                WHERE repo_key = ?2 AND status = 'queued'
+                 AND project_id NOT IN (SELECT project_id FROM project_pauses)
                ORDER BY id LIMIT 1
           )
             AND NOT EXISTS (
@@ -449,6 +450,30 @@ mod transition_tests {
             .execute(pool)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_paused_projects_request_stays_queued() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = submit(&pool, &repo(), &merge_op(), Origin::Run(7))
+            .await
+            .unwrap();
+        set_status(&pool, id, "queued").await;
+        crate::governance::project_pause::set_paused(&pool, "alpha", None)
+            .await
+            .unwrap();
+        assert!(claim_next(&pool, "alpha").await.unwrap().is_none());
+        let status: String = sqlx::query_scalar("SELECT status FROM vcs_requests WHERE id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "queued");
+
+        crate::governance::project_pause::clear_paused(&pool, "alpha")
+            .await
+            .unwrap();
+        assert_eq!(claim_next(&pool, "alpha").await.unwrap().unwrap().id, id);
     }
 
     #[tokio::test]

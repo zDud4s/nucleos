@@ -67,6 +67,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "get_project_detect",
     },
     RouteEntry {
+        method: "GET",
+        path: "/projects/paused",
+        purpose: "A literal segment: it wins over `/projects/{id}` for the same path.",
+        body: Body::None,
+        handler: "get_paused_projects",
+    },
+    RouteEntry {
         method: "DELETE",
         path: "/projects/{id}",
         purpose: "`DELETE /projects/{id}` takes the row off the roster and touches nothing on a disk.",
@@ -438,6 +445,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "get_project_ownership",
     },
     RouteEntry {
+        method: "POST",
+        path: "/projects/{id}/pause",
+        purpose: "Pauses the project and cuts its live runs; its running verify units go back to the queue.",
+        body: Body::Shapeless("PauseRequest"),
+        handler: "post_project_pause",
+    },
+    RouteEntry {
         method: "GET",
         path: "/projects/{id}/postgate/transitions",
         purpose: "The owner's: in no table in `auth.rs`, like `/rules`.",
@@ -562,6 +576,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "List.",
         body: Body::None,
         handler: "list",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/projects/{id}/unpause",
+        purpose: "Lifts the project's pause and wakes the loops that held its work.",
+        body: Body::None,
+        handler: "post_project_unpause",
     },
     RouteEntry {
         method: "POST",

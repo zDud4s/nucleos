@@ -67,6 +67,12 @@ impl Handles {
     }
 }
 
+/// Wakes the unit's task so `run_unit` drops its runner future and the process tree dies. `false`
+/// when this executor is not driving `id`. The caller has already settled the row.
+pub(crate) fn signal_unit(executor: &Executor, id: i64) -> bool {
+    executor.cancels.signal(id)
+}
+
 /// What a cancel did to the row.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {

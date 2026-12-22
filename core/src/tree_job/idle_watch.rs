@@ -48,7 +48,7 @@ async fn sweep_at(state: &AppState, now: DateTime<Utc>) {
             return;
         }
     };
-    for job in jobs {
+    for job in super::pause::unpaused(&state.pool, jobs).await {
         if job.state == JOB_TERMINAL_STATE {
             continue;
         }

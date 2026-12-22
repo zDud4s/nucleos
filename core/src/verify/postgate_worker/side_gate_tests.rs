@@ -240,3 +240,22 @@ async fn a_tip_gate_that_goes_red_leaves_the_investigation_alone() {
         "{step:?}"
     );
 }
+
+/// A paused project yields no pass and starts nothing; the next tick after the pause is lifted
+/// finds it again.
+#[tokio::test]
+async fn a_paused_project_yields_no_postgate_pass() {
+    let f = fixture(Some(GATE_ON)).await;
+    crate::governance::project_pause::set_paused(&f.pool, "alpha", None)
+        .await
+        .unwrap();
+
+    assert!(super::tick(&f.ex).await.is_empty());
+    assert_eq!(count(&f.pool, "verify_requests").await, 0);
+    assert_eq!(count(&f.pool, "verify_runs").await, 0);
+
+    crate::governance::project_pause::clear_paused(&f.pool, "alpha")
+        .await
+        .unwrap();
+    assert!(step_of(&f).await.is_some());
+}

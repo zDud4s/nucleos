@@ -1101,6 +1101,13 @@ where
         if backing_off(&state.pool, &project_id).await {
             continue;
         }
+        // A paused project's intent stays queued for the sweep after the pause is lifted.
+        if crate::governance::project_pause::project_paused(&state.pool, &project_id)
+            .await
+            .unwrap_or(true)
+        {
+            continue;
+        }
         // A pass that is only waiting holds no claim, and must not be started a second time.
         let Some(in_flight) = super::gate::whole_pass(&state.pool, &project_id, &created_at) else {
             continue;
@@ -1783,6 +1790,41 @@ mod tests {
         // Nothing left: a second sweep runs no pass.
         sweep_with(&state, pass).await;
         assert_eq!(ran.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn sweep_skips_a_paused_project_and_keeps_its_intent() {
+        let state = sweep_state().await;
+        store::write_finish_intent(&state.pool, "sweep-paused")
+            .await
+            .unwrap();
+        crate::governance::project_pause::set_paused(&state.pool, "sweep-paused", None)
+            .await
+            .unwrap();
+        let ran = PassLog::default();
+        let pass = {
+            let ran = ran.clone();
+            move |_state: AppState, project: String| {
+                let ran = ran.clone();
+                async move {
+                    ran.lock().unwrap().push(project);
+                    Ok::<_, FinishError>(FinishReport::default())
+                }
+            }
+        };
+
+        sweep_with(&state, pass.clone()).await;
+        assert!(logged(&ran).is_empty(), "a paused project runs no pass");
+        assert_eq!(
+            intent_projects(&state).await,
+            vec!["sweep-paused".to_owned()]
+        );
+
+        crate::governance::project_pause::clear_paused(&state.pool, "sweep-paused")
+            .await
+            .unwrap();
+        sweep_with(&state, pass).await;
+        assert_eq!(logged(&ran), vec!["sweep-paused".to_owned()]);
     }
 
     #[tokio::test]

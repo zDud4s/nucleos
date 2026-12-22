@@ -188,7 +188,8 @@ fn run_refusal(error: NodeRunError) -> Refusal {
         NodeRunError::Create(
             CreateRunError::Busy
             | CreateRunError::NoRoomOnDisk(_)
-            | CreateRunError::AccountLimit(_),
+            | CreateRunError::AccountLimit(_)
+            | CreateRunError::Paused,
         ) => StatusCode::CONFLICT,
         _ => {
             tracing::warn!(%error, "tree branch start launch failed");
@@ -1159,14 +1160,18 @@ async fn start_branch(
             error @ NodeRunError::Create(
                 CreateRunError::Busy
                 | CreateRunError::NoRoomOnDisk(_)
-                | CreateRunError::AccountLimit(_),
+                | CreateRunError::AccountLimit(_)
+                | CreateRunError::Paused,
             ),
         ) if layer != "docs" => {
-            let account = matches!(error, NodeRunError::Create(CreateRunError::AccountLimit(_)));
+            let account = matches!(
+                error,
+                NodeRunError::Create(CreateRunError::AccountLimit(_) | CreateRunError::Paused)
+            );
             let reason = Value::String(error.to_string());
             let mut queued =
                 queue_for_room(&state, &id, &name, &for_room, &reason, &shape_json).await?;
-            // An account's limit frees no room by waiting in line: `pending_start` reads this so the
+            // An account's limit or a project pause frees no room by waiting in line: `pending_start` reads this so the
             // record does not hold back the ones behind it.
             if account {
                 queued.0["capacity"] = json!(false);
