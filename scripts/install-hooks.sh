@@ -207,6 +207,36 @@ if [ -n "$conv_ok" ] && printf '%s\n' "${subject#*: }" | LC_ALL=C grep -aqE \
   echo "commit blocked: the subject names a spec date, spec branch or ticket slug ($subject); describe the change instead." >&2
   exit 1
 fi
+# The summary has to say something (keep equal to `is_meaningful` in squash_subject.rs): after one
+# trailing " (+N more)" count it has 2 words or more, does not end on a function word, holds no other
+# "(+" residue and no single upper-case letter as a word (the H of "contract H"), and its parentheses
+# balance.
+if [ -n "$conv_ok" ]; then
+  why="$(printf '%s\n' "${subject#*: }" | LC_ALL=C awk '
+    {
+      full = $0
+      base = full
+      sub(/ \(\+[0-9]+ more\)$/, "", base)
+      if (index(base, "(+") > 0) { print "a leftover (+N more) count"; exit }
+      depth = 0
+      for (i = 1; i <= length(full); i++) {
+        c = substr(full, i, 1)
+        if (c == "(") depth++
+        if (c == ")") { depth--; if (depth < 0) break }
+      }
+      if (depth != 0) { print "unbalanced parentheses"; exit }
+      $0 = base
+      if (NF < 2) { print "fewer than 2 words"; exit }
+      last = tolower($NF)
+      gsub(/^[^a-z0-9]+|[^a-z0-9]+$/, "", last)
+      if (last ~ /^(in|of|to|for|from|with|and|the|a|an|on|at|by|into)$/) { print "it ends on \"" last "\""; exit }
+      for (i = 1; i <= NF; i++) if ($i ~ /^[A-Z]$/) { print "a lone capital letter (" $i ")"; exit }
+    }')"
+  if [ -n "$why" ]; then
+    echo "commit blocked: the subject does not say what changed: $why ($subject)." >&2
+    exit 1
+  fi
+fi
 if [ -z "$conv_ok" ]; then
   echo "commit blocked: the subject must be a conventional commit title ($subject)." >&2
   echo "  shape:   type(scope): lowercase summary   (scope required, no trailing period, max 72 chars)" >&2

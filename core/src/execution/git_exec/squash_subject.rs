@@ -29,6 +29,12 @@ const REF_PREFIXES: [&str; 9] = [
 ];
 /// What a truncated checkpoint title ends with.
 const ELLIPSIS: char = '\u{2026}';
+/// The fewest words a summary may have.
+const MIN_WORDS: usize = 2;
+/// Function words a summary may not end on: such an ending is a clause that was cut short.
+const DANGLING: [&str; 14] = [
+    "in", "of", "to", "for", "from", "with", "and", "the", "a", "an", "on", "at", "by", "into",
+];
 
 /// What the tree whose feature branch is being landed says about itself.
 #[derive(Default)]
@@ -57,7 +63,7 @@ pub(super) async fn landing_subject(
     };
     let subject = choose(tree, branch, work, &scope);
     // `git commit-tree` runs no hook, so nothing else would stop a subject the hook refuses.
-    if is_acceptable_subject(&subject) {
+    if is_valid_subject(&subject) {
         return subject;
     }
     tracing::warn!(
@@ -69,12 +75,85 @@ pub(super) async fn landing_subject(
 
 /// Whether `text` is a subject the daemon may write: conventional, naming no ref (`names_a_ref`) and
 /// not describing a merge (a conflict-resolution title says how the work went, not what changed).
-fn is_acceptable_subject(text: &str) -> bool {
+fn is_valid_subject(text: &str) -> bool {
     is_conventional(text)
         && !names_a_ref(text)
         && !text
             .split_once(": ")
             .is_some_and(|(_, summary)| summary.starts_with("merge "))
+}
+
+/// Whether a derived candidate may become the subject: valid (`is_valid_subject`) and meaningful
+/// (`is_meaningful`). The daemon's own last-resort subjects are only valid.
+fn is_acceptable_subject(text: &str) -> bool {
+    is_valid_subject(text) && is_meaningful(text)
+}
+
+/// Whether the summary of `text` says something. Keep it equal to the `.githooks/commit-msg` check in
+/// `scripts/install-hooks.sh`. After dropping one trailing ` (+N more)` count, the summary has at least
+/// `MIN_WORDS` words, ends on no word of `DANGLING` (ignoring punctuation and case), holds no other
+/// `(+` residue and no single upper-case letter as a word (a fragment such as the `H` of `contract H`);
+/// all its parentheses balance.
+fn is_meaningful(text: &str) -> bool {
+    let summary = text.split_once(": ").map_or(text, |(_, summary)| summary);
+    let base = strip_more(summary);
+    if base.contains("(+") || !is_balanced(summary) {
+        return false;
+    }
+    let words: Vec<&str> = base.split_whitespace().collect();
+    let Some(last) = words.last() else {
+        return false;
+    };
+    let last = last
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+        .to_ascii_lowercase();
+    words.len() >= MIN_WORDS
+        && !DANGLING.contains(&last.as_str())
+        && !words
+            .iter()
+            .any(|word| word.len() == 1 && word.as_bytes()[0].is_ascii_uppercase())
+}
+
+/// Whether every `(` of `text` has its `)` after it and none is left open.
+fn is_balanced(text: &str) -> bool {
+    let mut depth = 0_usize;
+    for c in text.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => match depth.checked_sub(1) {
+                Some(rest) => depth = rest,
+                None => return false,
+            },
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+/// `text` without one trailing ` (+N more)` count.
+fn strip_more(text: &str) -> &str {
+    let Some((rest, digits)) = text
+        .strip_suffix(" more)")
+        .and_then(|body| body.rsplit_once("(+"))
+    else {
+        return text;
+    };
+    match rest.strip_suffix(' ') {
+        Some(rest) if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) => rest,
+        _ => text,
+    }
+}
+
+/// `text` without any number of trailing ` (+N more)` counts.
+fn strip_all_more(text: &str) -> &str {
+    let mut text = text;
+    loop {
+        let next = strip_more(text).trim_end();
+        if next.len() == text.len() {
+            return text;
+        }
+        text = next;
+    }
 }
 
 /// Whether `text` names a branch or ref (`spec/...`, `fix/...`, `tree-...-1`, `ticket-7-...`), a spec
@@ -420,7 +499,29 @@ fn fallback(branch: &str, title: Option<&str>, scope: &str) -> String {
     subject.chars().take(SUBJECT_CAP).collect()
 }
 
-/// The first `feat`/`fix` work subject, else (unless `typed_only`) the first one, counting the others.
+/// Whether a work subject carries a conventional type (`fix(core): ...`, `feat: ...`).
+fn is_typed(line: &str) -> bool {
+    line.split_once(": ").is_some_and(|(head, _)| {
+        is_head(head) || TYPES.contains(&head.strip_suffix('!').unwrap_or(head))
+    })
+}
+
+/// `text` as a whole subject followed by `suffix`; the suffix is dropped when the two together pass
+/// no check but the text alone does. `None` when nothing fits uncut.
+fn whole(text: &str, suffix: &str, scope: &str) -> Option<String> {
+    if text.chars().any(|c| PORTUGUESE_LETTERS.contains(c)) || names_a_ref(text) {
+        return None;
+    }
+    let base = conventional(text, scope);
+    let base = base.trim_end_matches(['.', ' ']);
+    [format!("{base}{suffix}"), base.to_owned()]
+        .into_iter()
+        .find(|subject| is_acceptable_subject(subject))
+}
+
+/// The newest typed work subject, else (unless `typed_only`) the newest other one, counting the
+/// rest once each. A candidate is tried whole first, then cut (`english`); one that passes no check
+/// gives way to the next older one.
 fn from_work(work: &[String], typed_only: bool, scope: &str) -> Option<String> {
     let mut seen = HashSet::new();
     let lines: Vec<&str> = work
@@ -428,19 +529,23 @@ fn from_work(work: &[String], typed_only: bool, scope: &str) -> Option<String> {
         .filter_map(|line| clean(line))
         .filter(|line| seen.insert(*line))
         .collect();
-    let chosen = lines
-        .iter()
-        .find(|line| {
-            ["fix(", "feat(", "fix:", "feat:"]
-                .iter()
-                .any(|kind| line.starts_with(kind))
-        })
-        .or_else(|| lines.first().filter(|_| !typed_only))?;
-    let suffix = match lines.len() - 1 {
+    let suffix = match lines.len().saturating_sub(1) {
         0 => String::new(),
         more => format!(" (+{more} more)"),
     };
-    english(chosen, &suffix, scope)
+    let newest_first = || lines.iter().rev().copied();
+    let candidates: Vec<&str> = newest_first()
+        .filter(|line| is_typed(line))
+        .chain(newest_first().filter(|line| !typed_only && !is_typed(line)))
+        .collect();
+    candidates
+        .iter()
+        .find_map(|line| whole(line, &suffix, scope))
+        .or_else(|| {
+            candidates
+                .iter()
+                .find_map(|line| english(line, &suffix, scope).or_else(|| english(line, "", scope)))
+        })
 }
 
 /// A work subject without its checkpoint prefix, or `None` when it says nothing about the change.
@@ -455,7 +560,7 @@ fn clean(line: &str) -> Option<&str> {
             _ => rest,
         };
     }
-    let text = text.trim().trim_end_matches(ELLIPSIS).trim_end();
+    let text = strip_all_more(text.trim().trim_end_matches(ELLIPSIS).trim_end());
     let lower = text.to_ascii_lowercase();
     let fixup = matches!(
         lower.as_str(),
@@ -513,7 +618,7 @@ mod tests {
     #[tokio::test]
     async fn a_spec_tree_gets_the_work_subject_never_the_spec_title() {
         let pool = crate::testdb::fresh_pool().await;
-        tree(&pool, "Tree title").await;
+        tree(&pool, "Tree title here").await;
         sqlx::query(
             "INSERT INTO specs (id, project_id, path, title, content_sha, tree_id, created_at, \
              updated_at) VALUES ('s1', 'alpha', 'a.md', 'Spec title', 'sha', 't1', 'now', 'now')",
@@ -525,14 +630,14 @@ mod tests {
             Some(&pool),
             "alpha",
             "feat/x",
-            &work(&["feat: add a"]),
+            &work(&["feat: add a retry path"]),
             &paths(),
         )
         .await;
-        assert_eq!(subject, "feat(tree_job): add a");
+        assert_eq!(subject, "feat(tree_job): add a retry path");
         let empty =
             landing_subject(Some(&pool), "alpha", "feat/x", &work(&["wip"]), &paths()).await;
-        assert_eq!(empty, "chore(tree_job): tree title");
+        assert_eq!(empty, "chore(tree_job): tree title here");
     }
 
     #[tokio::test]
@@ -547,11 +652,11 @@ mod tests {
             Some(&pool),
             "alpha",
             "feat/x",
-            &work(&["feat: add a"]),
+            &work(&["feat: add a retry path"]),
             &paths(),
         )
         .await;
-        assert_eq!(typed, "feat(tree_job): add a");
+        assert_eq!(typed, "feat(tree_job): add a retry path");
     }
 
     #[test]
@@ -605,16 +710,17 @@ mod tests {
     }
 
     #[test]
-    fn a_branch_without_a_tree_takes_the_first_feat_or_fix_and_counts_the_rest() {
+    fn a_branch_without_a_tree_takes_the_newest_feat_or_fix_and_counts_the_rest() {
         let listed = work(&[
             "tidy the module",
-            "nucleos(0c41f608-99bb): api: fix(api): answer 404",
+            "feat(core): add a test",
             "nucleos: autoformat",
+            "nucleos(0c41f608-99bb): api: fix(api): answer 404",
             "add a test",
         ]);
         assert_eq!(
             choose(None, "fix/x", &listed, S),
-            "fix(api): answer 404 (+2 more)"
+            "fix(api): answer 404 (+3 more)"
         );
     }
 
@@ -639,8 +745,8 @@ mod tests {
         };
         let accented = "\u{cd}ndice novo";
         assert_eq!(
-            choose(Some(portuguese()), "fix/x", &work(&["add a"]), S),
-            "feat(core): add a"
+            choose(Some(portuguese()), "fix/x", &work(&["add a retry path"]), S),
+            "feat(core): add a retry path"
         );
         assert_eq!(
             choose(Some(portuguese()), "fix/x", &work(&[accented]), S),
@@ -664,10 +770,8 @@ mod tests {
         // Characters, not bytes, and a single long word is cut by characters.
         let dashes = "\u{2014}".repeat(SUBJECT_CAP);
         let cut_dashes = choose(None, "fix/x", &work(&[&dashes]), S);
-        assert_eq!(
-            cut_dashes,
-            format!("chore(core): {}", "\u{2014}".repeat(59))
-        );
+        // One cut word says nothing: the fallback names the area instead.
+        assert_eq!(cut_dashes, "chore(core): update core");
         let branch = "a".repeat(100);
         assert_eq!(choose(None, &branch, &[], S), "chore(core): update core");
     }
@@ -932,6 +1036,78 @@ mod tests {
         ));
     }
 
+    /// The exact work lines of the master commits whose subjects nested a count or cut a clause.
+    #[test]
+    fn the_newest_typed_line_names_the_commit_and_counts_the_rest_once() {
+        let lines = work(&[
+            "fix(tests): resolve leftover conflict markers in (+2 more)",
+            "feat(spec-backlog): wire answered-in-spec rules 2 and 4 (+4 more)",
+        ]);
+        assert_eq!(
+            choose(None, "fix/x", &lines, S),
+            "feat(spec-backlog): wire answered-in-spec rules 2 and 4 (+1 more)"
+        );
+        let nested = work(&[
+            "tidy the module",
+            "fix: drop duplicate decisions columns from the triage (+1 more)",
+        ]);
+        let subject = choose(None, "fix/x", &nested, S);
+        assert_eq!(
+            subject,
+            "fix(core): drop duplicate decisions columns from the triage (+1 more)"
+        );
+        assert_eq!(subject.matches("(+").count(), 1, "{subject}");
+        assert_eq!(clean("fix: a b c (+2 more) (+1 more)"), Some("fix: a b c"));
+    }
+
+    #[test]
+    fn a_line_that_is_not_acceptable_gives_way_to_an_older_one() {
+        let lines = work(&[
+            "fix(api): answer a missing row",
+            "fix(auth): contract H needs",
+        ]);
+        assert_eq!(
+            choose(None, "fix/x", &lines, S),
+            "fix(api): answer a missing row (+1 more)"
+        );
+        // A line too long for the cap is skipped for one that fits whole.
+        let long = format!("fix(api): {}", "word ".repeat(20));
+        let lines = work(&["fix(api): answer a missing row", &long]);
+        assert_eq!(
+            choose(None, "fix/x", &lines, S),
+            "fix(api): answer a missing row (+1 more)"
+        );
+    }
+
+    #[test]
+    fn a_meaningless_lone_line_falls_back() {
+        let lines = work(&["fix(auth): contract H needs"]);
+        assert_eq!(choose(None, "fix/x", &lines, S), "chore(core): update core");
+    }
+
+    #[test]
+    fn a_meaningless_summary_is_not_acceptable() {
+        for text in [
+            "fix(auth): contract H needs",
+            "fix(tests): resolve leftover conflict markers in",
+            "fix(core): drop duplicate columns from the triage (+1 (+3 more)",
+            "fix(core): resolve markers in (+2 more) (+1 more)",
+            "fix(core): stop the",
+            "fix(core): parser",
+            "fix(core): add a retry for the",
+            "fix(core): open (paren here",
+        ] {
+            assert!(!is_acceptable_subject(text), "should refuse: {text}");
+        }
+        for text in [
+            "fix(core): parser edge case",
+            "feat(spec-backlog): wire answered-in-spec rules 2 and 4 (+1 more)",
+            "fix(core): make master green again (ticket 906)",
+        ] {
+            assert!(is_acceptable_subject(text), "should accept: {text}");
+        }
+    }
+
     #[test]
     fn the_fallback_never_names_the_branch() {
         for (branch, title, want) in [
@@ -951,7 +1127,7 @@ mod tests {
             let subject = fallback(branch, title, S);
             assert_eq!(subject, want);
             assert!(subject.chars().count() <= SUBJECT_CAP);
-            assert!(is_acceptable_subject(&subject));
+            assert!(is_valid_subject(&subject));
         }
     }
 }

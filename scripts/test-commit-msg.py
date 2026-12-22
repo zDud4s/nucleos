@@ -35,8 +35,8 @@ REFUSED = [
     "fix(core): ok\n\nCo-Authored-By: someone",
     # Portuguese prose, lowercase and uppercase
     "fix(core): correção do parser",
-    "fix(core): parser\n\nAgora não falha",
-    "fix(core): parser\n\nÀS VEZES FALHA",
+    "fix(core): parser edge case\n\nAgora não falha",
+    "fix(core): parser edge case\n\nÀS VEZES FALHA",
     "fix(core): `ok` então `ok`",
     # subjects that do not say what changed
     "fix/some-branch",
@@ -64,21 +64,31 @@ REFUSED = [
     "fix(core): merge spec/2026-12-14-trigger-de-decisoes-design into master",
     "chore(core): land tree-ticket-1130-1-resolve-trigger-merge",
     "fix(core): follow up 2026-12-14 design",
+    # a summary that says nothing: too short, cut short, nested or open count, a contract-id fragment
+    "fix(auth): contract H needs",
+    "fix(tests): resolve leftover conflict markers in",
+    "fix(core): drop duplicate columns from the triage (+1 (+3 more)",
+    "fix(core): resolve markers in (+2 more) (+1 more)",
+    "fix(core): open (paren here",
+    "fix(core): stop the",
+    "fix(core): parser",
 ]
 ACCEPTED = [
     "fix(core): parser edge case",
     "fix(core): stop repeated tree notifications flooding channels",
     "feat(scripts)!: drop the old installer",
     "chore(hooks): touch core/src/x.rs and scripts/install-hooks.sh",
-    "docs(core): see https://github.com/org/repo/blob/master/README.md",
-    "fix(core): subject\n\n# C:/Users/someone is a comment line git strips",
+    "docs(core): see https://github.com/org/repo/blob/master/README.md now",
+    "feat(spec-backlog): wire answered-in-spec rules 2 and 4 (+1 more)",
+    "fix(core): make master green again (ticket 906)",
+    "fix(core): subject line here\n\n# C:/Users/someone is a comment line git strips",
     # non-ASCII that is not Portuguese: em dash, curly quotes, ellipsis, i diaeresis, n tilde
     "fix(core): parser \u2014 \u201ccurly\u201d \u2018single\u2019\u2026 na\u00efve \u00f1 \u00fc",
     "fix(core): match the `n\u00e3o` literal",
-    "fix(core): parser\n\n> n\u00e3o funciona",
-    "fix(core): parser\n\n# n\u00e3o is in a comment",
-    "fix(core): parser\n\n# ------------------------ >8 ------------------------\n+n\u00e3o",
-    "fix(core): parser\r\n\r\n> n\u00e3o\r",
+    "fix(core): parser edge case\n\n> n\u00e3o funciona",
+    "fix(core): parser edge case\n\n# n\u00e3o is in a comment",
+    "fix(core): parser edge case\n\n# ------------------------ >8 ------------------------\n+n\u00e3o",
+    "fix(core): parser edge case\r\n\r\n> n\u00e3o\r",
     "chore(tree): merge master into fix/x",
     "fix(core): stop core/src/x.rs from panicking",
 ]
