@@ -53,37 +53,6 @@ pub(super) async fn mark_settled(pool: &sqlx::SqlitePool, node_id: &str, run_id:
     }
 }
 
-/// Moves the red branch topped by `node_id` to its gate, under the job's lock. `false` when the
-/// branch is not red any more or the move could not be stored.
-pub(super) async fn regate_red_branch(
-    pool: &sqlx::SqlitePool,
-    tree_id: &str,
-    node_id: &str,
-) -> bool {
-    let lock = super::http::job_lock(tree_id);
-    let _guard = lock.lock().await;
-    let Ok(Some(mut job)) = store::load(pool, tree_id).await else {
-        return false;
-    };
-    let Some(branch) = job
-        .manifest
-        .branches
-        .values_mut()
-        .find(|branch| branch.node_id.as_deref() == Some(node_id))
-    else {
-        return false;
-    };
-    if branch.state != "red" || apply_transition(branch, "gating").is_err() {
-        return false;
-    }
-    job.updated_at = driver::now();
-    if let Err(error) = store::update(pool, &job).await {
-        tracing::warn!(node = node_id, %error, "could not send the reported branch to its gate");
-        return false;
-    }
-    true
-}
-
 /// Acts on the standing `done` report of the node a final-report decision is about. `true` when
 /// the decision is that kind and the report was acted on, so the caller starts no agent.
 pub(super) async fn act_on_standing_report(state: &AppState, decision: &Decision) -> bool {
@@ -94,9 +63,8 @@ pub(super) async fn act_on_standing_report(state: &AppState, decision: &Decision
     else {
         return false;
     };
-    let pool = &state.pool;
     if !matches!(
-        driver::has_standing_done_report(pool, node_id).await,
+        driver::has_standing_done_report(&state.pool, node_id).await,
         Ok(true)
     ) {
         return false;
@@ -104,9 +72,23 @@ pub(super) async fn act_on_standing_report(state: &AppState, decision: &Decision
     let run_id: Option<Option<String>> =
         sqlx::query_scalar("SELECT run_id FROM work_nodes WHERE id = ?")
             .bind(node_id)
-            .fetch_optional(pool)
+            .fetch_optional(&state.pool)
             .await
             .unwrap_or(None);
+    act_on_done_report(state, tree_id, node_id, run_id.flatten().as_deref()).await
+}
+
+/// Acts on the `done` report that ended `run_id` of the branch top `node_id`, with no question
+/// asked: a red branch goes to its gate, a branch that may close has its node closed from the
+/// report, and any other state is the driver's to move on its next pass. `false` when the branch
+/// is not found or its gate move could not be stored; the caller then keeps its question.
+pub(super) async fn act_on_done_report(
+    state: &AppState,
+    tree_id: &str,
+    node_id: &str,
+    run_id: Option<&str>,
+) -> bool {
+    let pool = &state.pool;
     let lock = super::http::job_lock(tree_id);
     let _guard = lock.lock().await;
     let Ok(Some(mut job)) = store::load(pool, tree_id).await else {
@@ -120,6 +102,7 @@ pub(super) async fn act_on_standing_report(state: &AppState, decision: &Decision
     else {
         return false;
     };
+    let branch_state = branch.state.clone();
     if branch_node_may_close(branch) {
         // Closed by the driver's own path, from the report and the handoff file the run left.
         if let Err(error) = driver::close_with_report(pool, node_id).await {
@@ -135,10 +118,16 @@ pub(super) async fn act_on_standing_report(state: &AppState, decision: &Decision
             return false;
         }
     }
+    tracing::info!(
+        node = node_id,
+        tree = tree_id,
+        branch_state = branch_state.as_str(),
+        "acted on a done final report without opening a decision"
+    );
     // The node's run is the one that ended with this report: the watchdog does not ask about it
     // again, whatever the gate then does to the branch.
-    if let Some(run_id) = run_id.flatten() {
-        mark_settled(pool, node_id, &run_id).await;
+    if let Some(run_id) = run_id {
+        mark_settled(pool, node_id, run_id).await;
     }
     crate::conductor::sweep::wake();
     true
@@ -345,5 +334,40 @@ mod tests {
 
         assert!(!act_on_standing_report(&state, &decision).await);
         assert_eq!(branch_state(&state).await, "red");
+    }
+
+    async fn clear_decisions(state: &AppState) {
+        sqlx::query("DELETE FROM decisions WHERE tree_id = ?")
+            .bind(JOB)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_done_report_on_any_branch_state_opens_no_decision() {
+        let state = state().await;
+        seed(&state, "open", Some("done")).await;
+        clear_decisions(&state).await;
+
+        crate::tree_job::watchdog::sweep(&state).await;
+
+        assert_eq!(decision_count(&state).await, 0);
+        assert!(is_settled(&state.pool, NODE, "81").await.unwrap());
+        assert_eq!(branch_state(&state).await, "open");
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_missing_report_still_opens_a_decision() {
+        for report in [Some("failed"), Some("blocked"), None] {
+            let state = state().await;
+            seed(&state, "open", report).await;
+            clear_decisions(&state).await;
+
+            crate::tree_job::watchdog::sweep(&state).await;
+
+            assert_eq!(decision_count(&state).await, 1, "report {report:?}");
+            assert!(!is_settled(&state.pool, NODE, "81").await.unwrap());
+        }
     }
 }

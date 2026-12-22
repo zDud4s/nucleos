@@ -587,14 +587,12 @@ async fn settle_dead_run(
         {
             return Ok(());
         }
-        // A red branch whose run's own report is `done` goes to its gate again, as an answer to the
-        // question would send it; the question is asked only when that move fails.
+        // A run whose own report is `done` is acted on as an answer to the question would act: the
+        // question is asked only for a `blocked`/`failed`/missing report or when the move fails.
         if report.as_deref() == Some("done")
-            && branch.state == "red"
-            && super::final_report_answer::regate_red_branch(pool, &job.id, node_id).await
+            && super::final_report_answer::act_on_done_report(state, &job.id, node_id, Some(run_id))
+                .await
         {
-            super::final_report_answer::mark_settled(pool, node_id, run_id).await;
-            crate::conductor::sweep::wake();
             return Ok(());
         }
         let mut why = format!(
