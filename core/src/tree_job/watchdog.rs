@@ -80,8 +80,14 @@ pub(super) fn root_start_waits(record: &Value) -> bool {
         || record["error"]
             .as_str()
             .is_some_and(|error| error.contains("not admitted"));
-    // A wait does not count as an attempt, so its backoff starts from the first step.
-    let attempts = (record["attempts"].as_u64().unwrap_or(0) as i64).max(1);
+    // A wait does not count as an attempt, so its backoff starts from the first step; busy tries
+    // step it by their own count.
+    let counted = if record["busy"].as_bool() == Some(true) {
+        record["busy_attempts"].as_u64()
+    } else {
+        record["attempts"].as_u64()
+    };
+    let attempts = (counted.unwrap_or(0) as i64).max(1);
     let Some(at) = record["at"]
         .as_str()
         .and_then(|at| DateTime::parse_from_rfc3339(at).ok())

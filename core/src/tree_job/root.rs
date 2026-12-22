@@ -156,6 +156,9 @@ async fn drop_unopened_root_branch(state: &AppState, job_id: &str) {
 pub(super) const ROOT_START_KEY: &str = "root_start";
 /// Failed starts of a root (the route's own first try included) before the owner is asked.
 const ROOT_START_CAP: u64 = 5;
+/// Consecutive starts that found the database busy (a locked file, an exhausted pool) before the
+/// owner is asked. The lock frees by itself, so the allowance is wide and each try backs off.
+pub(super) const BUSY_START_CAP: u64 = 20;
 
 /// Starts the root run of `job`: the `root` branch, its worktree on `tree/<id>/root`, the root node
 /// bound to it, and one `worktree` run in that worktree under the launch key `root-<id>`. Every step
@@ -178,21 +181,26 @@ pub async fn start(state: &AppState, job: &TreeJob) -> Result<i64, String> {
 struct StartFailure {
     message: String,
     wait: bool,
+    /// The wait was a busy database (a subset of `wait`): it counts toward [`BUSY_START_CAP`].
+    busy: bool,
 }
 
 impl StartFailure {
     /// A wait for an admission refusal or a busy database, decided on the typed error.
     fn from_open(error: &open::OpenError) -> Self {
+        let busy = super::root_disk::is_busy_open(error);
         Self {
-            wait: matches!(error, open::OpenError::NotAdmitted(_))
-                || super::root_disk::is_busy_open(error),
+            wait: matches!(error, open::OpenError::NotAdmitted(_)) || busy,
+            busy,
             message: error.to_string(),
         }
     }
 
     fn from_store(error: store::StoreError) -> Self {
+        let busy = super::root_disk::is_busy_store(&error);
         Self {
-            wait: super::root_disk::is_busy_store(&error),
+            wait: busy,
+            busy,
             message: error.to_string(),
         }
     }
@@ -203,6 +211,7 @@ impl From<String> for StartFailure {
         Self {
             message,
             wait: false,
+            busy: false,
         }
     }
 }
@@ -225,6 +234,10 @@ async fn note_start(state: &AppState, job_id: &str, outcome: &Result<i64, StartF
             let attempts = record["attempts"].as_u64().unwrap_or(0);
             record["attempts"] = json!(if failure.wait { attempts } else { attempts + 1 });
             record["wait"] = json!(failure.wait);
+            // Busy tries are counted apart, in a row: any other outcome starts the count again.
+            let busy_attempts = record["busy_attempts"].as_u64().unwrap_or(0);
+            record["busy"] = json!(failure.busy);
+            record["busy_attempts"] = json!(if failure.busy { busy_attempts + 1 } else { 0 });
             record["error"] = json!(error);
             record["at"] = json!(chrono::Utc::now().to_rfc3339());
             true
@@ -295,9 +308,13 @@ pub(super) fn start_exhausted(job: &TreeJob) -> bool {
 }
 
 /// Whether the attempts in a start record reached the cap for its last error. Never while the last
-/// outcome was a wait (`wait`, written by `note_start`); the text check in `start_cap` covers records
-/// written before that flag existed.
+/// outcome was an admission wait (`wait`, written by `note_start`); the text check in `start_cap`
+/// covers records written before that flag existed. A busy database is a wait too, but a bounded
+/// one: past [`BUSY_START_CAP`] busy tries in a row the owner is asked.
 fn exhausted(record: &Value) -> bool {
+    if record["busy"].as_bool() == Some(true) {
+        return record["busy_attempts"].as_u64().unwrap_or(0) >= BUSY_START_CAP;
+    }
     if record["wait"].as_bool() == Some(true) {
         return false;
     }
@@ -343,6 +360,7 @@ async fn retry_failed_start(state: &AppState, job: &TreeJob, record: &Value) -> 
                     Some(record) => {
                         record.remove("decision_id");
                         record.insert("attempts".to_owned(), json!(0));
+                        record.insert("busy_attempts".to_owned(), json!(0));
                         true
                     }
                     None => false,
@@ -362,7 +380,11 @@ async fn retry_failed_start(state: &AppState, job: &TreeJob, record: &Value) -> 
             return Ok(());
         }
     } else {
-        let attempts = record["attempts"].as_u64().unwrap_or(0);
+        let attempts = if record["busy"].as_bool() == Some(true) {
+            record["busy_attempts"].as_u64().unwrap_or(0)
+        } else {
+            record["attempts"].as_u64().unwrap_or(0)
+        };
         let error = record["error"].as_str().unwrap_or("unknown");
         if exhausted(record) {
             let question = super::root_disk::question(&job.id, attempts, error);
@@ -434,9 +456,13 @@ async fn start_steps(state: &AppState, job: &TreeJob) -> Result<i64, StartFailur
         "worktree",
     )
     .await
-    .map_err(|error| StartFailure {
-        wait: super::root_disk::is_busy_run(&error),
-        message: error.to_string(),
+    .map_err(|error| {
+        let busy = super::root_disk::is_busy_run(&error);
+        StartFailure {
+            wait: busy,
+            busy,
+            message: error.to_string(),
+        }
     })
 }
 
@@ -1149,5 +1175,38 @@ mod tests {
         let real =
             serde_json::json!({"attempts": super::ROOT_START_CAP, "error": "boom", "wait": false});
         assert!(super::exhausted(&real));
+    }
+
+    /// A busy database retries with backoff, and only a long run of busy tries asks the owner.
+    #[test]
+    fn busy_database_tries_are_bounded_and_then_ask() {
+        use crate::tree_job::{open::OpenError, store::StoreError};
+        let busy = super::StartFailure::from_open(&OpenError::Db(sqlx::Error::PoolTimedOut));
+        assert!(busy.wait && busy.busy);
+        let busy_store = super::StartFailure::from_store(StoreError::Db(sqlx::Error::PoolTimedOut));
+        assert!(busy_store.wait && busy_store.busy);
+        let refused = super::StartFailure::from_open(&OpenError::NotAdmitted(vec!["cap".into()]));
+        assert!(refused.wait && !refused.busy, "a cap is an unbounded wait");
+        let other = super::StartFailure::from_open(&OpenError::Git("boom".into()));
+        assert!(
+            !other.wait && !other.busy,
+            "a real refusal counts as a failure"
+        );
+
+        let mut record = serde_json::json!({
+            "attempts": 0, "wait": true, "busy": true, "error": "pool timed out",
+            "busy_attempts": super::BUSY_START_CAP - 1,
+        });
+        assert!(!super::exhausted(&record), "tries left");
+        record["busy_attempts"] = serde_json::json!(super::BUSY_START_CAP);
+        assert!(super::exhausted(&record), "busy allowance spent");
+        record["at"] = serde_json::json!(chrono::Utc::now().to_rfc3339());
+        assert!(
+            crate::tree_job::watchdog::root_start_waits(&record),
+            "a busy try backs off"
+        );
+        // A cap wait never exhausts, however many busy tries came before it.
+        record["busy"] = serde_json::json!(false);
+        assert!(!super::exhausted(&record));
     }
 }
