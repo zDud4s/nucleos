@@ -326,5 +326,127 @@ class FixedMetricsTest(unittest.TestCase):
         self.assertEqual(c["vcs_by_status"], {"succeeded": 1, "blocked": 2, "failed": 1})
 
 
+def ms(minute, second=0):
+    """Epoch milliseconds of 10:<minute>:<second> on the fixture day."""
+    from datetime import datetime
+    base = datetime.fromisoformat(T.format(minute).replace("+00:00", "")).replace(
+        second=second, tzinfo=__import__("datetime").timezone.utc)
+    return int(base.timestamp() * 1000)
+
+
+def make_timed_db(path):
+    """The rich tree with gate rows placed inside the leaf windows and a queue wait on one gate."""
+    make_rich_db(path)
+    conn = sqlite3.connect(path)
+    conn.execute("ALTER TABLE verify_runs ADD COLUMN enqueued_ms INTEGER")
+    # gate 7: queued 10:01:30, runs 10:02:00-10:02:40; gate 8: no queue wait, 10:03:00-10:03:30
+    conn.execute("UPDATE verify_runs SET started_at=?, finished_at=?, enqueued_ms=? WHERE origin_id=7",
+                 (T.format(2), "2026-12-20T10:02:40+00:00", ms(1, 30)))
+    conn.execute("UPDATE verify_runs SET started_at=?, finished_at=?, enqueued_ms=? WHERE origin_id=8",
+                 (T.format(3), "2026-12-20T10:03:30+00:00", ms(3)))
+    conn.commit()
+    conn.close()
+
+
+def write_probe(path, rows, header="iso_utc,probe_elapsed_sum_s,probe_wall_s,cpu_count,load,exit_code"):
+    Path(path).write_text(header + "\n" + "\n".join(rows) + "\n", encoding="utf-8")
+
+
+class NormalizedTimeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        make_timed_db(self.dir / "nucleos.db")
+
+    def report(self, probe_rows=None, ref=None, header=None):
+        probe = None
+        if probe_rows is not None:
+            f = self.dir / "probe.csv"
+            write_probe(f, probe_rows, *([header] if header else []))
+            probe = br.load_probe(f)
+        db = br.Db(self.dir / "nucleos.db")
+        self.addCleanup(db.conn.close)
+        return br.build_report(db, "p1", "R", None, probe, ref)
+
+    def test_components_without_a_probe(self):
+        rep = self.report()
+        ts = rep["time_split"]
+        self.assertAlmostEqual(ts["gate_exec_seconds"], 70.0)  # 40 s + 30 s, groups counted once
+        self.assertAlmostEqual(ts["gate_queue_wait_seconds"], 30.0)
+        # the two leaves' windows (leaf, open) both hold the gates
+        self.assertAlmostEqual(ts["gate_exec_in_leaves_seconds"], 140.0)
+        self.assertAlmostEqual(ts["gate_queue_wait_in_leaves_seconds"], 30.0)  # 'open' starts at 10:02
+        self.assertAlmostEqual(ts["agent_seconds"], rep["nodes"]["leaf_seconds"] - 170.0)
+        self.assertEqual(ts["owner_wait_seconds"], rep["total_time"]["owner_wait"]["seconds"])
+        self.assertTrue(any(g["metric"] == "slot_admission_wait" for g in rep["gaps"]))
+
+    def test_missing_probe_is_a_gap_not_a_crash(self):
+        rep = self.report()
+        ts = rep["time_split"]
+        self.assertIsNone(ts["normalized_compute_seconds"])
+        self.assertIsNone(ts["normalization_factor"])
+        self.assertTrue(any(g["metric"] == "normalization" and "no --probe" in g["why"] for g in rep["gaps"]))
+        self.assertEqual(br.load_probe(self.dir / "nope.csv")[0], [])
+        self.assertIn("not found", br.load_probe(self.dir / "nope.csv")[1])
+
+    def test_nearest_sample_normalization(self):
+        # gate 7 midpoint 10:02:20 -> sample 10:02 (2.0); gate 8 midpoint 10:03:15 -> sample 10:03 (4.0)
+        rep = self.report(["2026-12-20T10:02:00+00:00,2.0,3,8,,0", "2026-12-20T10:03:00+00:00,4.0,5,8,,0"], ref=2.0)
+        ts = rep["time_split"]
+        self.assertAlmostEqual(ts["normalization_factor"], 0.75)  # (30 s * 1.0 + 30 s * 0.5) / 60 s
+        self.assertAlmostEqual(ts["normalized_gate_exec_seconds"], 70 * 0.75)
+        self.assertAlmostEqual(ts["normalized_compute_seconds"],
+                               rep["total_time"]["compute_seconds"] - 70 + 70 * 0.75)
+        self.assertAlmostEqual(ts["normalized_compute_excl_queue_seconds"], ts["normalized_compute_seconds"] - 30)
+        self.assertAlmostEqual(ts["normalized_leaf_seconds"], ts["agent_seconds"] + 140 * 0.75)
+        self.assertEqual(ts["probe"]["rows_unmeasured"], 0)
+        self.assertEqual(ts["probe"]["ref_source"], "--probe-ref")
+
+    def test_default_reference_is_the_median_and_failed_probes_are_skipped(self):
+        rep = self.report(["2026-12-20T10:02:00+00:00,2.0,3,8,,0", "2026-12-20T10:03:00+00:00,4.0,5,8,,0",
+                           "2026-12-20T10:03:00+00:00,99.0,5,8,,1", "2026-12-20T10:04:00+00:00,,5,8,,0"])
+        self.assertEqual(rep["time_split"]["probe"]["samples"], 2)
+        self.assertEqual(rep["time_split"]["probe"]["ref_seconds"], 3.0)
+        self.assertIn("provisional", rep["time_split"]["probe"]["ref_source"])
+
+    def test_probe_too_far_from_the_gates_flags_the_gap(self):
+        rep = self.report(["2026-12-19T10:00:00+00:00,2.0,3,8,,0"], ref=2.0)
+        ts = rep["time_split"]
+        self.assertEqual(ts["probe"]["rows_unmeasured"], 6)
+        self.assertIsNone(ts["normalized_compute_seconds"])
+        self.assertTrue(any(g["metric"] == "normalization" and "6 of 6" in g["why"] for g in rep["gaps"]))
+
+    def test_probe_without_the_expected_column_is_a_gap(self):
+        rep = self.report(["2026-12-20T10:02:00+00:00,2.0"], header="iso_utc,something")
+        self.assertIsNone(rep["time_split"]["normalized_compute_seconds"])
+        self.assertTrue(any("probe_median_s" in g["why"] for g in rep["gaps"]))
+
+    def test_current_probe_header_with_median_column(self):
+        rep = self.report(["2026-12-20T10:02:00+00:00,2.0,1.9,9.0,5,32,0"], ref=2.0,
+                          header="iso_utc,probe_median_s,probe_min_s,probe_wall_total_s,runs,cpu_count,exit_code")
+        self.assertEqual(rep["time_split"]["probe"]["samples"], 1)
+        self.assertAlmostEqual(rep["time_split"]["normalization_factor"], 1.0)
+
+    def test_machine_independent_block(self):
+        mi = self.report()["machine_independent"]
+        self.assertEqual(mi["gates"], 2)
+        self.assertEqual(mi["gate_group_runs"], 6)
+        self.assertEqual(mi["gates_red"], 1)
+        self.assertEqual(mi["rescues"], 2)
+        self.assertEqual(mi["runs"], 2)  # runs linked to nodes
+        self.assertIn("input", mi["tokens"])
+
+    def test_cli_accepts_probe_and_probe_ref(self):
+        write_probe(self.dir / "p.csv", ["2026-12-20T10:02:00+00:00,2.0,3,8,,0"])
+        out = self.dir / "out"
+        argv = ["--db", str(self.dir / "nucleos.db"), "--project-id", "p1", "--run-id", "R",
+                "--probe", str(self.dir / "p.csv"), "--probe-ref", "2.0", "--out", str(out)]
+        self.assertEqual(br.main(argv), 0)
+        data = json.loads((out / "R.json").read_text())
+        self.assertEqual(data["time_split"]["probe"]["ref_seconds"], 2.0)
+        self.assertIn("normalized_compute_seconds", (out / "runs.csv").read_text().splitlines()[0])
+
+
 if __name__ == "__main__":
     unittest.main()

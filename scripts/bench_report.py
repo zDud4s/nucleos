@@ -24,7 +24,7 @@ import os
 import sqlite3
 import statistics
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 TOKEN_CLASSES = ("input", "output", "cache_read", "cache_creation", "thought")
@@ -722,11 +722,213 @@ def metric_decisions(db, trees):
 
 
 # ---------------------------------------------------------------------------------------------
+# Normalized time (machine-speed probe)
+# ---------------------------------------------------------------------------------------------
+
+# A gate row is normalized with the probe sample nearest in time; a sample farther than this from the
+# row is no evidence of the machine's speed at that moment, so the row counts as unmeasured.
+PROBE_MAX_GAP_S = 1800
+# The probe's speed column, first present wins (the probe's current CSV carries the median of its runs;
+# the first draft carried the elapsed sum). Bigger = slower machine.
+PROBE_VALUE_COLUMNS = ("probe_median_s", "probe_elapsed_sum_s")
+
+
+def load_probe(path):
+    """(samples, why): `samples` is a time-sorted [(datetime, probe_elapsed_sum_s)], `why` says what is
+    wrong when it is empty. Rows with a non-zero exit code, no timestamp or no number are skipped.
+
+    Columns are found by name (`iso_utc`, `probe_median_s` or `probe_elapsed_sum_s`, any column with "exit" in its name),
+    so extra columns in the probe CSV do not matter.
+    """
+    if not path:
+        return [], "no --probe file given"
+    p = Path(path)
+    if not p.exists():
+        return [], f"probe file not found: {p}"
+    samples = []
+    try:
+        with open(p, newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            fields = reader.fieldnames or []
+            value_col = next((c for c in PROBE_VALUE_COLUMNS if c in fields), None)
+            if value_col is None:
+                return [], "probe file has none of the columns " + ", ".join(PROBE_VALUE_COLUMNS)
+            ts_col = "iso_utc" if "iso_utc" in fields else fields[0]
+            exit_cols = [c for c in fields if "exit" in c.lower()]
+            for row in reader:
+                at = parse_ts(row.get(ts_col))
+                try:
+                    value = float(row.get(value_col))
+                except (TypeError, ValueError):
+                    continue
+                if at is None or value <= 0:
+                    continue
+                if any((row.get(c) or "0").strip() not in ("0", "") for c in exit_cols):
+                    continue
+                samples.append((at, value))
+    except (OSError, csv.Error, UnicodeDecodeError) as exc:
+        return [], f"probe file unreadable: {exc}"
+    samples.sort(key=lambda x: x[0])
+    return samples, (None if samples else "probe file has no usable sample")
+
+
+def nearest_sample(samples, at):
+    """(value, distance_seconds) of the sample nearest `at`, or (None, None) when there is none or it
+    is farther than PROBE_MAX_GAP_S."""
+    if not samples or at is None:
+        return None, None
+    at_s, value = min(samples, key=lambda s: abs((s[0] - at).total_seconds()))
+    dist = abs((at_s - at).total_seconds())
+    return (value, dist) if dist <= PROBE_MAX_GAP_S else (None, None)
+
+
+def epoch_ms(ms):
+    try:
+        ms = float(ms)
+    except (TypeError, ValueError):
+        return None
+    return datetime.fromtimestamp(ms / 1000.0, timezone.utc) if ms > 1e11 else None
+
+
+def gate_time_rows(db, project_id):
+    """Per verify_runs row: {exec: (start, end), dur_s, queue: (enqueued, start) | None, at}."""
+    if not db.need("time_split", "verify_runs", "project_id", "duration_ms", "started_at"):
+        return None
+    cols = db.columns("verify_runs")
+    opt = ", ".join(c if c in cols else f"NULL AS {c}" for c in ("finished_at", "enqueued_ms"))
+    out = []
+    for r in db.rows(f"SELECT duration_ms, started_at, {opt} FROM verify_runs "
+                     f"WHERE project_id = ? AND started_at IS NOT NULL", (project_id,)):
+        start = parse_ts(r["started_at"])
+        if start is None:
+            continue
+        dur = (r["duration_ms"] or 0) / 1000.0
+        end = parse_ts(r["finished_at"]) or (start + timedelta(seconds=dur))
+        enq = epoch_ms(r["enqueued_ms"])
+        out.append({"exec": (start, end), "dur_s": dur, "at": start + (end - start) / 2,
+                    "queue": (enq, start) if enq is not None and enq <= start else None})
+    if "enqueued_ms" not in cols:
+        db.gap("gate_queue_wait", "verify_runs.enqueued_ms is missing")
+    return out
+
+
+def metric_time_split(db, project_id, total, nodes, runs, gates, rework, rescues, conflicts, probe, probe_ref):
+    """Wall time split into what is machine-bound, what is not, and what is not NucleOS work.
+
+    - `gate_exec_seconds`: union of the gate rows' [started_at, finished_at] inside the trees (wall, so
+      parallel groups count once). Machine-bound: this is what the probe normalizes.
+    - `gate_queue_wait_seconds`: union of [enqueued_ms, started_at] of the same rows (the verify queue's
+      admission wait); excluded from the normalized figure, reported separately.
+    - `owner_wait_seconds`: as in total_time.
+    - `agent_seconds`: leaf active seconds minus the gate execution and gate queue wait that overlap
+      each leaf's window (LLM/API-bound). Approximation: a gate of another leaf that runs while this
+      one thinks is subtracted too, since verify_runs has no node id.
+    - normalization factor of a gate row = probe_ref / probe value of the sample nearest its midpoint
+      (a slower machine reads a bigger probe, so the factor shrinks its seconds); the factor of the run
+      is the duration-weighted mean over its rows. Any row with no sample within PROBE_MAX_GAP_S makes
+      the normalized figures null and is counted.
+    - `normalized_compute_s = compute_s - gate_exec_s + gate_exec_s * factor`; the same for leaf seconds
+      (`normalized_leaf_seconds = agent_seconds + gate_exec_in_leaves * factor`). The `_excl_queue`
+      variants also drop the gate queue wait.
+    """
+    samples, why = probe
+    out = {"gate_exec_seconds": None, "gate_exec_sum_seconds": None, "gate_queue_wait_seconds": None,
+           "owner_wait_seconds": total["owner_wait"]["seconds"], "agent_seconds": None,
+           "gate_exec_in_leaves_seconds": None, "gate_queue_wait_in_leaves_seconds": None,
+           "node_to_first_run_seconds": None,
+           "probe": {"samples": len(samples), "ref_seconds": None, "ref_source": None,
+                     "rows_normalized": 0, "rows_unmeasured": None, "factor": None, "max_distance_s": None},
+           "normalization_factor": None, "normalized_gate_exec_seconds": None,
+           "normalized_compute_seconds": None, "normalized_compute_excl_queue_seconds": None,
+           "normalized_leaf_seconds": None, "normalized_leaf_excl_queue_seconds": None,
+           "machine_independent": {}}
+    rows = gate_time_rows(db, project_id)
+    tree_union = union([(parse_ts(t["created_at"]), parse_ts(t["closed_at"])) for t in total["per_tree"]])
+    leaves = [n for n in nodes if n["kind"] == "leaf"]
+    if rows is not None:
+        exec_u = union([r["exec"] for r in rows])
+        queue_u = union([r["queue"] for r in rows if r["queue"]])
+        out["gate_exec_sum_seconds"] = sum(r["dur_s"] for r in rows)
+        out["gate_exec_seconds"] = overlap(exec_u, tree_union) if tree_union else length(exec_u)
+        out["gate_queue_wait_seconds"] = overlap(queue_u, tree_union) if tree_union else length(queue_u)
+        wins = [(n["win_start"], n["win_end"]) for n in leaves if n["win_end"] is not None]
+        out["gate_exec_in_leaves_seconds"] = sum(overlap(exec_u, [w]) for w in wins)
+        out["gate_queue_wait_in_leaves_seconds"] = sum(overlap(queue_u, [w]) for w in wins)
+        leaf_s = sum(n["active_seconds"] for n in leaves if n["active_seconds"] is not None)
+        out["agent_seconds"] = max(0.0, leaf_s - out["gate_exec_in_leaves_seconds"]
+                                   - out["gate_queue_wait_in_leaves_seconds"])
+    # Proxy for the slot / admission wait, which no table records (see the gap below).
+    firsts = []
+    for n in leaves:
+        starts = [parse_ts(runs[r]["created_at"]) for r in n["run_ids"] if r in runs]
+        starts = [s for s in starts if s]
+        created = parse_ts(n["created_at"])
+        if starts and created:
+            firsts.append(max(0.0, (min(starts) - created).total_seconds()))
+    out["node_to_first_run_seconds"] = sum(firsts) if firsts else None
+    db.gap("slot_admission_wait", "not recorded: project_slots keeps live claims only and runs has no "
+           "queued/started split; node_to_first_run_seconds (node created to its first run) is an upper "
+           "bound that also holds dispatch latency, and is not subtracted")
+    # Normalization.
+    if not samples:
+        db.gap("normalization", why or "no probe samples")
+    elif rows is not None:
+        if probe_ref is not None:
+            ref, src = probe_ref, "--probe-ref"
+        else:
+            ref, src = statistics.median(v for _, v in samples), "median of all probe samples (provisional)"
+        out["probe"].update(ref_seconds=ref, ref_source=src)
+        weighted = dur_sum = 0.0
+        missing = 0
+        dists = []
+        for r in rows:
+            value, dist = nearest_sample(samples, r["at"])
+            if value is None:
+                missing += 1
+                continue
+            dists.append(dist)
+            weighted += r["dur_s"] * ref / value
+            dur_sum += r["dur_s"]
+        out["probe"].update(rows_normalized=len(rows) - missing, rows_unmeasured=missing,
+                            max_distance_s=max(dists) if dists else None)
+        if missing:
+            db.gap("normalization", f"{missing} of {len(rows)} gate row(s) have no probe sample within "
+                   f"{PROBE_MAX_GAP_S}s; normalized figures are null")
+        elif not rows:
+            db.gap("normalization", "no gate row to normalize")
+        elif dur_sum > 0:
+            factor = weighted / dur_sum
+            out["normalization_factor"] = out["probe"]["factor"] = factor
+            ge, glv = out["gate_exec_seconds"], out["gate_exec_in_leaves_seconds"]
+            out["normalized_gate_exec_seconds"] = ge * factor
+            q = out["gate_queue_wait_seconds"] or 0.0
+            if total["compute_seconds"] is not None:
+                out["normalized_compute_seconds"] = total["compute_seconds"] - ge + ge * factor
+                out["normalized_compute_excl_queue_seconds"] = out["normalized_compute_seconds"] - q
+            if out["agent_seconds"] is not None:
+                out["normalized_leaf_seconds"] = out["agent_seconds"] + glv * factor
+                out["normalized_leaf_excl_queue_seconds"] = out["normalized_leaf_seconds"]
+    # What does not depend on the machine.
+    turns = None
+    if runs and db.need("turns", "runs", "id", "num_turns"):
+        ids = sorted(runs)
+        turns = sum(r[0] or 0 for i in range(0, len(ids), 500) for r in db.rows(
+            f"SELECT num_turns FROM runs WHERE id IN ({marks(len(ids[i:i + 500]))})", ids[i:i + 500]))
+    out["machine_independent"] = {
+        "gates": gates["count"], "gate_group_runs": gates["group_runs"], "gates_red": gates["red"],
+        "tokens": None, "runs": len(runs), "turns": turns, "rework": rework,
+        "rescues": rescues["rescue"], "resolves": rescues["resolve"], "nodes": len(nodes),
+        "leaves": len(leaves), "vcs_attempts": conflicts["vcs_attempts"],
+        "conflict_attempts": conflicts["conflict_attempts"], "merge_retries": conflicts["merge_retries"]}
+    return out
+
+
+# ---------------------------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------------------------
 
 
-def build_report(db, project_id, label, price_table):
+def build_report(db, project_id, label, price_table, probe=None, probe_ref=None):
     trees = load_trees(db, project_id)
     nodes = load_nodes(db, trees)
     run_ids = {r for n in nodes for r in n["run_ids"]}
@@ -752,6 +954,9 @@ def build_report(db, project_id, label, price_table):
     rework = None
     if gates["red"] is not None and rescues["rescue"] is not None:
         rework = gates["red"] + rescues["rescue"]
+    split = metric_time_split(db, project_id, total, nodes, runs, gates, rework, rescues, conflicts,
+                              probe if probe is not None else ([], "no --probe file given"), probe_ref)
+    split["machine_independent"]["tokens"] = tokens["tokens"]
     node_rows = []
     for n in nodes:
         node_runs = [runs[r] for r in n["run_ids"] if r in runs]
@@ -784,6 +989,8 @@ def build_report(db, project_id, label, price_table):
         "conflicts": conflicts,
         "owner_decisions": decisions,
         "rework": rework,
+        "time_split": split,
+        "machine_independent": split["machine_independent"],
         "gaps": db.gaps,
         "node_rows": node_rows,
     }
@@ -808,7 +1015,9 @@ RUN_COLUMNS = [
     "cache_read_tokens", "cache_creation_tokens", "thought_tokens", "cost_usd_table", "cost_usd_ledger",
     "gates", "gate_group_runs", "gates_red", "gate_seconds", "verification_fraction", "rescues", "resolves", "vcs_requests", "vcs_failed",
     "vcs_attempts", "vcs_resolution_attempts", "conflict_attempts", "merge_retries", "start_rebases",
-    "autofmt_runs", "owner_decisions", "rework", "gaps",
+    "autofmt_runs", "owner_decisions", "rework", "agent_seconds", "gate_exec_seconds",
+    "gate_queue_wait_seconds", "probe_ref_seconds", "normalization_factor", "normalized_compute_seconds",
+    "normalized_leaf_seconds", "gaps",
 ]
 NODE_COLUMNS = ["label"] + list(
     ["node_id", "parent_id", "kind", "status", "created_at", "closed_at", "seconds", "active_seconds", "window_source", "runs", "changed_lines",
@@ -818,6 +1027,7 @@ NODE_COLUMNS = ["label"] + list(
 def run_row(rep):
     tok = rep["tokens"]["tokens"]
     gate_ms = rep["gates"]["total_duration_ms"]
+    ts = rep["time_split"]
     return {
         "label": rep["label"], "project_id": rep["project_id"], "collected_at": rep["collected_at"],
         "trees": len(rep["trees"]), "total_seconds": rep["total_time"]["total_seconds"],
@@ -842,7 +1052,11 @@ def run_row(rep):
         "conflict_attempts": rep["conflicts"]["conflict_attempts"],
         "merge_retries": rep["conflicts"]["merge_retries"], "start_rebases": rep["conflicts"]["start_rebases"],
         "autofmt_runs": rep["conflicts"]["autofmt_runs"], "owner_decisions": rep["owner_decisions"]["count"],
-        "rework": rep["rework"], "gaps": "; ".join(f"{g['metric']}: {g['why']}" for g in rep["gaps"]),
+        "rework": rep["rework"], "agent_seconds": ts["agent_seconds"],
+        "gate_exec_seconds": ts["gate_exec_seconds"], "gate_queue_wait_seconds": ts["gate_queue_wait_seconds"],
+        "probe_ref_seconds": ts["probe"]["ref_seconds"], "normalization_factor": ts["normalization_factor"],
+        "normalized_compute_seconds": ts["normalized_compute_seconds"],
+        "normalized_leaf_seconds": ts["normalized_leaf_seconds"], "gaps": "; ".join(f"{g['metric']}: {g['why']}" for g in rep["gaps"]),
     }
 
 
@@ -871,6 +1085,9 @@ def main(argv=None):
     ap.add_argument("--project-id", required=True)
     ap.add_argument("--run-id", help="label of the run (default: the project id)")
     ap.add_argument("--price-table", help="JSON file, USD per million tokens per model and class")
+    ap.add_argument("--probe", help="machine-speed probe CSV (iso_utc, probe_elapsed_sum_s, ..., exit_code)")
+    ap.add_argument("--probe-ref", type=float,
+                    help="reference probe_elapsed_sum_s (default: median of the probe file, provisional)")
     ap.add_argument("--out", required=True, help="output directory")
     args = ap.parse_args(argv)
     if not Path(args.db).exists():
@@ -881,7 +1098,8 @@ def main(argv=None):
         price_table = json.loads(Path(args.price_table).read_text(encoding="utf-8"))
     db = Db(args.db)
     try:
-        rep = build_report(db, args.project_id, args.run_id or args.project_id, price_table)
+        rep = build_report(db, args.project_id, args.run_id or args.project_id, price_table,
+                           load_probe(args.probe), args.probe_ref)
     finally:
         db.conn.close()
     write_outputs(rep, args.out)
