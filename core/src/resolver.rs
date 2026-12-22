@@ -4210,6 +4210,30 @@ mod tests {
         )
         .await
         .expect("take the only slot");
+        // A resolution is a finisher and may take the reserve above the limit, so the reserve is
+        // filled too, and only then is `full` full for it.
+        for run in 1001..1001 + crate::execution::concurrency::FINISH_RESERVE {
+            sqlx::query(
+                "INSERT INTO runs (id, project_id, prompt, status, mode, created_at)
+                 VALUES (?, 'full', 'finishing', 'running', 'worktree', ?)",
+            )
+            .bind(run)
+            .bind(chrono::Utc::now().to_rfc3339())
+            .execute(pool)
+            .await
+            .expect("insert a finisher run");
+            assert!(matches!(
+                crate::execution::concurrency::claim_as(
+                    pool,
+                    "full",
+                    crate::execution::worktree::Owner::Run(run),
+                    crate::execution::concurrency::Class::Finish,
+                )
+                .await
+                .expect("fill the finishers' reserve"),
+                crate::execution::concurrency::ClaimOutcome::Claimed(_)
+            ));
+        }
 
         let started = launch_once(&fixture.state).await;
 

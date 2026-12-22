@@ -3691,8 +3691,9 @@ gate_after_land: true
         assert_eq!(count(pool, "task_claim_events").await, events_before);
     }
 
-    /// A full project is not a failure: the claim is given back so a later pass tries again, and
-    /// the engaged kill switch stops every pass before it claims anything.
+    /// A full project is not a failure: the claim is given back so a later pass tries again. A
+    /// correction is a finisher, so "full" means the limit and the finishers' reserve both taken.
+    /// The engaged kill switch stops every pass before it claims anything.
     #[tokio::test]
     async fn open_corrections_releases_its_claim_when_busy_and_waits_for_the_kill_switch() {
         let f = correction_fixture().await;
@@ -3720,10 +3721,39 @@ gate_after_land: true
         .await
         .expect("the parked run holds the slot");
 
+        // A correction is a finisher, so it may take the reserve above the project limit; the
+        // reserve is filled too, and only then is the project full for it.
+        for _ in 0..crate::execution::concurrency::FINISH_RESERVE {
+            let finisher: i64 = sqlx::query_scalar(
+                "INSERT INTO runs (project_id, cwd, prompt, status, mode, created_at) \
+                 VALUES ('alpha', 'unused', 'finishing', 'running', 'worktree', ?) RETURNING id",
+            )
+            .bind(chrono::Utc::now().to_rfc3339())
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert!(matches!(
+                crate::execution::concurrency::claim_as(
+                    pool,
+                    "alpha",
+                    crate::execution::worktree::Owner::Run(finisher),
+                    crate::execution::concurrency::Class::Finish,
+                )
+                .await
+                .unwrap(),
+                crate::execution::concurrency::ClaimOutcome::Claimed(_)
+            ));
+        }
+        let held = 1 + crate::execution::concurrency::FINISH_RESERVE;
+
         assert!(open_corrections(&f.state).await.is_empty(), "no room");
         let s = verify_postgate::load(pool, "alpha").await.unwrap().unwrap();
         assert_eq!(s.fix_run_id, None, "the claim was released, not kept at 0");
-        assert_eq!(count(pool, "runs").await, 1, "only the parked run exists");
+        assert_eq!(
+            count(pool, "runs").await,
+            held,
+            "only the runs holding slots exist"
+        );
 
         // Room again, but the kill switch is engaged: nothing is claimed or opened.
         sqlx::query("UPDATE autopilot_global SET max_concurrent_slots = 8")
@@ -3739,7 +3769,7 @@ gate_after_land: true
             s.fix_run_id, None,
             "nothing was claimed under the kill switch"
         );
-        assert_eq!(count(pool, "runs").await, 1);
+        assert_eq!(count(pool, "runs").await, held);
 
         // Released: the same branch gets its run on the next pass.
         crate::governance::autopilot::set_kill_switch(pool, false)
