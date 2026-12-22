@@ -8,6 +8,7 @@ use chrono::{Duration, Utc};
 
 use crate::state::AppState;
 use crate::tree_job::decisions;
+use crate::tree_job::final_report_answer;
 use crate::tree_job::model::{Branch, Manifest};
 use crate::tree_job::open::{self, StoredLaunch};
 use crate::tree_job::store::{self, TreeJob};
@@ -185,7 +186,7 @@ async fn a_leaf_with_a_dead_run_past_grace_is_failed_and_asks() {
 }
 
 #[tokio::test]
-async fn a_branch_top_node_with_a_dead_run_and_final_report_is_parked_and_asked() {
+async fn a_branch_top_node_with_a_dead_run_and_a_blocked_report_is_parked_and_asked() {
     let state = state().await;
     // "red": a state nothing acts on. In "building" the driver gates a final report itself, so the
     // watchdog stays silent there.
@@ -193,13 +194,36 @@ async fn a_branch_top_node_with_a_dead_run_and_final_report_is_parked_and_asked(
     seed_launch(&state, TOP).await;
     seed_dead_run(&state, 62, Duration::hours(2)).await;
     seed_node(&state, TOP, None, Some(JOB), ROOT, 62).await;
-    seed_report(&state, TOP, 62, "done").await;
+    // Only a `done` report is acted on without a question.
+    seed_report(&state, TOP, 62, "blocked").await;
 
     sweep(&state).await;
 
     assert_eq!(open_decisions(&state).await, 1);
     let job = store::load(&state.pool, JOB).await.unwrap().unwrap();
     assert_eq!(job.manifest.branches["branch"].state, "parked");
+}
+
+#[tokio::test]
+async fn a_red_branch_top_node_with_a_dead_run_and_a_done_report_is_gated_without_a_question() {
+    let state = state().await;
+    seed_job_in(&state, "red").await;
+    seed_launch(&state, TOP).await;
+    seed_dead_run(&state, 67, Duration::hours(2)).await;
+    seed_node(&state, TOP, None, Some(JOB), ROOT, 67).await;
+    seed_report(&state, TOP, 67, "done").await;
+
+    sweep(&state).await;
+
+    assert_eq!(open_decisions(&state).await, 0);
+    let job = store::load(&state.pool, JOB).await.unwrap().unwrap();
+    assert_eq!(job.manifest.branches["branch"].state, "gating");
+    assert!(
+        final_report_answer::is_settled(&state.pool, TOP, "67")
+            .await
+            .unwrap(),
+        "the run is recorded as settled"
+    );
 }
 
 #[tokio::test]
@@ -240,7 +264,7 @@ async fn a_second_sweep_over_the_same_dead_run_acts_once() {
     seed_job_in(&state, "red").await;
     seed_dead_run(&state, 65, Duration::hours(2)).await;
     seed_node(&state, TOP, None, Some(JOB), ROOT, 65).await;
-    seed_report(&state, TOP, 65, "done").await;
+    seed_report(&state, TOP, 65, "blocked").await;
 
     sweep(&state).await;
     sweep(&state).await;
