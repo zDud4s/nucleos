@@ -2,8 +2,8 @@
 
 use super::*;
 
-/// How long a job nobody asked for may live, counting every minute it spent parked, so parking
-/// cannot dodge the ceiling and hold a worktree and the project's slot for ever.
+/// How long a job nobody asked for may live, counting every minute except those spent on a pure
+/// capacity wait (`CAPACITY_WAITS`), so parking on another reason cannot dodge the ceiling.
 pub const MAX_JOB_LIFETIME: chrono::Duration = chrono::Duration::hours(4);
 
 /// How long a job the owner asked for and funded may live. Its real bound is its allowance; this is
@@ -941,10 +941,12 @@ pub(super) async fn drive(state: &AppState, job: JobRow, now: DateTime<Utc>) {
         }
     }
 
-    // Checked before anything is started and while parked, since parked time counts.
+    // Checked before anything is started and while parked. Time parked on a capacity wait (no slot,
+    // no disk, an excluded partner) does not count: the job did nothing but wait for room.
     let ceiling = lifetime_ceiling(&job);
+    let waited = capacity_waited(pool, job.id, now).await;
     if let Ok(started) = DateTime::parse_from_rfc3339(&job.created_at)
-        && now.signed_duration_since(started.with_timezone(&Utc)) > ceiling
+        && now.signed_duration_since(started.with_timezone(&Utc)) - waited > ceiling
     {
         // The node in flight goes first, as a cancel's does: the job is never driven again once
         // it is retired, so a node left running would work on with nobody to stop it.

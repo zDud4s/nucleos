@@ -7111,16 +7111,39 @@ mod tests {
         assert_eq!(item_statuses(&pool, job_id).await[1], "passed");
     }
 
-    /// Parked time counts toward the ceiling; otherwise parking would be a way around it.
+    /// A pure capacity wait never ends a job: only the time it did not spend waiting for room counts.
     #[tokio::test]
-    async fn the_life_ceiling_retires_a_job_that_is_still_parked() {
+    async fn a_job_parked_on_a_slot_does_not_expire_while_waiting() {
         let pool = test_pool().await;
         let state = test_state(pool.clone()).await;
         let job_id = seed_job(&pool, "project-a", "running").await.unwrap();
         seed_items(&pool, job_id, &["pending"]).await;
         wait(&pool, job_id, "slot").await.unwrap();
         let started = Utc::now() - MAX_JOB_LIFETIME - chrono::Duration::minutes(1);
-        sqlx::query("UPDATE jobs SET created_at = ? WHERE id = ?")
+        // The whole life was spent parked on the slot.
+        sqlx::query("UPDATE jobs SET created_at = ?1, capacity_wait_since = ?1 WHERE id = ?2")
+            .bind(started.to_rfc3339())
+            .bind(job_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        job_tick(&state, Utc::now()).await;
+
+        assert_ne!(job_status(&pool, job_id).await, STATUS_EXPIRED);
+        assert!(!feed_kinds(&pool).await.contains(&"job_expired".to_owned()));
+    }
+
+    /// A job that ran past the ceiling still expires, even if it also waited for a slot a little.
+    #[tokio::test]
+    async fn a_job_that_ran_past_the_ceiling_still_expires() {
+        let pool = test_pool().await;
+        let state = test_state(pool.clone()).await;
+        let job_id = seed_job(&pool, "project-a", "running").await.unwrap();
+        seed_items(&pool, job_id, &["pending"]).await;
+        wait(&pool, job_id, "slot").await.unwrap();
+        let started = Utc::now() - MAX_JOB_LIFETIME - chrono::Duration::minutes(30);
+        sqlx::query("UPDATE jobs SET created_at = ?, waited_secs = 600 WHERE id = ?")
             .bind(started.to_rfc3339())
             .bind(job_id)
             .execute(&pool)

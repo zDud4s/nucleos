@@ -347,7 +347,7 @@ pub(super) async fn set_live_status(
 /// Parks a job that could not start its next node, so it is retried rather than abandoned.
 /// `reason` is stored because `waiting` covers a budget window that will reopen and a slot another
 /// run holds, which call for opposite responses. The slot belongs to a run, so a job between two
-/// nodes can lose it; the job waits (its worktree is untouched) and the 4-hour ceiling ends the wait.
+/// nodes can lose it; the job waits (its worktree is untouched) until room frees; capacity waits do not count toward the life ceiling.
 pub async fn wait(pool: &SqlitePool, job_id: i64, reason: &str) -> sqlx::Result<()> {
     pause(pool, job_id, "waiting", reason).await
 }
@@ -358,18 +358,30 @@ pub async fn wait(pool: &SqlitePool, job_id: i64, reason: &str) -> sqlx::Result<
 pub async fn pause(pool: &SqlitePool, job_id: i64, status: &str, reason: &str) -> sqlx::Result<()> {
     // Live jobs only, for `retire`'s reason: parking a job that was cancelled meanwhile would make
     // it live again, with `cancelled` filed as the stage to return to.
+    //
+    // A capacity park opens `capacity_wait_since` (kept if already open); any other reason folds an
+    // open interval into `waited_secs` first, so only capacity time is ever excluded from the life
+    // ceiling. SQLite reads the old column values on the right of every `SET`.
     sqlx::query(concat!(
         "UPDATE jobs
          SET resume_status = CASE WHEN status NOT IN ('waiting','awaiting_approval')
                                   THEN status ELSE resume_status END,
-             status = ?,
-             wait_reason = ?
-         WHERE id = ? AND status IN ",
+             status = ?1,
+             wait_reason = ?2,
+             waited_secs = waited_secs + CASE WHEN ?4 = 0 AND capacity_wait_since IS NOT NULL
+                 THEN MAX(0, CAST(strftime('%s','now') AS INTEGER)
+                             - CAST(strftime('%s', capacity_wait_since) AS INTEGER))
+                 ELSE 0 END,
+             capacity_wait_since = CASE WHEN ?4 = 1
+                 THEN COALESCE(capacity_wait_since, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+                 ELSE NULL END
+         WHERE id = ?3 AND status IN ",
         live_statuses_sql!()
     ))
     .bind(status)
     .bind(reason)
     .bind(job_id)
+    .bind(is_capacity_wait(reason) as i64)
     .execute(pool)
     .await?;
     Ok(())
@@ -383,13 +395,55 @@ pub async fn resume(pool: &SqlitePool, job_id: i64) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE jobs
          SET status = COALESCE(resume_status, 'running'), resume_status = NULL,
-             wait_reason = NULL
+             wait_reason = NULL,
+             waited_secs = waited_secs + CASE WHEN capacity_wait_since IS NOT NULL
+                 THEN MAX(0, CAST(strftime('%s','now') AS INTEGER)
+                             - CAST(strftime('%s', capacity_wait_since) AS INTEGER))
+                 ELSE 0 END,
+             capacity_wait_since = NULL
          WHERE id = ? AND status IN ('waiting','awaiting_approval')",
     )
     .bind(job_id)
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Park reasons that are a pure capacity wait: no free slot, no room on disk, an excluded partner
+/// running. Time parked on these does not count toward the life ceiling, since the job did nothing
+/// wrong and must wait for room rather than expire.
+pub(super) const CAPACITY_WAITS: &[&str] = &["slot", WAIT_DISK, "excluded"];
+
+/// PURE: whether a park reason is one of `CAPACITY_WAITS`.
+pub(super) fn is_capacity_wait(reason: &str) -> bool {
+    CAPACITY_WAITS.contains(&reason)
+}
+
+/// Seconds of capacity wait behind a job: the closed total plus the open park, when its reason is
+/// still a capacity one. Unreadable rows answer zero (the ceiling then counts everything, as before).
+pub(super) async fn capacity_waited(
+    pool: &SqlitePool,
+    job_id: i64,
+    now: DateTime<Utc>,
+) -> chrono::Duration {
+    let row: Option<(i64, Option<String>)> =
+        sqlx::query_as("SELECT waited_secs, capacity_wait_since FROM jobs WHERE id = ?")
+            .bind(job_id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    let Some((closed, since)) = row else {
+        return chrono::Duration::zero();
+    };
+    let open = since
+        .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+        .map(|s| {
+            now.signed_duration_since(s.with_timezone(&Utc))
+                .max(chrono::Duration::zero())
+        })
+        .unwrap_or_else(chrono::Duration::zero);
+    chrono::Duration::seconds(closed) + open
 }
 
 /// What a caller asks for when it starts a job. The shape (`max_items`, `gate_each`, `review`) is
