@@ -17,13 +17,12 @@ pub(crate) const WAKES_PER_LINEAGE: i64 = 3;
 /// not have to ask for a wake).
 pub(super) const WAKES_PER_PROJECT_PER_DAY: i64 = 10;
 
-/// How long a wake that found every slot taken waits before it asks again, and how many times it
-/// asks before it is refused: a full project frees a slot within minutes, a stuck one never does.
+/// How long a wake that found every slot taken waits before it asks again. It asks until a slot
+/// frees: a pure capacity wait never refuses.
 #[cfg(not(test))]
 const SLOT_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 #[cfg(test)]
 const SLOT_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
-const SLOT_RETRIES: u32 = 30;
 
 const ST_PENDING: &str = "pending";
 const ST_DELIVERED: &str = "delivered";
@@ -157,12 +156,28 @@ async fn settle(
     Ok(())
 }
 
-/// Asks for the continuation again every `SLOT_RETRY` while the project has no free slot, and
-/// refuses the wake (running the exit's deferred work) after `SLOT_RETRIES` tries.
+/// Asks for the continuation again every `SLOT_RETRY` for as long as the project has no free slot.
+/// A full project is a pure capacity wait: it never refuses the wake, so the verdict is not lost.
+/// The wait is not durable by itself, but the `pending` row is: after a restart `rearm` delivers
+/// it again. The loop ends when the run is continued, when another path settled the wake (the
+/// watcher gave up, the verdict was read), or on a real refusal.
 async fn retry_for_slot(state: AppState, run_id: i64, ticket_id: i64, value: serde_json::Value) {
-    let mut reason = String::from("no slot to run it in");
-    for _ in 0..SLOT_RETRIES {
+    loop {
         tokio::time::sleep(SLOT_RETRY).await;
+        let pending: sqlx::Result<Option<String>> =
+            sqlx::query_scalar("SELECT state FROM verify_wakes WHERE ticket_id = ?")
+                .bind(ticket_id)
+                .fetch_optional(&state.pool)
+                .await;
+        match pending {
+            Ok(Some(wake)) if wake == ST_PENDING => {}
+            Ok(_) => return,
+            // An unreadable answer is not a reason to give up the wait.
+            Err(error) => {
+                tracing::warn!(%error, run_id, ticket_id, "could not read a verify wake");
+                continue;
+            }
+        }
         match super::resume_for_verify(&state, run_id, ticket_id, &value).await {
             Ok(child) => {
                 tracing::info!(
@@ -174,15 +189,14 @@ async fn retry_for_slot(state: AppState, run_id: i64, ticket_id: i64, value: ser
                 return;
             }
             Err(super::WakeRefusal::AlreadyHandled) => return,
-            Err(refusal @ super::WakeRefusal::NoSlot(_)) => reason = refusal.reason(),
+            Err(super::WakeRefusal::NoSlot(_)) => {}
             Err(refusal) => {
-                reason = refusal.reason();
-                break;
+                if let Err(error) = refuse(&state, run_id, ticket_id, &refusal.reason()).await {
+                    tracing::warn!(%error, run_id, ticket_id, "could not refuse a verify wake");
+                }
+                return;
             }
         }
-    }
-    if let Err(error) = refuse(&state, run_id, ticket_id, &reason).await {
-        tracing::warn!(%error, run_id, ticket_id, "could not refuse a verify wake");
     }
 }
 
@@ -830,6 +844,10 @@ mod tests {
 
         deliver(&state, run, ticket, &finished(ticket)).await;
 
+        assert_eq!(wake_state(&state, ticket).await.as_deref(), Some("pending"));
+        assert_eq!(refusal_rows(&state).await, 0);
+        // Many retry rounds later (SLOT_RETRY is 100 ms in tests) the wake is still pending.
+        tokio::time::sleep(SLOT_RETRY * 12).await;
         assert_eq!(wake_state(&state, ticket).await.as_deref(), Some("pending"));
         assert_eq!(refusal_rows(&state).await, 0);
         sqlx::query("DELETE FROM project_slots")

@@ -645,9 +645,12 @@ async fn create_run_with_policy(
                     Ok(crate::execution::concurrency::ClaimOutcome::Claimed(_)) => {}
                     Ok(crate::execution::concurrency::ClaimOutcome::Full(full)) => {
                         note_if_finisher(class, worktree_project_id);
-                        // The same 409 the unique index gave, reached by counting instead of by
-                        // colliding. `Busy` is what every caller already maps.
-                        fail_provisioning(state, id, project_id.as_deref(), &full.reason()).await;
+                        // The pre-check passed and another writer took the room first: a lost
+                        // race for capacity is a wait, not a failure. The provisional row goes, so
+                        // no failed run is left behind (it would also count toward the hourly
+                        // cap), and `Busy` is what every caller already parks and retries on.
+                        tracing::debug!(run_id = id, reason = %full.reason(), "lost the race for a slot");
+                        discard_provisional_run(&state.pool, id).await;
                         return Err(CreateRunError::Busy);
                     }
                     Err(error) => {
@@ -1264,6 +1267,18 @@ fn inheritance_failure_refuses(is_node: bool, pinned_to_codex: bool) -> bool {
     is_node || pinned_to_codex
 }
 
+/// Removes the row `create_run_inner` inserted when the slot it needed was taken in the meantime.
+/// Compare-and-delete on `running`, so a run something else already moved on is never touched.
+async fn discard_provisional_run(pool: &sqlx::SqlitePool, id: i64) {
+    if let Err(error) = sqlx::query("DELETE FROM runs WHERE id = ? AND status = 'running'")
+        .bind(id)
+        .execute(pool)
+        .await
+    {
+        tracing::warn!(%error, run_id = id, "could not discard a run that lost the race for a slot");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1567,6 +1582,43 @@ mod tests {
             matches!(start, Err(CreateRunError::Busy)),
             "a start must leave the freed slot to the waiting resolution: {start:?}"
         );
+    }
+
+    /// A lost race for a slot leaves no run row behind (a failed row would count toward the hourly
+    /// cap), and only a provisional `running` row is ever discarded.
+    #[tokio::test]
+    async fn lost_slot_race_discards_the_provisional_row() {
+        let (state, _runner) =
+            test_state_with_runner(None, crate::state::DEFAULT_RUN_TIMEOUT).await;
+        let insert = |status: &'static str| {
+            let pool = state.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "INSERT INTO runs (project_id, prompt, status, mode, created_at)
+                     VALUES ('p', 'x', ?, 'worktree', '2026-08-08T00:00:00Z') RETURNING id",
+                )
+                .bind(status)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        let provisional = insert("running").await;
+        let finished = insert("completed").await;
+
+        discard_provisional_run(&state.pool, provisional).await;
+        discard_provisional_run(&state.pool, finished).await;
+
+        let rows: Vec<i64> = sqlx::query_scalar("SELECT id FROM runs ORDER BY id")
+            .fetch_all(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![finished]);
+        let failed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE status = 'failed'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(failed, 0);
     }
 
     fn tree_with(launch: NodeLaunchRoute) -> Provisioning {
