@@ -102,7 +102,7 @@ fn record_of(spec: &Spec, branch_sha: &str, report: &AuditReport) -> Option<Audi
     let verify = match report.verify {
         VerifyState::Green => "green",
         VerifyState::Red => "red",
-        VerifyState::Unknown => return None,
+        VerifyState::Unknown | VerifyState::Queued => return None,
     };
     Some(AuditRecord {
         spec_id: spec.id.clone(),

@@ -13,6 +13,9 @@ pub enum VerifyState {
     Green,
     Red,
     Unknown,
+    /// The scope ticket is still queued behind other work: a capacity wait, not a verdict. The audit
+    /// holds and asks again later; it never counts against the spec or reaches the owner.
+    Queued,
 }
 
 /// A run that reviewed criteria, with the root of its lineage when the daemon knows it.

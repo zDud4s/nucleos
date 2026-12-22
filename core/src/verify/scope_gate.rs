@@ -357,10 +357,62 @@ pub async fn submit_job_scope(
     job_id: i64,
     worktree: &Path,
 ) -> Result<PendingScope, ScopeVerdict> {
-    submit_scope(executor, Caller::Job(job_id), worktree, &[])
+    submit_caller_scope(executor, Caller::Job(job_id), worktree, &[]).await
+}
+
+/// `submit_job_scope` for any named caller, over the branch diff unioned with `extra_files`.
+/// `Err(verdict)` is `Unavailable`.
+pub async fn submit_caller_scope(
+    executor: &Arc<Executor>,
+    caller: Caller,
+    worktree: &Path,
+    extra_files: &[String],
+) -> Result<PendingScope, ScopeVerdict> {
+    submit_scope(executor, caller, worktree, extra_files)
         .await
         .map_err(|()| ScopeVerdict::Unavailable)
 }
+
+/// Polls a stored scope ticket until it answers. Queue time never counts: only `run_limit` measured
+/// from the first unit leaving the queue can end it, exactly as in `poll_job_scope`.
+pub async fn poll_scope_until_done(
+    executor: &Arc<Executor>,
+    mut pending: PendingScope,
+    worktree: &Path,
+    run_limit: Duration,
+) -> ScopeVerdict {
+    use crate::gate::GateOutcome;
+
+    let mut unread_slices = 0u32;
+    loop {
+        let ticket = pending.ticket;
+        let (poll, read) = poll_slice(
+            executor,
+            pending,
+            worktree,
+            Duration::from_secs(30),
+            run_limit,
+        )
+        .await;
+        match poll {
+            ScopePoll::Done(verdict) => return verdict,
+            ScopePoll::Pending(next) => pending = next,
+        }
+        unread_slices = if read { 0 } else { unread_slices + 1 };
+        if unread_slices >= MAX_UNREAD_SLICES {
+            return ScopeVerdict::Measured(GateOutcome::Errored {
+                reason: format!(
+                    "scope verification ticket {ticket} could not be read for \
+                     {MAX_UNREAD_SLICES} polls in a row"
+                ),
+            });
+        }
+    }
+}
+
+/// Polls of `poll_scope_until_done` that may find the ticket unreadable, one after another, before
+/// it gives up: a busy database clears in a few, a broken one never does.
+const MAX_UNREAD_SLICES: u32 = 20;
 
 /// Reads a job's stored scope ticket for up to `slice` and says whether it answered. Queue time never
 /// ends the gate: the `run_limit` clock starts when the first unit leaves the queue and is kept in
@@ -369,41 +421,59 @@ pub async fn submit_job_scope(
 /// `Errored` outcome.
 pub async fn poll_job_scope(
     executor: &Arc<Executor>,
-    mut pending: PendingScope,
+    pending: PendingScope,
     worktree: &Path,
     slice: Duration,
     run_limit: Duration,
 ) -> ScopePoll {
+    poll_slice(executor, pending, worktree, slice, run_limit)
+        .await
+        .0
+}
+
+/// [`poll_job_scope`], also saying whether the ticket could be read at least once during the slice.
+async fn poll_slice(
+    executor: &Arc<Executor>,
+    mut pending: PendingScope,
+    worktree: &Path,
+    slice: Duration,
+    run_limit: Duration,
+) -> (ScopePoll, bool) {
     use crate::gate::GateOutcome;
 
     let began = Instant::now();
+    let mut read = false;
     loop {
         match read_ticket_with(&executor.pool, Some(executor), pending.ticket, true).await {
             Ok(Some((ticket, _))) => {
+                read = true;
                 if ticket.done {
                     confirm_done(executor, &pending, &ticket, worktree).await;
-                    return ScopePoll::Done(scope_outcome(&ticket));
+                    return (ScopePoll::Done(scope_outcome(&ticket)), true);
                 }
                 if ticket.progress.finished > 0 || !ticket.progress.running.is_empty() {
                     let now = now_ms();
                     let since = *pending.started_ms.get_or_insert(now);
                     let ran = u128::try_from(now.saturating_sub(since)).unwrap_or(0);
                     if ran >= run_limit.as_millis() {
-                        return ScopePoll::Done(scope_outcome(&ticket));
+                        return (ScopePoll::Done(scope_outcome(&ticket)), true);
                     }
                 }
             }
             Ok(None) => {
-                return ScopePoll::Done(ScopeVerdict::Measured(GateOutcome::Errored {
-                    reason: format!("scope verification ticket {} vanished", pending.ticket),
-                }));
+                return (
+                    ScopePoll::Done(ScopeVerdict::Measured(GateOutcome::Errored {
+                        reason: format!("scope verification ticket {} vanished", pending.ticket),
+                    })),
+                    true,
+                );
             }
             Err(error) => {
                 tracing::warn!(%error, ticket = pending.ticket, "verify: cannot read a scope ticket");
             }
         }
         if began.elapsed() >= slice {
-            return ScopePoll::Pending(pending);
+            return (ScopePoll::Pending(pending), read);
         }
         tokio::time::sleep(poll_delay(WAIT_POLL, began.elapsed())).await;
     }

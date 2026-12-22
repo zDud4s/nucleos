@@ -784,13 +784,27 @@ pub(super) async fn gate_run_with(
         .await
         .unwrap_or(false);
         if trusted {
-            let verdict = crate::verify::gate_scope(
+            // Queue time never counts: only the run time of the units, from the first one leaving
+            // the queue, can end the wait with an errored outcome.
+            let verdict = match crate::verify::submit_caller_scope(
                 &executor,
                 crate::verify::Caller::Run(run_id),
                 worktree,
-                crate::state::DEFAULT_GATE_TIMEOUT,
+                &[],
             )
-            .await;
+            .await
+            {
+                Ok(pending) => {
+                    crate::verify::poll_scope_until_done(
+                        &executor,
+                        pending,
+                        worktree,
+                        crate::state::DEFAULT_GATE_TIMEOUT,
+                    )
+                    .await
+                }
+                Err(verdict) => verdict,
+            };
             let _ = crate::feed::append(
                 pool,
                 project_id,

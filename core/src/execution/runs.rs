@@ -8170,6 +8170,40 @@ tests:
         assert!(said[0].contains("verify scope"), "{}", said[0]);
     }
 
+    /// A scope ticket whose units all stay queued is a capacity wait: the gate keeps waiting and
+    /// never answers `Errored`, however long the queue holds it.
+    #[tokio::test]
+    async fn run_gate_keeps_waiting_while_every_scope_unit_is_queued() {
+        let f = scoped_run(true).await;
+        // An executor nobody runs: its units never leave the queue.
+        let idle = crate::verify::exec::Executor::new(
+            f.pool.clone(),
+            crate::config::VerifyConfig::default(),
+            Some(f._machine.path().to_path_buf()),
+        );
+
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            gate_run_with(
+                &f.pool,
+                f.run_id,
+                Some("project-a"),
+                &f.root,
+                &f.root,
+                "git --version",
+                true,
+                Some(idle),
+            ),
+        )
+        .await;
+
+        assert!(waited.is_err(), "the gate answered: {waited:?}");
+        assert_eq!(
+            run_scope_requests(&f.pool).await,
+            vec![format!("run:{}", f.run_id)]
+        );
+    }
+
     #[tokio::test]
     async fn run_gate_falls_back_to_the_full_gate_when_scope_cannot_be_submitted() {
         let f = scoped_run(false).await;

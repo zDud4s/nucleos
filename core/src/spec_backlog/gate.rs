@@ -283,9 +283,9 @@ pub(super) async fn settle_spec(
     created_at: &str,
     result: &Result<FinishReport, FinishError>,
 ) {
-    let served = result
-        .as_ref()
-        .is_ok_and(|report| report.deferred.is_empty() && report.retry.is_empty());
+    let served = result.as_ref().is_ok_and(|report| {
+        report.deferred.is_empty() && report.retry.is_empty() && report.waiting.is_empty()
+    });
     let expired = result.is_err()
         && chrono::DateTime::parse_from_rfc3339(created_at).is_ok_and(|at| {
             chrono::Utc::now() - at.with_timezone(&chrono::Utc)

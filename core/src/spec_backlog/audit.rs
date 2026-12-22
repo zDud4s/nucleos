@@ -261,6 +261,16 @@ async fn audit_core(
     // is then held, `last_audited_sha` stays as it was, and a later pass audits it once verify can
     // measure.
     let verify_state = verify.verify(&spec, &criteria).await;
+    // A ticket still queued is a capacity wait: nothing is written, so the spec keeps its status and
+    // `last_audited_sha`, and the callers hold without counting a retry or asking the owner.
+    if verify_state == VerifyState::Queued {
+        return Ok(AuditReport {
+            reviewer_run_id: String::new(),
+            verify: verify_state,
+            verdict: Verdict::Inconclusive(vec![NotDoneReason::VerifyNotGreen]),
+            status: spec.status,
+        });
+    }
     if verify_state == VerifyState::Unknown {
         let verdict = Verdict::Inconclusive(vec![NotDoneReason::VerifyNotGreen]);
         let reason = format!("{verdict:?}");
@@ -845,6 +855,26 @@ mod tests {
         );
         assert_eq!(verify.calls(), 1);
         assert!(report.reviewer_run_id.is_empty());
+    }
+
+    /// A queued verify writes nothing: no `Audited` status, no inconclusive reason, no reviewer run.
+    #[tokio::test]
+    async fn a_queued_verify_holds_the_audit_without_a_verdict_on_the_spec() {
+        let fx = Fixture::new(&["the widget renders"]).await;
+        let reviewer = FakeReviewer::answering("review-1", None, vec![met(1, GOOD)]);
+        let before = fx.spec().await.status;
+
+        let report = fx
+            .run_before_tree(&reviewer, &FakeVerify::new(VerifyState::Queued))
+            .await
+            .unwrap();
+
+        assert_eq!(report.verify, VerifyState::Queued);
+        assert_eq!(reviewer.calls(), 0);
+        let spec = fx.spec().await;
+        assert_eq!(spec.status, before);
+        assert_eq!(spec.last_audited_sha, None);
+        assert_eq!(open_inconclusive_questions(&fx.questions().await), 0);
     }
 
     /// Once verify measures, the same spec gets its reviewer run and a real verdict.

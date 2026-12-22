@@ -163,6 +163,9 @@ pub struct FinishReport {
     /// Held for a later pass, intent kept: a launch the daemon refused, a tree still live at the
     /// ceiling, or a spec whose pass errored (and what waits on them).
     pub retry: Vec<String>,
+    /// Held for a later pass because verify is still queued behind other work: a capacity wait, so
+    /// the intent stays and the sweep polls again on its normal cadence, with no failure counted.
+    pub waiting: Vec<String>,
     pub cycles: Vec<Cycle>,
 }
 
@@ -271,6 +274,8 @@ struct SpecRun {
     /// Held for a later pass instead of ended: the spec keeps its status and tree id, so the next
     /// pass adopts what it has. Never `finished`.
     postponed: bool,
+    /// The hold is a capacity wait (verify queued), not a failure to count.
+    waiting: bool,
     /// Another pass settled the spec while this one waited for it: nothing to announce here.
     elsewhere: bool,
 }
@@ -281,6 +286,7 @@ impl SpecRun {
             trees,
             finished,
             postponed: false,
+            waiting: false,
             elsewhere: false,
         }
     }
@@ -296,6 +302,14 @@ impl SpecRun {
         Self {
             postponed: true,
             ..Self::ended(trees, false)
+        }
+    }
+
+    /// [`SpecRun::held`] for a capacity wait.
+    fn waiting(trees: Vec<String>) -> Self {
+        Self {
+            waiting: true,
+            ..Self::held(trees)
         }
     }
 }
@@ -316,6 +330,8 @@ enum Prepared {
     /// The audit could not measure (verify answered `Unknown`): tried again on a later pass,
     /// bounded with back-off, never handed to the owner for it.
     Retry,
+    /// Verify is queued behind other work: tried again on a later pass, never counted.
+    Waiting,
 }
 
 /// Resolves the first of the futures that is ready, removing it. `None` when nothing runs.
@@ -411,7 +427,15 @@ async fn prepare(
     preparer: &dyn SpecPreparer,
     spec: &Spec,
 ) -> Result<Prepared, FinishError> {
-    if let Err(reason) = preparer.extract(&spec.id).await {
+    // A spec already `extracted` keeps its criteria (extraction only runs for a spec whose text
+    // changed, which resets it to `discovered`), so a pass re-entering it for a capacity wait does
+    // not pay for another extraction.
+    let extraction = if spec.status == SpecStatus::Extracted {
+        Ok(())
+    } else {
+        preparer.extract(&spec.id).await
+    };
+    if let Err(reason) = extraction {
         store::set_status(
             pool,
             &spec.id,
@@ -448,6 +472,10 @@ async fn prepare(
         }
         // Verify measured nothing: not the spec's doing, so no tree and no owner; audited again
         // on a later pass, and only after the bounded retries the owner is asked.
+        // Verify is still queued behind other work: a capacity wait, held without a count. The
+        // spec stays `extracted` and keeps its stored scope ticket, which sends the next pass back
+        // here to poll it instead of to the tree, with no new extraction.
+        Ok(report) if report.verify == VerifyState::Queued => Prepared::Waiting,
         Ok(report) if unmeasured_inconclusive(&report) => {
             let why = format!(
                 "the audit before the tree could not measure: verify {:?}",
@@ -754,15 +782,19 @@ async fn drive_spec(
         if audited.is_ok() {
             gate::audited(pool, &spec.id).await;
         }
-        if audited
-            .as_ref()
-            .is_ok_and(|report| !unmeasured_inconclusive(report))
-        {
+        if audited.as_ref().is_ok_and(|report| {
+            !unmeasured_inconclusive(report) && report.verify != VerifyState::Queued
+        }) {
             gate::measured(pool, &spec.id).await;
         }
         match audited {
             Ok(report) if report.status == SpecStatus::Done && report.verdict == Verdict::Done => {
                 return Ok(SpecRun::ended(trees, true));
+            }
+            // Verify is still queued behind other work: a capacity wait, held without a count and
+            // never handed to the owner.
+            Ok(report) if report.verify == VerifyState::Queued => {
+                return Ok(SpecRun::waiting(trees));
             }
             // Verify measured nothing: held for a later pass instead of asking the owner about a
             // doubt the machine could not settle. Counted on its own streak, as each hold
@@ -902,15 +934,23 @@ pub async fn finish_with<'a>(
             report.cancelled.push(spec.id);
             continue;
         }
+        // An extracted spec whose audit waits on a stored scope ticket is prepared again to poll it.
+        let needs_prepare = match spec.status {
+            SpecStatus::Discovered | SpecStatus::Extracting => true,
+            SpecStatus::Extracted => super::daemon::has_scope_ticket(pool, &spec.id)
+                .await
+                .unwrap_or(false),
+            _ => false,
+        };
         match spec.status {
             // Already with the owner: it blocks its dependents, but is not announced again.
             SpecStatus::NeedsOwner => {
                 stopped.insert(spec.id);
             }
-            SpecStatus::Discovered | SpecStatus::Extracting if prep_held => {
+            _ if needs_prepare && prep_held => {
                 prep_deferred.push(spec.id);
             }
-            SpecStatus::Discovered | SpecStatus::Extracting => {
+            _ if needs_prepare => {
                 let prepared = prepare(pool, deps.preparer, &spec).await;
                 if prepared.is_ok() {
                     gate::recovered(pool, &spec.id).await;
@@ -930,6 +970,7 @@ pub async fn finish_with<'a>(
                     }
                     Ok(Prepared::NotASpec) => {}
                     Ok(Prepared::Retry) => report.retry.push(spec.id),
+                    Ok(Prepared::Waiting) => report.waiting.push(spec.id),
                     // One spec's error stays in that spec, here as in its drive.
                     Err(error) => {
                         tracing::warn!(spec = %spec.id, %error, "preparing a spec errored");
@@ -993,6 +1034,7 @@ pub async fn finish_with<'a>(
             || stopped.contains(target)
             || prep_deferred.contains(target)
             || report.retry.contains(target)
+            || report.waiting.contains(target)
         {
             continue;
         }
@@ -1159,7 +1201,11 @@ pub async fn finish_with<'a>(
                 stopped.insert(id);
             }
         } else if outcome.postponed {
-            report.retry.push(id);
+            if outcome.waiting {
+                report.waiting.push(id);
+            } else {
+                report.retry.push(id);
+            }
         } else if outcome.finished {
             done_ids.insert(id.clone());
             report.done.push(id);
@@ -1197,9 +1243,14 @@ pub async fn finish_with<'a>(
         waiting
             .waits_on
             .iter()
-            .any(|dep| report.retry.contains(dep))
+            .any(|dep| report.retry.contains(dep) || report.waiting.contains(dep))
     }) {
-        report.retry.push(queue.remove(index).spec.id);
+        let held = queue.remove(index);
+        if held.waits_on.iter().any(|dep| report.retry.contains(dep)) {
+            report.retry.push(held.spec.id);
+        } else {
+            report.waiting.push(held.spec.id);
+        }
     }
     // The rest were never ready: they wait on something that is neither done nor stopped.
     // Unfinished, and said so.
@@ -1230,6 +1281,7 @@ pub async fn finish_with<'a>(
         &mut report.deferred,
         &mut report.cancelled,
         &mut report.retry,
+        &mut report.waiting,
     ] {
         list.sort();
         list.dedup();
@@ -1991,12 +2043,14 @@ mod tests {
     struct InconclusivePreparer {
         pool: SqlitePool,
         audits: AtomicUsize,
+        extracts: AtomicUsize,
         verify: VerifyState,
     }
 
     #[async_trait::async_trait]
     impl SpecPreparer for InconclusivePreparer {
         async fn extract(&self, spec_id: &str) -> Result<(), String> {
+            self.extracts.fetch_add(1, Ordering::SeqCst);
             store::set_extraction_result(
                 &self.pool,
                 spec_id,
@@ -2010,10 +2064,20 @@ mod tests {
 
         async fn audit(
             &self,
-            _spec_id: &str,
+            spec_id: &str,
             _lineage: &SpecLineage,
         ) -> Result<AuditReport, String> {
             self.audits.fetch_add(1, Ordering::SeqCst);
+            // A queued verify leaves its scope ticket stored, as the real audit does.
+            if self.verify == VerifyState::Queued {
+                sqlx::query(
+                    "INSERT OR IGNORE INTO spec_scope_tickets (spec_id, pending) VALUES (?, '{}')",
+                )
+                .bind(spec_id)
+                .execute(&self.pool)
+                .await
+                .map_err(|error| error.to_string())?;
+            }
             Ok(AuditReport {
                 reviewer_run_id: "reviewer-1".to_owned(),
                 verify: self.verify,
@@ -2032,6 +2096,7 @@ mod tests {
         let prep = InconclusivePreparer {
             pool: pool.clone(),
             audits: AtomicUsize::new(0),
+            extracts: AtomicUsize::new(0),
             verify: VerifyState::Unknown,
         };
         let mut config = cfg();
@@ -2085,6 +2150,88 @@ mod tests {
 
         assert_eq!(launcher.requests().len(), 1, "no second tree for a doubt");
         assert!(report.needs_owner.is_empty(), "{report:?}");
+        let spec = store::get_spec(&pool, &id).await.unwrap().unwrap();
+        assert_ne!(spec.status, SpecStatus::NeedsOwner);
+    }
+
+    /// A queued verify is a capacity wait: however many passes it spans, the spec is retried and
+    /// never counted toward, nor handed to, the owner.
+    #[tokio::test]
+    async fn a_queued_verify_before_the_tree_never_reaches_the_owner() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = add_spec(&pool, "queued-before", SpecStatus::Discovered).await;
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        let prep = InconclusivePreparer {
+            pool: pool.clone(),
+            audits: AtomicUsize::new(0),
+            extracts: AtomicUsize::new(0),
+            verify: VerifyState::Queued,
+        };
+        let mut config = cfg();
+        config.owned_paths = disjoint(&[&id]);
+
+        for _ in 0..12 {
+            let report = finish_with(
+                &pool,
+                &FinishDeps {
+                    launcher: &launcher,
+                    preparer: &prep,
+                },
+                &config,
+                scope_all(),
+            )
+            .await
+            .unwrap();
+            assert!(report.needs_owner.is_empty(), "{report:?}");
+            assert!(
+                report.retry.is_empty(),
+                "a wait is not a failure: {report:?}"
+            );
+            assert_eq!(report.waiting, vec![id.clone()], "{report:?}");
+        }
+
+        assert_eq!(launcher.requests().len(), 0);
+        assert_eq!(
+            prep.extracts.load(Ordering::SeqCst),
+            1,
+            "one extraction only"
+        );
+        let spec = store::get_spec(&pool, &id).await.unwrap().unwrap();
+        assert_ne!(spec.status, SpecStatus::NeedsOwner);
+    }
+
+    #[tokio::test]
+    async fn a_queued_verify_after_a_tree_is_held_not_owned() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = add_spec(&pool, "queued-after", SpecStatus::Extracted).await;
+        seed_criteria(&pool, &id, &[CriterionStatus::Met, CriterionStatus::Doubt]).await;
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        let prep = ScriptedAuditPreparer {
+            verify: VerifyState::Queued,
+            verdict: inconclusive(),
+        };
+        let mut config = cfg();
+        config.max_rounds = 3;
+        config.owned_paths = disjoint(&[&id]);
+
+        let report = finish_with(
+            &pool,
+            &FinishDeps {
+                launcher: &launcher,
+                preparer: &prep,
+            },
+            &config,
+            scope_all(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(launcher.requests().len(), 1, "no second tree while waiting");
+        assert!(report.needs_owner.is_empty(), "{report:?}");
+        assert!(report.retry.is_empty(), "{report:?}");
+        assert_eq!(report.waiting, vec![id.clone()], "{report:?}");
         let spec = store::get_spec(&pool, &id).await.unwrap().unwrap();
         assert_ne!(spec.status, SpecStatus::NeedsOwner);
     }
@@ -2251,6 +2398,7 @@ mod tests {
         let prep = InconclusivePreparer {
             pool: pool.clone(),
             audits: AtomicUsize::new(0),
+            extracts: AtomicUsize::new(0),
             verify: VerifyState::Unknown,
         };
         let mut config = cfg();
@@ -2282,6 +2430,7 @@ mod tests {
         let prep = InconclusivePreparer {
             pool: pool.clone(),
             audits: AtomicUsize::new(0),
+            extracts: AtomicUsize::new(0),
             verify: VerifyState::Red,
         };
         let mut config = cfg();

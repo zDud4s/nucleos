@@ -1551,6 +1551,32 @@ mod tests {
                 .unwrap(),
             ClaimOutcome::Claimed(0)
         );
+        // Full past the finishers' reserve too: the start fills the project limit, and finishers
+        // fill the reserve above it, so a resolution is refused.
+        let mut finishers = Vec::new();
+        for _ in 0..concurrency::FINISH_RESERVE {
+            let run: i64 = sqlx::query_scalar(
+                "INSERT INTO runs (project_id, prompt, status, mode, created_at)
+                 VALUES (?, 'finishing', 'running', 'worktree', '2026-08-08T00:00:00Z')
+                 RETURNING id",
+            )
+            .bind(project)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+            assert!(matches!(
+                concurrency::claim_as(
+                    &state.pool,
+                    project,
+                    Owner::Run(run),
+                    concurrency::Class::Finish
+                )
+                .await
+                .unwrap(),
+                ClaimOutcome::Claimed(_)
+            ));
+            finishers.push(run);
+        }
 
         let refused = create_resolution_run(
             &state,
@@ -1566,9 +1592,12 @@ mod tests {
             "the refusal registers"
         );
 
-        concurrency::release(&state.pool, Owner::Run(holder))
-            .await
-            .unwrap();
+        // Every slot frees: only the waiting resolution keeps a start out.
+        for owner in std::iter::once(holder).chain(finishers) {
+            concurrency::release(&state.pool, Owner::Run(owner))
+                .await
+                .unwrap();
+        }
         let start = create_run_inner(
             &state,
             "a plain start".into(),
