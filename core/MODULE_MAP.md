@@ -1190,6 +1190,8 @@ the contract, not a snapshot.
 | `tree_job/close.rs` | Stub, not implemented yet (wave 6): validating a tree node's close through `report` and `checklist` before `work_nodes::close`. |
 | `tree_job/commands.rs` | The closed list of heavy commands the daemon runs for a leaf, scoped to its branch; anything outside it parks the node. |
 | `tree_job/decision_kind.rs` | Classifies a tree decision by structure: a `[kind:<k>]` tag or the question header's wording; `wants_owner` and `governance_in_play` keep governance questions owner-only. |
+| `tree_job/decision_run_context.rs` | What a decision run is told besides the question: parent and sibling nodes, master's recent log, and an owner or conductor precedent of the same question fingerprint (shown, never applied); also the 30 minute deadline after which a live run leaves the decision open. |
+| `tree_job/decision_run_context_tests.rs` | Tests of `decision_run_context`: fingerprint, deadline, precedent lookup, family section, rendered prompt. |
 | `tree_job/decision_tools.rs` | The daemon routes behind the `decision_list` and `decision_answer` MCP tools: `GET /tree-decisions` and `POST /tree-decisions/{id}/answer` (via `open::answer_and_relaunch`, origin `conductor`). Mounted by `http/nodes.rs`; tree-run keys never reach them. |
 | `tree_job/decision_triage.rs` | TODO: say what this file is responsible for. |
 | `tree_job/decision_triage_engine.rs` | TODO: say what this file is responsible for. |

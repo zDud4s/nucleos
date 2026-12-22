@@ -407,7 +407,8 @@ async fn apply_one(state: &AppState, row: Expired) -> Result<(), String> {
 // For every question that is not owner-only the tree launches ONE read-only run of its own
 // orchestrator, and that run's text is applied as the answer at once through
 // `auto_resolve::resolve_decision` (the normal `decisions::answer` path, then
-// `relaunch::answer_and_relaunch`). There is no deadline. The flag and the caps are
+// `relaunch::answer_and_relaunch`). A run still live after `decision_run_context::DEADLINE_SECS`
+// is marked `owner` and the question stays open for the conductor or owner. The flag and the caps are
 // `auto_resolve`'s (`autonomy.tree_decides_itself`, `decision_runs_per_node`,
 // `decision_runs_per_job`); runs in flight count against them, and when they are spent the question
 // falls through to the owner. A run is recorded in `tree_transitions` as
@@ -439,6 +440,7 @@ pub(super) fn decision_prompt(
     branch_state: &str,
     question: &str,
     spec_path: Option<&str>,
+    context: &str,
 ) -> String {
     let spec = super::autonomy_rules::spec_line(spec_path);
     let question = super::decision_kind::strip_tag(question);
@@ -446,7 +448,7 @@ pub(super) fn decision_prompt(
     format!(
         "{preamble}\n\nYou are the orchestrator of a NucleOS tree, deciding for the owner. \
          Standing mandate: {MANDATE}.\n\nTree goal: {goal}\n{spec}\nNode: {node_id}\nBranch state: {branch_state}\n\n\
-         Question the tree is stuck on:\n{question}\n\n\
+         {context}Question the tree is stuck on:\n{question}\n\n\
          Answer from the spec and repo state. Do not edit anything. Reply with the answer only: a \
          short, concrete instruction for the node, no preamble. Only reply OWNER (the single word, \
          then one line saying why) if the answer would change the spec's scope, needs an \
@@ -643,12 +645,14 @@ async fn launch_decision_run(
             |branch| format!("{} is {}", branch.name, branch.state),
         );
     let spec_path = super::autonomy_rules::spec_path_from_goal(&job.goal);
+    let context = decision_context(pool, &job, id, node_id, question).await;
     let text = decision_prompt(
         &job.goal,
         node_id,
         &branch_state,
         question,
         spec_path.as_deref(),
+        &context,
     );
     // "shadow" is plan-only: no worktree, no edits.
     let started = crate::execution::runs::create_run_inner(
@@ -690,6 +694,25 @@ async fn launch_decision_run(
     }
 }
 
+/// The context block of the prompt. Every part fails open: a part that cannot be read is left out.
+async fn decision_context(
+    pool: &SqlitePool,
+    job: &store::TreeJob,
+    id: &str,
+    node_id: &str,
+    question: &str,
+) -> String {
+    use super::decision_run_context as ctx;
+    let family = ctx::family_section(pool, &job.manifest, node_id)
+        .await
+        .unwrap_or_default();
+    let log = ctx::master_log(&job.manifest.project_root).await;
+    let precedent = ctx::find_precedent(pool, &job.id, id, question)
+        .await
+        .unwrap_or(None);
+    ctx::render(&family, &log, precedent.as_ref())
+}
+
 async fn collect_decision_run(
     state: &AppState,
     id: &str,
@@ -702,6 +725,19 @@ async fn collect_decision_run(
         .await
         .map_err(|e| e.to_string())?
     {
+        // Still running: past the deadline the decision is left to the conductor or owner.
+        let claimed = super::decision_run_context::claimed_at(pool, node_id, id)
+            .await
+            .map_err(|e| e.to_string())?;
+        if claimed.is_some_and(|at| super::decision_run_context::past_deadline(&at, Utc::now())) {
+            tracing::warn!(
+                decision = id,
+                node_id,
+                run_id,
+                "decision run missed its deadline; the decision stays open for the conductor or owner"
+            );
+            return set_run_result(pool, node_id, id, RUN_OWNER).await;
+        }
         return Ok(());
     }
     let Ok(number) = run_id.parse::<i64>() else {
@@ -781,7 +817,7 @@ mod decision_run_tests {
 
     #[test]
     fn the_prompt_carries_mandate_question_and_state() {
-        let text = decision_prompt("Ship B", "n7", "b1 is parked", "which way?", None);
+        let text = decision_prompt("Ship B", "n7", "b1 is parked", "which way?", None, "");
         for part in [MANDATE, "Ship B", "n7", "b1 is parked", "which way?"] {
             assert!(text.contains(part), "{part}");
         }
@@ -791,7 +827,7 @@ mod decision_run_tests {
     #[test]
     fn the_prompt_opens_with_the_headless_preamble_once() {
         use crate::tree_job::node_run::HEADLESS_PREAMBLE;
-        let text = decision_prompt("Ship B", "n7", "b1 is parked", "which way?", None);
+        let text = decision_prompt("Ship B", "n7", "b1 is parked", "which way?", None, "");
         assert!(text.starts_with(HEADLESS_PREAMBLE), "{text}");
         assert_eq!(text.matches(HEADLESS_PREAMBLE).count(), 1, "{text}");
     }
@@ -800,7 +836,14 @@ mod decision_run_tests {
     fn the_prompt_carries_the_spec_path_and_the_owner_escape() {
         let goal = "Finish the spec at C:/state/specs/2026-x.md (Title). Make every one true.";
         let spec = crate::tree_job::autonomy_rules::spec_path_from_goal(goal);
-        let text = decision_prompt(goal, "n7", "b1 is parked", "which way?", spec.as_deref());
+        let text = decision_prompt(
+            goal,
+            "n7",
+            "b1 is parked",
+            "which way?",
+            spec.as_deref(),
+            "",
+        );
         assert!(text.contains("Spec: C:/state/specs/2026-x.md"), "{text}");
         assert!(
             text.contains("Answer from the spec and repo state"),
@@ -949,6 +992,10 @@ mod decision_run_tests {
     }
 
     async fn seed_transition(pool: &SqlitePool, id: &str, result: &str) {
+        seed_transition_at(pool, id, result, AT).await;
+    }
+
+    async fn seed_transition_at(pool: &SqlitePool, id: &str, result: &str, at: &str) {
         sqlx::query(
             "INSERT INTO tree_transitions (node_id, transition, key, result, created_at)
              VALUES (?, 'decision_run', ?, ?, ?)",
@@ -956,7 +1003,7 @@ mod decision_run_tests {
         .bind(NODE)
         .bind(id)
         .bind(result)
-        .bind(AT)
+        .bind(at)
         .execute(pool)
         .await
         .unwrap();
@@ -1226,13 +1273,29 @@ mod decision_run_tests {
         seed_job(&state.pool).await;
         seed_open(&state.pool, "d-1", "which way?").await;
         let run = seed_run(&state.pool, "running", None).await;
-        seed_transition(&state.pool, "d-1", &run.to_string()).await;
+        seed_transition_at(&state.pool, "d-1", &run.to_string(), &stamp(Utc::now())).await;
 
         decision_run_tick(&state).await;
 
         assert_eq!(row(&state.pool, "d-1").await.0, "open");
         let result = run_recorded(&state.pool, NODE, "d-1").await.unwrap();
         assert_eq!(result, Some(run.to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_run_live_past_the_deadline_leaves_the_decision_open_for_the_owner() {
+        let state = state().await;
+        seed_job(&state.pool).await;
+        seed_open(&state.pool, "d-1", "which way?").await;
+        let run = seed_run(&state.pool, "running", None).await;
+        seed_transition(&state.pool, "d-1", &run.to_string()).await;
+
+        decision_run_tick(&state).await;
+        decision_run_tick(&state).await;
+
+        assert_eq!(row(&state.pool, "d-1").await.0, "open");
+        let result = run_recorded(&state.pool, NODE, "d-1").await.unwrap();
+        assert_eq!(result.as_deref(), Some(RUN_OWNER));
     }
 }
 
