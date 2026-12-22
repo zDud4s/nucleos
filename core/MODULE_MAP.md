@@ -1071,6 +1071,7 @@ the contract, not a snapshot.
 | `spec_backlog/audit/evidence_tests.rs` | Tests of the evidence audit: gate proof, evidence rounds, citations that must exist, the legacy path. |
 | `spec_backlog/audit_memo.rs` | Runs an audit once per: the persisted audit record of that pair is returned without verify or reviewer; a held audit is never recorded. |
 | `spec_backlog/audit_outcome.rs` | What an audit report says about a finish's next step: whether verify measured nothing, the owner reason of an inconclusive audit, and whether doubt alone keeps a spec from done. |
+| `spec_backlog/auto_resume.rs` | Queues single-spec finishes for audited specs stranded by a restart and for blocked specs whose dependencies are done. |
 | `spec_backlog/backoff.rs` | The sweep's per-project backoff after a failed finish pass, on `backoff_store` (kind `spec_backlog`, key project id): 60 s doubling to 1 h, so a restart keeps it. |
 | `spec_backlog/cancel.rs` | Cancelling a finish and lifting the cancel on a new request; re-exported by `finish`. |
 | `spec_backlog/criteria.rs` | Validation of what the extraction agent returns: a spec's kind, criteria, dependencies and open questions. |

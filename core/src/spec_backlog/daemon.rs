@@ -982,6 +982,7 @@ pub async fn resume_finishes(state: &AppState) {
             tracing::warn!(%error, %project_id, "could not record a spec finish to resume");
         }
     }
+    super::auto_resume::resume_stranded(&state.pool).await;
 }
 
 fn intent_is_past_ceiling(created_at: &str) -> bool {
@@ -1131,6 +1132,7 @@ where
 /// pass for each project intent.
 pub async fn sweep_finishes(state: &AppState) {
     run_triage_rules(state).await;
+    super::auto_resume::requeue_unblocked(&state.pool).await;
     let queued = super::gate::sweep_queued(state, |state, spec_id| async move {
         finish(&state, FinishScope::One { spec_id }).await
     });

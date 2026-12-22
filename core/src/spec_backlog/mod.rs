@@ -10,6 +10,7 @@ mod answered_in_spec_tests;
 pub mod audit;
 mod audit_memo;
 mod audit_outcome;
+mod auto_resume;
 mod backoff;
 mod cancel;
 pub mod criteria;

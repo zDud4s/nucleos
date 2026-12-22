@@ -233,9 +233,16 @@ pub(super) async fn measured(pool: &SqlitePool, spec_id: &str) {
     resume_ok(pool, &unmeasured_key(spec_id)).await;
 }
 
-/// Ends the streak [`give_up`] counts.
+/// The backoff key of the boots that found the spec `audited` with a tree behind it and no next
+/// round under way ([`super::auto_resume::resume_stranded`]).
+pub(super) fn stranded_key(spec_id: &str) -> String {
+    format!("stranded:{spec_id}")
+}
+
+/// Ends the streaks [`give_up`] and the stranded-boot count keep.
 pub(super) async fn recovered(pool: &SqlitePool, spec_id: &str) {
     resume_ok(pool, &error_key(spec_id)).await;
+    resume_ok(pool, &stranded_key(spec_id)).await;
 }
 
 /// Ends the streak of resume failures.
