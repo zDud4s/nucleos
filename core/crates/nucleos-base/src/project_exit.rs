@@ -83,6 +83,8 @@ const PROJECT_SCOPED: &[&str] = &[
     // Same resurrection argument: a forgotten judge choice must not come back on re-adding.
     "project_judge",
     "project_land_targets",
+    // A forgotten project's pause must not hold a re-added folder's runs.
+    "project_pauses",
     "project_shell_rules",
     "project_slots",
     "proposals",
