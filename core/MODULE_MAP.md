@@ -641,6 +641,7 @@ the contract, not a snapshot.
 | `execution/worktree/reconcile.rs` | Removes `<project>/.claude/worktrees` dirs that `git worktree list` does not know, have no `.git`, no live owner and are older than the grace (`NUCLEOS_UNREGISTERED_WORKTREE_GRACE_HOURS`, 24 h), unlinking links first. |
 | `execution/worktree/registry.rs` | The `worktrees` table rows (`record`, `mark_removed`) and `release` of a rejected proposal's tree. |
 | `execution/worktree/sandbox_checkpoint.rs` | `checkpoint_in_sandbox`: `checkpoint_with_message` run through `sandbox::spawn`, with the forbidden paths (`ai/`, `.claude/`, `AGENTS.md`) kept out of status and add by exclusion pathspecs. |
+| `execution/worktree/stranded.rs` | `release_runs_without_a_directory`: releases (cancel + expire its approval, as `registry::release`) every `awaiting_approval` run whose `cwd` no longer exists; run by `run_gc`. |
 | `execution/worktree/tree_state.rs` | What state a worktree directory is in, and aborting a dead run's unfinished merge; state is saved before any forced reset, else the tree is left untouched. |
 | `files.rs` | The files folder: attachment names and bytes, the owner's uploads, and the read/move/delete surface the Files tab drives, all kept inside one root by `resolve_within`. A delete moves the entry to a `files-trash/` sibling, restorable by id and purged after 30 days. |
 | `fleet.rs` | The live fleet tree: module root, `FleetEnv` and the `sources()` registry that each harness adapter adds one line to. |

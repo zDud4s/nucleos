@@ -333,10 +333,13 @@ pub(super) async fn write_verify_wake(
     if moved.rows_affected() != 1 {
         return Err(WakeRefusal::NoWorktree);
     }
-    sqlx::query("UPDATE verify_wakes SET state = 'delivered' WHERE ticket_id = ?")
-        .bind(draft.ticket_id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE verify_wakes SET state = 'delivered', child_run_id = ? WHERE ticket_id = ?",
+    )
+    .bind(child)
+    .bind(draft.ticket_id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(child)
 }

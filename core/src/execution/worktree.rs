@@ -17,6 +17,7 @@ mod reconcile;
 pub(crate) use reconcile::remove_leftover_dir;
 mod registry;
 mod sandbox_checkpoint;
+mod stranded;
 mod tree_state;
 pub(crate) use tree_state::{StaleMerge, abort_stale_merge, snapshot_worktree};
 use tree_state::{is_worktree_root, operation_in_progress};

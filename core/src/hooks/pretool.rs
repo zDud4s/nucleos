@@ -1261,6 +1261,8 @@ pub(super) async fn pretooluse_decision_from(
             Some(node_context::TREE_RUN_CANNOT_WAIT_FOR_APPROVAL)
         } else if node_context::is_resolution_run(&state, run_id).await {
             Some(node_context::RESOLVER_RUN_CANNOT_WAIT_FOR_APPROVAL)
+        } else if node_context::is_verify_wake_run(&state, run_id).await {
+            Some(node_context::VERIFY_WAKE_RUN_CANNOT_WAIT_FOR_APPROVAL)
         } else {
             None
         };
@@ -3410,6 +3412,52 @@ mod tests {
 
         assert_eq!(decision.decision, "deny", "got {:?}", decision.reason);
         let (status, approvals) = run_status_and_action_approvals(&state, run_id).await;
+        assert_eq!(status, "running");
+        assert_eq!(approvals, 0);
+    }
+
+    /// A verify wake that started `child` as its continuation of the finished run `origin`.
+    async fn make_verify_wake_child(state: &AppState, origin: i64, child: i64) {
+        sqlx::query(
+            "INSERT INTO verify_wakes (ticket_id, run_id, root_run_id, state, created_at, child_run_id)
+             VALUES (?, ?, ?, 'delivered', '2026-11-25T00:00:00Z', ?)",
+        )
+        .bind(child)
+        .bind(origin)
+        .bind(origin)
+        .bind(child)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_verify_wake_child_is_refused_not_parked() {
+        let state = test_state().await;
+        let origin = seed_run(&state, "worktree", Some(1_000)).await;
+        let child = seed_run(&state, "worktree", Some(1_000)).await;
+        make_verify_wake_child(&state, origin, child).await;
+
+        assert!(node_context::is_verify_wake_run(&state, child).await);
+        assert!(!node_context::is_verify_wake_run(&state, origin).await);
+
+        let decision = decide(
+            &state,
+            child,
+            "Bash",
+            json!({"command": REDIRECTING_COMMAND}),
+        )
+        .await;
+
+        assert_eq!(decision.decision, "deny", "got {:?}", decision.reason);
+        assert!(
+            decision
+                .reason
+                .contains(node_context::VERIFY_WAKE_RUN_CANNOT_WAIT_FOR_APPROVAL),
+            "got {:?}",
+            decision.reason
+        );
+        let (status, approvals) = run_status_and_action_approvals(&state, child).await;
         assert_eq!(status, "running");
         assert_eq!(approvals, 0);
     }

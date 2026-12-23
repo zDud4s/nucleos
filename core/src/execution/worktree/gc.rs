@@ -727,6 +727,14 @@ pub async fn run_gc(pool: SqlitePool) {
         if reconciled > 0 {
             tracing::info!(reconciled, "collected unregistered worktree directories");
         }
+        // Parked runs whose directory is gone: an approve cannot resume them, so nobody can answer.
+        match super::stranded::release_runs_without_a_directory(&pool).await {
+            Ok(0) => {}
+            Ok(released) => {
+                tracing::warn!(released, "released parked runs whose directory is gone")
+            }
+            Err(error) => tracing::warn!(%error, "could not sweep parked runs without a directory"),
+        }
     }
 }
 

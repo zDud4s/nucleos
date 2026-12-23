@@ -96,6 +96,22 @@ pub(super) async fn is_resolution_run(state: &AppState, run_id: i64) -> bool {
     answer.is_some()
 }
 
+/// The sentence a verify-wake continuation gets instead of a park nobody would ever answer.
+pub(super) const VERIFY_WAKE_RUN_CANNOT_WAIT_FOR_APPROVAL: &str = "this run only delivers the verdict of a verification to a finished run, so nobody is watching it and it cannot wait for an approval. Act on the verdict with the tools already permitted, or say in your final message what is left undone.";
+
+/// Whether the run is the continuation a verify wake started (`verify_wakes.child_run_id`). It
+/// resumes a run that has already ended, often in a tree that is gone, so a park would sit for a
+/// person nobody asked. Fails closed like `is_tree_run`.
+pub(super) async fn is_verify_wake_run(state: &AppState, run_id: i64) -> bool {
+    let answer: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM verify_wakes WHERE child_run_id = ? LIMIT 1")
+            .bind(run_id)
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None);
+    answer.is_some()
+}
+
 /// What a node run in its warn band is told, so it splits before the hard limit refuses every
 /// other tool. `None` for a run without a node or below the warn band.
 pub(super) async fn warn_hint(state: &AppState, run_id: i64) -> Option<String> {

@@ -8182,22 +8182,34 @@ tests:
             Some(f._machine.path().to_path_buf()),
         );
 
-        let waited = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            gate_run_with(
-                &f.pool,
-                f.run_id,
-                Some("project-a"),
-                &f.root,
-                &f.root,
-                "git --version",
-                true,
-                Some(idle),
-            ),
-        )
-        .await;
-
-        assert!(waited.is_err(), "the gate answered: {waited:?}");
+        let gate = gate_run_with(
+            &f.pool,
+            f.run_id,
+            Some("project-a"),
+            &f.root,
+            &f.root,
+            "git --version",
+            true,
+            Some(idle),
+        );
+        tokio::pin!(gate);
+        // Wait on the submission itself, not on a fixed clock: the steps before it run git and
+        // take seconds on a loaded host. The gate must stay pending past the submission.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+        while run_scope_requests(&f.pool).await.is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no scope ticket was submitted"
+            );
+            tokio::select! {
+                answered = &mut gate => panic!("the gate answered: {answered:?}"),
+                () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            }
+        }
+        tokio::select! {
+            answered = &mut gate => panic!("the gate answered: {answered:?}"),
+            () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+        }
         assert_eq!(
             run_scope_requests(&f.pool).await,
             vec![format!("run:{}", f.run_id)]
