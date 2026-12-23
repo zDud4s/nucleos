@@ -756,6 +756,9 @@ pub struct Answered {
     /// The paths the answer added to the branch's fence, when the decision was a fence refusal
     /// (`Some(vec![])` when it widened nothing); `None` for every other decision.
     pub widened: Option<Vec<String>>,
+    /// The branches parked at the time that the answer to a stall question put back to work;
+    /// empty for every other decision.
+    pub resumed_branches: Vec<String>,
 }
 
 /// Whether this open decision is the one a path-fence refusal parked a branch on, read before
@@ -891,7 +894,31 @@ pub async fn answer_and_relaunch(
 /// [`answer_and_relaunch`] for an answer that may also widen the paths of a fence-parked branch
 /// (`widen_paths` on the HTTP body, or a text starting with `widen`). A widening answer does not
 /// relaunch the node: the branch goes back to `green` and the driver retries the merge.
+///
+/// A stall question (see `stalled`) is asked on the root but names parked branches: its answer also
+/// resumes each of them (`resumed_branches`), and `relaunched` falls back to the first run started.
 pub async fn answer_and_relaunch_widening(
+    state: &AppState,
+    decision_id: &str,
+    text: &str,
+    origin: &str,
+    widen: Option<&[String]>,
+) -> Result<Answered, DecisionError> {
+    let mut answered = answer_and_relaunch_inner(state, decision_id, text, origin, widen).await?;
+    if super::stalled::is_stall_question(&answered.decision.question) {
+        let resumed =
+            super::stall_resume::resume_parked_branches(state, &answered.decision, text, origin)
+                .await;
+        if answered.relaunched.is_none() {
+            answered.relaunched = resumed.runs.first().copied();
+        }
+        answered.resumed_branches = resumed.names;
+    }
+    Ok(answered)
+}
+
+/// Answers one decision and starts the node that waited on it; see [`answer_and_relaunch_widening`].
+pub(super) async fn answer_and_relaunch_inner(
     state: &AppState,
     decision_id: &str,
     text: &str,
@@ -909,6 +936,7 @@ pub async fn answer_and_relaunch_widening(
             decision,
             relaunched: None,
             widened,
+            resumed_branches: Vec::new(),
         });
     }
     // A waiting root has no stored launch to start again: `after` starts it afresh.
@@ -918,6 +946,7 @@ pub async fn answer_and_relaunch_widening(
             decision,
             relaunched,
             widened: None,
+            resumed_branches: Vec::new(),
         });
     }
     // A decision about a final report nothing acted on: the node has reported, so the answer acts
@@ -927,6 +956,7 @@ pub async fn answer_and_relaunch_widening(
             decision,
             relaunched: None,
             widened: None,
+            resumed_branches: Vec::new(),
         });
     }
     // A fence refusal answered without widening: say so, rather than leave the next refusal to
@@ -937,6 +967,7 @@ pub async fn answer_and_relaunch_widening(
             decision,
             relaunched: None,
             widened,
+            resumed_branches: Vec::new(),
         });
     };
     // With no slot free the branch stays parked and the sweep starts it (`resume_queue`).
@@ -953,6 +984,7 @@ pub async fn answer_and_relaunch_widening(
         decision,
         relaunched,
         widened,
+        resumed_branches: Vec::new(),
     })
 }
 

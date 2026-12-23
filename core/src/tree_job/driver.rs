@@ -4807,6 +4807,77 @@ pub(crate) mod tests {
         assert!(fx.open_questions(JOB, &root).await.is_empty());
     }
 
+    /// A parked leaf branch and the stall question the root asked about it.
+    async fn parked_leaf_and_stall_question(
+        fx: &Fixture,
+        job: &str,
+        node: &str,
+    ) -> (String, String) {
+        fx.seed_job(
+            job,
+            vec![code_branch("api", "fixing", Some(node))],
+            Some("integration"),
+        )
+        .await;
+        fx.add_node(job, node, "orchestrator").await;
+        fx.run_ended(node, None).await;
+        fx.save_launch(node).await;
+        let own = decisions::park_or_ask(&fx.state.pool, job, node, "why is it stuck?")
+            .await
+            .unwrap()
+            .expect("the leaf parked");
+        assert_eq!(fx.branch(job, "api").await.state, "parked");
+        let question = format!(
+            "{} for 30 minutes: nothing runs. What should it do? Blockers: branch api parked (was fixing)",
+            crate::tree_job::stalled::QUESTION_PREFIX
+        );
+        let stall = decisions::park_or_ask(&fx.state.pool, job, &root_node_of(job), &question)
+            .await
+            .unwrap()
+            .expect("the root asked");
+        (own.id, stall.id)
+    }
+
+    /// The stall question lives on the root, but its answer is what puts the parked branches it
+    /// names back to work, or the same question comes back at the next stall.
+    #[tokio::test]
+    async fn answering_a_stall_question_resumes_the_parked_branches() {
+        const JOB: &str = "drv-stall-answer";
+        const NODE: &str = "api-node";
+        let fx = Fixture::new().await;
+        let (own, stall) = parked_leaf_and_stall_question(&fx, JOB, NODE).await;
+
+        let answered = open::answer_and_relaunch(&fx.state, &stall, "carry on", "shell")
+            .await
+            .unwrap();
+
+        assert_eq!(answered.resumed_branches, vec!["api".to_owned()]);
+        assert!(answered.relaunched.is_some(), "the leaf's node was started");
+        let branch = fx.branch(JOB, "api").await;
+        assert_eq!(branch.state, "fixing");
+        assert!(branch.park.is_none());
+        assert_eq!(fx.launches(NODE, &format!("decision-{own}")).await, 1);
+        assert!(fx.open_questions(JOB, NODE).await.is_empty());
+    }
+
+    /// A drop is not an answer to resume on: the stall question names no branch to drop, so it is
+    /// refused and every parked branch stays parked.
+    #[tokio::test]
+    async fn dropping_on_a_stall_question_resumes_nothing() {
+        const JOB: &str = "drv-stall-drop";
+        const NODE: &str = "api-node";
+        let fx = Fixture::new().await;
+        let (_own, stall) = parked_leaf_and_stall_question(&fx, JOB, NODE).await;
+
+        let dropped = decisions::answer_dropping(&fx.state.pool, &stall, "drop it", "shell").await;
+
+        assert!(dropped.is_err());
+        let branch = fx.branch(JOB, "api").await;
+        assert_eq!(branch.state, "parked");
+        assert!(branch.park.is_some());
+        assert_eq!(fx.launches(NODE, "decision-").await, 0);
+    }
+
     // ---- the tree budget ---------------------------------------------------------------------------
 
     #[tokio::test]

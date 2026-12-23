@@ -139,6 +139,14 @@ fn blockers(job: &TreeJob, progress: &[(String, serde_json::Value)], note: Optio
     cut
 }
 
+/// How every stall question to the owner begins.
+pub(super) const QUESTION_PREFIX: &str = "The tree has not moved";
+
+/// Whether `question` is a stall question raised by this detector.
+pub(super) fn is_stall_question(question: &str) -> bool {
+    question.starts_with(QUESTION_PREFIX)
+}
+
 /// The tree's latest decision that is not one of these stall questions, as a short clause. `None`
 /// when it has none.
 async fn last_decision_note(state: &AppState, job: &TreeJob) -> Option<String> {
@@ -151,7 +159,7 @@ async fn last_decision_note(state: &AppState, job: &TreeJob) -> Option<String> {
     .ok()?;
     let (question, status) = rows
         .into_iter()
-        .find(|(question, _)| !question.starts_with("The tree has not moved"))?;
+        .find(|(question, _)| !is_stall_question(question))?;
     let short: String = question.chars().take(100).collect();
     Some(format!("last decision ({status}): {short}"))
 }
@@ -564,7 +572,7 @@ pub(super) async fn check(
                 job.manifest.extra.remove(RECORD_KEY);
                 let note = last_decision_note(state, &job).await;
                 let mut text = format!(
-                    "The tree has not moved for {minutes} minutes: nothing runs, nobody is asked, and nudging and a diagnose run did not move it. What should it do?"
+                    "{QUESTION_PREFIX} for {minutes} minutes: nothing runs, nobody is asked, and nudging and a diagnose run did not move it. What should it do?"
                 );
                 let named = blockers(&job, &progress, note.as_deref());
                 if !named.is_empty() {

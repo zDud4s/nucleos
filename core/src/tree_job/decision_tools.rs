@@ -189,6 +189,7 @@ async fn post_tree_decision_answer(
                 decision,
                 relaunched: None,
                 widened: None,
+                resumed_branches: Vec::new(),
             })
     } else {
         crate::tree_job::open::answer_and_relaunch_widening(
@@ -207,6 +208,7 @@ async fn post_tree_decision_answer(
                 "question": answered.decision.question,
                 "origin": answered.decision.origin,
                 "relaunched": answered.relaunched,
+                "resumed_branches": answered.resumed_branches,
             });
             if let Some(widened) = &answered.widened {
                 out["widened"] = json!(widened);

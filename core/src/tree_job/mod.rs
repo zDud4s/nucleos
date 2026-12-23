@@ -114,6 +114,7 @@ pub(crate) mod slots;
 mod spawn_death;
 mod split_wait;
 mod stale_rollup;
+mod stall_resume;
 mod stalled;
 mod standing_answers;
 pub mod start_log;

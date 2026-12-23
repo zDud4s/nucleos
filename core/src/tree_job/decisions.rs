@@ -1224,17 +1224,24 @@ async fn resumed_manifest(
             widened = added;
         }
     }
-    let record = branch.park.clone().unwrap_or_default();
-    // A record without a `prev_state` names no state to go back to, which the engine refuses.
-    let prev_state = record
-        .get("prev_state")
+    restore_parked(branch)?;
+    let manifest = serde_json::to_string(&job.manifest).map_err(StoreError::from)?;
+    Ok((Some(manifest), widened))
+}
+
+/// Puts a parked branch back in the state it left (its park record's `prev_state`) and clears the
+/// record. A record without a `prev_state` names no state to go back to, which the engine refuses.
+pub(super) fn restore_parked(branch: &mut Branch) -> Result<(), DecisionError> {
+    let prev_state = branch
+        .park
+        .as_ref()
+        .and_then(|record| record.get("prev_state"))
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
     apply_transition(branch, &prev_state)?;
     branch.park = None;
-    let manifest = serde_json::to_string(&job.manifest).map_err(StoreError::from)?;
-    Ok((Some(manifest), widened))
+    Ok(())
 }
 
 /// Every decision, open or answered, oldest first.
