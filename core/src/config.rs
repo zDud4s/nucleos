@@ -623,17 +623,35 @@ impl AutopilotRules {
     /// `composed_gate_command` with an explicit first word (`bash`, or an already quoted path),
     /// so the formatting is testable without the machine's layout.
     pub fn composed_gate_command_with(&self, bash: &str) -> Option<String> {
+        self.compose_gate_command(bash, "")
+    }
+
+    /// The composed command with `flags` (each word led by a space) placed before `--only`.
+    fn compose_gate_command(&self, bash: &str, flags: &str) -> Option<String> {
         self.gate_targets.as_ref()?;
         Some(format!(
-            "{bash} scripts/gate-diff.sh --only {} scripts/gates.sh",
+            "{bash} scripts/gate-diff.sh{flags} --only {} scripts/gates.sh",
             self.local_targets().join(",")
         ))
     }
 
-    /// The command the post-land gate runs: the composed one when `gate_targets` is set, else
-    /// `gate_command`. Other callers keep reading `gate_command`.
+    /// The composed command plus `--provision`, so a bare worktree gets its `node_modules` before
+    /// the shell gate runs. Only the composed form takes the flag; a configured `gate_command` is
+    /// foreign to gate-diff and is never edited.
+    fn postgate_composed_command(&self, bash: &str) -> Option<String> {
+        self.compose_gate_command(bash, " --provision")
+    }
+
+    /// The command the post-land gate runs: the composed one with `--provision` when
+    /// `gate_targets` is set, else `gate_command` as configured. Other callers keep reading
+    /// `gate_command`.
     pub fn postgate_command(&self) -> Option<String> {
-        self.composed_gate_command()
+        self.postgate_command_with(&crate::git_bash::command_word())
+    }
+
+    /// `postgate_command` with an explicit first word, so the formatting is testable.
+    fn postgate_command_with(&self, bash: &str) -> Option<String> {
+        self.postgate_composed_command(bash)
             .or_else(|| self.gate_command.clone())
     }
 
@@ -1829,12 +1847,31 @@ hosted_assistant_model: \"  anthropic/claude-sonnet-4.5  \"
     fn postgate_command_prefers_the_composed_one() {
         let rules =
             rules_from("gate_command: \"git --version\"\ngate_targets: {core: local}\n").unwrap();
-        assert_eq!(rules.postgate_command(), rules.composed_gate_command());
         assert!(
             rules
                 .postgate_command()
                 .unwrap()
-                .ends_with(" scripts/gate-diff.sh --only core scripts/gates.sh")
+                .ends_with(" scripts/gate-diff.sh --provision --only core scripts/gates.sh")
+        );
+    }
+
+    #[test]
+    fn postgate_command_provisions_and_the_composed_one_does_not() {
+        let rules = rules_from("gate_targets: {shell: local, core: local}\n").unwrap();
+        assert_eq!(
+            rules.postgate_command_with("bash").as_deref(),
+            Some("bash scripts/gate-diff.sh --provision --only core,shell scripts/gates.sh")
+        );
+        let composed = rules.composed_gate_command_with("bash").unwrap();
+        assert!(!composed.contains("--provision"), "{composed}");
+    }
+
+    #[test]
+    fn postgate_command_leaves_a_foreign_gate_command_alone() {
+        let rules = rules_from("gate_command: \"git --version\"\n").unwrap();
+        assert_eq!(
+            rules.postgate_command_with("bash").as_deref(),
+            Some("git --version")
         );
     }
 
