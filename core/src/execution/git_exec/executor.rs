@@ -854,6 +854,11 @@ impl GitExecutor {
     /// otherwise parks (`Outcome::AwaitingGate`) until the gate turns green - the gate's green writes
     /// requeue the row (`vcs::release_awaiting_gate`) and the push then re-resolves and re-decides.
     ///
+    /// When no green holds the tip but the newest one behind it is ahead of the remote, that green
+    /// is pushed (a fast-forward) and the request still parks on the tip: every later green
+    /// releases it again, so the remote follows the gate instead of waiting for a gate that holds
+    /// the latest tip.
+    ///
     /// Stored rules that cannot be read refuse the push (nothing leaves); a post-land gate state that
     /// cannot be read parks it. The sha is resolved once, and that same sha is what is pushed.
     async fn push_when_gated_green(
@@ -903,9 +908,8 @@ impl GitExecutor {
             Ok(sha) => sha,
             Err(outcome) => return outcome,
         };
-        let green = match crate::verify::postgate::load(pool, &request.project_id).await {
-            Ok(Some(state)) => green_descendant(&state, project_root, &sha, deadline).await,
-            Ok(None) => None,
+        let state = match crate::verify::postgate::load(pool, &request.project_id).await {
+            Ok(state) => state,
             Err(error) => {
                 tracing::warn!(
                     vcs_request_id = request.id,
@@ -916,59 +920,42 @@ impl GitExecutor {
                 None
             }
         };
+        let green = match &state {
+            Some(state) => green_descendant(state, project_root, &sha, deadline).await,
+            None => None,
+        };
         if let Some(green) = green {
             return push_sha(project_root, remote, branch, green, deadline).await;
         }
+        // No green holds the tip, but one behind it may still be ahead of the remote: it goes out
+        // now, and the request keeps waiting for the tip. Each land during a long gate would
+        // otherwise postpone the whole push by another gate cycle.
+        let mut pushed_behind = None;
+        if let Some(state) = &state
+            && let Some(behind) =
+                green_behind_tip(state, project_root, remote, branch, &sha, deadline).await
+        {
+            match push_sha(project_root, remote, branch, behind.clone(), deadline).await {
+                Outcome::Succeeded { .. } => pushed_behind = Some(behind),
+                other => tracing::warn!(
+                    vcs_request_id = request.id,
+                    green = %behind,
+                    outcome = ?other,
+                    "could not push the green behind the tip; parking the push"
+                ),
+            }
+        }
+        let pushed = pushed_behind
+            .map(|green| format!("; {green}, green and behind it, was pushed and the rest"))
+            .unwrap_or_else(|| "; the push".to_owned());
         Outcome::AwaitingGate {
             sha: sha.clone(),
             reason: format!(
-                "{branch} is at {sha}, which the post-land gate has not judged green; the push \
+                "{branch} is at {sha}, which the post-land gate has not judged green{pushed} \
                  waits for the post-land gate and goes out by itself once it is"
             ),
         }
     }
-}
-
-/// The newest published green sha that is `sha` or contains it (`git merge-base --is-ancestor`).
-///
-/// A green on a sha that does not contain `sha` (older or unrelated) never frees it, and a red on
-/// `sha` alone does not matter when a green descendant exists. When both published greens
-/// (`last_green_sha`, `covered_sha`) qualify, the one that descends from the other wins.
-async fn green_descendant(
-    state: &crate::verify::postgate::State,
-    project_root: &Path,
-    sha: &str,
-    deadline: std::time::Instant,
-) -> Option<String> {
-    let mut best: Option<String> = None;
-    for green in [
-        state.last_green_sha.as_deref(),
-        state.covered_sha.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if best.as_deref() == Some(green) {
-            continue;
-        }
-        let contains_sha = green == sha
-            || is_ancestor(project_root, sha, green, deadline)
-                .await
-                .unwrap_or(false);
-        if !contains_sha {
-            continue;
-        }
-        let newer = match best.as_deref() {
-            None => true,
-            Some(current) => is_ancestor(project_root, current, green, deadline)
-                .await
-                .unwrap_or(false),
-        };
-        if newer {
-            best = Some(green.to_owned());
-        }
-    }
-    best
 }
 
 /// Measures the computed merge before it is published, when the project asked to be.

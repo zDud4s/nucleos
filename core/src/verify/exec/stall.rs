@@ -1,12 +1,15 @@
-//! The stall rule and hard ceiling of a running verify unit, and its gate log.
+//! The stall rule and silence ceiling of a running verify unit, and its gate log.
 //!
 //! A unit is **stalled** when, for a whole window, its process tree used next to no CPU and wrote no
-//! output. Time spent queued is not counted, neither for the window nor for the ceiling: the heavy
+//! output. The ceiling is the longest a unit may go without writing a line of output, whatever its
+//! CPU does: it catches a busy hang that prints nothing, and never ends a unit that keeps producing
+//! output however long it runs. Time spent queued is not counted, neither for the window nor for
+//! the ceiling: the heavy
 //! broker and `gates.sh`'s build slot say they are waiting, and each such line excuses the time
 //! until the next one is due. The broker's one-off `heavy: queued` line excuses until the next
 //! line of any kind (`heavy: admitted ...` ends it), but for at most `QUEUE_EXCUSE_MAX`, so a
 //! wedged broker cannot hold a unit forever. A compile may run outside the tree (an sccache
-//! server), so a unit whose last line is cargo's build progress gets a longer window.
+//! server), so a unit whose last line is cargo's build progress gets a longer window and a longer ceiling.
 //!
 //! The same watch also stops a step that is busy but doomed, by the pace and failure ratio of its
 //! test lines (`gate_anomaly.rs`); that verdict reads `gate stopped: ...`.
@@ -75,8 +78,8 @@ pub(super) fn limits(configured: u64, timeout: Duration, mut history_ms: Vec<i64
 }
 
 struct State {
-    started: Instant,
-    last_tick: Instant,
+    /// The last byte of output, apart from `mark`, which CPU use also moves.
+    last_output: Instant,
     /// The last sign of life, and the tree's CPU total at that moment.
     mark: Instant,
     mark_cpu: Duration,
@@ -85,7 +88,6 @@ struct State {
     following: bool,
     /// When the current `heavy: queued` line was read; any other line clears it.
     queued_since: Option<Instant>,
-    queued: Duration,
     line: Vec<u8>,
     building: bool,
     verdict: Option<String>,
@@ -141,15 +143,13 @@ impl StallWatch {
         Self {
             limits,
             state: Mutex::new(State {
-                started: now,
-                last_tick: now,
+                last_output: now,
                 mark: now,
                 mark_cpu: Duration::ZERO,
                 cpu: Duration::ZERO,
                 waiting_until: None,
                 following: false,
                 queued_since: None,
-                queued: Duration::ZERO,
                 line: Vec::new(),
                 building: false,
                 verdict: None,
@@ -184,6 +184,7 @@ impl StallWatch {
         let mut state = self.lock();
         state.log_bytes(bytes);
         state.alive(now);
+        state.last_output = now;
         for &byte in bytes {
             if byte == b'\n' || byte == b'\r' {
                 state.read_line(now);
@@ -195,8 +196,6 @@ impl StallWatch {
 
     fn kill_at(&self, cpu: Option<Duration>, now: Instant) -> bool {
         let mut state = self.lock();
-        let since_last = now.saturating_duration_since(state.last_tick);
-        state.last_tick = now;
         if let Some(cpu) = cpu {
             state.cpu = cpu;
         }
@@ -209,17 +208,17 @@ impl StallWatch {
             .queued_since
             .is_some_and(|since| now.saturating_duration_since(since) < QUEUE_EXCUSE_MAX);
         if state.following || queued_line || state.waiting_until.is_some_and(|until| now < until) {
-            state.queued += since_last;
+            // Waiting is not the unit's silence: the clock restarts when the excuse ends.
             state.alive(now);
+            state.last_output = now;
             return false;
         }
-        let ran = now
-            .saturating_duration_since(state.started)
-            .saturating_sub(state.queued);
-        if ran >= self.limits.ceiling {
+        let stretch = if state.building { BUILD_STRETCH } else { 1 };
+        let ceiling = self.limits.ceiling.saturating_mul(stretch);
+        if now.saturating_duration_since(state.last_output) >= ceiling {
             state.verdict = Some(format!(
-                "stalled: ran past the hard ceiling of {} min",
-                self.limits.ceiling.as_secs().div_ceil(60)
+                "stalled: no output for {} min",
+                ceiling.as_secs().div_ceil(60)
             ));
             return true;
         }
@@ -232,11 +231,7 @@ impl StallWatch {
             state.alive(now);
             return false;
         }
-        let window = if state.building {
-            self.limits.window.saturating_mul(BUILD_STRETCH)
-        } else {
-            self.limits.window
-        };
+        let window = self.limits.window.saturating_mul(stretch);
         if now.saturating_duration_since(state.mark) < window {
             return false;
         }
@@ -434,7 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn build_progress_stretches_the_window_and_the_ceiling_still_ends_it() {
+    fn build_progress_stretches_the_window_and_a_silent_busy_unit_still_ends_at_the_ceiling() {
         let start = Instant::now();
         let building = watch(60, 3600, start);
         building.output_at(b"   Compiling nucleos-core v0.1.0\n", start);
@@ -444,6 +439,36 @@ mod tests {
             assert!(!endless.kill_at(Some(SECOND * second), start + SECOND * second));
         }
         assert!(endless.kill_at(Some(SECOND * 100), start + SECOND * 100));
-        assert!(endless.verdict().unwrap().contains("hard ceiling"));
+        assert!(
+            endless
+                .verdict()
+                .unwrap()
+                .starts_with("stalled: no output for")
+        );
+    }
+
+    #[test]
+    fn a_unit_that_keeps_printing_past_the_ceiling_is_not_killed() {
+        let start = Instant::now();
+        let talking = watch(60, 100, start);
+        for second in (10..=1000).step_by(10) {
+            talking.output_at(b"test ok\n", start + SECOND * second);
+            assert!(!talking.kill_at(Some(Duration::ZERO), start + SECOND * second));
+        }
+    }
+
+    #[test]
+    fn a_busy_unit_that_goes_silent_is_killed_a_ceiling_after_its_last_line() {
+        let start = Instant::now();
+        let busy = watch(60, 100, start);
+        busy.output_at(b"test ok\n", start + SECOND * 500);
+        for second in (510..600).step_by(10) {
+            assert!(!busy.kill_at(Some(SECOND * second), start + SECOND * second));
+        }
+        assert!(busy.kill_at(Some(SECOND * 600), start + SECOND * 600));
+        assert_eq!(
+            busy.verdict().as_deref(),
+            Some("stalled: no output for 2 min")
+        );
     }
 }

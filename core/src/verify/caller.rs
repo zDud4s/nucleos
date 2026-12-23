@@ -30,7 +30,8 @@ pub enum Caller {
 }
 
 /// The post-merge gate runs the whole gate as one unit that can take ~1750 s, past the 1800 s
-/// default's margin, so this is about twice the observed time.
+/// default's margin. It is the longest the unit may go without writing a line of output, not its
+/// total run time: a gate that keeps printing may run past it (see `exec/stall.rs`).
 pub const POSTGATE_UNIT_TIMEOUT: Duration = Duration::from_secs(3600);
 
 /// What a daemon gate asks of the queue beyond who it is.

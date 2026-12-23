@@ -56,6 +56,10 @@ const FIRST_SWEEP_AFTER: Duration = Duration::from_secs(2 * 60);
 const REMOVING_POLL: Duration = Duration::from_millis(100);
 /// How long past its ceiling a unit may hang before the executor gives up on it itself.
 const HARD_DEADLINE_GRACE: Duration = Duration::from_secs(120);
+/// The wall-clock backstop of a post-merge or probe unit. Its own limit is the stall watch's
+/// silence ceiling, which a unit that keeps printing never reaches, so the runner's fixed timeout
+/// must not end it first; this only bounds a watch that somehow never fires.
+const QUEUE_GATE_WALL_CAP: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long past `started_at + timeout` an unowned `running` unit waits before `reap_orphans` ends
 /// it as lost: twice `HARD_DEADLINE_GRACE`, in milliseconds. The verify queue view's `overdue`
 /// uses the same bound.
@@ -835,17 +839,23 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
         }
         _ => crate::sandbox::RunMode::RunGate,
     };
-    // The ceiling is the runner's own; this hard deadline (ceiling + grace) catches a runner that
-    // hangs past it, so a row never stays `running` for ever.
+    // The unit's timeout is the runner's own; this hard deadline (timeout + grace) catches a runner
+    // that hangs past it, so a row never stays `running` for ever. A queue-gate unit is judged by
+    // the stall watch instead, so only the backstop applies to it.
+    let wall = if matches!(mode, crate::sandbox::RunMode::QueueGate) {
+        QUEUE_GATE_WALL_CAP
+    } else {
+        Duration::from_millis(timeout_ms)
+    };
     let started = Instant::now();
     let run = tokio::time::timeout(
-        Duration::from_millis(timeout_ms).saturating_add(HARD_DEADLINE_GRACE),
+        wall.saturating_add(HARD_DEADLINE_GRACE),
         crate::sandbox::gate::run_argv_watched(
             mode,
             &argv,
             Path::new(&claimed.worktree),
             &env,
-            Duration::from_millis(timeout_ms),
+            wall,
             watch.clone(),
         ),
     );
