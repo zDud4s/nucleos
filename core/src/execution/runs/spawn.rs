@@ -943,6 +943,16 @@ pub(super) fn spawn_run(
                             id,
                         ));
                     }
+                    // A verify-wake continuation the hook refused tool calls tells someone what it
+                    // may have left undone: nothing reads its final message.
+                    if terminal_write_won {
+                        crate::execution::runs::verify_wake::surface_undone(
+                            &handoff_state,
+                            id,
+                            &o.stdout,
+                        )
+                        .await;
+                    }
                     break;
                 }
                 Ok(Err(e)) => {

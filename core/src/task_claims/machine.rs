@@ -84,6 +84,34 @@ async fn open_machine_ticket_reporting(
     Ok(outcome.task)
 }
 
+/// Opens (or reports again) the one ticket of run `origin`, a run a verify-wake continuation ended
+/// on without finishing: the continuation was refused tool calls nobody could approve. The key is
+/// `topic:verify-undone-run-<origin>`, so a second continuation of the same run adds a report to
+/// the live ticket instead of opening another. `report_text` is what the launch goal carries.
+pub async fn open_verify_undone_ticket(
+    pool: &SqlitePool,
+    project_id: &str,
+    origin: i64,
+    title: String,
+    report_text: String,
+    detail: Value,
+    now: DateTime<Utc>,
+) -> sqlx::Result<TaskRow> {
+    let key = keys::normalize(&format!("topic:verify-undone-run-{origin}"), Path::new(""))
+        .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+    open_machine_ticket_reporting(
+        pool,
+        project_id,
+        key,
+        title,
+        report_text,
+        detail,
+        Vec::new(),
+        now,
+    )
+    .await
+}
+
 /// Closes the live ticket for `key` by resolution (`Closer::Resolved`). `false` when there is none.
 pub async fn close_machine_ticket(
     pool: &SqlitePool,

@@ -425,7 +425,7 @@ pub async fn ask_pending(
 /// decision for the same cause, that one is returned and nothing is written. When a row with this id exists
 /// already (an earlier ask whose id never reached the caller's record), nothing is written, no
 /// feed line is added, and the returned decision carries the id with this call's fields.
-pub(super) async fn ask_pending_with_id(
+pub(crate) async fn ask_pending_with_id(
     pool: &SqlitePool,
     tree_id: &str,
     node_id: &str,

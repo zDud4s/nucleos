@@ -79,8 +79,14 @@ fn leaf_self_check_core(command: &str, self_check: bool) -> bool {
         program.starts_with("python") || program == "py"
     };
     // The two safe-listed repo scripts, which need no broker and so no leaf `--agent`.
+    // A single `-I` right after the interpreter is accepted, as `approved_scripts::direct_run`
+    // does: isolated mode only narrows what the interpreter loads.
     let approved = |words: &[&str]| {
-        matches!(words, [py, script, arguments @ ..]
+        let words: Vec<&str> = match words {
+            [py, "-I", rest @ ..] => std::iter::once(*py).chain(rest.iter().copied()).collect(),
+            _ => words.to_vec(),
+        };
+        matches!(words.as_slice(), [py, script, arguments @ ..]
             if is_path_python(py)
                 && (script_is(script, "scripts/check_invariants.py")
                     || script_is(script, "scripts/fix_module_map.py"))

@@ -620,7 +620,7 @@ the contract, not a snapshot.
 | `execution/runs/spawn.rs` | Spawning a run's process: registration, the event stream, the context-fill mirror, and `spawn_run`. |
 | `execution/runs/spawn/route_report.rs` | What the router hears when a run's terminal write wins: the run's own outcome, or what devtime's marks verified when nothing else will judge it. |
 | `execution/runs/transient.rs` | Transient SQLite faults (locked, pool timed out): detection, bounded retry, and the `_held` feed kind chosen instead of a danger kind. |
-| `execution/runs/verify_wake.rs` | Delivers a verification verdict to the run that asked: as a later turn if it is live, or by resuming it under caps. Also settles undeliverable wakes and rearms watchers after restart. |
+| `execution/runs/verify_wake.rs` | Delivers a verification verdict to the run that asked: as a later turn if live, or by resuming it under caps. Settles undeliverable wakes, rearms watchers, and surfaces a continuation's refused calls (tree decision or ticket). |
 | `execution/scheduler.rs` | Parent of `execution/scheduler/`. The 30s anacron tick over the cron rules from `config.rs` (`due_rules`): runs through `runs::create_run_inner`, and a window missed past `CATCH_UP_GRACE_MINUTES` demoted to a plan-only shadow run with a re-triage preamble. Defines no rule itself. |
 | `execution/scheduler/fire.rs` | Turning a due rule into action: starting a graph job, or judging and running a `command:` rule (with its in-flight guard and output tail), and handing the window back when nothing started. |
 | `execution/vcs.rs` | Parent of `execution/vcs/`. The git/`gh` queue, one running operation per repository key, owning `vcs_requests` SQL. Decides when operations run, not permission or how (`git_exec.rs`). |

@@ -26,7 +26,7 @@ pub mod run_output;
 mod run_stream;
 mod spawn;
 pub mod transient;
-pub(crate) mod verify_wake;
+pub mod verify_wake;
 
 pub use self::api::*;
 pub use self::create::*;

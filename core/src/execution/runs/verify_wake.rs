@@ -342,6 +342,182 @@ pub async fn abandon(state: &AppState, run_id: i64, ticket_id: i64, reason: &str
     }
 }
 
+/// How much of a continuation's final message a notice carries, in characters.
+const FINAL_MESSAGE_CHARS: usize = 1500;
+
+/// Writes down a tool call the pre-tool hook refused to continuation `child` of a verify wake. The
+/// refusal text reaches only the agent; `surface_undone` reads these rows when the run ends.
+/// Best-effort: a row that cannot be written leaves the refusal as it is.
+pub async fn record_refusal(
+    pool: &sqlx::SqlitePool,
+    child: i64,
+    tool_name: &str,
+    tool_input: &serde_json::Value,
+) {
+    let stored = crate::governance::shadow::stored_tool_input(tool_input);
+    let written = sqlx::query(
+        "INSERT INTO verify_wake_refusals (child_run_id, tool_name, tool_input, created_at)
+         VALUES (?, ?, ?, ?)",
+    )
+    .bind(child)
+    .bind(tool_name)
+    .bind(stored)
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(pool)
+    .await;
+    if let Err(error) = written {
+        tracing::warn!(%error, run_id = child, "could not record a verify wake refusal");
+    }
+}
+
+/// PURE: the text of the last `result` event of a run's stream-json stdout, cut to
+/// `FINAL_MESSAGE_CHARS`; a stream without one (or an empty one) says so.
+fn final_message(stdout: &str) -> String {
+    let said = stdout
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| event.get("type").and_then(|kind| kind.as_str()) == Some("result"))
+        .and_then(|event| {
+            event
+                .get("result")
+                .and_then(|text| text.as_str())
+                .map(|text| text.trim().to_owned())
+        })
+        .filter(|text| !text.is_empty());
+    match said {
+        Some(text) => text.chars().take(FINAL_MESSAGE_CHARS).collect(),
+        None => "(it left no final message)".to_owned(),
+    }
+}
+
+/// PURE: one refused call as a line a person can read: the shell command when the input has one,
+/// else the stored input as it is.
+fn describe_refusal(tool_name: &str, stored_input: &str) -> String {
+    let command = serde_json::from_str::<serde_json::Value>(stored_input)
+        .ok()
+        .and_then(|input| {
+            input
+                .get("command")
+                .and_then(|command| command.as_str())
+                .map(str::to_owned)
+        });
+    format!(
+        "{tool_name}: {}",
+        command.as_deref().unwrap_or(stored_input)
+    )
+}
+
+/// Called by the terminal arm when run `child` ended: when `child` is the continuation of a verify
+/// wake and the pre-tool hook refused it tool calls, the work those calls stood for is told to
+/// someone who can act. A live tree node that owns the original run gets an open decision; with no
+/// live tree, the project gets one ticket per original run. Fail-open: an error is logged.
+pub async fn surface_undone(state: &AppState, child: i64, stdout: &str) {
+    if let Err(error) = surface(state, child, stdout).await {
+        tracing::warn!(%error, run_id = child, "could not surface what a verify wake left undone");
+    }
+}
+
+async fn surface(state: &AppState, child: i64, stdout: &str) -> Result<(), String> {
+    let pool = &state.pool;
+    let origin: Option<i64> =
+        sqlx::query_scalar("SELECT run_id FROM verify_wakes WHERE child_run_id = ? LIMIT 1")
+            .bind(child)
+            .fetch_optional(pool)
+            .await
+            .map_err(|error| error.to_string())?;
+    let Some(origin) = origin else {
+        return Ok(());
+    };
+    let refused: Vec<(String, String)> = sqlx::query_as(
+        "SELECT tool_name, tool_input FROM verify_wake_refusals WHERE child_run_id = ? ORDER BY id",
+    )
+    .bind(child)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    if refused.is_empty() {
+        return Ok(());
+    }
+    let calls: Vec<String> = refused
+        .iter()
+        .map(|(tool, input)| describe_refusal(tool, input))
+        .collect();
+    let said = final_message(stdout);
+    let text = format!(
+        "Run {child} continued run {origin} with the verdict of a verification and was refused {} \
+         tool call(s) nobody could approve, so what they stood for may be undone:\n{}\n\n\
+         Its final message:\n{said}",
+        calls.len(),
+        calls
+            .iter()
+            .map(|call| format!("- {call}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+
+    // The node is looked up by the original run and by its lineage root: a node's `run_id` names
+    // the run that last worked for it.
+    let root: Option<i64> =
+        sqlx::query_scalar("SELECT COALESCE(lineage_root_id, id) FROM runs WHERE id = ?")
+            .bind(origin)
+            .fetch_optional(pool)
+            .await
+            .map_err(|error| error.to_string())?;
+    let node: Option<(String, String)> = sqlx::query_as(
+        "SELECT n.id, t.id FROM work_nodes n
+         JOIN tree_jobs t ON t.id = n.tree_job_id OR t.root_node_id = n.id
+         WHERE n.run_id IN (?, ?) AND t.state != ?
+         LIMIT 1",
+    )
+    .bind(origin.to_string())
+    .bind(root.unwrap_or(origin).to_string())
+    .bind(crate::tree_job::model::JOB_TERMINAL_STATE)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    if let Some((node_id, tree_id)) = node {
+        // One id per original run: a second continuation of the same run asks the same question.
+        crate::tree_job::decisions::ask_pending_with_id(
+            pool,
+            &tree_id,
+            &node_id,
+            &text,
+            &format!("d-verify-undone-{origin}"),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+
+    let project_id: Option<String> = sqlx::query_scalar("SELECT project_id FROM runs WHERE id = ?")
+        .bind(origin)
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| error.to_string())?
+        .flatten();
+    let Some(project_id) = project_id else {
+        return Err(format!("run {origin} belongs to no project"));
+    };
+    crate::task_claims::machine::open_verify_undone_ticket(
+        pool,
+        &project_id,
+        origin,
+        format!("run {origin} left work undone after its verification verdict"),
+        text,
+        serde_json::json!({
+            "origin_run": origin,
+            "continuation_run": child,
+            "refused": calls,
+            "final_message": said,
+        }),
+        chrono::Utc::now(),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 /// PURE: whether a run's stdout ends on the `result` that closes a turn, i.e. the run was listening
 /// for its next turn when it stopped, not in the middle of one.
 pub fn ended_listening(stdout: &str) -> bool {
@@ -1054,5 +1230,177 @@ mod tests {
         let direct =
             super::super::resume_for_verify(&state, run, ticket, &serde_json::json!({})).await;
         assert!(matches!(direct, Err(super::super::WakeRefusal::Brake(_))));
+    }
+
+    const RESULT_STREAM: &str = r#"{"type":"assistant"}
+{"type":"result","subtype":"success","result":"Left the migration renumber undone."}
+"#;
+
+    /// The continuation `origin`'s verify wake started: a run row and the wake that names it.
+    async fn seed_child(state: &AppState, origin: i64, ticket: i64) -> i64 {
+        let child = sqlx::query(
+            "INSERT INTO runs (project_id, prompt, status, mode, created_at)
+             VALUES ('proj', 'continuation', 'running', 'worktree', '2026-09-27T02:00:00Z')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        sqlx::query(
+            "INSERT INTO verify_wakes (ticket_id, run_id, root_run_id, state, created_at, child_run_id)
+             VALUES (?, ?, ?, 'delivered', '2026-09-27T02:00:00Z', ?)",
+        )
+        .bind(ticket)
+        .bind(origin)
+        .bind(origin)
+        .bind(child)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        child
+    }
+
+    async fn refuse_call(state: &AppState, child: i64, command: &str) {
+        record_refusal(
+            &state.pool,
+            child,
+            "Bash",
+            &serde_json::json!({ "command": command }),
+        )
+        .await;
+    }
+
+    /// A tree job whose root node works for `origin`.
+    async fn seed_tree_node_for(state: &AppState, origin: i64, job_state: &str) {
+        let at = "2026-09-27T00:00:00Z";
+        sqlx::query(
+            "INSERT INTO work_nodes (id, root_id, depth, kind, title, goal, status, run_id,
+                                     tree_job_id, created_at, updated_at)
+             VALUES ('n-vw', 'n-vw', 0, 'leaf', 't', 'g', 'running', ?, 'job-vw', ?, ?)",
+        )
+        .bind(origin.to_string())
+        .bind(at)
+        .bind(at)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let manifest = crate::tree_job::model::Manifest::new(
+            "job-vw",
+            "feat/vw",
+            "Ship it",
+            "C:/Projects/nucleos",
+            &[],
+        );
+        let job = crate::tree_job::store::TreeJob {
+            id: "job-vw".to_owned(),
+            root_node_id: "n-vw".to_owned(),
+            project_id: Some("proj".to_owned()),
+            feature_branch: Some("feat/vw".to_owned()),
+            goal: "Ship it".to_owned(),
+            state: job_state.to_owned(),
+            manifest,
+            contract: None,
+            created_at: at.to_owned(),
+            updated_at: at.to_owned(),
+        };
+        crate::tree_job::store::save(&state.pool, &job)
+            .await
+            .unwrap();
+    }
+
+    async fn count(state: &AppState, sql: &'static str) -> i64 {
+        sqlx::query_scalar(sql)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn the_final_message_is_the_last_result_text() {
+        assert_eq!(
+            final_message(RESULT_STREAM),
+            "Left the migration renumber undone."
+        );
+        assert_eq!(final_message(""), "(it left no final message)");
+        assert_eq!(
+            describe_refusal("Bash", r#"{"command":"git commit -am x"}"#),
+            "Bash: git commit -am x"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_continuation_asks_the_live_tree_node() {
+        let (state, _runner) =
+            test_state_with_runner(Some(Duration::from_secs(5)), Duration::from_secs(600)).await;
+        let (origin, _repo) = seed_run(&state, "completed", 1, "sess-1", 0).await;
+        let ticket = seed_ticket(&state, origin, false).await;
+        let child = seed_child(&state, origin, ticket).await;
+        seed_tree_node_for(&state, origin, "open").await;
+        refuse_call(&state, child, "git commit -am renumber").await;
+
+        surface_undone(&state, child, RESULT_STREAM).await;
+
+        let asked: Vec<(String, String)> =
+            sqlx::query_as("SELECT node_id, question FROM decisions WHERE tree_id = 'job-vw'")
+                .fetch_all(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(asked.len(), 1, "got {asked:?}");
+        assert_eq!(asked[0].0, "n-vw");
+        assert!(
+            asked[0].1.contains("git commit -am renumber"),
+            "{}",
+            asked[0].1
+        );
+        assert!(
+            asked[0].1.contains("Left the migration renumber undone."),
+            "{}",
+            asked[0].1
+        );
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM task_claims").await, 0);
+        // The same end again asks nothing more.
+        surface_undone(&state, child, RESULT_STREAM).await;
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM decisions").await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_finished_tree_gets_a_ticket_once_per_run() {
+        let (state, _runner) =
+            test_state_with_runner(Some(Duration::from_secs(5)), Duration::from_secs(600)).await;
+        let (origin, _repo) = seed_run(&state, "completed", 1, "sess-1", 0).await;
+        let ticket = seed_ticket(&state, origin, false).await;
+        let child = seed_child(&state, origin, ticket).await;
+        seed_tree_node_for(&state, origin, crate::tree_job::model::JOB_TERMINAL_STATE).await;
+        refuse_call(&state, child, "git commit -am renumber").await;
+
+        surface_undone(&state, child, RESULT_STREAM).await;
+        surface_undone(&state, child, RESULT_STREAM).await;
+
+        let key = format!("topic:verify-undone-run-{origin}");
+        let tickets: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM task_claims WHERE task_key = ?")
+                .bind(&key)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(tickets, 1, "one ticket for {key}");
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM decisions").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_continuation_without_a_refusal_opens_nothing() {
+        let (state, _runner) =
+            test_state_with_runner(Some(Duration::from_secs(5)), Duration::from_secs(600)).await;
+        let (origin, _repo) = seed_run(&state, "completed", 1, "sess-1", 0).await;
+        let ticket = seed_ticket(&state, origin, false).await;
+        let child = seed_child(&state, origin, ticket).await;
+        seed_tree_node_for(&state, origin, "open").await;
+
+        surface_undone(&state, child, RESULT_STREAM).await;
+        // A run that is not a wake's continuation is left alone too.
+        surface_undone(&state, origin, RESULT_STREAM).await;
+
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM decisions").await, 0);
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM task_claims").await, 0);
     }
 }

@@ -27,6 +27,15 @@ pub(super) fn is_plain_argument(argument: &str) -> bool {
 pub(super) fn direct_run(segment: &str, cwd: Option<&Path>) -> Option<Segment> {
     let cwd = cwd?;
     let words = shell_words(segment);
+    // `-I` (isolated mode) only stops the interpreter reading `PYTHON*` variables, the user site
+    // and the script directory from `sys.path`: it narrows what runs, so it is the one accepted
+    // interpreter option.
+    let words: Vec<String> = match words.as_slice() {
+        [program, flag, rest @ ..] if flag == "-I" => std::iter::once(program.clone())
+            .chain(rest.iter().cloned())
+            .collect(),
+        _ => words,
+    };
     let [program, script, arguments @ ..] = words.as_slice() else {
         return None;
     };

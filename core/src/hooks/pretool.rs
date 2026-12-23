@@ -1257,16 +1257,29 @@ pub(super) async fn pretooluse_decision_from(
     // A conflict resolver run is the same: unattended, and its park sat a median hour while the
     // merge it was resolving went stale.
     if classification.decision.decision == "pending_approval" && is_in_flight {
+        let mut verify_wake = false;
         let cannot_wait = if node_context::is_tree_run(&state, run_id).await {
             Some(node_context::TREE_RUN_CANNOT_WAIT_FOR_APPROVAL)
         } else if node_context::is_resolution_run(&state, run_id).await {
             Some(node_context::RESOLVER_RUN_CANNOT_WAIT_FOR_APPROVAL)
         } else if node_context::is_verify_wake_run(&state, run_id).await {
+            verify_wake = true;
             Some(node_context::VERIFY_WAKE_RUN_CANNOT_WAIT_FOR_APPROVAL)
         } else {
             None
         };
         if let Some(sentence) = cannot_wait {
+            // Kept for the continuation's exit: the refusal text reaches only the agent, and a
+            // continuation that says nothing leaves the call undone with nobody told.
+            if verify_wake {
+                crate::execution::runs::verify_wake::record_refusal(
+                    &state.pool,
+                    run_id,
+                    &payload.tool_name,
+                    &payload.tool_input,
+                )
+                .await;
+            }
             tracing::info!(
                 run_id,
                 tool_name = %payload.tool_name,
@@ -3460,6 +3473,17 @@ mod tests {
         let (status, approvals) = run_status_and_action_approvals(&state, child).await;
         assert_eq!(status, "running");
         assert_eq!(approvals, 0);
+        // The refusal is kept for the continuation's exit.
+        let recorded: Vec<(String, String)> = sqlx::query_as(
+            "SELECT tool_name, tool_input FROM verify_wake_refusals WHERE child_run_id = ?",
+        )
+        .bind(child)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(recorded.len(), 1, "got {recorded:?}");
+        assert_eq!(recorded[0].0, "Bash");
+        assert!(recorded[0].1.contains("command"), "got {:?}", recorded[0].1);
     }
 
     /// A tree leaf runs no cargo command that compiles; every other run is untouched.
