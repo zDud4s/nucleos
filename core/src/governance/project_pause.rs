@@ -103,16 +103,36 @@ pub async fn apply(
         {
             true
         } else {
-            sqlx::query(
+            let written = sqlx::query(
                 "UPDATE runs SET status = 'interrupted', completed_at = ? \
-                 WHERE id = ? AND status IN ('running', 'awaiting_approval')",
+                 WHERE id = ? AND status = 'running'",
             )
             .bind(chrono::Utc::now().to_rfc3339())
             .bind(id)
             .execute(pool)
-            .await?
-            .rows_affected()
-                > 0
+            .await?;
+            crate::transition::run_ended(pool, &written, id, "interrupted").await;
+            if written.rows_affected() > 0 {
+                true
+            } else {
+                let written = sqlx::query(
+                    "UPDATE runs SET status = 'interrupted', completed_at = ? \
+                     WHERE id = ? AND status = 'awaiting_approval'",
+                )
+                .bind(chrono::Utc::now().to_rfc3339())
+                .bind(id)
+                .execute(pool)
+                .await?;
+                crate::transition::record_query(
+                    pool,
+                    &written,
+                    id,
+                    "awaiting_approval",
+                    "interrupted",
+                )
+                .await;
+                written.rows_affected() > 0
+            }
         };
         if ended {
             cut_runs.push(id);
