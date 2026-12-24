@@ -1,7 +1,7 @@
 //! Whether a post-merge gate unit was killed by the stall watch, read from its stored tail. New rows
 //! are recorded `infra` (`exit_status::stop_status`); this reads the `failed` rows older ones left.
 
-use crate::verify::runs::STATUS_FAILED;
+use crate::verify::runs::{STATUS_FAILED, STATUS_PASSED};
 
 /// Whether a unit's stored tail says the stall watch killed it. The verify executor writes
 /// `stalled: <reason>` at both ends of the tail and the row keeps the last characters, so the last
@@ -39,6 +39,32 @@ pub(super) fn judged_status<'a>(
                 .filter(|u| u.status == STATUS_FAILED)
                 .map(|u| u.output_tail.as_deref()),
         )
+    {
+        return "";
+    }
+    status
+}
+
+/// The line `scripts/gate-diff.sh` prints when its diff selected no target and it exits 0.
+const NOTHING_TO_GATE: &str = "gate-diff: nothing to gate";
+
+/// Whether a passed unit's tail says its gate selected nothing, so the pass measured nothing.
+pub(super) fn gated_nothing(tail: Option<&str>) -> bool {
+    tail.is_some_and(|t| t.lines().any(|l| l.trim() == NOTHING_TO_GATE))
+}
+
+/// The status a bisect probe records: [`judged_status`], except that a `passed` where a unit's gate
+/// selected nothing becomes `""`. Reading such a pass as green would move the bisection's green
+/// bound to a commit nothing was run at and blame the wrong commit.
+pub(super) fn judged_probe_status<'a>(
+    verdict: Option<&'a str>,
+    units: &'a [crate::verify::plan::UnitReport],
+) -> &'a str {
+    let status = judged_status(verdict, units);
+    if status == STATUS_PASSED
+        && units
+            .iter()
+            .any(|u| u.status == STATUS_PASSED && gated_nothing(u.output_tail.as_deref()))
     {
         return "";
     }
@@ -86,6 +112,24 @@ mod tests {
         assert_eq!(judged_status(Some("failed"), &[]), "failed");
         assert_eq!(judged_status(Some("passed"), &only), "passed");
         assert_eq!(judged_status(None, &only), "");
+    }
+
+    #[test]
+    fn a_bisect_pass_that_gated_nothing_is_inconclusive() {
+        use crate::verify::bisect::Probe;
+        let vacuous = [unit("passed", Some("gate-diff: nothing to gate\n"))];
+        let status = judged_probe_status(Some("passed"), &vacuous);
+        assert_eq!(status, "");
+        let probe = match status {
+            STATUS_PASSED => Probe::Green,
+            STATUS_FAILED => Probe::Red,
+            _ => Probe::Inconclusive,
+        };
+        assert_eq!(probe, Probe::Inconclusive);
+        // A pass that ran targets stays green, and a failure stays red.
+        let real = [unit("passed", Some("gate-diff: core <- core/src/a.rs\nok"))];
+        assert_eq!(judged_probe_status(Some("passed"), &real), "passed");
+        assert_eq!(judged_probe_status(Some("failed"), &vacuous), "failed");
     }
 
     #[test]

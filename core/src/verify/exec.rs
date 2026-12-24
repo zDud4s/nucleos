@@ -676,21 +676,24 @@ impl Executor {
         }
     }
 
-    /// `NUCLEOS_GATE_BASE` for a unit the post-merge gate, the daemon's probe or the flake recheck
-    /// requested; empty for any other unit.
+    /// `NUCLEOS_GATE_BASE` for a unit the post-merge gate, the daemon's probe, the flake recheck or
+    /// a bisect probe requested; empty for any other unit.
     ///
     /// The gate runs in a worktree at the target's tip, where `gate-diff.sh` defaults its base to
     /// the merge base with `master` — `HEAD` itself — and so gates nothing. A probe runs at the
     /// master head, the very same situation, so a `gate_command` proof would gate nothing too. The
     /// flake recheck re-runs a failed unit at that same tip, so without a base it would gate
-    /// nothing and pass vacuously.
+    /// nothing and pass vacuously. A bisect probe runs in that same worktree at an older commit;
+    /// `postgate_gate_base` only returns a proof that is an ancestor of the worktree's `HEAD`, so
+    /// the probe diffs from the last green below it (or the root commit when none is).
     /// Computed here, from the stored state, rather than when the unit is queued: crash recovery
     /// and bisect probes run units the tick that queued them never saw.
     async fn gate_env(&self, claimed: &Claimed) -> Vec<(String, String)> {
         let (
             verify_runs::REQUESTED_BY_POSTGATE
             | verify_runs::REQUESTED_BY_PROBE
-            | verify_runs::REQUESTED_BY_FLAKE_CHECK,
+            | verify_runs::REQUESTED_BY_FLAKE_CHECK
+            | verify_runs::REQUESTED_BY_BISECT,
             Some(project),
         ) = (claimed.requested_by.as_str(), claimed.project_id.as_deref())
         else {
@@ -3095,6 +3098,19 @@ mod tests {
         let claimed = claimed_in(repo.path(), verify_runs::REQUESTED_BY_FLAKE_CHECK);
         let env = ex.gate_env(&claimed).await;
         assert_eq!(gate_base(&env), Some(shas[1].as_str()));
+    }
+
+    #[tokio::test]
+    async fn a_bisect_unit_diffs_from_the_last_green_like_the_probe() {
+        let (repo, shas) = history();
+        let root = tempfile::tempdir().unwrap();
+        let ex = executor(4, root.path()).await;
+        store_postgate(&ex.pool, Some(&shas[0]), None).await;
+        // A bisect probe runs in the postgate worktree checked out at an older commit.
+        git_in(repo.path(), &["checkout", "-q", "--detach", &shas[1]]);
+        let claimed = claimed_in(repo.path(), verify_runs::REQUESTED_BY_BISECT);
+        let env = ex.gate_env(&claimed).await;
+        assert_eq!(gate_base(&env), Some(shas[0].as_str()));
     }
 
     #[tokio::test]
