@@ -10,6 +10,7 @@
 //! is the safe side (it can only delay a revert, never make one).
 
 use super::*;
+use crate::verify::runs::{STATUS_FAILED, STATUS_PASSED};
 
 /// Where the reproduction of a culprit stands.
 pub(super) enum Repro {

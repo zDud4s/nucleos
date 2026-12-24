@@ -1368,6 +1368,7 @@ the contract, not a snapshot.
 | `verify/postgate_worker/correction_backoff.rs` | Tests of the correction run's durable backoff: count, wait and key survive a restart (a new handle on the same database). |
 | `verify/postgate_worker/incident.rs` | The `master-red` incident of the post-merge gate: mirrors the gate's red in `task_claims` (fail-open writes), opens `fmt:<target>:<group>` tickets for failed format steps, and closes them when the gate is green. |
 | `verify/postgate_worker/promotion.rs` | After the post-merge gate closes green, enqueues the daemon-only promote op that moves the last green integration commit onto the release branch. |
+| `verify/postgate_worker/red.rs` | Handling of an open red: `handle_red` follows or starts the recheck or bisect probe, `settle` records how it ended, `bisect_step` rebuilds the bisection from the stored probes, `report_red` stores the verdict and the feed line (and queues the revert when `revert_on_red` is on). |
 | `verify/postgate_worker/repro.rs` | Reproducing the red at the culprit before it is reverted: one gate run at that sha whose failed units are compared with the steps of the red; if the red does not come back, nothing is reverted and the incident says "not reproduced". The run in flight is kept in memory per project. |
 | `verify/postgate_worker/revert.rs` | Reverting a confirmed postgate culprit. |
 | `verify/postgate_worker/side_gate.rs` | The one tip gate beside an open red, in its own `.tip` worktree: publishes its green like a normal one, drops its red without touching the investigation. |
