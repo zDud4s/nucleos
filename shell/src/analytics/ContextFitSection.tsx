@@ -2,6 +2,7 @@ import type { AnalyticsDays } from "../data/analytics";
 import { useContextFit, type ContextFitReport, type FitNode, type FitVerdict } from "../data/context-fit";
 import { ErrorNote, Skeleton, StateBadge, StaleNote, StatCard, Table, Td, Th } from "../ui";
 import { Card, unreachable } from "./sections";
+import { TreeContextFitPanel } from "./TreeContextFitPanel";
 
 /**
  * Context fit: did each tree node get the right amount of
@@ -50,6 +51,7 @@ export function ContextFitSection({ days, anchor }: ContextFitSectionProps) {
 
 function Body({ data }: { data: ContextFitReport }) {
   const recent = data.recent.filter((node) => node.verdicts.some((verdict) => verdict !== "fit"));
+  const trees = [...new Set(data.recent.map((node) => node.tree_id))];
   return (
     <>
       <div className="an-metrics">
@@ -112,6 +114,7 @@ function Body({ data }: { data: ContextFitReport }) {
           </tbody>
         </Table>
       )}
+      {trees.length === 0 ? null : <TreeContextFitPanel trees={trees} />}
     </>
   );
 }

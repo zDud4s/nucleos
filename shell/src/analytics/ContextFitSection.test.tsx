@@ -9,7 +9,7 @@ vi.mock("../data/client", async (original) => ({
 }));
 
 import { daemonFetch, daemonState, renderWithRouter, type DaemonState } from "../test/harness";
-import type { ContextFitReport } from "../data/context-fit";
+import type { ContextFitReport, TreeContextFit } from "../data/context-fit";
 import { AnalyticsView } from "./AnalyticsView";
 
 beforeEach(() => {
@@ -79,6 +79,43 @@ describe("ContextFitSection", () => {
     expect(within(region).getByText("tokens, over 4 leaves")).toBeTruthy();
     expect(within(region).getByText("60%")).toBeTruthy();
     expect(within(region).getByText("3 of 5 finished")).toBeTruthy();
+  });
+
+  it("shows the aggregate and the node cards of a tree", async () => {
+    const answer = daemonFetch(daemonState({ contextFit: FIXTURE }));
+    const tree: TreeContextFit = {
+      tree_id: "tree-1",
+      nodes: [{ ...FIXTURE.recent[0], node_id: "leaf-b", given: { pointers: 3 }, used: { files_read: 7 } }],
+      aggregate: {
+        tree_id: "tree-1",
+        nodes: 4,
+        fit: 3,
+        under: 0,
+        over: 1,
+        split: 0,
+        fit_fraction: 0.75,
+        under_fraction: 0,
+        over_fraction: 0.25,
+        split_fraction: 0,
+        tokens: 4000,
+        tokens_per_node: 1000,
+        worst_node: { node_id: "leaf-c", verdicts: ["over"], signals: ["o2"] },
+        initial_context: { leaves: 3, median: 900 },
+        autonomy: { finished: true, without_intervention: true },
+      },
+    };
+    daemon.apiFetch.mockImplementation(async (path: string, init?: RequestInit) =>
+      path === "/trees/tree-1/context-fit" ? tree : answer(path, init),
+    );
+    await renderWithRouter(<AnalyticsView />);
+    fireEvent.click(await screen.findByRole("button", { name: "Context fit" }));
+    const cards = await screen.findByRole("table", { name: "Node cards of this tree" });
+    expect(within(cards).getByText("leaf-b")).toBeTruthy();
+    expect(within(cards).getByText("pointers 3")).toBeTruthy();
+    expect(within(cards).getByText("files_read 7")).toBeTruthy();
+    expect(screen.getByText("75%")).toBeTruthy();
+    expect(screen.getByText("leaf-c")).toBeTruthy();
+    expect(screen.getByText("4000 tokens in the tree")).toBeTruthy();
   });
 
   it("also sits next to development time", async () => {

@@ -303,13 +303,15 @@ pub async fn gather(pool: &SqlitePool, node: &Node, cfg: &Thresholds) -> Inputs 
         (Some(tokens), Some(lines)) if lines > 0 => Some(tokens as f64 / lines as f64),
         _ => None,
     };
-    // The layer percentile of tokens per changed line, from the cards already stored.
+    // The percentile of tokens per changed line over the cards of same-layer leaves.
     let since =
         (chrono::Utc::now() - chrono::Duration::days(i64::from(cfg.o3_window_days))).to_rfc3339();
     let mut samples: Vec<f64> = sqlx::query_scalar::<_, f64>(
         "SELECT CAST(json_extract(used, '$.tokens_per_line') AS REAL) FROM node_context_fit \
          WHERE layer = ? AND node_id != ? AND computed_at >= ? \
-         AND json_extract(used, '$.tokens_per_line') IS NOT NULL",
+         AND json_extract(used, '$.tokens_per_line') IS NOT NULL \
+         AND NOT EXISTS (SELECT 1 FROM work_nodes n \
+                         WHERE n.id = node_context_fit.node_id AND n.kind != 'leaf')",
     )
     .bind(&inputs.layer)
     .bind(id)
@@ -1026,14 +1028,17 @@ mod tests {
 
     #[tokio::test]
     async fn the_layer_percentile_comes_from_stored_cards_in_the_window() {
-        let (pool, _root, leaf) = pool_with_leaf(&["core/src/a.rs"], &[]).await;
-        for i in 1..=10 {
+        let (pool, root, leaf) = pool_with_leaf(&["core/src/a.rs"], &[]).await;
+        // Ten leaf cards, and the card of a node that is not a leaf, which does not count.
+        let mut cards: Vec<(String, u32)> = (1..=10).map(|i| (format!("old-{i}"), i)).collect();
+        cards.push((root, 1000));
+        for (node_id, tokens) in cards {
             sqlx::query(
                 "INSERT INTO node_context_fit (node_id, tree_id, layer, used, rules_version, computed_at) \
                  VALUES (?, 't', 'core', ?, 1, ?)",
             )
-            .bind(format!("old-{i}"))
-            .bind(format!("{{\"tokens_per_line\": {i}.0}}"))
+            .bind(node_id)
+            .bind(format!("{{\"tokens_per_line\": {tokens}.0}}"))
             .bind(chrono::Utc::now().to_rfc3339())
             .execute(&pool)
             .await

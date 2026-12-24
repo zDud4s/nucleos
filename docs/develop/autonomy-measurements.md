@@ -13,6 +13,8 @@ python scripts/metrics_tests/test_metrics_scripts.py
 
 ## Trees closed without the owner
 
+Read the autonomy rate and the leaves' median initial context from the daemon: `GET /analytics/context-fit?days=N`, fields `criteria.autonomy` and `criteria.initial_context`; one tree's values are in `GET /trees/{id}/context-fit`. The scripts below remain for what the daemon does not report: the blocked and failed share, `--since` windows and the self-check A/B.
+
 `scripts/tree_autonomy_rate.py` gives two numbers:
 
 - **The rate:** tree jobs that ended in the window with no owner answer on any of their decisions, out of all tree jobs that ended. Answers from the driver and the shell count as the owner; `auto_default` and agent answers do not.
