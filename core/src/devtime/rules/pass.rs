@@ -76,8 +76,8 @@ pub(super) struct Ruled {
     pub(super) families_panicked: usize,
 }
 
-/// Rules one session: reads its rows, builds the facts, evaluates, projects and writes the result in
-/// one transaction. The pure part runs under `catch_unwind`, so a panic anywhere in it fails only this
+/// Rules one session: reads its rows, builds the facts, evaluates, projects and stores the
+/// result. The pure part runs under `catch_unwind`, so a panic anywhere in it fails only this
 /// session.
 pub(super) async fn rule_session(
     pool: &SqlitePool,

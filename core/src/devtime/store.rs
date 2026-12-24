@@ -955,16 +955,16 @@ pub async fn session_rows(pool: &SqlitePool, session_id: &str) -> sqlx::Result<S
     })
 }
 
-/// Rows one write transaction of [`replace_spans`] may touch. A session can hold tens of thousands
-/// of spans, and a transaction holds the one write connection until it commits, so a rewrite of all
-/// of them in one go would stall every other writer for seconds.
+/// Rows one write transaction of [`replace_spans`] or [`write_rule_results`] may touch. A session
+/// can hold tens of thousands of spans, and a transaction holds the one write connection until it
+/// commits, so a rewrite of all of them in one go would stall every other writer for seconds.
 const SPAN_TX_ROWS: usize = 2000;
 
-/// Rows (or ids) per multi-row statement of [`replace_spans`]: 12 binds a row stays far below
-/// SQLite's variable limit.
+/// Rows (or ids) per multi-row statement of those two: at 21 binds a row or fewer it stays far
+/// below SQLite's variable limit.
 const SPAN_STMT_ROWS: usize = 400;
 
-/// A stored span, with the columns [`replace_spans`] compares and the annotations the rules left.
+/// A stored span, with the columns [`replace_spans`] compares.
 #[derive(sqlx::FromRow)]
 struct StoredSpan {
     id: i64,
@@ -975,10 +975,6 @@ struct StoredSpan {
     attempt_id: Option<String>,
     attempt_ids: String,
     context_tokens: Option<i64>,
-    waste: Option<String>,
-    rule_id: Option<String>,
-    lever: Option<String>,
-    finding_key: Option<String>,
     confidence: String,
     parser_version: i64,
 }
@@ -1027,19 +1023,19 @@ fn span_key(s: &SpanRow) -> SpanKey {
 
 /// Makes a session's stored spans equal `spans` (the lane builder derives them from scratch), by
 /// writing only the difference: a span already stored with the same lane, kind, window, attempts,
-/// tokens, confidence and parser version stays, with its id and, unless it differs, its annotation.
+/// tokens, confidence and parser version stays untouched, with its id and its annotation.
 /// A rebuild that changed nothing writes nothing, and one that appended to a live session writes
 /// the tail.
 ///
 /// The difference is applied in transactions of at most [`SPAN_TX_ROWS`] rows each (deletes, then
-/// annotation resets, then inserts), so one huge rewrite never holds the write lock for long. A
+/// inserts), so one huge rewrite never holds the write lock for long. A
 /// reader that looks between two of them sees a session with some obsolete spans removed or some new
 /// ones missing, never a span that is half written; the next read after the call sees the final
 /// set. The only caller, the ingest cycle, is the one writer of a session's spans (the rules pass
 /// only annotates them), so the stored set it diffs against does not move under it.
 ///
-/// A span's annotation is what `spans` carries (the builder's is empty), so an annotated span that
-/// stays has it cleared, as a full rewrite would; the rules pass then marks it again.
+/// The annotations belong to the rules pass; an inserted span starts with what `spans` carries
+/// (the builder's is empty).
 pub async fn replace_spans(
     pool: &SqlitePool,
     session_id: &str,
@@ -1049,7 +1045,7 @@ pub async fn replace_spans(
 
     let stored: Vec<StoredSpan> = sqlx::query_as(
         "SELECT id, lane, kind, started_at, ended_at, attempt_id, attempt_ids, context_tokens,
-                waste, rule_id, lever, finding_key, confidence, parser_version
+                confidence, parser_version
          FROM devtime_spans WHERE session_id = ? ORDER BY id",
     )
     .bind(session_id)
@@ -1061,24 +1057,13 @@ pub async fn replace_spans(
         by_key.entry(stored_key(s)).or_default().push_back(i);
     }
     let mut kept = vec![false; stored.len()];
-    let mut reset: Vec<(i64, &SpanRow)> = Vec::new();
     let mut inserts: Vec<&SpanRow> = Vec::new();
     for span in spans {
         match by_key
             .get_mut(&span_key(span))
             .and_then(VecDeque::pop_front)
         {
-            Some(i) => {
-                kept[i] = true;
-                let s = &stored[i];
-                if s.waste != span.waste
-                    || s.rule_id != span.rule_id
-                    || s.lever.is_some()
-                    || s.finding_key.is_some()
-                {
-                    reset.push((s.id, span));
-                }
-            }
+            Some(i) => kept[i] = true,
             None => inserts.push(span),
         }
     }
@@ -1100,23 +1085,6 @@ pub async fn replace_spans(
             }
             sql.push(") AND session_id = ").push_bind(session_id);
             sql.build().execute(&mut *tx).await?;
-        }
-        tx.commit().await?;
-    }
-    for rows in reset.chunks(SPAN_TX_ROWS) {
-        let mut tx = begin_chunk(pool).await?;
-        for (id, span) in rows {
-            sqlx::query(
-                "UPDATE devtime_spans
-                 SET waste = ?, rule_id = ?, lever = NULL, finding_key = NULL
-                 WHERE id = ? AND session_id = ?",
-            )
-            .bind(&span.waste)
-            .bind(&span.rule_id)
-            .bind(id)
-            .bind(session_id)
-            .execute(&mut *tx)
-            .await?;
         }
         tx.commit().await?;
     }
@@ -1801,13 +1769,13 @@ mod tests {
                 windows(40, 45)
             ]
         );
-        // A kept span's annotation is what the incoming span carries: cleared.
+        // A kept span keeps the annotation the rules left on it.
         let kept: (Option<String>, Option<String>) =
             sqlx::query_as("SELECT waste, lever FROM devtime_spans WHERE started_at = 't000010'")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!(kept, (None, None));
+        assert_eq!(kept, (Some("w".to_string()), Some("l".to_string())));
         // Another session is untouched.
         assert_eq!(span_windows(&pool, "s2").await, vec![windows(0, 5)]);
     }
@@ -2178,6 +2146,184 @@ mod tests {
             let want = added.iter().find(|(name, _)| *name == table).unwrap().1;
             assert_eq!(columns(&pool, table).await.len(), want.len(), "{table}");
         }
+    }
+
+    /// Records every row written to the rule-result tables into `rule_writes`.
+    async fn watch_rule_writes(pool: &SqlitePool) {
+        sqlx::query("CREATE TABLE rule_writes (op TEXT)")
+            .execute(pool)
+            .await
+            .unwrap();
+        for table in [
+            "devtime_findings",
+            "devtime_spans",
+            "devtime_attempt_marks",
+            "devtime_turn_stats",
+            "devtime_sessions",
+        ] {
+            for op in ["INSERT", "UPDATE", "DELETE"] {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "CREATE TRIGGER watch_{table}_{op} AFTER {op} ON {table}
+                     BEGIN INSERT INTO rule_writes VALUES ('{op} {table}'); END"
+                )))
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+        }
+    }
+
+    fn full_write(span_id: i64, findings: Vec<FindingRow>) -> RuleWrite {
+        RuleWrite {
+            findings,
+            span_marks: vec![span_mark(span_id, "A1", "k1")],
+            attempt_marks: vec![AttemptMarkRow {
+                attempt_id: "a1".to_string(),
+                session_id: "s1".to_string(),
+                verified: "failed".to_string(),
+                ..Default::default()
+            }],
+            turn_stats: vec![TurnStatRow {
+                session_id: "s1".to_string(),
+                turn_seq: 1,
+                project_id: "p1".to_string(),
+                turn_class: "c1".to_string(),
+                started_at: T0.to_string(),
+                calls: 3,
+                active_ms: 60_000,
+                explained_ms: 60_000,
+            }],
+        }
+    }
+
+    async fn first_span_id(pool: &SqlitePool) -> i64 {
+        replace_spans(pool, "s1", &[span_at("s1", 0, 5)])
+            .await
+            .unwrap();
+        count(pool, "SELECT MIN(id) FROM devtime_spans").await
+    }
+
+    #[tokio::test]
+    async fn write_rule_results_identical_result_takes_no_write_lock() {
+        let pool = test_pool().await;
+        add_session(&pool, "s1", "p1", 1).await;
+        let id = first_span_id(&pool).await;
+        let write = full_write(id, vec![finding("k1", "A1", "s1", "session", "exact")]);
+        let head = session_head(&pool, "s1").await.unwrap().unwrap();
+        write_rule_results(&pool, &head, &write, "fp")
+            .await
+            .unwrap();
+        watch_rule_writes(&pool).await;
+        let head = session_head(&pool, "s1").await.unwrap().unwrap();
+        // A write queue that is closed: opening any write transaction would fail.
+        let closed = test_pool().await;
+        closed.close().await;
+        TEST_WRITER
+            .scope(closed, write_rule_results(&pool, &head, &write, "fp"))
+            .await
+            .unwrap();
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM rule_writes").await, 0);
+    }
+
+    #[tokio::test]
+    async fn write_rule_results_applies_only_added_removed_and_changed_rows() {
+        let pool = test_pool().await;
+        add_session(&pool, "s1", "p1", 1).await;
+        let id = first_span_id(&pool).await;
+        let kept = finding("kept", "A1", "s1", "session", "exact");
+        let mut changed = finding("changed", "A1", "s1", "session", "exact");
+        let gone = finding("gone", "A1", "s1", "session", "exact");
+        let mut write = full_write(id, vec![kept.clone(), changed.clone(), gone]);
+        let head = session_head(&pool, "s1").await.unwrap().unwrap();
+        write_rule_results(&pool, &head, &write, "fp")
+            .await
+            .unwrap();
+        watch_rule_writes(&pool).await;
+
+        changed.cost_ms = 1;
+        write.findings = vec![kept, changed, finding("new", "A1", "s1", "session", "exact")];
+        write.span_marks = vec![span_mark(id, "B1", "new")];
+        write.attempt_marks[0].verified = "passed".to_string();
+        write.turn_stats.clear();
+        let head = session_head(&pool, "s1").await.unwrap().unwrap();
+        write_rule_results(&pool, &head, &write, "fp")
+            .await
+            .unwrap();
+
+        let findings: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT finding_key, cost_ms FROM devtime_findings ORDER BY finding_key",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            findings,
+            [("changed", 1), ("kept", 300_000), ("new", 300_000)].map(|(k, c)| (k.to_string(), c))
+        );
+        let spans = session_spans(&pool, "s1").await.unwrap();
+        assert_eq!(spans[0].rule_id.as_deref(), Some("B1"));
+        let verified: String = sqlx::query_scalar("SELECT verified FROM devtime_attempt_marks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(verified, "passed");
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM devtime_turn_stats").await,
+            0
+        );
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT COUNT(*) FROM rule_writes WHERE op LIKE '% devtime_findings'"
+            )
+            .await,
+            3,
+            "one delete, one update and one insert; the kept finding is not rewritten"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_rule_results_large_write_commits_in_bounded_transactions() {
+        let pool = test_pool().await;
+        add_session(&pool, "s1", "p1", 0).await;
+        let n = SPAN_TX_ROWS * 2 + 500;
+        let spans: Vec<SpanRow> = (0..n).map(|i| span_at("s1", i * 10, 5)).collect();
+        replace_spans(&pool, "s1", &spans).await.unwrap();
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM devtime_spans ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        // The last span refuses its mark, so the transaction that holds it rolls back.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER refuse BEFORE UPDATE ON devtime_spans WHEN NEW.id = {}
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            ids[n - 1]
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let write = RuleWrite {
+            span_marks: ids.iter().map(|id| span_mark(*id, "A1", "k1")).collect(),
+            ..Default::default()
+        };
+        let head = session_head(&pool, "s1").await.unwrap().unwrap();
+        write_rule_results(&pool, &head, &write, "fp")
+            .await
+            .expect_err("the last transaction fails");
+
+        let marked = count(
+            &pool,
+            "SELECT COUNT(*) FROM devtime_spans WHERE rule_id IS NOT NULL",
+        )
+        .await;
+        assert_eq!(
+            marked,
+            i64::try_from(SPAN_TX_ROWS * 2).unwrap(),
+            "the earlier transactions stay committed"
+        );
+        let head = session_head(&pool, "s1").await.unwrap().unwrap();
+        assert_eq!(head.dirty, 1, "an interrupted write is run again");
+        assert_eq!(head.rules_version, None, "the stamp is written last");
     }
 
     #[tokio::test]

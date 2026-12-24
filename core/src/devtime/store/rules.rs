@@ -1,5 +1,9 @@
 //! The rules read/write model: findings, cross-session comparisons, feedback, rates and turn statistics.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use sqlx::{FromRow, Row};
+
 use super::*;
 
 /// What the rules pass needs to know about a session before it reads the rest: its project, its
@@ -129,7 +133,7 @@ pub struct TurnStatRow {
     pub explained_ms: i64,
 }
 
-/// Everything one session's rules pass writes, in one transaction.
+/// Everything one session's rules pass concluded, to be stored.
 #[derive(Debug, Clone, Default)]
 pub struct RuleWrite {
     pub findings: Vec<FindingRow>,
@@ -179,33 +183,248 @@ pub(super) async fn insert_finding(
     Ok(())
 }
 
-/// Replaces what the rules concluded about one session, wholesale and in one transaction: its
-/// session-scoped findings, the annotations on its spans, its attempt marks and its turn stats.
-/// Then stamps the session with `fingerprint` and clears `dirty`, but only if `updated_at` is still
-/// what `head` read: rows ingested while the rules ran leave it dirty, so the next cycle runs again.
-pub async fn write_rule_results(
+/// A span's `(waste, rule_id, lever, finding_key)`.
+type Annotation = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+/// One multi-row statement's worth of difference between the stored rule results and new ones.
+enum RuleChange {
+    DeleteFindings(Vec<String>),
+    /// New and changed findings, with the session's run and node stamps.
+    PutFindings(Vec<FindingRow>, Option<i64>, Option<String>),
+    /// Spans that take the same annotation (all `None` clears it).
+    MarkSpans(Annotation, Vec<i64>),
+    DeleteAttemptMarks(Vec<String>),
+    PutAttemptMarks(Vec<AttemptMarkRow>),
+    DeleteTurnStats(Vec<i64>),
+    PutTurnStats(Vec<TurnStatRow>),
+}
+
+impl RuleChange {
+    fn rows(&self) -> usize {
+        match self {
+            Self::DeleteFindings(keys) | Self::DeleteAttemptMarks(keys) => keys.len(),
+            Self::PutFindings(rows, ..) => rows.len(),
+            Self::MarkSpans(_, ids) | Self::DeleteTurnStats(ids) => ids.len(),
+            Self::PutAttemptMarks(rows) => rows.len(),
+            Self::PutTurnStats(rows) => rows.len(),
+        }
+    }
+
+    async fn apply(
+        &self,
+        conn: &mut SqliteConnection,
+        session_id: &str,
+        fingerprint: &str,
+    ) -> sqlx::Result<()> {
+        let mut sql = sqlx::QueryBuilder::<Sqlite>::new("");
+        match self {
+            Self::DeleteFindings(keys) => {
+                sql.push("DELETE FROM devtime_findings WHERE session_id = ")
+                    .push_bind(session_id)
+                    .push(" AND scope = 'session' AND finding_key IN (");
+                let mut list = sql.separated(", ");
+                for key in keys {
+                    list.push_bind(key);
+                }
+                sql.push(")");
+            }
+            Self::PutFindings(rows, run_id, node_id) => {
+                sql.push(
+                    "INSERT INTO devtime_findings
+                        (finding_key, project_id, session_id, scope, rule_id, rule_version, level,
+                         waste, lever, confidence, lane, started_at, ended_at, cost_ms, count,
+                         attempt_ids, sessions, rules_version, parser_version, run_id, node_id) ",
+                );
+                sql.push_values(rows, |mut values, row| {
+                    values
+                        .push_bind(&row.finding_key)
+                        .push_bind(&row.project_id)
+                        .push_bind(&row.session_id)
+                        .push_bind(&row.scope)
+                        .push_bind(&row.rule_id)
+                        .push_bind(row.rule_version)
+                        .push_bind(&row.level)
+                        .push_bind(&row.waste)
+                        .push_bind(&row.lever)
+                        .push_bind(&row.confidence)
+                        .push_bind(&row.lane)
+                        .push_bind(&row.started_at)
+                        .push_bind(&row.ended_at)
+                        .push_bind(row.cost_ms)
+                        .push_bind(row.count)
+                        .push_bind(&row.attempt_ids)
+                        .push_bind(&row.sessions)
+                        .push_bind(&row.rules_version)
+                        .push_bind(row.parser_version)
+                        .push_bind(*run_id)
+                        .push_bind(node_id);
+                });
+                // A key held by another session or scope is left as it is.
+                sql.push(
+                    " ON CONFLICT(finding_key) DO UPDATE SET
+                        project_id = excluded.project_id, rule_id = excluded.rule_id,
+                        rule_version = excluded.rule_version, level = excluded.level,
+                        waste = excluded.waste, lever = excluded.lever,
+                        confidence = excluded.confidence, lane = excluded.lane,
+                        started_at = excluded.started_at, ended_at = excluded.ended_at,
+                        cost_ms = excluded.cost_ms, count = excluded.count,
+                        attempt_ids = excluded.attempt_ids, sessions = excluded.sessions,
+                        rules_version = excluded.rules_version,
+                        parser_version = excluded.parser_version,
+                        run_id = excluded.run_id, node_id = excluded.node_id
+                      WHERE devtime_findings.session_id = excluded.session_id
+                        AND devtime_findings.scope = excluded.scope",
+                );
+            }
+            Self::MarkSpans((waste, rule_id, lever, finding_key), ids) => {
+                sql.push("UPDATE devtime_spans SET waste = ")
+                    .push_bind(waste)
+                    .push(", rule_id = ")
+                    .push_bind(rule_id)
+                    .push(", lever = ")
+                    .push_bind(lever)
+                    .push(", finding_key = ")
+                    .push_bind(finding_key)
+                    .push(" WHERE session_id = ")
+                    .push_bind(session_id)
+                    .push(" AND id IN (");
+                let mut list = sql.separated(", ");
+                for id in ids {
+                    list.push_bind(*id);
+                }
+                sql.push(")");
+            }
+            Self::DeleteAttemptMarks(attempts) => {
+                sql.push("DELETE FROM devtime_attempt_marks WHERE session_id = ")
+                    .push_bind(session_id)
+                    .push(" AND attempt_id IN (");
+                let mut list = sql.separated(", ");
+                for attempt in attempts {
+                    list.push_bind(attempt);
+                }
+                sql.push(")");
+            }
+            Self::PutAttemptMarks(rows) => {
+                sql.push(
+                    "INSERT OR REPLACE INTO devtime_attempt_marks
+                        (attempt_id, session_id, waste, rule_id, lever, finding_key, verified,
+                         verified_by, rules_version) ",
+                );
+                sql.push_values(rows, |mut values, mark| {
+                    values
+                        .push_bind(&mark.attempt_id)
+                        .push_bind(&mark.session_id)
+                        .push_bind(&mark.waste)
+                        .push_bind(&mark.rule_id)
+                        .push_bind(&mark.lever)
+                        .push_bind(&mark.finding_key)
+                        .push_bind(&mark.verified)
+                        .push_bind(&mark.verified_by)
+                        .push_bind(fingerprint);
+                });
+            }
+            Self::DeleteTurnStats(turns) => {
+                sql.push("DELETE FROM devtime_turn_stats WHERE session_id = ")
+                    .push_bind(session_id)
+                    .push(" AND turn_seq IN (");
+                let mut list = sql.separated(", ");
+                for turn in turns {
+                    list.push_bind(*turn);
+                }
+                sql.push(")");
+            }
+            Self::PutTurnStats(rows) => {
+                sql.push(
+                    "INSERT OR REPLACE INTO devtime_turn_stats
+                        (session_id, turn_seq, project_id, turn_class, started_at, calls,
+                         active_ms, explained_ms, rules_version) ",
+                );
+                sql.push_values(rows, |mut values, stat| {
+                    values
+                        .push_bind(&stat.session_id)
+                        .push_bind(stat.turn_seq)
+                        .push_bind(&stat.project_id)
+                        .push_bind(&stat.turn_class)
+                        .push_bind(&stat.started_at)
+                        .push_bind(stat.calls)
+                        .push_bind(stat.active_ms)
+                        .push_bind(stat.explained_ms)
+                        .push_bind(fingerprint);
+                });
+            }
+        }
+        sql.build().execute(conn).await?;
+        Ok(())
+    }
+}
+
+/// `items` cut into statements of at most [`SPAN_STMT_ROWS`].
+fn statements<T: Clone>(items: &[T]) -> impl Iterator<Item = Vec<T>> + '_ {
+    items.chunks(SPAN_STMT_ROWS).map(<[T]>::to_vec)
+}
+
+/// Reads what is stored for the session, outside any write transaction, and returns what has to
+/// change for it to equal `write` stamped with `fingerprint`.
+async fn rule_changes(
     pool: &SqlitePool,
-    head: &SessionHead,
+    session_id: &str,
     write: &RuleWrite,
     fingerprint: &str,
-) -> sqlx::Result<()> {
-    let mut tx = super::begin_chunk(pool).await?;
-    sqlx::query("DELETE FROM devtime_findings WHERE session_id = ? AND scope = 'session'")
-        .bind(&head.session_id)
-        .execute(&mut *tx)
-        .await?;
-    for finding in &write.findings {
-        insert_finding(&mut tx, finding).await?;
+) -> sqlx::Result<Vec<RuleChange>> {
+    let mut changes = Vec::new();
+
+    // Findings, by `finding_key`.
+    let (run_id, node_id): (Option<i64>, Option<String>) =
+        sqlx::query_as("SELECT run_id, node_id FROM devtime_sessions WHERE session_id = ?")
+            .bind(session_id)
+            .fetch_optional(pool)
+            .await?
+            .unwrap_or_default();
+    let stored = sqlx::query(
+        "SELECT finding_key, project_id, session_id, scope, rule_id, rule_version, level, waste,
+                lever, confidence, lane, started_at, ended_at, cost_ms, count, attempt_ids, sessions,
+                rules_version, parser_version, run_id, node_id
+         FROM devtime_findings WHERE session_id = ? AND scope = 'session'",
+    )
+    .bind(session_id)
+    .fetch_all(pool)
+    .await?;
+    let mut current = HashMap::new();
+    for row in &stored {
+        let finding = FindingRow::from_row(row)?;
+        let stamps: (Option<i64>, Option<String>) =
+            (row.try_get("run_id")?, row.try_get("node_id")?);
+        current.insert(finding.finding_key.clone(), (finding, stamps));
     }
-    // Only the spans whose annotation changes are written: a session holds tens of thousands of
-    // spans and the rules mark a few, so clearing every row first would rewrite them all (and their
-    // indexes) under the write lock.
-    type Annotation = (
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
+    let stamps = (run_id, node_id.clone());
+    let mut seen = HashSet::new();
+    let mut put = Vec::new();
+    for finding in &write.findings {
+        // The first of two findings with one key is the one stored.
+        if !seen.insert(finding.finding_key.as_str()) {
+            continue;
+        }
+        let mut want = finding.clone();
+        want.attempt_ids = json_or_empty(&finding.attempt_ids).to_owned();
+        want.sessions = json_or_empty(&finding.sessions).to_owned();
+        match current.remove(&want.finding_key) {
+            Some((have, have_stamps)) if have == want && have_stamps == stamps => {}
+            _ => put.push(want),
+        }
+    }
+    let gone: Vec<String> = current.into_keys().collect();
+    changes.extend(statements(&gone).map(RuleChange::DeleteFindings));
+    changes.extend(
+        statements(&put).map(|rows| RuleChange::PutFindings(rows, run_id, node_id.clone())),
     );
+
+    // Span annotations, by span id. Only annotated spans are read: a session holds tens of
+    // thousands of spans and the rules mark a few.
     type AnnotatedSpan = (
         i64,
         Option<String>,
@@ -219,13 +438,14 @@ pub async fn write_rule_results(
                AND (waste IS NOT NULL OR rule_id IS NOT NULL OR lever IS NOT NULL
                     OR finding_key IS NOT NULL)",
     )
-    .bind(&head.session_id)
-    .fetch_all(&mut *tx)
+    .bind(session_id)
+    .fetch_all(pool)
     .await?;
-    let mut current: std::collections::HashMap<i64, Annotation> = annotated
+    let mut current: HashMap<i64, Annotation> = annotated
         .into_iter()
         .map(|(id, waste, rule_id, lever, finding_key)| (id, (waste, rule_id, lever, finding_key)))
         .collect();
+    let mut marks: BTreeMap<Annotation, Vec<i64>> = BTreeMap::new();
     for mark in &write.span_marks {
         let want: Annotation = (
             mark.waste.clone(),
@@ -237,91 +457,149 @@ pub async fn write_rule_results(
             Some(have) => have == want,
             None => want == Annotation::default(),
         };
-        if unchanged {
-            continue;
+        if !unchanged {
+            marks.entry(want).or_default().push(mark.span_id);
         }
-        sqlx::query(
-            "UPDATE devtime_spans SET waste = ?, rule_id = ?, lever = ?, finding_key = ?
-             WHERE id = ? AND session_id = ?",
-        )
-        .bind(&mark.waste)
-        .bind(&mark.rule_id)
-        .bind(&mark.lever)
-        .bind(&mark.finding_key)
-        .bind(mark.span_id)
-        .bind(&head.session_id)
-        .execute(&mut *tx)
-        .await?;
     }
     // What is left was annotated before and is not marked now.
-    for id in current.keys() {
-        sqlx::query(
-            "UPDATE devtime_spans SET waste = NULL, rule_id = NULL, lever = NULL, finding_key = NULL
-             WHERE id = ? AND session_id = ?",
-        )
-        .bind(id)
-        .bind(&head.session_id)
-        .execute(&mut *tx)
-        .await?;
+    marks
+        .entry(Annotation::default())
+        .or_default()
+        .extend(current.into_keys());
+    for (annotation, ids) in &marks {
+        changes.extend(
+            statements(ids).map(|ids| RuleChange::MarkSpans(annotation.clone(), ids)),
+        );
     }
-    sqlx::query("DELETE FROM devtime_attempt_marks WHERE session_id = ?")
-        .bind(&head.session_id)
-        .execute(&mut *tx)
-        .await?;
-    for mark in &write.attempt_marks {
-        sqlx::query(
-            "INSERT OR REPLACE INTO devtime_attempt_marks
-                (attempt_id, session_id, waste, rule_id, lever, finding_key, verified, verified_by,
-                 rules_version)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&mark.attempt_id)
-        .bind(&mark.session_id)
-        .bind(&mark.waste)
-        .bind(&mark.rule_id)
-        .bind(&mark.lever)
-        .bind(&mark.finding_key)
-        .bind(&mark.verified)
-        .bind(&mark.verified_by)
-        .bind(fingerprint)
-        .execute(&mut *tx)
-        .await?;
-    }
-    sqlx::query("DELETE FROM devtime_turn_stats WHERE session_id = ?")
-        .bind(&head.session_id)
-        .execute(&mut *tx)
-        .await?;
-    for stat in &write.turn_stats {
-        sqlx::query(
-            "INSERT OR REPLACE INTO devtime_turn_stats
-                (session_id, turn_seq, project_id, turn_class, started_at, calls, active_ms,
-                 explained_ms, rules_version)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&stat.session_id)
-        .bind(stat.turn_seq)
-        .bind(&stat.project_id)
-        .bind(&stat.turn_class)
-        .bind(&stat.started_at)
-        .bind(stat.calls)
-        .bind(stat.active_ms)
-        .bind(stat.explained_ms)
-        .bind(fingerprint)
-        .execute(&mut *tx)
-        .await?;
-    }
-    sqlx::query(
-        "UPDATE devtime_sessions SET rules_version = ?, rules_at = ?,
-            dirty = CASE WHEN updated_at = ? THEN 0 ELSE dirty END
-         WHERE session_id = ?",
+
+    // Attempt marks, by attempt id.
+    let stored = sqlx::query(
+        "SELECT attempt_id, session_id, waste, rule_id, lever, finding_key, verified, verified_by,
+                rules_version
+         FROM devtime_attempt_marks WHERE session_id = ?",
     )
-    .bind(fingerprint)
-    .bind(now())
-    .bind(&head.updated_at)
-    .bind(&head.session_id)
-    .execute(&mut *tx)
+    .bind(session_id)
+    .fetch_all(pool)
     .await?;
-    tx.commit().await
+    let mut current = HashMap::new();
+    for row in &stored {
+        let mark = AttemptMarkRow::from_row(row)?;
+        let version: String = row.try_get("rules_version")?;
+        current.insert(mark.attempt_id.clone(), (mark, version));
+    }
+    let wanted: BTreeMap<&str, &AttemptMarkRow> = write
+        .attempt_marks
+        .iter()
+        .map(|mark| (mark.attempt_id.as_str(), mark))
+        .collect();
+    let mut put = Vec::new();
+    for (attempt_id, want) in wanted {
+        match current.remove(attempt_id) {
+            Some((have, version)) if have == *want && version == fingerprint => {}
+            _ => put.push(want.clone()),
+        }
+    }
+    let gone: Vec<String> = current.into_keys().collect();
+    changes.extend(statements(&gone).map(RuleChange::DeleteAttemptMarks));
+    changes.extend(statements(&put).map(RuleChange::PutAttemptMarks));
+
+    // Turn stats, by turn.
+    let stored = sqlx::query(
+        "SELECT session_id, turn_seq, project_id, turn_class, started_at, calls, active_ms,
+                explained_ms, rules_version
+         FROM devtime_turn_stats WHERE session_id = ?",
+    )
+    .bind(session_id)
+    .fetch_all(pool)
+    .await?;
+    let mut current = HashMap::new();
+    for row in &stored {
+        let stat = TurnStatRow::from_row(row)?;
+        let version: String = row.try_get("rules_version")?;
+        current.insert(stat.turn_seq, (stat, version));
+    }
+    let wanted: BTreeMap<i64, &TurnStatRow> = write
+        .turn_stats
+        .iter()
+        .map(|stat| (stat.turn_seq, stat))
+        .collect();
+    let mut put = Vec::new();
+    for (turn_seq, want) in wanted {
+        match current.remove(&turn_seq) {
+            Some((have, version)) if have == *want && version == fingerprint => {}
+            _ => put.push(want.clone()),
+        }
+    }
+    let gone: Vec<i64> = current.into_keys().collect();
+    changes.extend(statements(&gone).map(RuleChange::DeleteTurnStats));
+    changes.extend(statements(&put).map(RuleChange::PutTurnStats));
+
+    Ok(changes)
+}
+
+/// Makes what is stored about one session equal what the rules concluded: its session-scoped
+/// findings, the annotations on its spans, its attempt marks and its turn stats. Only the
+/// difference is written, and it is computed before the write lock is taken. Then stamps the session
+/// with `fingerprint` and clears `dirty`, but only if `updated_at` is still what `head` read: rows
+/// ingested while the rules ran leave it dirty, so the next cycle runs again. A result equal to the
+/// stored one, on a session already clean under `fingerprint`, writes nothing.
+///
+/// The difference is applied in transactions of at most [`SPAN_TX_ROWS`] rows each, the stamp in the
+/// last one. A difference that needs several marks the session dirty in the first, so one
+/// interrupted half way is run again. The ingest cycle's task is the only writer of these rows
+/// besides retention's deletes, so what was read does not move under the diff.
+pub async fn write_rule_results(
+    pool: &SqlitePool,
+    head: &SessionHead,
+    write: &RuleWrite,
+    fingerprint: &str,
+) -> sqlx::Result<()> {
+    let changes = rule_changes(pool, &head.session_id, write, fingerprint).await?;
+    if changes.is_empty() && head.dirty == 0 && head.rules_version.as_deref() == Some(fingerprint) {
+        return Ok(());
+    }
+    let mut batches: Vec<Vec<RuleChange>> = vec![Vec::new()];
+    let mut rows = 0;
+    for change in changes {
+        if rows > 0 && rows + change.rows() > SPAN_TX_ROWS {
+            batches.push(Vec::new());
+            rows = 0;
+        }
+        rows += change.rows();
+        if let Some(batch) = batches.last_mut() {
+            batch.push(change);
+        }
+    }
+    let last = batches.len() - 1;
+    for (n, batch) in batches.iter().enumerate() {
+        let mut tx = super::begin_chunk(pool).await?;
+        if n == 0 && last > 0 && head.dirty == 0 {
+            sqlx::query("UPDATE devtime_sessions SET dirty = 1 WHERE session_id = ?")
+                .bind(&head.session_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for change in batch {
+            change
+                .apply(&mut tx, &head.session_id, fingerprint)
+                .await?;
+        }
+        if n == last {
+            sqlx::query(
+                "UPDATE devtime_sessions SET rules_version = ?, rules_at = ?,
+                    dirty = CASE WHEN updated_at = ? THEN 0 ELSE dirty END
+                 WHERE session_id = ?",
+            )
+            .bind(fingerprint)
+            .bind(now())
+            .bind(&head.updated_at)
+            .bind(&head.session_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+    }
+    Ok(())
 }
 
 /// Replaces a project's cross-session findings for the given rules. Session-scoped findings and
