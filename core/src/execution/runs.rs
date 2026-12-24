@@ -8000,6 +8000,13 @@ tests:
     /// `rostered` is whether the repository is a known project's root; without it `submit` refuses
     /// the scope request before anything is queued.
     async fn scoped_run(rostered: bool) -> ScopedRun {
+        scoped_run_with(rostered, true).await
+    }
+
+    /// `spawn_executor` starts the verify executor loop on the run's pool. Without it nothing
+    /// drains the queue, and the pool is a shared-connection one so the test's own polling does not
+    /// wait on a single connection.
+    async fn scoped_run_with(rostered: bool, spawn_executor: bool) -> ScopedRun {
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path().to_path_buf();
         std::fs::create_dir_all(root.join("core")).unwrap();
@@ -8042,7 +8049,11 @@ tests:
             "project-a",
             "gate_command: git --version\ngate_after_land: true\nscoped_final_gate: true\n",
         );
-        let pool = crate::testdb::fresh_pool().await;
+        let pool = if spawn_executor {
+            crate::testdb::fresh_pool().await
+        } else {
+            crate::testdb::fresh_shared_pool().await
+        };
         let root_text = root.to_string_lossy().into_owned();
         let run_id = sqlx::query(
             "INSERT INTO runs (prompt, status, mode, created_at, project_id, cwd) \
@@ -8079,7 +8090,9 @@ tests:
             crate::config::VerifyConfig::default(),
             Some(machine.path().to_path_buf()),
         );
-        tokio::spawn(crate::verify::exec::run_executor(executor.clone()));
+        if spawn_executor {
+            tokio::spawn(crate::verify::exec::run_executor(executor.clone()));
+        }
         ScopedRun {
             pool,
             run_id,
@@ -8174,8 +8187,8 @@ tests:
     /// never answers `Errored`, however long the queue holds it.
     #[tokio::test]
     async fn run_gate_keeps_waiting_while_every_scope_unit_is_queued() {
-        let f = scoped_run(true).await;
-        // An executor nobody runs: its units never leave the queue.
+        // No executor loop runs on this pool: the submitted units never leave the queue.
+        let f = scoped_run_with(true, false).await;
         let idle = crate::verify::exec::Executor::new(
             f.pool.clone(),
             crate::config::VerifyConfig::default(),
