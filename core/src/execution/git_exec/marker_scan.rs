@@ -7,7 +7,7 @@ use super::*;
 ///
 /// Only added lines count, so a marker literal that was already there (a test fixture, a doc) does
 /// not trip it, and only a complete block does, so a lone `=======` underline in prose does not.
-pub(super) fn conflict_block_files(diff: &str) -> Vec<String> {
+pub(crate) fn conflict_block_files(diff: &str) -> Vec<String> {
     #[derive(Clone, Copy, PartialEq)]
     enum Seen {
         Nothing,
@@ -61,23 +61,30 @@ pub(super) async fn markers_introduced(
     to: &str,
     deadline: std::time::Instant,
 ) -> Result<Vec<String>, Outcome> {
-    let diff = git(
-        repo,
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--no-color",
-            "--no-renames",
-            "-U0",
-            from,
-            to,
-        ],
-        deadline,
-    )
-    .await?;
+    diff_markers(repo, &[from, to], to, deadline).await
+}
+
+/// The files whose STAGED changes carry a conflict block: the guard a daemon-made commit runs
+/// between `add` and `commit` (ticket #1102).
+pub(super) async fn staged_markers(
+    repo: &Path,
+    deadline: std::time::Instant,
+) -> Result<Vec<String>, Outcome> {
+    diff_markers(repo, &["--cached"], "the index", deadline).await
+}
+
+async fn diff_markers(
+    repo: &Path,
+    range: &[&str],
+    what: &str,
+    deadline: std::time::Instant,
+) -> Result<Vec<String>, Outcome> {
+    let mut args = vec!["diff", "--no-ext-diff", "--no-color", "--no-renames", "-U0"];
+    args.extend_from_slice(range);
+    let diff = git(repo, &args, deadline).await?;
     if !diff.succeeded() {
         return Err(escalated(
-            format!("could not read what {to} changed to look for conflict markers"),
+            format!("could not read what {what} changed to look for conflict markers"),
             &diff,
         ));
     }
@@ -204,6 +211,17 @@ mod tests {
             other => panic!("a merge carrying markers must be escalated, got {other:?}"),
         }
         assert_eq!(sha_of(&repo, "master"), before);
+    }
+
+    #[tokio::test]
+    async fn staged_column_zero_markers_are_found_and_indented_ones_are_not() {
+        let (_container, repo) = diverged("nucleos-gitexec-staged-marker-");
+        std::fs::write(repo.join("bad.txt"), BLOCK).expect("write");
+        let indented: String = BLOCK.lines().map(|l| format!("    {l}\n")).collect();
+        std::fs::write(repo.join("ok.rs"), indented).expect("write");
+        g(&repo, &["add", "-A"]);
+        let hits = staged_markers(&repo, budget()).await.expect("reads");
+        assert_eq!(hits, vec!["bad.txt".to_owned()]);
     }
 
     #[tokio::test]

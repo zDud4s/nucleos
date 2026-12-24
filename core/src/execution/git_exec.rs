@@ -44,6 +44,7 @@ pub use self::executor::*;
 use self::green::*;
 pub use self::landed::*;
 use self::map_claims::*;
+pub(crate) use self::marker_scan::conflict_block_files;
 use self::marker_scan::*;
 use self::ops::*;
 pub use self::publish::*;

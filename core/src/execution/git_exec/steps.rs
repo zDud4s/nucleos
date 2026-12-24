@@ -120,6 +120,18 @@ pub async fn run_integration_steps(
     }
 
     let deadline = fresh();
+    let marked = super::marker_scan::staged_markers(run.integration, deadline).await?;
+    if !marked.is_empty() {
+        return Err(Outcome::Escalated {
+            reason: format!(
+                "the integration steps left conflict markers in {}, so nothing was committed or \
+                 published",
+                marked.join(", ")
+            ),
+            exit_code: None,
+            output_tail: marked.join("\n"),
+        });
+    }
     let (subject, body) = commit_message(run.source, &reports);
     let committed = git(
         run.integration,

@@ -19,6 +19,7 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent
 ROOT = SCRIPTS.parent
+CONFLICT_BLOCK = "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> master\n"
 
 
 def hook_text():
@@ -108,6 +109,23 @@ class Hook(unittest.TestCase):
         code, err = self.fixture(rows="main.rs,gone.rs").run()
         self.assertEqual(code, 1)
         self.assertIn('in the map but not on disk: ["gone.rs"]', err)
+
+    def test_a_staged_column_zero_conflict_block_is_refused(self):
+        fx = self.fixture()
+        (fx.repo / "bad.txt").write_text(CONFLICT_BLOCK, encoding="utf-8")
+        git(fx.repo, "add", "bad.txt")
+        code, err = fx.run()
+        self.assertEqual(code, 1, err)
+        self.assertIn("unresolved conflict markers", err)
+        self.assertIn("bad.txt", err)
+
+    def test_indented_markers_and_a_lone_underline_pass(self):
+        fx = self.fixture()
+        indented = "".join(f"    {line}\n" for line in CONFLICT_BLOCK.splitlines())
+        (fx.repo / "ok.txt").write_text(indented + "Title\n=======\n", encoding="utf-8")
+        git(fx.repo, "add", "ok.txt")
+        code, err = fx.run()
+        self.assertEqual(code, 0, err)
 
     def test_a_checkout_without_the_scripts_is_not_blocked(self):
         code, err = self.fixture(with_scripts=False, rows="").run()

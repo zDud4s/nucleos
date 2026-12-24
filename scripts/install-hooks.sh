@@ -108,6 +108,33 @@ if [ -n "$dirty" ]; then
   exit 1
 fi
 
+# Reject commits that stage a whole conflict block at column 0 (ticket #1102). Same rule as
+# `conflict_block_files` in core/src/execution/git_exec/marker_scan.rs: only ADDED lines count, so an
+# indented or quoted marker and a lone `=======` underline pass.
+marked="$(git -c core.quotePath=false diff --cached --no-ext-diff --no-color --no-renames -U0 | LC_ALL=C awk '
+  /^diff --git / { header = 1; file = ""; seen = 0; next }
+  header {
+    if (/^\+\+\+ /) { file = substr($0, 5); sub(/^b\//, "", file) }
+    else if (/^@@/) header = 0
+    next
+  }
+  /^\+/ {
+    line = substr($0, 2); sub(/\r+$/, "", line)
+    if (seen == 0 && line ~ /^<<<<<<</) seen = 1
+    else if (seen == 1 && line == "=======") seen = 2
+    else if (seen == 2 && line ~ /^>>>>>>>/) {
+      if (file != "" && !(file in hit)) { hit[file] = 1; print file }
+      seen = 0
+    }
+  }')"
+
+if [ -n "$marked" ]; then
+  echo "commit blocked: staged file(s) with unresolved conflict markers:" >&2
+  printf '%s\n' "$marked" >&2
+  echo "resolve them and re-stage." >&2
+  exit 1
+fi
+
 # Cheap structural gates, the same two CI runs, so a violation fails here in seconds instead of in
 # the gate: the history-comment ratchet and the module map vs the files on disk (the Python twin of
 # core/tests/module_map.rs). Plain Python, no cargo, no broker. Covered by

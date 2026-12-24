@@ -30,11 +30,32 @@ pub(super) async fn refuse_implausible_deletions(worktree_path: &Path) -> io::Re
             &["diff", "--cached", "--name-only", "-z", "--diff-filter=D"],
         )
         .await?;
-        Ok::<_, io::Error>((tracked, deleted))
+        let diff = git()
+            .arg("-C")
+            .arg(worktree_path)
+            .args([
+                "diff",
+                "--cached",
+                "--no-ext-diff",
+                "--no-color",
+                "--no-renames",
+                "-U0",
+            ])
+            .output()
+            .await?;
+        if !diff.status.success() {
+            return Err(io::Error::other("git diff --cached failed"));
+        }
+        let marked = crate::execution::git_exec::conflict_block_files(&String::from_utf8_lossy(
+            &diff.stdout,
+        ));
+        Ok::<_, io::Error>((tracked, deleted, marked))
     }
     .await;
     let refusal = match measured {
-        Ok((tracked, deleted)) => refusal(worktree_path, tracked, &deleted),
+        Ok((tracked, deleted, marked)) => {
+            refusal(worktree_path, tracked, &deleted).or_else(|| markers_refusal(&marked))
+        }
         Err(error) => Some(format!(
             "refusing to checkpoint: the staged deletions could not be measured: {error}"
         )),
@@ -162,6 +183,16 @@ fn refusal(worktree_path: &Path, tracked: usize, deleted: &[String]) -> Option<S
     None
 }
 
+/// Why a checkpoint carrying column-0 conflict blocks must not be committed (ticket #1102).
+fn markers_refusal(marked: &[String]) -> Option<String> {
+    (!marked.is_empty()).then(|| {
+        format!(
+            "refusing to checkpoint: conflict markers are staged in {}",
+            marked.join(", ")
+        )
+    })
+}
+
 /// The NUL-separated paths a git command prints, relative to the worktree root.
 async fn git_paths(worktree_path: &Path, args: &[&str]) -> io::Result<Vec<String>> {
     let output = git()
@@ -266,6 +297,29 @@ mod tests {
             120,
             "the index must hold every file HEAD tracks again"
         );
+    }
+
+    /// Ticket #1102: a column-0 conflict block is refused; an indented one (a string literal in a
+    /// test) is not.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_checkpoint_refuses_column_zero_conflict_markers_but_not_indented_ones() {
+        let repo = repo_tracking(3);
+        let dir = repo.path();
+        let before = head_sha(dir).await.expect("read HEAD before");
+        let block = "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> master\n";
+        std::fs::write(dir.join("src/f0.txt"), block).expect("write markers");
+
+        let error = checkpoint(dir).await.expect_err("markers must be refused");
+        assert!(error.to_string().contains("conflict markers"), "{error}");
+        assert_eq!(head_sha(dir).await.expect("read HEAD after"), before);
+        assert_eq!(git_out(dir, &["diff", "--cached", "--name-only"]), "");
+
+        let indented: String = block.lines().map(|l| format!("    {l}\n")).collect();
+        std::fs::write(dir.join("src/f0.txt"), indented).expect("write literal");
+        let sha = checkpoint(dir)
+            .await
+            .expect("an indented literal is allowed");
+        assert_ne!(sha, before);
     }
 
     /// The everyday case the guard must not get in the way of.
