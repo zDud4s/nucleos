@@ -759,6 +759,9 @@ pub struct Answered {
     /// The branches parked at the time that the answer to a stall question put back to work;
     /// empty for every other decision.
     pub resumed_branches: Vec<String>,
+    /// The branches whose resume was kept but deferred because the live-branch cap is full: the
+    /// answer is stored and the sweep (`admit_queued`) starts them once a slot frees.
+    pub queued_branches: Vec<String>,
 }
 
 /// Whether this open decision is the one a path-fence refusal parked a branch on, read before
@@ -913,6 +916,7 @@ pub async fn answer_and_relaunch_widening(
             answered.relaunched = resumed.runs.first().copied();
         }
         answered.resumed_branches = resumed.names;
+        answered.queued_branches = resumed.queued;
     }
     Ok(answered)
 }
@@ -937,6 +941,7 @@ pub(super) async fn answer_and_relaunch_inner(
             relaunched: None,
             widened,
             resumed_branches: Vec::new(),
+            queued_branches: Vec::new(),
         });
     }
     // A waiting root has no stored launch to start again: `after` starts it afresh.
@@ -947,6 +952,7 @@ pub(super) async fn answer_and_relaunch_inner(
             relaunched,
             widened: None,
             resumed_branches: Vec::new(),
+            queued_branches: Vec::new(),
         });
     }
     // A decision about a final report nothing acted on: the node has reported, so the answer acts
@@ -957,6 +963,7 @@ pub(super) async fn answer_and_relaunch_inner(
             relaunched: None,
             widened: None,
             resumed_branches: Vec::new(),
+            queued_branches: Vec::new(),
         });
     }
     // A fence refusal answered without widening: say so, rather than leave the next refusal to
@@ -968,10 +975,12 @@ pub(super) async fn answer_and_relaunch_inner(
             relaunched: None,
             widened,
             resumed_branches: Vec::new(),
+            queued_branches: Vec::new(),
         });
     };
     // With no slot free the branch stays parked and the sweep starts it (`resume_queue`).
-    let relaunched = if super::resume_queue::is_waiting(pool, &decision, &node).await {
+    let queued = super::resume_queue::queued_branch(pool, &decision, &node).await;
+    let relaunched = if queued.is_some() {
         None
     } else {
         let run = relaunch_after_answer(state, &decision, &node, text).await;
@@ -985,6 +994,7 @@ pub(super) async fn answer_and_relaunch_inner(
         relaunched,
         widened,
         resumed_branches: Vec::new(),
+        queued_branches: queued.into_iter().collect(),
     })
 }
 

@@ -190,6 +190,7 @@ async fn post_tree_decision_answer(
                 relaunched: None,
                 widened: None,
                 resumed_branches: Vec::new(),
+                queued_branches: Vec::new(),
             })
     } else {
         crate::tree_job::open::answer_and_relaunch_widening(
@@ -210,6 +211,10 @@ async fn post_tree_decision_answer(
                 "relaunched": answered.relaunched,
                 "resumed_branches": answered.resumed_branches,
             });
+            // Absent when nothing was deferred, so a client that predates the field sees no change.
+            if !answered.queued_branches.is_empty() {
+                out["queued_branches"] = json!(answered.queued_branches);
+            }
             if let Some(widened) = &answered.widened {
                 out["widened"] = json!(widened);
                 if widened.is_empty() {
@@ -633,5 +638,46 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(refused.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn an_answer_behind_a_full_cap_names_the_queued_branch() {
+        let state = test_state().await;
+        let pool = &state.pool;
+        let root = tempfile::tempdir().unwrap();
+        let workflow = root.path().join(".nucleos/workflow");
+        std::fs::create_dir_all(&workflow).unwrap();
+        std::fs::write(
+            workflow.join("speed.yaml"),
+            "tree:\n  floor_gb: 0\n  max_live_branches: 1\n",
+        )
+        .unwrap();
+        seed_branch(&state, "building").await;
+        let mut job = store::load(pool, TREE).await.unwrap().unwrap();
+        job.manifest.project_root = root.path().to_string_lossy().replace('\\', "/");
+        let mut busy = Branch::new("busy", &["b/**".to_owned()], "core", None);
+        busy.state = "building".to_owned();
+        job.manifest.branches.insert(busy.name.clone(), busy);
+        store::update(pool, &job).await.unwrap();
+        super::super::relaunch::save_launch(
+            pool,
+            &super::super::relaunch::StoredLaunch {
+                node_id: NODE.to_owned(),
+                key: BRANCH.to_owned(),
+                prompt: "do the work".to_owned(),
+                project_id: None,
+                cwd: None,
+                mode: "shadow".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        let parked = decisions::park(pool, TREE, NODE, QUESTION).await.unwrap();
+
+        let Json(out) = answer(&state, &parked.id, "Pick A").await.unwrap();
+
+        assert!(out["relaunched"].is_null(), "{out}");
+        assert_eq!(out["queued_branches"], json!([BRANCH]), "{out}");
+        assert_eq!(out["resumed_branches"], json!([]), "{out}");
     }
 }

@@ -31,22 +31,26 @@ pub(super) fn is_queued(branch: &Branch) -> bool {
             .is_some_and(|record| record.get(QUEUED).is_some())
 }
 
-/// Whether the branch of `node` is still parked with `decision`'s answer queued.
-pub(super) async fn is_waiting(pool: &SqlitePool, decision: &Decision, node: &str) -> bool {
-    let Some(job_id) = decision.tree_id.as_deref() else {
-        return false;
-    };
-    let Ok(Some(job)) = store::load(pool, job_id).await else {
-        return false;
-    };
-    job.manifest.branches.values().any(|branch| {
-        branch.node_id.as_deref() == Some(node)
-            && is_queued(branch)
-            && branch
-                .park
-                .as_ref()
-                .is_some_and(|p| p["decision_id"] == decision.id.as_str())
-    })
+/// The name of the branch of `node` that is still parked with `decision`'s answer queued, if any.
+pub(super) async fn queued_branch(
+    pool: &SqlitePool,
+    decision: &Decision,
+    node: &str,
+) -> Option<String> {
+    let job_id = decision.tree_id.as_deref()?;
+    let job = store::load(pool, job_id).await.ok().flatten()?;
+    job.manifest
+        .branches
+        .values()
+        .find(|branch| {
+            branch.node_id.as_deref() == Some(node)
+                && is_queued(branch)
+                && branch
+                    .park
+                    .as_ref()
+                    .is_some_and(|p| p["decision_id"] == decision.id.as_str())
+        })
+        .map(|branch| branch.name.clone())
 }
 
 /// What [`settle`] decided for an answer about to be written.
@@ -384,6 +388,8 @@ mod tests {
             .unwrap();
 
         assert!(answered.relaunched.is_none());
+        assert_eq!(answered.queued_branches, vec!["asks".to_owned()]);
+        assert!(answered.resumed_branches.is_empty());
         admit_queued(&state, TREE).await.unwrap();
         let job = stored(pool).await;
         let branch = &job.manifest.branches["asks"];

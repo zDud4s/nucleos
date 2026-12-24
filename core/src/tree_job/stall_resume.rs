@@ -19,6 +19,8 @@ const PARKED: &str = "parked";
 pub(super) struct Resumed {
     pub names: Vec<String>,
     pub runs: Vec<i64>,
+    /// Branches whose resume waits behind the live-branch cap.
+    pub queued: Vec<String>,
 }
 
 /// A parked branch that left a state to go back to.
@@ -73,6 +75,8 @@ pub(super) async fn resume_parked_branches(
         if !still_parked(state, tree_id, &target.name).await {
             resumed.names.push(target.name.clone());
             resumed.runs.extend(run);
+        } else if is_queued_now(state, tree_id, &target.name).await {
+            resumed.queued.push(target.name.clone());
         }
     }
     resumed
@@ -149,6 +153,18 @@ async fn resume_one(
     )
     .await;
     relaunch_after_answer(state, stall, node, text).await
+}
+
+/// Whether the branch holds an answered resume that waits for a slot.
+async fn is_queued_now(state: &AppState, tree_id: &str, name: &str) -> bool {
+    match store::load(&state.pool, tree_id).await {
+        Ok(Some(job)) => job
+            .manifest
+            .branches
+            .get(name)
+            .is_some_and(super::resume_queue::is_queued),
+        _ => false,
+    }
 }
 
 /// Whether the branch is still parked (a branch the resume queue holds for room stays parked).
