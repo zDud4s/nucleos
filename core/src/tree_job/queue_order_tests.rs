@@ -97,6 +97,28 @@ fn the_listing_carries_the_recorded_reason_or_waiting() {
 }
 
 #[test]
+fn a_root_start_that_waits_is_listed_with_its_refusal() {
+    let refusal = "the branch is not admitted: no free slot: all 8 admission units are held";
+    let mut capped = job("capped", "2026-01-01T00:00:00+00:00", false, None);
+    capped.manifest.extra.remove("pending_starts");
+    capped.manifest.extra.insert(
+        "root_start".to_owned(),
+        json!({ "wait": true, "error": refusal }),
+    );
+    let mut failed = job("failed", "2026-01-02T00:00:00+00:00", false, None);
+    failed.manifest.extra.remove("pending_starts");
+    failed.manifest.extra.insert(
+        "root_start".to_owned(),
+        json!({ "wait": false, "error": "git failed" }),
+    );
+
+    let listed = order(&[capped, failed], None);
+
+    assert_eq!(ids(&listed), ["capped"]);
+    assert_eq!(listed[0].reason, refusal);
+}
+
+#[test]
 fn a_tree_that_waits_for_nothing_is_not_listed() {
     let mut idle = job("idle", "2026-01-01T00:00:00+00:00", false, None);
     idle.manifest.extra.remove("pending_starts");

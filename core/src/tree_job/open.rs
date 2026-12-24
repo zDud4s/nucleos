@@ -605,8 +605,12 @@ pub async fn open_branch(
     );
     // Held to the end: the write below is what makes this branch count for the next tree.
     let _admission = super::slots::ADMISSION.lock().await;
-    let admission =
-        super::http::apply_project_cap(pool, &job.manifest, admission, &branch.layer).await;
+    // The root only plans and delegates: it is not a leaf, so no project leaf cap refuses its start.
+    let admission = if branch_name == super::root::ROOT_BRANCH {
+        admission
+    } else {
+        super::http::apply_project_cap(pool, &job.manifest, admission, &branch.layer).await
+    };
     let admission =
         super::budget::global_leaf_gate(pool, &job.manifest, branch_name, &branch.layer, admission)
             .await;
@@ -2286,6 +2290,42 @@ mod tests {
             ..checkout.config()
         };
         open_branch(&pool, TREE, BRANCH, &wider).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_full_project_cap_admits_the_root_and_still_refuses_a_child() {
+        let pool = crate::testdb::fresh_pool().await;
+        let checkout = Checkout::new();
+        let root = super::super::root::ROOT_BRANCH;
+        seed_on(
+            &pool,
+            &checkout,
+            vec![code(root, "queued"), code(BRANCH, "queued")],
+        )
+        .await;
+        let workflow = checkout.repo.join(".nucleos/workflow");
+        std::fs::create_dir_all(&workflow).unwrap();
+        std::fs::write(
+            workflow.join("speed.yaml"),
+            "tree:\n  max_live_branches_global: 0\n",
+        )
+        .unwrap();
+
+        open_branch(&pool, TREE, root, &checkout.config())
+            .await
+            .unwrap();
+        let error = open_branch(&pool, TREE, BRANCH, &checkout.config())
+            .await
+            .unwrap_err();
+
+        match error {
+            OpenError::NotAdmitted(reasons) => assert!(
+                reasons[0].starts_with("max_live_branches_global"),
+                "{reasons:?}"
+            ),
+            other => panic!("expected NotAdmitted, got {other:?}"),
+        }
+        assert_still_queued(&pool, BRANCH).await;
     }
 
     #[tokio::test]

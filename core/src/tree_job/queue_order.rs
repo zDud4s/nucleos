@@ -22,6 +22,7 @@ use sqlx::SqlitePool;
 use super::http::{Refusal, job_lock, refuse};
 use super::model::{JOB_TERMINAL_STATE, Manifest};
 use super::pending_start::fifo_order;
+use super::root::ROOT_START_KEY;
 use super::slots::{is_vip, normalize_root};
 use super::store::{self, TreeJob};
 use crate::state::AppState;
@@ -100,26 +101,42 @@ pub(super) fn sort_rank(manifest: &Manifest) -> i64 {
     rank_of(manifest).unwrap_or(UNRANKED)
 }
 
-/// PURE: whether the tree has a pending start or a `queued` branch, i.e. waits for a slot.
+/// PURE: the record of a root start that waits (an admission refusal or a busy database). The root
+/// branch of a refused start is dropped, so only this record says the tree waits.
+fn waiting_root(manifest: &Manifest) -> Option<&Value> {
+    manifest
+        .extra
+        .get(ROOT_START_KEY)
+        .filter(|record| record["wait"].as_bool() == Some(true))
+}
+
+/// PURE: whether the tree has a pending start, a `queued` branch or a waiting root start.
 pub(super) fn is_waiting(manifest: &Manifest) -> bool {
     let pending = manifest
         .extra
         .get("pending_starts")
         .and_then(Value::as_object)
         .is_some_and(|records| !records.is_empty());
-    pending || manifest.branches.values().any(|b| b.state == "queued")
+    pending
+        || waiting_root(manifest).is_some()
+        || manifest.branches.values().any(|b| b.state == "queued")
 }
 
-/// PURE: the recorded reason of the first held start, else `"waiting"`.
+/// PURE: the refusal of a waiting root start, else the recorded reason of the first held start,
+/// else `"waiting"`.
 fn waiting_reason(manifest: &Manifest) -> String {
-    manifest
-        .extra
-        .get("pending_starts")
-        .and_then(Value::as_object)
-        .and_then(|records| {
-            fifo_order(records)
-                .into_iter()
-                .find_map(|(_, record)| record["reason"].as_str().map(str::to_owned))
+    waiting_root(manifest)
+        .and_then(|record| record["error"].as_str().map(str::to_owned))
+        .or_else(|| {
+            manifest
+                .extra
+                .get("pending_starts")
+                .and_then(Value::as_object)
+                .and_then(|records| {
+                    fifo_order(records)
+                        .into_iter()
+                        .find_map(|(_, record)| record["reason"].as_str().map(str::to_owned))
+                })
         })
         .unwrap_or_else(|| DEFAULT_REASON.to_owned())
 }
