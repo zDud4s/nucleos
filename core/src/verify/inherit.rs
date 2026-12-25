@@ -906,18 +906,21 @@ pub async fn refresh_master_red(
     wait: Duration,
     now: DateTime<Utc>,
 ) -> Refresh {
-    match refresh(pool, executor, project_id, wait, now).await {
+    match refresh(pool, executor, project_id, wait, now, None).await {
         Ok(refresh) => refresh,
         Err(error) => Refresh::Unavailable(error),
     }
 }
 
-async fn refresh(
+/// `joined` is told once this look has found the re-proof in flight and is about to wait for it (a
+/// test seam: a test releases its proof only then).
+pub(super) async fn refresh(
     pool: &SqlitePool,
     executor: &Arc<Executor>,
     project_id: &str,
     wait: Duration,
     now: DateTime<Utc>,
+    joined: Option<&tokio::sync::Notify>,
 ) -> Result<Refresh, String> {
     let key = TaskKey::master_red();
     let open = |row: &TaskRow| matches!(row.status, Status::Open | Status::Claimed);
@@ -951,6 +954,9 @@ async fn refresh(
             "the incident could not be re-proved".to_owned(),
         )),
         Freshness::InFlight { .. } => {
+            if let Some(joined) = joined {
+                joined.notify_one();
+            }
             let started = Instant::now();
             loop {
                 let now = Utc::now();

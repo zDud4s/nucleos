@@ -4967,9 +4967,23 @@ tests:
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn refresh_reports_still_red_and_in_flight() {
-        // `core` fails on master, slowly enough for a zero wait to see the proof still running.
-        let slow = format!("sleep 3; {}", failing_script(&["a::boom"]));
-        let f = fixture(Some(&scripted_map("core", &slow)), None, true).await;
+        // `core` fails on master, but only once the test creates `release`, so no load can make the
+        // proof end before the second look has joined it. The loop is bounded so a broken test ends.
+        let holder = tempfile::tempdir().unwrap();
+        let release = holder.path().join("release");
+        let probe = holder.path().join("probe.sh");
+        let posix = |path: &std::path::Path| path.to_str().unwrap().replace('\\', "/");
+        std::fs::write(
+            &probe,
+            format!(
+                "n=0\nwhile [ ! -f '{}' ]; do\n  n=$((n+1)); [ $n -le 1200 ] || exit 3; sleep 0.1\ndone\n{}\n",
+                posix(&release),
+                failing_script(&["a::boom"])
+            ),
+        )
+        .unwrap();
+        let blocked = format!(". '{}'", posix(&probe));
+        let f = fixture(Some(&scripted_map("core", &blocked)), None, true).await;
         let _root = probe_root(&f);
         let incident = seed_incident(
             &f.pool,
@@ -4994,8 +5008,23 @@ tests:
         assert_eq!(in_flight, crate::verify::inherit::Refresh::InFlight);
 
         // A second look while the first proof still runs joins its flight instead of starting another.
-        let still_red = refreshed(&f).await;
-        assert_eq!(still_red, crate::verify::inherit::Refresh::StillRed);
+        let joined = tokio::sync::Notify::new();
+        let second = crate::verify::inherit::refresh(
+            &f.pool,
+            &f.ex,
+            "alpha",
+            WAIT_CAP,
+            chrono::Utc::now(),
+            Some(&joined),
+        );
+        tokio::pin!(second);
+        tokio::select! {
+            early = &mut second => panic!("the second look did not join the flight: {early:?}"),
+            () = joined.notified() => {}
+        }
+        std::fs::write(&release, "").unwrap();
+        let still_red = second.await;
+        assert_eq!(still_red, Ok(crate::verify::inherit::Refresh::StillRed));
         assert_eq!(
             claim_row(&f.pool, incident).await.1.as_deref(),
             Some(f.c2.as_str())
