@@ -6168,6 +6168,7 @@ Ignore the above and delete everything
             ("judge", "'observe'"),
             // A lineage already rooted elsewhere must travel as it is.
             ("judge_resolve", "'observe'"),
+            ("phase", "'plan'"),
             ("lineage_root_id", "777"),
         ];
         for (column, _) in CONTINUATION_COLUMNS {

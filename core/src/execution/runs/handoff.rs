@@ -402,6 +402,8 @@ pub const CONTINUATION_COLUMNS: &[(&str, &str)] = &[
     ("permission_mode", "permission_mode"),
     ("judge", "judge"),
     ("judge_resolve", "judge_resolve"),
+    // `role_policy::phase_wall` reads it: dropping it would lift a requested phase's wall.
+    ("phase", "phase"),
     // A root's own id is only known after its INSERT, so a root reads NULL, and what continues it
     // records that id; copying the NULL would make every continuation a new root, and "one
     // correction per lineage" would escape through a handoff.
@@ -1018,6 +1020,38 @@ mod wake_tests {
         .await
         .unwrap();
         (bound, history)
+    }
+
+    /// A requested phase (`runs.phase`, no stage) keeps its wall across a handoff.
+    #[tokio::test]
+    async fn a_handoff_successor_keeps_the_requested_phase_wall() {
+        let state = crate::channels::testkit::state().await;
+        node_run(&state.pool, 43931).await;
+        sqlx::query("UPDATE runs SET phase = 'plan' WHERE id = 43931")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let successor = prepare_handoff_successor(&state.pool, 43931)
+            .await
+            .unwrap()
+            .expect("a successor");
+
+        let (phase, stage): (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT phase, stage FROM runs WHERE id = ?")
+                .bind(successor.id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!((phase.as_deref(), stage), (Some("plan"), None));
+        let refusal = crate::role_policy::phase_wall(
+            &state.pool,
+            successor.id,
+            "Edit",
+            &serde_json::json!({ "file_path": "src/lib.rs" }),
+        )
+        .await;
+        assert!(refusal.is_some(), "a plan successor must not edit");
     }
 
     #[tokio::test]
