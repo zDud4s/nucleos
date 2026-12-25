@@ -1732,6 +1732,66 @@ def test_notifications_do_not_reset_the_edit_budget():
         allow(_edit(fx, "a.rs", 11), "a real prompt resets it")
 
 
+# --- one conductor per project ---------------------------------------------------------------------
+
+
+def _register(fx, others, text="do the thing", session="sess-2", **extra):
+    """`conductor_single_warning` for one prompt against a daemon that answers `others`."""
+    def answer(request, timeout=None):
+        fx.requests.append(request)
+        if isinstance(others, Exception):
+            raise others
+        return _Reply({"others": others})
+
+    payload = {"hook_event_name": "UserPromptSubmit", "session_id": session, "cwd": fx.cwd, "prompt": text, **extra}
+    with mock.patch.object(hook.urllib.request, "urlopen", side_effect=answer):
+        with mock.patch.object(hook, "read_control_token", return_value=("tok", None)):
+            return _need("conductor_single_warning")(payload, fx.state)
+
+
+def test_a_second_conductor_of_the_project_is_warned():
+    with fixture("on") as fx:
+        if _register(fx, [], session="sess-1") != "":
+            raise AssertionError("the first conductor of a project gets no warning")
+        warning = _register(fx, ["sess-1"])
+        if "task_report" not in warning or "tree_launch" not in warning or "\n" in warning:
+            raise AssertionError(f"the warning is one line naming task_report and tree_launch, got {warning!r}")
+        request = fx.requests[-1]
+        if not request.full_url.endswith("/conductor/register") or request.get_method() != "POST":
+            raise AssertionError(f"registers by POST /conductor/register, got {request.full_url}")
+        body = json.loads(request.data)
+        if body != {"session_id": "sess-2", "project": fx.state_dir}:
+            raise AssertionError(f"the body names the session and the project's state dir, got {body!r}")
+        if request.get_header("Authorization") != "Bearer tok":
+            raise AssertionError("the request carries the control token")
+
+
+def test_single_warning_is_silent_when_off_or_not_the_conductor():
+    with fixture("on") as fx:
+        _write_config(fx, mode="on", single_warning=False)
+        if _register(fx, ["sess-1"]) or fx.requests:
+            raise AssertionError("single_warning: false neither registers nor warns")
+        _write_config(fx, mode="on", single_warning="no")
+        if not _register(fx, ["sess-1"]):
+            raise AssertionError("a non-boolean single_warning is ignored: the flag defaults to on")
+    with fixture("off") as fx:
+        if _register(fx, ["sess-1"]) or fx.requests:
+            raise AssertionError("mode off neither registers nor warns")
+    with fixture("on") as fx:
+        if _register(fx, ["sess-1"], agent_id="a1") or fx.requests:
+            raise AssertionError("a subagent is not a conductor")
+        if _register(fx, ["sess-1"], text=NOTIFICATIONS[0]) or fx.requests:
+            raise AssertionError("a harness notification is not a prompt of the owner")
+        if _register(fx, ["sess-1"], session="bad id!") or fx.requests:
+            raise AssertionError("a malformed session id is not registered")
+        if _register(fx, OSError("daemon down")) != "":
+            raise AssertionError("a daemon error is silent: the warning never blocks")
+        with mock.patch.dict(os.environ, {"NUCLEOS_RUN_ID": "7"}):
+            fx.requests.clear()
+            if _register(fx, ["sess-1"]) or fx.requests:
+                raise AssertionError("a daemon run is not a conductor")
+
+
 TESTS = [
     test_small_read_allowed_large_read_denied,
     test_grep_modes_and_head_limit,
@@ -1799,6 +1859,8 @@ TESTS = [
     test_conductor_json_allow_commands_and_read_roots,
     test_conductor_json_bad_keys_are_ignored,
     test_user_prompt_submit_injects_the_conductor_reminder,
+    test_a_second_conductor_of_the_project_is_warned,
+    test_single_warning_is_silent_when_off_or_not_the_conductor,
     test_hook_mirror_is_identical,
     test_skills_open_with_the_conductor_line,
     test_decision_table_in_agents_block_and_conduct_skill,

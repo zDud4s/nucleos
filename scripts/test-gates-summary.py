@@ -595,6 +595,8 @@ def core_commands(no_fail_fast: str, nextest: bool, max_fail: str = "") -> list[
         env.update(NUCLEOS_DEV_HOME=(work / "dev").as_posix(), NUCLEOS_HEAVY_MAIN=work.as_posix(),
                    NUCLEOS_HEAVY="0", NUCLEOS_BUILD_SLOTS="0", NUCLEOS_GATE_SKIP_CLIPPY="1",
                    NUCLEOS_GATE_NO_FAIL_FAST=no_fail_fast, FAKE_CALLS=calls.as_posix(),
+                   # Both test commands: inline (the default) drops the `core: invariants` one.
+                   NUCLEOS_GATE_WIRING_INLINE="0",
                    FAKE_NO_NEXTEST="0" if nextest else "1")
         if max_fail:
             env["NUCLEOS_GATE_MAX_FAIL"] = max_fail

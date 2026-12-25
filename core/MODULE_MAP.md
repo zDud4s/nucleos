@@ -302,6 +302,7 @@ the contract, not a snapshot.
 | `conductor/liveness.rs` | Stub, not implemented yet: session liveness classification. |
 | `conductor/mod.rs` | Conductor: session liveness, context limits, depth guards and resume. Module root; declares the submodules. |
 | `conductor/resume.rs` | Stub, not implemented yet: run resume after a stop. |
+| `conductor/single.rs` | One conductor per project: the in-memory registry behind `POST /conductor/register`; answers the other conductor sessions of the project active in the last 30 minutes so the hook can warn. |
 | `conductor/sweep.rs` | Stub, not implemented yet: the liveness sweep. |
 | `conductor/unresolved.rs` | Counts the sweep ticks a handoff continuation's launch key stays reserved without a run (`node_watchdog.unresolved_ticks`); at 3 it clears the reservation and writes a feed line. |
 | `config.rs` | Parent of `config/`. The typed configuration structs stored as `settings` documents (model pinning, per-project `AutopilotRules`, pillar configs under `config/`) and their validators; callers read values through `settings::get`. The YAML `parse_*` functions remain for the one-off import. |
@@ -1143,6 +1144,7 @@ the contract, not a snapshot.
 | `task_claims/sessions.rs` | Interactive sessions for the claims: `touch_session` registers a session and renews its claim leases, `session_seen_in` validates a session id, `take_notices` tells a session once that its claim was taken or incident closed; `render_notice` is the one renderer. |
 | `task_claims/startup_cleanup.rs` | The one-off startup cleanup of the tickets-despacho migration: `close_legacy_at` closes live `conflict:` tickets with no unsettled escalated merge and expired `direct-write:` tickets, leaving a live holder's. Idempotent, best-effort. |
 | `task_claims/store.rs` | The claims SQL: `is_live`, the compare-and-swap claim in `BEGIN IMMEDIATE`, `create_or_adopt_open`, release/done with the previous holder kept in the event log, `report` (one ticket per key), `list_live`, `reopen_lapsed` and the startup reconciliation. |
+| `task_claims/ticket_budget.rs` | Budget of automatic ticket trees for `launch.rs`: at most `tickets.auto_trees_max` (default 1, `speed.yaml`) alive; past it a due ticket stays `open`, no attempt counted; same `topic:` or hint paths merge into the oldest live one; `INFRA_RED_EVIDENCE`-only tickets are never opened. |
 | `task_claims/ticket_context.rs` | The context block of one ticket: `render`/`block` give id, key, title, status, the last 3 reports, guard/hint paths and a `done when:` line from the pure `done_hint(key)` table. `offers::route` appends it to a run's offer note. |
 | `task_claims/vanished.rs` | The subject-vanished sweep: `subject_vanished` gives the reason when a ticket's subject is gone (deleted path, gone or merged source, non-colliding number), fail-open. `close_if_vanished` closes unless a live holder works it; `close_vanished_at` sweeps live tickets. |
 | `task_metrics/ingest.rs` | Idempotent ingestion from what the daemon already records: `ingest_trees` (jobs as requests, landed specs as integration, run telemetry as tokens/cost, `MemorySnapshot::in_budget`), `record_intervention`, `ingest_prompt`, `ingest_devtime_corrections`. |
@@ -1235,8 +1237,8 @@ the contract, not a snapshot.
 | `tree_job/fix_prompt.rs` | The prompt of a gate-fix relaunch: the findings of a branch's last red gate and the suffix that tells the node what to do about them (a formatter failure gets its `cargo fmt` command). |
 | `tree_job/gate.rs` | The production gate of a tree branch: at most one verify ticket per branch and HEAD, remembered on the branch and read or awaited by the next gate instead of submitting again. |
 | `tree_job/gate_preexisting.rs` | A red that is not the branch's: its groups are already red on the base and nothing in it names a file the branch changed, so no fix relaunch is spent on it. |
-| `tree_job/gate_queue.rs` | Admission of tree gates: at most `max_inflight` branches have a gate in progress; the rest wait with no process alive, ordered by priority with ageing. |
-| `tree_job/gate_queue_tests.rs` | Test-only: tests for the gate admission queue (`gate_queue.rs`). |
+| `tree_job/gate_queue.rs` | Admission of tree gates: at most `gates.max_inflight` (default 3) branches have a gate in progress; the rest wait as `waiting_gate` with no live process, ordered conflict resolution > infra > owner tree > ticket, with ageing so lower classes are not starved. Used by `driver/gate_task.rs`. |
+| `tree_job/gate_queue_tests.rs` | Test-only: the gate queue's class ordering, ageing and `max_inflight` cap (6 ready, 3 granted, the 4th starts when one releases). |
 | `tree_job/gate_summary.rs` | What the owner's inbox shows about a stopped branch: the failing lines of a gate log (taken from the whole log, not its tail) and the reason a node gave for stopping (taken from its report), and the parsed `GateFailure` stored on a red gate entry. |
 | `tree_job/gate_tests.rs` | Test-only: tests for the per-branch gate ticket dedupe (`gate.rs`). |
 | `tree_job/ghosts.rs` | The branches a refused start left behind: `is_ghost_of` (PURE), `same_shape`, and `clear_ghosts`, which takes them out of the way of a later start by the same caller. |
@@ -1246,6 +1248,8 @@ the contract, not a snapshot.
 | `tree_job/http.rs` | Stub, not implemented yet (wave 6): the local `/trees` routes. |
 | `tree_job/idle_watch.rs` | Sweeps tree branches idle past `tree.stale_minutes`: resumes answered decisions, starts missing fix runs and waiting starts, escalates dead waits once; only notes a cap-0 pause. |
 | `tree_job/idle_watch_tests.rs` | Tests of `idle_watch`: one per idle rule, the cap-0 pause and the live-run guard. |
+| `tree_job/infra_red.rs` | Classifies red gate failure lines as infrastructure (pool timeout, locked database, os error 32/5, nextest TIMEOUT/SLOW, broker exit 75/76) or the branch's own: `split`, `Split::is_all_infra`, `report_section` (mixed red's fix prompt), default `gates.infra_retries`, retry `Branch.extra` keys. |
+| `tree_job/infra_red_tests.rs` | Test-only: tests for `infra_red.rs` and `retry::infra_red_step`. |
 | `tree_job/inherited_wait.rs` | Whose red a branch gate's is (a failing file in the diff, or none named: the branch's), and the hold that keeps a branch with its base's red waiting: no fix, decision, merge or slot. |
 | `tree_job/journal_facts.rs` | The daemon-written facts of the tree journal: branch start, runs, gate verdicts, parks and unparks with their reason, decisions and who answered, path widening, brakes, merge and abandon, appended through `tree_journal::append`; a failed append is logged and never breaks the main path. |
 | `tree_job/ladder.rs` | The one autonomy ladder for every retry limit of the tree driver: per kind it retries after a backoff, then runs one diagnose-and-decide rescue, then parks. Call sites keep their own persisted counts. |

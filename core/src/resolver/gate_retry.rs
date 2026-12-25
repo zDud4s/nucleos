@@ -68,6 +68,16 @@ async fn run_project_gate(request: GateRequest) -> GateOutcome {
     let project_root = std::path::PathBuf::from(repo.root());
     // A merge is gated over what it changed (`merge_scope`); a parent's checkout keeps the full gate.
     let command = super::merge_scope::command_for(&request.worktree, &project_root, &command).await;
+    // `resolver.gate_mode` "changed-sources" (the default): a merge that changed no sources is not
+    // gated, and the gate of one that did leaves clippy out. Other values gate as always.
+    let command = if super::merge_scope::changed_sources_mode(rules.resolver_gate_mode.as_deref()) {
+        if super::merge_scope::merge_is_docs_only(&request.worktree).await == Some(true) {
+            return GateOutcome::Passed;
+        }
+        super::merge_scope::without_clippy(&command)
+    } else {
+        command
+    };
     crate::verify::runs::timed_gate(
         Some(&request.pool),
         crate::verify::runs::GateContext {

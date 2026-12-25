@@ -315,6 +315,14 @@ pub(crate) fn is_infra_findings(findings: &str) -> bool {
     }
 }
 
+/// Whether a branch's red gate is an `infra_red` (spec 4.1): [`is_infra_findings`], or every
+/// failure line carries an infra signature (`infra_red::split`), which also counts a panic whose
+/// message is a pool timeout. Only the tree retry asks this; the verify replay keeps the stricter
+/// [`is_infra_findings`], under which a diagnosed red is still replayed.
+pub(super) fn is_infra_red(findings: &str) -> bool {
+    is_infra_findings(findings) || super::infra_red::split(findings).is_all_infra()
+}
+
 /// What the driver does with a red branch whose findings may be infrastructure.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum InfraRed {
@@ -335,7 +343,7 @@ pub(super) fn infra_red_step(
     extra: &mut BTreeMap<String, Value>,
     findings: &str,
 ) -> InfraRed {
-    if !is_infra_findings(findings) {
+    if !is_infra_red(findings) {
         return InfraRed::Real;
     }
     let get = |extra: &BTreeMap<String, Value>, key: &str| {
@@ -343,8 +351,21 @@ pub(super) fn infra_red_step(
     };
     let waits = get(extra, GATE_LOAD_WAITS);
     let waited = get(extra, GATE_LOAD_WAITED_SECS);
-    match load_step_for(findings, waits, waited) {
+    let reruns = get(extra, super::infra_red::INFRA_RED_RETRIES);
+    // The rerun allowance counts faults only: a capacity wait is waited out, never capped.
+    let step = if !is_capacity_wait(findings) && reruns >= super::infra_red::INFRA_RETRIES {
+        LoadStep::CapReached
+    } else {
+        load_step_for(findings, waits, waited)
+    };
+    match step {
         LoadStep::Wait(delay) => {
+            extra.insert(
+                super::infra_red::INFRA_RED_RETRIES.to_owned(),
+                json!(reruns + 1),
+            );
+            // The next gate re-runs only the failed tests, one at a time.
+            extra.insert(super::infra_red::SERIAL_RERUN.to_owned(), json!(true));
             let until = Utc::now()
                 + chrono::Duration::from_std(delay)
                     .unwrap_or_else(|_| chrono::Duration::minutes(10));
@@ -382,6 +403,8 @@ pub(super) fn unmeasured_gate_wait(limits: &AutonomyLimits, retries: i64) -> Dur
 }
 
 fn clear_load_wait(extra: &mut BTreeMap<String, Value>) {
+    extra.remove(super::infra_red::INFRA_RED_RETRIES);
+    extra.remove(super::infra_red::SERIAL_RERUN);
     extra.remove(GATE_LOAD_WAITS);
     extra.remove(GATE_BACKOFF_UNTIL);
     extra.remove(GATE_LOAD_REASON);
@@ -633,7 +656,7 @@ pub(super) async fn apply_gate_answer(
             // and wiping it here would let the same red repeat for ever.
             let infra_red = matches!(
                 &answer,
-                Ok(GateVerdict::Red { summary }) if is_infra_findings(summary)
+                Ok(GateVerdict::Red { summary }) if is_infra_red(summary)
             );
             if !infra_red {
                 clear_load_wait(&mut held.extra);

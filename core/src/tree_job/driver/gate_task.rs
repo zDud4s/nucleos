@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::sync::{Mutex as StdMutex, OnceLock};
 
 use super::super::decisions;
+use super::super::gate_queue::{self, acquire, classify};
 use super::super::http::job_lock;
 use super::{AppState, GateFn, GateVerdict, NotMeasured};
 
@@ -46,12 +47,23 @@ pub(super) fn spawn_gate(state: &AppState, gate: &GateFn, job_id: &str, branch: 
         return;
     }
     let guard = GateGuard(key);
-    let future = gate(job_id.to_owned(), branch.to_owned());
+    let gate = gate.clone();
     let state = state.clone();
     let (job_id, branch) = (job_id.to_owned(), branch.to_owned());
     tokio::spawn(async move {
         let _guard = guard;
-        let verdict = future.await;
+        // Ask the queue for a turn first (spec gates-sob-carga §4.2): while waiting, the branch
+        // is `waiting_gate` and the gate future is not built, so no bash/heavy.py is alive.
+        let class = match super::super::store::load(&state.pool, &job_id).await {
+            Ok(Some(job)) => classify(
+                job.feature_branch.as_deref().unwrap_or_default(),
+                &job.goal,
+                &branch,
+            ),
+            _ => gate_queue::GateClass::Owner,
+        };
+        let _permit = acquire((job_id.clone(), branch.clone()), class).await;
+        let verdict = gate(job_id.clone(), branch.clone()).await;
         record_verdict(&state, &job_id, &branch, verdict).await;
     });
 }

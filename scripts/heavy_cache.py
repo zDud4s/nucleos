@@ -53,6 +53,10 @@ from pathlib import Path
 # its re-verifications, short enough that a toolchain/dependency drift cannot hide for a day.
 TTL_S = 12 * 3600
 MAX_ENTRIES = 300
+# A red verdict (G6) is a shorter statement than a green one: a flaky test or a full disk would
+# otherwise stay red for half a day. 2 h spans a fix loop; anything changed in the tree misses.
+RED_TTL_S = 2 * 3600
+INFRA_CODES = frozenset({75, 76})  # the broker's own "nothing was measured" exits
 TAIL_LINES = 40
 TAIL_CHARS = 6000
 _KEEP_SEGMENTS = 600
@@ -479,11 +483,43 @@ def _load(directory: Path, key: str) -> dict | None:
     return rec
 
 
-def _drop(directory: Path, key: str) -> None:
+def skip_known_red(environ=None) -> bool:
+    """Flag `gates.skip_known_red` (default on in gates); `NUCLEOS_GATES_SKIP_KNOWN_RED=0` turns
+    it off. Only a gate's runs take part: scripts/gates.sh exports NUCLEOS_HEAVY_KNOWN_RED=1, so a
+    plain agent run keeps narrowing to its failed tests (heavy_failfirst) instead of replaying."""
+    env = environ if environ is not None else os.environ
+    return (env.get("NUCLEOS_HEAVY_KNOWN_RED") == "1"
+            and env.get("NUCLEOS_GATES_SKIP_KNOWN_RED") != "0")
+
+
+def red_code(code: int) -> bool:
+    """An exit that says something about the code: a plain failure. Not a signal or a timeout
+    (>= 124) and not the broker's own infrastructure exits (75/76)."""
+    return 0 < code < 124 and code not in INFRA_CODES
+
+
+def _red_path(directory: Path, key: str) -> Path:
+    return _dir(directory) / f"red-{key}.json"
+
+
+def _load_red(directory: Path, key: str) -> dict | None:
     try:
-        _entry_path(directory, key).unlink()
-    except OSError:
-        pass
+        rec = json.loads(_red_path(directory, key).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(rec, dict) or not red_code(int(rec.get("exit") or 0)):
+        return None
+    if time.time() - float(rec.get("ts") or 0) > RED_TTL_S:
+        return None
+    return rec
+
+
+def _drop(directory: Path, key: str) -> None:
+    for p in (_entry_path(directory, key), _red_path(directory, key)):
+        try:
+            p.unlink()
+        except OSError:
+            pass
 
 
 def _prune(directory: Path) -> None:
@@ -531,6 +567,8 @@ class Plan:
 
     def __init__(self, directory, cwd, argv, err, out) -> None:
         self.directory, self.cwd, self.argv, self.err, self.out = directory, cwd, argv, err, out
+        self.environ = None  # the lookup's env (None: os.environ), reused by `finish`
+        self.red_stored = False  # a full failure was remembered as a known-red verdict (G6)
         self.hit: dict | None = None
         self.state: str | None = None
         self.head: str = ""
@@ -558,6 +596,10 @@ class Plan:
         rec = self.hit or {}
         when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(rec.get("ts") or 0)))
         age = int(max(0, time.time() - float(rec.get("ts") or 0)) // 60)
+        code = int(rec.get("exit") or 0)
+        if code != 0:
+            self._replay_red(rec, code, when, age)
+            return
         self.say(f"CACHED result, nothing ran: this exact command exited 0 at {when} ({age} min "
                  f"ago) on the identical source state (tree {str(self.state)[:12]}). Force a run "
                  "with NUCLEOS_HEAVY_FORCE=1 (or turn the cache off with NUCLEOS_HEAVY_CACHE=0).")
@@ -572,6 +614,26 @@ class Plan:
         except Exception:
             pass
 
+    def _replay_red(self, rec: dict, code: int, when: str, age: int) -> None:
+        """G6: the stored red verdict of this exact source state. Nothing runs; the caller gets
+        the recorded exit code (the broker calls `replay` before any queue, token or lock, so
+        leaving through SystemExit here holds nothing)."""
+        self.say(f"KNOWN RED, nothing ran: this exact command exited {code} at {when} ({age} min "
+                 f"ago) on the identical source state (tree {str(self.state)[:12]}). Change the "
+                 "source, or force a run with NUCLEOS_HEAVY_FORCE=1 (or "
+                 "NUCLEOS_GATES_SKIP_KNOWN_RED=0).")
+        tail = rec.get("tail") or ""
+        try:
+            if tail:
+                self.err.write("heavy: cache: --- tail of the recorded output ---\n")
+                self.out.write(tail + "\n")
+                self.out.flush()
+                self.err.write("heavy: cache: --- end of recorded output ---\n")
+            self.err.flush()
+        except Exception:
+            pass
+        raise SystemExit(code)
+
     def log_fields(self) -> dict:
         """Fields for this command's log.jsonl row (empty outside the cache family)."""
         if self.outcome is None:
@@ -583,9 +645,27 @@ class Plan:
             out["toolchain_fp_ms"] = round(self.fp_ms, 2)
         if self.store_outcome:
             out["cache_store"] = self.store_outcome
+        if self.red_stored:
+            out["cache_red"] = "stored"
         if self.hit is not None and self.hit.get("run_s") is not None:
             out["cache_saved_s"] = round(float(self.hit["run_s"]), 3)
         return out
+
+    def _store_red(self, code: int, run_s: float | None) -> None:
+        """G6: remember a full failure under the key, only if the tree is still the one it ran on."""
+        now = source_state(self.cwd)
+        if now is None or now[0] != self.state:
+            return
+        p = _red_path(self.directory, self.key)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({
+            "worktree": os.path.realpath(self.cwd), "argv": normalize(self.argv),
+            "tree": self.state, "head": self.head, "exit": code, "ts": time.time(),
+            "tail": _tail(self._segs), "run_s": run_s}), encoding="utf-8")
+        os.replace(tmp, p)
+        _prune(self.directory)
+        self.red_stored = True
 
     def finish(self, code: int, *, narrowed: bool = False, interrupted: bool = False,
                run_s: float | None = None) -> None:
@@ -597,9 +677,13 @@ class Plan:
                 _drop(self.directory, self.key)
                 if self.store:
                     self.store_outcome = "store_skip_fail"
+                    if (code != 0 and not narrowed and skip_known_red(self.environ)
+                            and red_code(code)):
+                        self._store_red(code, run_s)
                 return
             if not self.store:
                 return
+            _drop(self.directory, self.key)  # a green run retires an older red of the key
             now = source_state(self.cwd)
             if now is None or now[0] != self.state:
                 self.say("the source changed while the command ran: the result is not cached")
@@ -618,6 +702,7 @@ def prepare(argv: list[str], directory: Path, cwd: str, environ=None, err=None, 
     err = err if err is not None else sys.stderr
     out = out if out is not None else sys.stdout
     plan = Plan(directory, cwd, argv, err, out)
+    plan.environ = environ
     try:
         if disabled(environ) or not in_family(argv):
             return plan
@@ -652,6 +737,11 @@ def prepare(argv: list[str], directory: Path, cwd: str, environ=None, err=None, 
             if forced(environ):
                 plan.outcome = "skip_forced"
                 return plan
+            if skip_known_red(environ):
+                red = _load_red(directory, plan.key)
+                if red is not None:  # same source state, same red: before failed-first narrowing
+                    plan.hit, plan.outcome = red, "hit_red"
+                    return plan
             if _failfirst_pending(directory, cwd, argv):
                 plan.outcome = "skip_failfirst"
                 return plan

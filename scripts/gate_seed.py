@@ -17,7 +17,8 @@ Donors: warm siblings and the heavy.py pool dirs (NUCLEOS_HEAVY_TD_ROOT / NUCLEO
 holds the wanted kind's artifacts wins over a more recent one that does not. Among equal coverage the
 master checkout's warm dir wins over a more recent sibling (its deps follow master's Cargo.lock, which
 most worktrees share); otherwise the most recent candidate wins.
-Env:   NUCLEOS_GATE_SEED=0 disables.
+Env:   NUCLEOS_GATE_SEED=0 disables. The master preference is flag gates.seed_target_from_master
+       (default on; NUCLEOS_GATES_SEED_TARGET_FROM_MASTER=0 off).
 """
 import hashlib
 import os
@@ -121,6 +122,12 @@ def pool_dirs(env):
         return []
 
 
+def seed_from_master(env):
+    """Flag `gates.seed_target_from_master` (default on): `NUCLEOS_GATES_SEED_TARGET_FROM_MASTER=0`
+    turns the master preference off."""
+    return env.get("NUCLEOS_GATES_SEED_TARGET_FROM_MASTER") != "0"
+
+
 def warm_id(worktree):
     """The warm dir name of a worktree path, as `nucleos-base/src/warm.rs::worktree_id` computes it:
     first 16 hex of sha256 of the lexical, lowercased path ('/'-separated, no `//?/`, no trailing '/')."""
@@ -182,7 +189,7 @@ def find_donor(target_dir, now, kinds=("check",), env=os.environ, with_reason=Fa
     except OSError:
         pass
     cands += pool_dirs(env)
-    master = os.path.normcase(os.path.abspath(master)) if master else None
+    master = os.path.normcase(os.path.abspath(master)) if master and seed_from_master(env) else None
     ranked, busy, uncovered = [], 0, 0
     for cand in cands:
         fp = os.path.join(cand, "debug", ".fingerprint")

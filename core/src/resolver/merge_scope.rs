@@ -92,9 +92,115 @@ pub(super) async fn command_for(worktree: &Path, project_root: &Path, command: &
     scoped_command(command, &base).unwrap_or_else(|| command.to_owned())
 }
 
+/// `resolver.gate_mode` value that gates only merges that changed sources, without clippy.
+pub(super) const MODE_CHANGED_SOURCES: &str = "changed-sources";
+/// Environment variable `gates.sh` reads to leave its clippy step out.
+const SKIP_CLIPPY_VAR: &str = "NUCLEOS_GATE_SKIP_CLIPPY";
+
+/// Whether the resolver gates by what the merge changed. Absent is the default `changed-sources`;
+/// any other value keeps the old behaviour (always gate, clippy included).
+pub(super) fn changed_sources_mode(mode: Option<&str>) -> bool {
+    mode.is_none_or(|mode| mode.trim() == MODE_CHANGED_SOURCES)
+}
+
+/// `command` with clippy left out of the gate.
+pub(super) fn without_clippy(command: &str) -> String {
+    if command.contains(SKIP_CLIPPY_VAR) {
+        return command.to_owned();
+    }
+    format!("{SKIP_CLIPPY_VAR}=1 {command}")
+}
+
+/// Whether `path` is documentation: it can not change what the code does.
+pub(super) fn is_doc_path(path: &str) -> bool {
+    let lower = path.trim().replace('\\', "/").to_ascii_lowercase();
+    lower.starts_with("docs/")
+        || [".md", ".mdx", ".txt", ".rst"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+}
+
+/// Whether every changed path is documentation. An empty list counts: nothing changed sources.
+pub(super) fn docs_only<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
+    paths
+        .into_iter()
+        .filter(|path| !path.trim().is_empty())
+        .all(is_doc_path)
+}
+
+/// `Some(true)` when the worktree's HEAD is a two-parent merge that changed no sources,
+/// `Some(false)` when it changed some, `None` when that can not be told (not a merge, git failed):
+/// the caller then gates.
+pub(super) async fn merge_is_docs_only(worktree: &Path) -> Option<bool> {
+    let base = merge_base_of_parents(worktree).await?;
+    let changed = git_out(worktree, &["diff", "--name-only", &base, "HEAD"]).await;
+    Some(docs_only(changed.as_deref().unwrap_or("").lines()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_flag_defaults_to_changed_sources_and_anything_else_gates_as_before() {
+        assert!(changed_sources_mode(None));
+        assert!(changed_sources_mode(Some("changed-sources")));
+        assert!(!changed_sources_mode(Some("always")));
+        assert!(!changed_sources_mode(Some("")));
+    }
+
+    #[test]
+    fn clippy_is_left_out_once() {
+        assert_eq!(
+            without_clippy("bash scripts/gates.sh"),
+            "NUCLEOS_GATE_SKIP_CLIPPY=1 bash scripts/gates.sh"
+        );
+        let already = "NUCLEOS_GATE_SKIP_CLIPPY=1 bash scripts/gates.sh";
+        assert_eq!(without_clippy(already), already);
+    }
+
+    #[test]
+    fn docs_are_not_sources() {
+        assert!(docs_only(["README.md", "docs/a/b.png", "notes.TXT"]));
+        assert!(docs_only([]));
+        assert!(docs_only(["", "  "]));
+        assert!(!docs_only(["README.md", "core/src/lib.rs"]));
+        assert!(!docs_only(["scripts/gates.sh"]));
+        assert!(!is_doc_path("core/docs.rs"));
+    }
+
+    #[tokio::test]
+    async fn a_merge_is_docs_only_by_what_the_two_sides_brought() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path();
+        git(path, &["init", "-q", "-b", "main"]).await;
+        std::fs::write(path.join("a.txt"), "a").unwrap();
+        git(path, &["add", "."]).await;
+        git(path, &["commit", "-q", "-m", "base"]).await;
+        assert_eq!(merge_is_docs_only(path).await, None, "not a merge");
+
+        git(path, &["checkout", "-q", "-b", "side"]).await;
+        std::fs::write(path.join("b.md"), "b").unwrap();
+        git(path, &["add", "."]).await;
+        git(path, &["commit", "-q", "-m", "side"]).await;
+        git(path, &["checkout", "-q", "main"]).await;
+        std::fs::write(path.join("c.md"), "c").unwrap();
+        git(path, &["add", "."]).await;
+        git(path, &["commit", "-q", "-m", "main"]).await;
+        git(path, &["merge", "-q", "--no-ff", "-m", "merge", "side"]).await;
+        assert_eq!(merge_is_docs_only(path).await, Some(true));
+
+        git(path, &["checkout", "-q", "-b", "code"]).await;
+        std::fs::write(path.join("lib.rs"), "x").unwrap();
+        git(path, &["add", "."]).await;
+        git(path, &["commit", "-q", "-m", "code"]).await;
+        git(path, &["checkout", "-q", "main"]).await;
+        std::fs::write(path.join("d.md"), "d").unwrap();
+        git(path, &["add", "."]).await;
+        git(path, &["commit", "-q", "-m", "main2"]).await;
+        git(path, &["merge", "-q", "--no-ff", "-m", "merge2", "code"]).await;
+        assert_eq!(merge_is_docs_only(path).await, Some(false));
+    }
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 

@@ -41,5 +41,6 @@ pub(super) fn fix_suffix(findings: &str) -> String {
     } else {
         suffix.push_str("Fix them, then finish the node again.");
     }
+    suffix.push_str(&super::infra_red::report_section(findings));
     suffix
 }

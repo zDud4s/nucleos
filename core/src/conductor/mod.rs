@@ -6,5 +6,6 @@ pub mod depth;
 pub mod http;
 pub mod liveness;
 pub mod resume;
+pub mod single;
 pub mod sweep;
 mod unresolved;

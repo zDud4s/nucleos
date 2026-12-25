@@ -416,6 +416,14 @@
       },
       "type": "array"
     },
+    "resolver_gate_mode": {
+      "default": null,
+      "description": "How the conflict resolver gates a finished resolution (`resolver.gate_mode`).\n\n**Absent means `changed-sources`**: the merge is gated only when it changed sources (a\ndocs-only merge skips the gate) and the gate leaves clippy out (`NUCLEOS_GATE_SKIP_CLIPPY`).\nAny other value keeps the old behaviour: always gate, clippy included.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "revert_on_red": {
       "default": false,
       "description": "Whether the daemon reverts a merge the post-merge gate bisected to a confirmed culprit\nOff by default — a project that says nothing behaves exactly as\nbefore this key existed. The post-merge worker reads it only when `gate_after_land` is on as\nwell, since without that gate there is no culprit. Turning it on is the owner's decision\n(F3-8); nothing in the daemon sets it.",

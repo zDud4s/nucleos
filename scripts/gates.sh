@@ -361,8 +361,10 @@ run() {
 #                               Passed as `--target-dir`, NOT as CARGO_TARGET_DIR: cargo hands its
 #                               environment to rustc and sccache hashes every CARGO_* variable into
 #                               its key, so a per-worktree path in the env means ~0% hits across
-#                               worktrees (see scripts/heavy.py `with_target_dir`).
-#   NUCLEOS_GATE_JOBS           cargo `-j` (build parallelism).
+#                               worktrees (see scripts/heavy.py `with_target_dir`). Ignored on a
+#                               tree branch: the pool slot is used instead (gate_use_target_pool).
+#   NUCLEOS_GATES_USE_TARGET_POOL `0`/`false` keeps NUCLEOS_TARGET_DIR on tree branches too (G4).
+#   NUCLEOS_GATE_JOBS          cargo `-j` (build parallelism).
 #   NUCLEOS_GATE_TEST_THREADS   `--test-threads` for nextest / the libtest binaries.
 #   NUCLEOS_GATE_NO_FAIL_FAST   `1` (the daemon, on tree branch gates and fix-loop re-gates) reports
 #                               many failures in one gate: nextest core steps run with
@@ -376,6 +378,8 @@ run() {
 #   NUCLEOS_GATE_SKIP_CLIPPY    `1` skips the `core: clippy` step. Only the verify executor sets it,
 #                               on a test unit whose check unit passed for the same tree
 #                               (core/src/verify/skip_clippy.rs); every other caller keeps clippy.
+#   NUCLEOS_GATE_WIRING_INLINE  `0`/`false` restores the separate `core: invariants` test_wiring
+#                               pre-step (a second build); default folds it into `core: test` (G9).
 # gate_build_args [kinds] (comma list of check|build|test, default check) picks the seed donor's kind;
 # it sets `gate_args` (flags for a compiling subcommand), gate_threads sets `gate_tt`.
 # gate_seed_target: a cold warm target dir (no `debug/` yet) gets the registry crates' fingerprints
@@ -392,10 +396,28 @@ gate_seed_target() {
   return 0
 }
 
+# gate_use_target_pool: a gate on a tree branch (`tree/...`) names no target dir, so heavy.py leases
+# it one of the pool's NUCLEOS_HEAVY_TARGET_SLOTS dirs by affinity (the slot this worktree built in
+# last, so it stays warm) instead of a cold per-tree `warm/<hash>` dir (spec gates-sob-carga G4).
+# NUCLEOS_GATES_USE_TARGET_POOL=0/false keeps NUCLEOS_TARGET_DIR; NUCLEOS_GATE_BRANCH overrides the
+# branch git reports (tests).
+gate_use_target_pool() {
+  case "${NUCLEOS_GATES_USE_TARGET_POOL:-1}" in 0|false) return 1 ;; esac
+  local b="${NUCLEOS_GATE_BRANCH:-}"
+  [ -n "$b" ] || b="$(git symbolic-ref --short -q HEAD 2>/dev/null || true)"
+  case "$b" in tree/*) return 0 ;; esac
+  return 1
+}
+
 gate_build_args() {
   gate_args=()
-  gate_seed_target "${1:-}"
-  [ -n "${NUCLEOS_TARGET_DIR:-}" ] && gate_args+=(--target-dir "$NUCLEOS_TARGET_DIR")
+  if gate_use_target_pool; then
+    [ -n "${gate_pool_said:-}" ] || echo "core: target dir from the heavy.py pool (tree branch, G4)"
+    gate_pool_said=1
+  else
+    gate_seed_target "${1:-}"
+    [ -n "${NUCLEOS_TARGET_DIR:-}" ] && gate_args+=(--target-dir "$NUCLEOS_TARGET_DIR")
+  fi
   [ -n "${NUCLEOS_GATE_JOBS:-}" ] && gate_args+=(-j "$NUCLEOS_GATE_JOBS")
   return 0
 }
@@ -448,6 +470,39 @@ slow_tests() {
   { mkdir -p "$logs" && printf '%s\n' "$slow" > "$path"; } 2>/dev/null || path="(not saved)"
   printf 'slow tests (over the slow-timeout period), %s in all, full list %s:\n' "$(printf '%s\n' "$slow" | wc -l)" "$path"
   printf '%s\n' "$slow" | head -n 15
+}
+
+gate_core_tests() {
+  # gate_core_tests <nextest|libtest>: the `core: invariants` and `core: test` steps.
+  # NUCLEOS_GATE_WIRING_INLINE (gates.wiring_inline, default on; `0`/`false`/`no`/`off` turns it
+  # off): the test_wiring::* guards already run inside the full test run (nucleos-daemon is in every
+  # gate package set), so the separate pre-step is dropped and the tree builds once, not twice.
+  local inline=1
+  case "${NUCLEOS_GATE_WIRING_INLINE:-1}" in 0|false|no|off) inline=0 ;; esac
+  if [ "$1" = nextest ]; then
+    if [ "${NUCLEOS_GATE_NO_FAIL_FAST:-}" != 1 ]; then gate_ff=--max-fail=1
+    else
+      case "${NUCLEOS_GATE_MAX_FAIL:-50}" in
+        all|0) gate_ff=--no-fail-fast ;;
+        *[!0-9]*|"") gate_ff=--max-fail=50 ;;
+        *) gate_ff="--max-fail=${NUCLEOS_GATE_MAX_FAIL:-50}" ;;
+      esac
+    fi
+    [ "$inline" = 1 ] || run "core: invariants" . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} -p nucleos-daemon "$gate_ff" -E 'test(/^test_wiring::/)' ${gate_tt[@]+"${gate_tt[@]}"}
+    # A filter that matches no test in the selected crates leaves nextest with "no tests to run" and a
+    # non-zero exit, on purpose: a filtered gate must not pass by running nothing.
+    gate_expr=()
+    [ -n "$gate_filter" ] && gate_expr=(-E "$gate_filter")
+    run "core: test"   . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} ${gate_pkgs[@]+"${gate_pkgs[@]}"} "$gate_ff" ${gate_expr[@]+"${gate_expr[@]}"} ${gate_tt[@]+"${gate_tt[@]}"}
+  else
+    # libtest has no filter expressions: the selected crates run whole, a superset of the filter.
+    [ -n "$gate_filter" ] && echo "core: no cargo-nextest, so the filter is ignored and the selected crates run whole"
+    # Unset, no flag: cargo's own fail-fast. The flag goes before `gate_tt`, which opens `--`.
+    gate_ff_lt=()
+    [ "${NUCLEOS_GATE_NO_FAIL_FAST:-}" = 1 ] && gate_ff_lt=(--no-fail-fast)
+    [ "$inline" = 1 ] || run "core: invariants" . cargo test ${gate_args[@]+"${gate_args[@]}"} -p nucleos-daemon ${gate_ff_lt[@]+"${gate_ff_lt[@]}"} test_wiring:: ${gate_tt[@]+"${gate_tt[@]}"}
+    run "core: test"   . cargo test ${gate_args[@]+"${gate_args[@]}"} ${gate_pkgs[@]+"${gate_pkgs[@]}"} ${gate_ff_lt[@]+"${gate_ff_lt[@]}"} ${gate_tt[@]+"${gate_tt[@]}"}
+  fi
 }
 
 kept_lines() {
@@ -916,6 +971,12 @@ if [ -z "${NUCLEOS_HEAVY_FULL+x}" ]; then
   esac
 fi
 
+# G6 (gates.skip_known_red): the gate's own broker runs replay a known red of an unchanged tree
+# instead of re-running it (scripts/heavy_cache.py). Only gates opt in: a NUCLEOS_HEAVY_* name, so a
+# broker test under the gate, which strips those from its env, keeps the plain broker behaviour.
+# NUCLEOS_GATES_SKIP_KNOWN_RED=0 turns it off.
+export NUCLEOS_HEAVY_KNOWN_RED=1
+
 target="${1:-all}"
 case "$target" in
   core|sidecars|shell|tauri|hooks|security|broker|sandbox|all) ;;
@@ -1089,29 +1150,10 @@ if [ "$target" = core ] || [ "$target" = all ]; then
   esac
   if cargo nextest --version >/dev/null 2>&1; then
     gate_threads nextest
-    if [ "${NUCLEOS_GATE_NO_FAIL_FAST:-}" != 1 ]; then gate_ff=--max-fail=1
-    else
-      case "${NUCLEOS_GATE_MAX_FAIL:-50}" in
-        all|0) gate_ff=--no-fail-fast ;;
-        *[!0-9]*|"") gate_ff=--max-fail=50 ;;
-        *) gate_ff="--max-fail=${NUCLEOS_GATE_MAX_FAIL:-50}" ;;
-      esac
-    fi
-    run "core: invariants" . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} -p nucleos-daemon "$gate_ff" -E 'test(/^test_wiring::/)' ${gate_tt[@]+"${gate_tt[@]}"}
-    # A filter that matches no test in the selected crates leaves nextest with "no tests to run" and a
-    # non-zero exit, on purpose: a filtered gate must not pass by running nothing.
-    gate_expr=()
-    [ -n "$gate_filter" ] && gate_expr=(-E "$gate_filter")
-    run "core: test"   . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} ${gate_pkgs[@]+"${gate_pkgs[@]}"} "$gate_ff" ${gate_expr[@]+"${gate_expr[@]}"} ${gate_tt[@]+"${gate_tt[@]}"}
+    gate_core_tests nextest
   else
     gate_threads libtest
-    # libtest has no filter expressions: the selected crates run whole, a superset of the filter.
-    [ -n "$gate_filter" ] && echo "core: no cargo-nextest, so the filter is ignored and the selected crates run whole"
-    # Unset, no flag: cargo's own fail-fast. The flag goes before `gate_tt`, which opens `--`.
-    gate_ff_lt=()
-    [ "${NUCLEOS_GATE_NO_FAIL_FAST:-}" = 1 ] && gate_ff_lt=(--no-fail-fast)
-    run "core: invariants" . cargo test ${gate_args[@]+"${gate_args[@]}"} -p nucleos-daemon ${gate_ff_lt[@]+"${gate_ff_lt[@]}"} test_wiring:: ${gate_tt[@]+"${gate_tt[@]}"}
-    run "core: test"   . cargo test ${gate_args[@]+"${gate_args[@]}"} ${gate_pkgs[@]+"${gate_pkgs[@]}"} ${gate_ff_lt[@]+"${gate_ff_lt[@]}"} ${gate_tt[@]+"${gate_tt[@]}"}
+    gate_core_tests libtest
   fi
 fi
 
@@ -1406,6 +1448,10 @@ if [ "$target" = broker ]; then
     # NUCLEOS_DEV_ANOMALIES=0: unittest does not load conftest.py, and a detached anomaly tick
     # spawned by a test's broker run writes into (and holds files open in) that test's temp dir.
     NUCLEOS_HEAVY_LOCAL=1 NUCLEOS_DEV_ANOMALIES=0 run "broker: tests" . "$py" scripts/heavy_tests/run_bounded.py -s scripts/heavy_tests -p 'test_*.py'
+    # G6 (known red replayed per source state) lives in heavy_cache.py; its tests sit in
+    # test-gate-seed.py (hooks: "gates: warm seed"), outside the discovery above, so a change to
+    # heavy_cache.py alone still runs them here.
+    NUCLEOS_HEAVY_LOCAL=1 NUCLEOS_DEV_ANOMALIES=0 run "broker: red verdict" . "$py" scripts/test-gate-seed.py RedVerdictTests
   fi
 fi
 

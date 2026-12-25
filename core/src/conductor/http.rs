@@ -25,12 +25,36 @@ struct ResumeRequest {
     cwd: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct RegisterRequest {
+    session_id: String,
+    project: Option<String>,
+}
+
 /// Routes supplied to the daemon's protected router.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/conductor/feed", post(post_feed))
         .route("/conductor/resume", post(post_resume))
         .route("/conductor/liveness", get(get_liveness))
+        .route("/conductor/register", post(post_register))
+}
+
+/// Registers a conductor session of a project and answers the other conductors of it active in
+/// the last 30 minutes (`others`), from which the hook warns. Never refuses a second conductor.
+async fn post_register(Json(request): Json<RegisterRequest>) -> Result<Json<Value>, StatusCode> {
+    let project = request
+        .project
+        .as_deref()
+        .map(crate::conductor::single::project_key)
+        .filter(|key| !key.is_empty())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    if request.session_id.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let others =
+        crate::conductor::single::registry().register(&project, &request.session_id, Utc::now());
+    Ok(Json(json!({ "others": others })))
 }
 
 async fn post_resume(
@@ -248,6 +272,41 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body:?}");
         assert_eq!(body["chat_id"], json!(chat));
         assert_eq!(recorder.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn register_route_answers_the_other_conductor_of_the_project() {
+        let state = state().await;
+        let project = "C:/register-route-test/state";
+
+        let (status, first) = request(
+            &app(&state),
+            "POST",
+            "/conductor/register",
+            json!({ "session_id": "route-s1", "project": project }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{first:?}");
+        assert_eq!(first["others"], json!([]));
+
+        let (status, second) = request(
+            &app(&state),
+            "POST",
+            "/conductor/register",
+            json!({ "session_id": "route-s2", "project": "c:\\register-route-test\\state\\" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{second:?}");
+        assert_eq!(second["others"], json!(["route-s1"]));
+
+        let (status, _) = request(
+            &app(&state),
+            "POST",
+            "/conductor/register",
+            json!({ "session_id": "route-s3" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

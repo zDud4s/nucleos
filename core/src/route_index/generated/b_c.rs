@@ -859,6 +859,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "POST",
+        path: "/conductor/register",
+        purpose: "Post register.",
+        body: Body::Shapeless("RegisterRequest"),
+        handler: "post_register",
+    },
+    RouteEntry {
+        method: "POST",
         path: "/conductor/resume",
         purpose: "Post resume.",
         body: Body::Shapeless("ResumeRequest"),

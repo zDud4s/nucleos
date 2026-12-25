@@ -698,7 +698,8 @@ mod tests {
 
         scan(&pool, at()).await.unwrap();
 
-        // scan order between trees with equal `updated_at` is unspecified
+        // `scan` walks the trees newest first and the two seeds can tie on `updated_at`, so the
+        // order the wakes were written in is not part of what this test is about.
         let mut keys: Vec<String> = rows(&pool).await.into_iter().map(|r| r.1).collect();
         keys.sort();
         assert_eq!(keys, ["abandoned", "held"]);

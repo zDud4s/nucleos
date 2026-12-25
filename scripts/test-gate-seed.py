@@ -1,19 +1,38 @@
 #!/usr/bin/env python3
-"""Cover `scripts/gate_seed.py`: seeding a cold gate target dir from a warm sibling.
+"""Cover the gate target dirs and verdicts of spec gates-sob-carga:
 
-Fake donor trees in a temp dir only; nothing is built.
+- G7 `scripts/gate_seed.py`: seeding a cold gate target dir from master's warm dir or a sibling.
+- G4 `scripts/gates.sh` `gate_build_args`: a tree branch names no `--target-dir`, so heavy.py
+  leases it a pool slot (TargetPoolTests, under a POSIX bash; `GIT_BASH` overrides the search).
+- G6 `scripts/heavy_cache.py`: a red verdict stored per source state and replayed
+  (RedVerdictTests; the broker gate runs that class alone).
 
-Run:  python scripts/test-gate-seed.py
+Fake donor trees and temp repos only; nothing is built.
+
+Run:  python scripts/test-gate-seed.py [TestClass]
 """
+import importlib.util
+import io
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE / "heavy_tests"))
 import gate_seed  # noqa: E402
+import heavy_cache as hc  # noqa: E402
+import test_heavy_fingerprint as fp  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location("gates_summary", HERE / "test-gates-summary.py")
+_summary = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_summary)  # only defines helpers; its tests run under __main__ only
 
 OLD = 3600.0  # an hour: past the busy window, inside the staleness one
 
@@ -222,6 +241,20 @@ class MasterDonorTests(unittest.TestCase):
         make_donor(self.warm, "newer", age=3600)
         self.assertEqual(self.find(), str(self.master))
 
+    def test_master_preference_off_keeps_the_most_recent(self):
+        make_donor(self.warm, self.master.parent.name, age=7200)
+        make_donor(self.warm, "newer", age=3600)
+        self.env["NUCLEOS_GATES_SEED_TARGET_FROM_MASTER"] = "0"
+        self.assertEqual(self.find(), str(self.warm / "newer" / "target"))
+
+    def test_main_seeds_a_tree_target_from_the_master_warm_dir(self):
+        make_donor(self.warm, self.master.parent.name, age=7200)
+        make_donor(self.warm, "newer", age=3600)
+        touch(self.master / "debug" / "deps" / "libmaster_only-1111.rlib", 7200)
+        with mock.patch.object(gate_seed, "master_target", return_value=str(self.master)):
+            gate_seed.main(["gate_seed.py", str(self.target), "build"], env=self.env)
+        self.assertTrue((self.target / "debug" / "deps" / "libmaster_only-1111.rlib").is_file())
+
     def test_fallback_when_master_missing(self):
         make_donor(self.warm, "older", age=7200)
         make_donor(self.warm, "newer", age=3600)
@@ -278,6 +311,134 @@ class NativePathTests(unittest.TestCase):
 
     def test_not_windows_unchanged(self):
         self.assertEqual(gate_seed.native_path("/c/Users/x", windows=False), "/c/Users/x")
+
+
+POOL_SCRIPT = r"""
+source "$1"
+gate_build_args check
+echo "ARGS|${gate_args[*]}"
+"""
+
+
+def pool_args(**env) -> str:
+    """`gate_args` after the real gates.sh `gate_build_args` (sourced: no gate group runs)."""
+    base = {k: v for k, v in os.environ.items()
+            if not k.startswith(("NUCLEOS_GATE", "NUCLEOS_TARGET"))}
+    with tempfile.TemporaryDirectory() as work:
+        done = subprocess.run(
+            [_summary.BASH, "-c", POOL_SCRIPT, "t", _summary.GATES.as_posix()],
+            cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            env=dict(base, NUCLEOS_DEV_HOME=work, NUCLEOS_GATE_SEED="0",
+                     NUCLEOS_TARGET_DIR="/warm/abc", **env),
+            timeout=120,
+        )
+    out = done.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    assert done.returncode == 0, out
+    return next(line[5:] for line in out.splitlines() if line.startswith("ARGS|"))
+
+
+class TargetPoolTests(unittest.TestCase):
+    """G4: tree gates take a heavy.py pool slot instead of `warm/<hash>`."""
+
+    def test_tree_branch_names_no_target_dir(self):
+        self.assertNotIn("--target-dir", pool_args(NUCLEOS_GATE_BRANCH="tree/x/y"))
+
+    def test_tree_branch_keeps_jobs(self):
+        self.assertEqual(pool_args(NUCLEOS_GATE_BRANCH="tree/x/y", NUCLEOS_GATE_JOBS="3"), "-j 3")
+
+    def test_flag_off_keeps_warm_dir(self):
+        for off in ("0", "false"):
+            got = pool_args(NUCLEOS_GATE_BRANCH="tree/x/y", NUCLEOS_GATES_USE_TARGET_POOL=off)
+            self.assertEqual(got, "--target-dir /warm/abc")
+
+    def test_other_branches_keep_warm_dir(self):
+        for branch in ("master", "spec/s", "fix/ticket-1"):
+            self.assertEqual(pool_args(NUCLEOS_GATE_BRANCH=branch), "--target-dir /warm/abc")
+
+
+RED_ARGV = ["cargo", "test", "-p", "x"]
+
+
+class RedVerdictTests(unittest.TestCase):
+    """G6: drives `heavy_cache.prepare` / `Plan.finish` directly (no broker, no cargo): the plan
+    is what the broker consults before it queues anything, so "the plan hits" is "the run is
+    skipped"."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="heavy-red-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.state = self.tmp / "state"
+        self.repo = fp.make_repo(self.tmp / "wt")
+        self.env = {"PATH": "", "NUCLEOS_HEAVY_KNOWN_RED": "1"}  # what gates.sh exports
+
+    def plan(self, env=None, argv=RED_ARGV):
+        return hc.prepare(argv, self.state, str(self.repo), env or self.env,
+                          io.StringIO(), io.StringIO())
+
+    def fail(self, code: int = 1, env=None, **kw):
+        plan = self.plan(env)
+        self.assertIsNone(plan.hit)
+        plan.finish(code, **kw)
+        return plan
+
+    def test_a_failure_is_stored_and_the_same_state_replays_it(self) -> None:
+        plan = self.fail(1)
+        self.assertTrue(plan.red_stored)
+        again = self.plan()
+        self.assertIsNotNone(again.hit)
+        self.assertEqual(again.outcome, "hit_red")
+        with self.assertRaises(SystemExit) as cm:
+            again.replay()
+        self.assertEqual(cm.exception.code, 1)
+        self.assertIn("KNOWN RED", again.err.getvalue())
+
+    def test_changing_the_source_misses(self) -> None:
+        self.fail(1)
+        (self.repo / "new.txt").write_text("changed\n", encoding="utf-8")
+        self.assertIsNone(self.plan().hit)
+
+    def test_flag_off_neither_stores_nor_replays(self) -> None:
+        off = {**self.env, "NUCLEOS_GATES_SKIP_KNOWN_RED": "0"}
+        self.assertFalse(self.fail(1, env=off).red_stored)
+        self.assertIsNone(self.plan().hit)
+        self.fail(1)
+        self.assertIsNone(self.plan(off).hit)
+
+    def test_outside_a_gate_neither_stores_nor_replays(self) -> None:
+        plain = {"PATH": ""}  # no NUCLEOS_HEAVY_KNOWN_RED: failed-first narrowing keeps the rerun
+        self.assertFalse(self.fail(1, env=plain).red_stored)
+        self.assertIsNone(self.plan().hit)
+        self.fail(1)
+        self.assertIsNone(self.plan(plain).hit)
+
+    def test_gates_sh_opts_its_runs_in(self) -> None:
+        self.assertIn("export NUCLEOS_HEAVY_KNOWN_RED=1", _summary.GATES.read_text(encoding="utf-8"))
+
+    def test_infra_signal_and_narrowed_failures_are_not_verdicts(self) -> None:
+        for code in (75, 76, 124, 130, 137):
+            self.assertFalse(self.fail(code).red_stored, code)
+        self.assertFalse(self.fail(1, narrowed=True).red_stored)
+        self.assertFalse(self.fail(1, interrupted=True).red_stored)
+        self.assertIsNone(self.plan().hit)
+
+    def test_force_and_the_final_gate_run_anyway(self) -> None:
+        self.fail(1)
+        self.assertIsNone(self.plan({**self.env, "NUCLEOS_HEAVY_FORCE": "1"}).hit)
+        self.assertIsNone(self.plan({**self.env, "NUCLEOS_HEAVY_FULL": "1"}).hit)
+
+    def test_a_later_green_retires_the_red(self) -> None:
+        self.fail(1)
+        self.plan({**self.env, "NUCLEOS_HEAVY_FORCE": "1"}).finish(0)
+        hit = self.plan().hit
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["exit"], 0)
+
+    def test_an_expired_red_misses(self) -> None:
+        self.fail(1)
+        old = hc.RED_TTL_S
+        hc.RED_TTL_S = -1
+        self.addCleanup(setattr, hc, "RED_TTL_S", old)
+        self.assertIsNone(self.plan().hit)
 
 
 if __name__ == "__main__":

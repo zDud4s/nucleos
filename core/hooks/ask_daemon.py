@@ -1248,7 +1248,8 @@ def conductor_mode(state):
 
 def conductor_config(state):
     """The optional keys of `<state_dir>/conductor.json` beyond `mode`, each validated; `{}` on any
-    problem. `escape_prefix` (str), `allow_read_roots` and `allow_commands` (lists of str)."""
+    problem. `escape_prefix` (str), `allow_read_roots` and `allow_commands` (lists of str),
+    `single_warning` (bool, the `conductor.single_warning` flag; absent means on)."""
     try:
         state_dir = state.get("state_dir")
         if not isinstance(state_dir, str) or not state_dir:
@@ -1265,6 +1266,8 @@ def conductor_config(state):
             value = loaded.get(key)
             if isinstance(value, list):
                 config[key] = [v.strip() for v in value if isinstance(v, str) and v.strip()]
+        if isinstance(loaded.get("single_warning"), bool):
+            config["single_warning"] = loaded["single_warning"]
         return config
     except Exception:
         return {}
@@ -2253,6 +2256,50 @@ def conductor_prompt_reminder(payload, state=None):
         return ""
 
 
+CONDUCTOR_REGISTER_TIMEOUT_SECONDS = 1
+CONDUCTOR_SINGLE_WARNING = (
+    "Another conductor session of this project was active in the last 30 min: hand this request "
+    "over as a task (`task_report`) or a tree (`tree_launch`) instead of conducting in parallel."
+)
+
+
+def conductor_single_warning(payload, state=None):
+    """Registers this top-level session as the project's conductor with the daemon
+    (`POST /conductor/register`) and returns the one-line warning when the daemon saw another
+    conductor of the same project in the last 30 minutes, or "". A warning, never a block: silent on
+    every error, with no daemon, for a subagent, in mode `off`, for harness notifications and with
+    `single_warning: false` in conductor.json (spec 2026-12-05 G5)."""
+    try:
+        if payload.get("hook_event_name") != "UserPromptSubmit" or not is_root_call(payload):
+            return ""
+        if os.environ.get("NUCLEOS_RUN_ID") is not None:
+            return ""
+        state = state if isinstance(state, dict) else conductor_state(payload)
+        if conductor_mode(state) == "off" or conductor_config(state).get("single_warning") is False:
+            return ""
+        if _conductor_automatic_prompt(payload.get("prompt")):
+            return ""
+        session_id = payload.get("session_id")
+        if not isinstance(session_id, str) or not SESSION_ID_SHAPE.fullmatch(session_id):
+            return ""
+        token, _why = read_control_token(payload.get("cwd"), 1, 1, total_timeout=1)
+        if not token:
+            return ""
+        daemon_url = os.environ.get("NUCLEOS_DAEMON_URL") or DEFAULT_DAEMON_URL
+        request = urllib.request.Request(
+            f"{daemon_url}/conductor/register",
+            data=json.dumps({"session_id": session_id, "project": state.get("state_dir")}).encode(),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=CONDUCTOR_REGISTER_TIMEOUT_SECONDS) as response:
+            reply = json.loads(response.read() or b"{}")
+        others = reply.get("others") if isinstance(reply, dict) else None
+        return CONDUCTOR_SINGLE_WARNING if isinstance(others, list) and others else ""
+    except Exception:
+        return ""
+
+
 def _conductor_probe(payload):
     """`NUCLEOS_HOOK_PROBE=<file>`: one line per PreToolUse, the JSON list of its sorted keys."""
     try:
@@ -2899,6 +2946,9 @@ def main() -> None:
             hint = conductor_context(payload) or conductor_prompt_reminder(payload)
             if hint:
                 extra = f"{extra}\n\n{hint}" if extra else hint
+            warning = conductor_single_warning(payload)
+            if warning:
+                extra = f"{extra}\n\n{warning}" if extra else warning
         if event == "SubagentStop" and os.environ.get("NUCLEOS_RUN_ID") is None:
             report_agent_outcome(payload)
         bundle_hooks(payload, extra)

@@ -26,6 +26,10 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
+// Declared here (not in `task_claims.rs`) so the budget lives in its own file `task_claims/ticket_budget.rs`.
+#[path = "ticket_budget.rs"]
+pub mod ticket_budget;
+
 use super::competence;
 use super::store;
 use super::store::assignment::reserved_tree;
@@ -253,6 +257,13 @@ async fn step(
     }
     // A tree still working on the ticket outlives the claim of the node run that held it (the sweep
     // reopens it): neither launch another one nor park.
+    // A ticket backed only by an infra_red verdict is not opened; one that duplicates an older live
+    // ticket (same topic or hint paths) merges into it and yields no tree of its own.
+    if ticket_budget::only_infra_red(&task)
+        || ticket_budget::merge_into_oldest(pool, &task, now).await?
+    {
+        return Ok(());
+    }
     let mut conn = pool.acquire().await?;
     let reserved = reserved_tree(&mut conn, task.id).await?;
     drop(conn);
@@ -268,6 +279,8 @@ async fn step(
         Due::Launch if ticket_tree_is_live(pool, task.id).await? => Ok(()),
         // Nor while the merge that delivers a conflict tree into its target is still queued.
         Due::Launch if delivery::in_flight(pool, &task).await? => Ok(()),
+        // The budget of automatic ticket trees is full: the ticket stays queued, no attempt counted.
+        Due::Launch if ticket_budget::budget_full(pool, &task.project_id).await => Ok(()),
         // At the project-wide cap of live leaves the pass is skipped before the attempt is counted:
         // the ticket keeps its launches and is looked at again on the next tick.
         Due::Launch if project_at_global_cap(pool, &task.project_id).await => Ok(()),
@@ -1108,8 +1121,74 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        // The other ticket's tree does not count as this ticket's...
+        assert!(!ticket_tree_is_live(&pool, id).await.unwrap());
+        // ...but it fills the budget of automatic ticket trees until it finishes too.
+        tick(&pool, &launcher, t0() + mins(1)).await.unwrap();
+        assert!(launcher.calls().is_empty());
+        sqlx::query("UPDATE tree_jobs SET state = 'finished' WHERE id = ?")
+            .bind(format!("ticket-{id}9-1"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        tick(&pool, &launcher, t0() + mins(2)).await.unwrap();
+        assert_eq!(launcher.calls(), [(id, LaunchKind::Leaf, 1)]);
+    }
+
+    #[tokio::test]
+    async fn with_a_ticket_tree_alive_a_further_ticket_stays_queued() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = open_ticket(&pool, "file:core/a.rs", t0() - mins(11)).await;
+        insert_tree(&pool, "ticket-999-1", "running").await;
+        let launcher = FakeLauncher::default();
+        tick(&pool, &launcher, t0()).await.unwrap();
+        assert!(launcher.calls().is_empty());
+        let queued = task(&pool, id).await;
+        assert_eq!((queued.status, queued.launch_attempts), (Status::Open, 0));
+        sqlx::query("UPDATE tree_jobs SET state = 'finished' WHERE id = 'ticket-999-1'")
+            .execute(&pool)
+            .await
+            .unwrap();
         tick(&pool, &launcher, t0() + mins(1)).await.unwrap();
         assert_eq!(launcher.calls(), [(id, LaunchKind::Leaf, 1)]);
+    }
+
+    #[tokio::test]
+    async fn two_tickets_of_one_topic_yield_one_tree() {
+        let pool = crate::testdb::fresh_pool().await;
+        let mut first = testing::new_task("file:core/a.rs", TaskKind::Declared);
+        first.hint_paths = vec!["core/a.rs".to_owned()];
+        let first = store::create_or_adopt_open(&pool, "alpha", first, t0() - mins(12))
+            .await
+            .unwrap()
+            .id;
+        let mut second = testing::new_task("file:core/b.rs", TaskKind::Declared);
+        second.hint_paths = vec!["core/a.rs".to_owned()];
+        let second = store::create_or_adopt_open(&pool, "alpha", second, t0() - mins(11))
+            .await
+            .unwrap()
+            .id;
+        let launcher = FakeLauncher::default();
+        tick(&pool, &launcher, t0()).await.unwrap();
+        assert_eq!(launcher.calls(), [(first, LaunchKind::Leaf, 1)]);
+        let merged = task(&pool, second).await;
+        assert_eq!(merged.status, Status::Done);
+        assert_eq!(merged.linked_to, Some(first));
+    }
+
+    #[tokio::test]
+    async fn a_ticket_with_only_an_infra_red_verdict_is_not_opened() {
+        let pool = crate::testdb::fresh_pool().await;
+        let mut new = testing::new_task("file:core/a.rs", TaskKind::Declared);
+        new.detail = json!({ ticket_budget::EVIDENCE_FIELD: ticket_budget::INFRA_RED_EVIDENCE });
+        let id = store::create_or_adopt_open(&pool, "alpha", new, t0() - mins(11))
+            .await
+            .unwrap()
+            .id;
+        let launcher = FakeLauncher::default();
+        tick(&pool, &launcher, t0()).await.unwrap();
+        assert!(launcher.calls().is_empty());
+        assert_eq!(task(&pool, id).await.launch_attempts, 0);
     }
 
     #[tokio::test]

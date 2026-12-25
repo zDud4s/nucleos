@@ -56,6 +56,9 @@ mod handoff_recover;
 pub mod heartbeat;
 pub mod http;
 mod idle_watch;
+mod infra_red;
+#[cfg(test)]
+mod infra_red_tests;
 mod inherited_wait;
 pub mod journal_facts;
 mod ladder;

@@ -384,6 +384,13 @@ pub struct AutopilotRules {
     /// Refused rather than clamped when it is not positive: see [`validate_rules`].
     #[serde(default)]
     pub max_turns: Option<i64>,
+    /// How the conflict resolver gates a finished resolution (`resolver.gate_mode`).
+    ///
+    /// **Absent means `changed-sources`**: the merge is gated only when it changed sources (a
+    /// docs-only merge skips the gate) and the gate leaves clippy out (`NUCLEOS_GATE_SKIP_CLIPPY`).
+    /// Any other value keeps the old behaviour: always gate, clippy included.
+    #[serde(default)]
+    pub resolver_gate_mode: Option<String>,
     /// Whether a breached health readout should be written as a new intent record.
     ///
     /// **Absent and off by default**: a repository that says nothing behaves exactly as it did
