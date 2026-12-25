@@ -467,10 +467,7 @@ async fn rule_changes(
         .or_default()
         .extend(current.into_keys());
     for (annotation, ids) in &marks {
-        changes.extend(
-            statements(ids)
-                .map(|ids| RuleChange::MarkSpans(annotation.clone(), ids)),
-        );
+        changes.extend(statements(ids).map(|ids| RuleChange::MarkSpans(annotation.clone(), ids)));
     }
 
     // Attempt marks, by attempt id.
