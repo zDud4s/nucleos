@@ -102,7 +102,7 @@ export function InboxList({ groups, shut, selectedId, onSelect, onToggle, onAcce
                     <span className="wp-age">
                       <RelativeTime at={item.created_at} now={now} bare />
                     </span>
-                    <span className="wp-row-sum">{item.summary}</span>
+                    {item.summary.trim() !== item.title.trim() && <span className="wp-row-sum">{item.summary}</span>}
                   </button>
                 );
               })}

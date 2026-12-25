@@ -5,10 +5,11 @@ use std::fs;
 use sqlx::SqlitePool;
 
 use super::criteria::parse;
+use super::gate;
 use super::model::{SpecKind, SpecStatus};
-use super::prompts::{extraction_prompt, split_sections};
+use super::prompts::{extraction_prompt, section_header, split_sections};
 use super::scan::{ScanRoots, content_sha, resolve_stored_path};
-use super::store::{self, StoreError};
+use super::store::{self, QuestionDetail, StoreError};
 
 #[async_trait::async_trait]
 pub trait ExtractionRunner: Send + Sync {
@@ -26,8 +27,18 @@ pub enum ExtractError {
     Store(StoreError),
     Io(std::io::Error),
     NotFound(String),
-    SpecChanged { spec_id: String },
+    SpecChanged {
+        spec_id: String,
+    },
     Runner(String),
+    /// The agent's answer was invalid twice. Not an owner's question: the spec is extracted
+    /// again on a later pass, until the attempts are spent.
+    Failed(String),
+}
+
+/// The backoff key counting the failed extractions of one spec.
+fn failure_key(spec_id: &str) -> String {
+    format!("extract:{spec_id}")
 }
 
 impl From<StoreError> for ExtractError {
@@ -81,19 +92,22 @@ pub async fn extract(
                 match parse(&retry, &known_paths) {
                     Ok(value) => value,
                     Err(error) => {
+                        // Never a question to the owner: the next pass tries again, and once
+                        // the attempts are spent the spec itself records the failure.
                         let error = error.to_string();
+                        if !gate::resume_failed(pool, &failure_key(&spec.id)).await {
+                            return Err(ExtractError::Failed(error));
+                        }
+                        let reason = format!(
+                            "extraction failed after {} tries: {error}",
+                            gate::RESUME_ATTEMPTS
+                        );
                         store::set_extraction_result(
                             pool,
                             &spec.id,
                             spec.kind,
                             SpecStatus::NeedsOwner,
-                            Some(&error),
-                        )
-                        .await?;
-                        store::add_question(
-                            pool,
-                            &spec.id,
-                            &format!("Extraction needs owner input: {error}"),
+                            Some(&reason),
                         )
                         .await?;
                         return Ok(ExtractOutcome::NeedsOwner { error });
@@ -104,8 +118,16 @@ pub async fn extract(
         kind.get_or_insert(extraction.kind);
         criteria.extend(extraction.criteria);
         dependencies.extend(extraction.depends_on);
-        questions.extend(extraction.questions);
+        // The section is known to the code, so it is stamped here and never asked of the model.
+        let header = section_header(&section);
+        questions.extend(
+            extraction
+                .questions
+                .into_iter()
+                .map(|question| (header.clone(), question)),
+        );
     }
+    gate::resume_ok(pool, &failure_key(&spec.id)).await;
     let kind = kind.unwrap_or(SpecKind::Unknown);
     let count = criteria.len();
     store::replace_criteria(pool, &spec.id, &spec.content_sha, &criteria).await?;
@@ -117,9 +139,25 @@ pub async fn extract(
         .collect();
     store::replace_extracted_deps(pool, &spec.id, &dependencies).await?;
     // The model's questions wait hidden in `triage`; the triage job answers, merges or promotes them.
-    for question in questions {
-        super::triage::add_question_to_triage(pool, &spec.id, &question, chrono::Utc::now())
-            .await?;
+    for (section, question) in questions {
+        let options = (!question.options.is_empty())
+            .then(|| serde_json::to_string(&question.options).ok())
+            .flatten();
+        let detail = QuestionDetail {
+            context: question.context,
+            options,
+            section,
+            why_owner: question.why_owner,
+            proposed: question.proposed,
+        };
+        super::triage::add_question_to_triage_with(
+            pool,
+            &spec.id,
+            &question.question,
+            &detail,
+            chrono::Utc::now(),
+        )
+        .await?;
     }
     store::set_extraction_result(pool, &spec.id, kind, SpecStatus::Extracted, None).await?;
     Ok(ExtractOutcome::Stored {
@@ -130,6 +168,23 @@ pub async fn extract(
 
 #[cfg(test)]
 mod tests {
+    /// Four optional detail columns plus one more, as read back in tests.
+    type DetailRow = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    /// The question text followed by four optional detail columns.
+    type DetailRowQ = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+
     use super::*;
     use crate::spec_backlog::criteria::ParseError;
     use crate::spec_backlog::model::{
@@ -394,7 +449,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retries_once_with_the_error_then_needs_owner() {
+    async fn a_failed_extraction_retries_and_asks_the_owner_nothing() {
         let pool = crate::testdb::fresh_pool().await;
         let dir = tempfile::tempdir().unwrap();
         let (spec, _) = register(&pool, dir.path(), "alpha.md", SMALL_SPEC).await;
@@ -402,14 +457,14 @@ mod tests {
         let criteria_before = list_criteria(&pool, &spec.id).await.unwrap();
         let runner = FakeRunner::answering(&[NOT_JSON.to_owned(), NO_CRITERIA.to_owned()]);
 
-        let outcome = extract(&pool, &roots_at(dir.path()), &spec.id, &runner)
+        let error = extract(&pool, &roots_at(dir.path()), &spec.id, &runner)
             .await
-            .unwrap();
+            .unwrap_err();
 
         let first_error = ParseError::NoJsonBlock.to_string();
         let second_error = ParseError::NoCriteria.to_string();
-        let ExtractOutcome::NeedsOwner { error } = outcome else {
-            panic!("expected NeedsOwner, got {outcome:?}");
+        let ExtractError::Failed(error) = error else {
+            panic!("expected Failed, got {error:?}");
         };
         assert!(error.contains(&second_error), "{error}");
 
@@ -418,19 +473,122 @@ mod tests {
         assert!(!prompts[0].contains(&first_error));
         assert!(prompts[1].contains(&first_error));
 
-        let row = stored(&pool, &spec.id).await;
-        assert_eq!(row.status, SpecStatus::NeedsOwner);
-        let reason = row.status_reason.expect("a status reason");
-        assert!(reason.contains(&error), "{reason}");
-        let questions = list_questions(&pool, &spec.id).await.unwrap();
-        assert!(
-            questions.iter().any(|q| q.status == "open"),
-            "{questions:?}"
-        );
+        // Still to be extracted on a later pass, and no question for the owner.
+        assert_ne!(stored(&pool, &spec.id).await.status, SpecStatus::NeedsOwner);
+        assert!(list_questions(&pool, &spec.id).await.unwrap().is_empty());
         assert_eq!(
             list_criteria(&pool, &spec.id).await.unwrap(),
             criteria_before
         );
+    }
+
+    #[tokio::test]
+    async fn the_last_failed_attempt_records_the_failure_on_the_spec_and_not_as_a_question() {
+        let pool = crate::testdb::fresh_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (spec, _) = register(&pool, dir.path(), "alpha.md", SMALL_SPEC).await;
+        // The attempts before this one are spent and their backoff window is over.
+        crate::backoff_store::record_failure(
+            &pool,
+            crate::backoff_store::KIND_SPEC_RESUME,
+            &failure_key(&spec.id),
+            gate::RESUME_ATTEMPTS - 1,
+            chrono::Utc::now() - chrono::Duration::minutes(1),
+        )
+        .await
+        .unwrap();
+        let runner = FakeRunner::answering(&[NOT_JSON.to_owned(), NO_CRITERIA.to_owned()]);
+
+        let outcome = extract(&pool, &roots_at(dir.path()), &spec.id, &runner)
+            .await
+            .unwrap();
+
+        let ExtractOutcome::NeedsOwner { error } = outcome else {
+            panic!("expected NeedsOwner, got {outcome:?}");
+        };
+        let row = stored(&pool, &spec.id).await;
+        assert_eq!(row.status, SpecStatus::NeedsOwner);
+        let reason = row.status_reason.expect("a status reason");
+        assert!(reason.contains(&error), "{reason}");
+        assert!(list_questions(&pool, &spec.id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn object_questions_store_their_context_and_the_section_header() {
+        let pool = crate::testdb::fresh_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (spec, _) = register(&pool, dir.path(), "alpha.md", SMALL_SPEC).await;
+        let answer = fenced(json!({
+            "kind": "spec",
+            "criteria": [criterion("first")],
+            "depends_on": [],
+            "questions": [{
+                "question": "Which port?",
+                "context": "The spec names no port.",
+                "options": [
+                    {"label": "8080", "consequence": "Clashes with the dev proxy."},
+                    {"label": "9090", "consequence": "Free."}
+                ],
+                "proposed": "9090",
+                "why_owner": "It is an operational choice.",
+                "section": "## Invented by the model"
+            }],
+        }));
+        let runner = FakeRunner::answering(&[answer]);
+
+        extract(&pool, &roots_at(dir.path()), &spec.id, &runner)
+            .await
+            .unwrap();
+
+        let row: DetailRow = sqlx::query_as(
+            "SELECT context, options, section, why_owner, proposed_answer \
+             FROM spec_questions WHERE spec_id = ?",
+        )
+        .bind(&spec.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0.as_deref(), Some("The spec names no port."));
+        let options: Value = serde_json::from_str(row.1.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            options,
+            json!([
+                {"label": "8080", "consequence": "Clashes with the dev proxy."},
+                {"label": "9090", "consequence": "Free."}
+            ])
+        );
+        assert_eq!(row.2.as_deref(), Some("## Goal"));
+        assert_eq!(row.3.as_deref(), Some("It is an operational choice."));
+        assert_eq!(row.4.as_deref(), Some("9090"));
+    }
+
+    #[tokio::test]
+    async fn string_questions_are_still_stored_with_null_context() {
+        let pool = crate::testdb::fresh_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (spec, _) = register(&pool, dir.path(), "alpha.md", SMALL_SPEC).await;
+        let answer = fenced(json!({
+            "kind": "spec",
+            "criteria": [criterion("first")],
+            "depends_on": [],
+            "questions": ["Which port?"],
+        }));
+        let runner = FakeRunner::answering(&[answer]);
+
+        extract(&pool, &roots_at(dir.path()), &spec.id, &runner)
+            .await
+            .unwrap();
+
+        let row: DetailRowQ = sqlx::query_as(
+            "SELECT question, context, options, why_owner, proposed_answer \
+             FROM spec_questions WHERE spec_id = ?",
+        )
+        .bind(&spec.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0, "Which port?");
+        assert_eq!((row.1, row.2, row.3, row.4), (None, None, None, None));
     }
 
     #[tokio::test]

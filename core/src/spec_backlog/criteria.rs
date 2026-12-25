@@ -17,8 +17,41 @@ pub struct Extraction {
     pub criteria: Vec<NewCriterion>,
     /// Only paths that are in the registry; the rest became questions.
     pub depends_on: Vec<String>,
-    pub questions: Vec<String>,
+    pub questions: Vec<ExtractedQuestion>,
 }
+
+/// One choice the extractor offers for a question.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    pub consequence: String,
+}
+
+/// An open question the extractor raised. A bare string in the answer is a question with no
+/// context, no options and no proposal.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExtractedQuestion {
+    pub question: String,
+    pub context: Option<String>,
+    /// At most `MAX_OPTIONS`.
+    pub options: Vec<QuestionOption>,
+    /// The label of the recommended option.
+    pub proposed: Option<String>,
+    pub why_owner: Option<String>,
+}
+
+impl ExtractedQuestion {
+    /// A question that carries no more than its text.
+    pub fn bare(question: impl Into<String>) -> Self {
+        Self {
+            question: question.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// The most options one question keeps; the model is asked for no more.
+const MAX_OPTIONS: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseError {
@@ -68,6 +101,56 @@ fn string_list(object: &Value, field: &str) -> Result<Vec<String>, ParseError> {
         .map(|item| match item.as_str() {
             Some(text) => Ok(text.to_string()),
             None => shape(format!("`{field}` must hold only strings")),
+        })
+        .collect()
+}
+
+fn text_field(object: &Value, field: &str) -> Option<String> {
+    object
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+/// `questions`: each entry a string (bare question) or an object `{question, context, options,
+/// proposed, why_owner}`. Only `question` is required; the other fields are dropped when malformed.
+fn question_list(object: &Value) -> Result<Vec<ExtractedQuestion>, ParseError> {
+    let Some(items) = object.get("questions").and_then(Value::as_array) else {
+        return shape("`questions` must be a list");
+    };
+    items
+        .iter()
+        .map(|item| {
+            if let Some(text) = item.as_str() {
+                return Ok(ExtractedQuestion::bare(text));
+            }
+            let Some(question) = text_field(item, "question") else {
+                return shape("`questions` must hold strings or objects with a `question`");
+            };
+            let options = item
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|option| {
+                            Some(QuestionOption {
+                                label: text_field(option, "label")?,
+                                consequence: text_field(option, "consequence").unwrap_or_default(),
+                            })
+                        })
+                        .take(MAX_OPTIONS)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(ExtractedQuestion {
+                question,
+                context: text_field(item, "context"),
+                options,
+                proposed: text_field(item, "proposed"),
+                why_owner: text_field(item, "why_owner"),
+            })
         })
         .collect()
 }
@@ -140,7 +223,7 @@ pub fn parse(raw: &str, known_paths: &[String]) -> Result<Extraction, ParseError
     }
 
     let declared_deps = string_list(&value, "depends_on")?;
-    let mut questions = string_list(&value, "questions")?;
+    let mut questions = question_list(&value)?;
 
     if let Some(index) = empty_at {
         return Err(ParseError::EmptyCriterion { index });
@@ -156,9 +239,9 @@ pub fn parse(raw: &str, known_paths: &[String]) -> Result<Extraction, ParseError
                 depends_on.push(known.clone());
             }
         } else {
-            questions.push(format!(
+            questions.push(ExtractedQuestion::bare(format!(
                 "Depends on `{dep}`, which is not a known spec: does it exist, or is the path wrong?"
-            ));
+            )));
         }
     }
 
@@ -184,7 +267,7 @@ pub async fn tree_has_criteria(pool: &SqlitePool, tree_id: &str) -> Result<bool,
 
 #[cfg(test)]
 mod tests {
-    use super::{Extraction, ParseError, parse};
+    use super::{ExtractedQuestion, Extraction, ParseError, parse};
     use crate::spec_backlog::model::{CriterionKind, CriterionStatus, SpecKind};
     use crate::spec_backlog::prompts::{MAX_SPEC_CHARS, extraction_prompt, split_sections};
 
@@ -241,7 +324,7 @@ mod tests {
         assert_eq!(extraction.depends_on, vec![KNOWN_DEP.to_string()]);
         assert_eq!(
             extraction.questions,
-            vec!["Which branch lands this?".to_string()]
+            vec![ExtractedQuestion::bare("Which branch lands this?")]
         );
     }
 
@@ -327,10 +410,13 @@ mod tests {
         assert!(
             extraction
                 .questions
-                .contains(&"Which branch lands this?".to_string())
+                .contains(&ExtractedQuestion::bare("Which branch lands this?"))
         );
         assert!(
-            extraction.questions.iter().any(|q| q.contains(UNKNOWN_DEP)),
+            extraction
+                .questions
+                .iter()
+                .any(|q| q.question.contains(UNKNOWN_DEP)),
             "no question names the unknown path: {:?}",
             extraction.questions
         );

@@ -39,6 +39,7 @@ pub mod test_proof;
 pub mod triage;
 pub mod triage_job;
 pub mod triage_rules;
+pub mod triage_rules_inherited;
 pub mod verdict;
 
 use sqlx::SqlitePool;

@@ -134,7 +134,7 @@ export function Detail({ item, diffSums, now, children }: DetailProps) {
         </p>
       )}
 
-      <div className="wp-well">
+      <div className={item.evidence.length > 0 ? "wp-well" : undefined}>
         <Evidence evidence={item.evidence} />
         {children}
         <div className="wp-foot">

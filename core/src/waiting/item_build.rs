@@ -1074,6 +1074,7 @@ pub async fn build_items(pool: &SqlitePool) -> Vec<WaitingItem> {
     );
 
     let stored = stored_payloads(pool).await;
+    let sq_context = super::sq_item::load(pool).await;
     let mut items: Vec<WaitingItem> = Vec::new();
     for decision in &decisions {
         let paused = land_owner_request(&decision.id).and_then(|request| {
@@ -1099,6 +1100,10 @@ pub async fn build_items(pool: &SqlitePool) -> Vec<WaitingItem> {
                         crate::execution::run_diff::run_diff(pool, run as i64).await
                 {
                     super::rich::apply_diff(&mut item, run, &diff);
+                }
+                if decision.id.starts_with("sq-") {
+                    let ctx = sq_context.get(&decision.id).cloned().unwrap_or_default();
+                    super::sq_item::apply(&mut item, decision, &ctx);
                 }
                 item
             }

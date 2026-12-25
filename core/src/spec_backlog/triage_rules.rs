@@ -25,6 +25,7 @@ use super::model::SpecStatus;
 use super::orphan_decision;
 use super::stale_park_landed;
 use super::store::{StoreError, normalize_question};
+use super::triage_rules_inherited;
 use crate::tree_job::branch_dropped;
 
 /// Why a rule closed a row. The wire spelling is `as_str`.
@@ -43,6 +44,8 @@ pub enum Reason {
     TreeWorkLanded,
     OrphanDecision,
     AnsweredInSpec,
+    NotAQuestion,
+    Inherited,
 }
 
 impl Reason {
@@ -61,6 +64,8 @@ impl Reason {
             Reason::TreeWorkLanded => "tree_work_landed",
             Reason::OrphanDecision => "orphan_decision",
             Reason::AnsweredInSpec => "answered_in_spec",
+            Reason::NotAQuestion => "not_a_question",
+            Reason::Inherited => "inherited",
         }
     }
 
@@ -70,6 +75,8 @@ impl Reason {
         let name = match self {
             Reason::DependencyResolved => "dep_path_form",
             Reason::TreeWorkLanded => "stale_park_landed",
+            Reason::NotAQuestion => "extractor_error",
+            Reason::Inherited => "inherited_point",
             other => other.as_str(),
         };
         format!("rule:{name}")
@@ -299,11 +306,17 @@ pub async fn run_rules_with(
         run_id: new_run_id(),
         ..RunReport::default()
     };
+    for _ in 0..triage_rules_inherited::close_extractor_errors(pool, &report.run_id).await? {
+        report.closed(Reason::NotAQuestion);
+    }
     close_questions_of_finished_specs(pool, &mut report).await?;
     dep_path::close_resolved(pool, &mut report).await?;
     dedup_questions(pool, &mut report).await?;
     if let Some(host) = host {
         answered_in_spec::classify_marked(pool, host, &mut report).await?;
+        for _ in 0..triage_rules_inherited::close_inherited(pool, &report.run_id, host).await? {
+            report.closed(Reason::Inherited);
+        }
     }
     if has_decisions(pool).await? {
         for _ in 0..branch_dropped::close_dropped(pool, &report.run_id).await? {

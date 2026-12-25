@@ -97,12 +97,88 @@ fn parse_time(text: &str) -> Option<DateTime<Utc>> {
         .map(|t| t.with_timezone(&Utc))
 }
 
+/// Puts a question to the owner and returns its id. A spec that already has the same question
+/// (after `normalize_question`) open or waiting in triage gets that row's id back instead of a
+/// second row: asking twice is one question.
+pub async fn add_question(
+    pool: &SqlitePool,
+    spec_id: &str,
+    question: &str,
+) -> Result<String, StoreError> {
+    add_question_with(pool, spec_id, question, &QuestionDetail::default()).await
+}
+
+/// What the extractor knows about a question beyond its text; every field optional.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuestionDetail {
+    pub context: Option<String>,
+    /// The options as a JSON list of `{label, consequence}`.
+    pub options: Option<String>,
+    /// The `##` header of the section the question came from.
+    pub section: Option<String>,
+    pub why_owner: Option<String>,
+    /// The recommended option; stored as `proposed_answer`.
+    pub proposed: Option<String>,
+}
+
+/// [`add_question`] with the extractor's context. A twin keeps its own row and its own fields.
+pub async fn add_question_with(
+    pool: &SqlitePool,
+    spec_id: &str,
+    question: &str,
+    detail: &QuestionDetail,
+) -> Result<String, StoreError> {
+    let wanted = normalize_question(question);
+    let existing: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, question FROM spec_questions \
+         WHERE spec_id = ? AND status IN ('open', 'triage') ORDER BY created_at, id",
+    )
+    .bind(spec_id)
+    .fetch_all(pool)
+    .await?;
+    if let Some((id, _)) = existing
+        .into_iter()
+        .find(|(_, text)| normalize_question(text) == wanted)
+    {
+        return Ok(id);
+    }
+    let id = store::new_question_id();
+    sqlx::query(
+        "INSERT INTO spec_questions (id, spec_id, question, status, created_at, \
+         context, options, section, why_owner, proposed_answer) \
+         VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(spec_id)
+    .bind(question)
+    .bind(Utc::now().to_rfc3339())
+    .bind(&detail.context)
+    .bind(&detail.options)
+    .bind(&detail.section)
+    .bind(&detail.why_owner)
+    .bind(&detail.proposed)
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
 /// Adds a question in the hidden `triage` status. The same text (normalized) already open or in
 /// triage on the spec is that row, as for `store::add_question`.
 pub async fn add_question_to_triage(
     pool: &SqlitePool,
     spec_id: &str,
     question: &str,
+    now: DateTime<Utc>,
+) -> Result<String, StoreError> {
+    add_question_to_triage_with(pool, spec_id, question, &QuestionDetail::default(), now).await
+}
+
+/// [`add_question_to_triage`] with the extractor's context; a twin keeps its own row and fields.
+pub async fn add_question_to_triage_with(
+    pool: &SqlitePool,
+    spec_id: &str,
+    question: &str,
+    detail: &QuestionDetail,
     now: DateTime<Utc>,
 ) -> Result<String, StoreError> {
     let wanted = normalize_question(question);
@@ -121,13 +197,19 @@ pub async fn add_question_to_triage(
     }
     let id = store::new_question_id();
     sqlx::query(
-        "INSERT INTO spec_questions (id, spec_id, question, status, created_at) \
-         VALUES (?, ?, ?, 'triage', ?)",
+        "INSERT INTO spec_questions (id, spec_id, question, status, created_at, \
+         context, options, section, why_owner, proposed_answer) \
+         VALUES (?, ?, ?, 'triage', ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(spec_id)
     .bind(question)
     .bind(stamp(now))
+    .bind(&detail.context)
+    .bind(&detail.options)
+    .bind(&detail.section)
+    .bind(&detail.why_owner)
+    .bind(&detail.proposed)
     .execute(pool)
     .await?;
     Ok(id)

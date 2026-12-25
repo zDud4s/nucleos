@@ -63,6 +63,15 @@ fn chunk_section(section: &str, out: &mut Vec<String>) {
     }
 }
 
+/// The `##` header of the piece of spec being read: the one it starts with, else the only one in
+/// it. The code supplies it, the model is not asked. `None` when the piece has none or several.
+pub fn section_header(piece: &str) -> Option<String> {
+    let mut headers = piece.lines().filter(|line| line.starts_with("## "));
+    let first = headers.next()?;
+    let starts_with_it = piece.starts_with("## ");
+    (starts_with_it || headers.next().is_none()).then(|| first.trim().to_owned())
+}
+
 /// The prompt for one section of the spec at `rel_path`. `previous_error` is the rendered
 /// `ParseError` of the last attempt, appended so the agent can correct itself on a retry.
 pub fn extraction_prompt(
@@ -87,7 +96,14 @@ pub fn extraction_prompt(
          - \"depends_on\": a list of the repo-relative paths of other specs this one depends on \
          (an empty list if none).\n\
          - \"questions\": a list of the open questions only the owner can answer (an empty list \
-         if none).\n\n\
+         if none). Each is {{\"question\": string (one sentence, understandable without the \
+         spec), \"context\": string (1-3 sentences: what the spec says and what is left to \
+         decide), \"options\": a list of 0 to 3 of {{\"label\": string (short), \"consequence\": \
+         string (what happens if chosen)}} (empty only when the answer is free text), \
+         \"proposed\": string | null (the label of the recommended option), \"why_owner\": \
+         string (one sentence: why only the owner decides)}}. Do NOT write a question for an item \
+         the spec marks as inherited, open elsewhere or \"not resolved here\", nor for anything \
+         the section already answers.\n\n\
          Spec text:\n\
          ----- BEGIN SPEC -----\n{section_text}\n----- END SPEC -----\n"
     );

@@ -40,6 +40,13 @@ describe("InboxList", () => {
     fireEvent.click(screen.getByRole("button", { name: /Alpha/ }));
     expect(onToggle).toHaveBeenCalledWith("a");
   });
+  it("hides the subtitle when it equals the title", () => {
+    const same = { ...item("1", false), title: "Which store?", summary: "Which store?" };
+    render(<InboxList groups={[group([same, item("2", false)])]} shut={() => false} selectedId="1" onSelect={() => {}} onToggle={() => {}} onApprove={() => {}} onAccept={() => {}} />);
+    const sums = document.querySelectorAll(".wp-row-sum");
+    expect(sums.length).toBe(1);
+    expect(sums[0].textContent).toBe("sum");
+  });
   it("hides rows and Accept when the group is shut", () => {
     render(
       <InboxList groups={[group([item("1", true), item("2", true)])]} shut={() => true} selectedId={undefined} onSelect={() => {}} onToggle={() => {}} onApprove={() => {}} onAccept={() => {}} />,

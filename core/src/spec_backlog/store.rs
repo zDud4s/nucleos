@@ -668,41 +668,7 @@ pub fn normalize_question(text: &str) -> String {
         .to_owned()
 }
 
-/// Puts a question to the owner and returns its id. A spec that already has the same question
-/// (after `normalize_question`) open or waiting in triage gets that row's id back instead of a
-/// second row: asking twice is one question.
-pub async fn add_question(
-    pool: &SqlitePool,
-    spec_id: &str,
-    question: &str,
-) -> Result<String, StoreError> {
-    let wanted = normalize_question(question);
-    let existing: Vec<(String, String)> = sqlx::query_as(
-        "SELECT id, question FROM spec_questions \
-         WHERE spec_id = ? AND status IN ('open', 'triage') ORDER BY created_at, id",
-    )
-    .bind(spec_id)
-    .fetch_all(pool)
-    .await?;
-    if let Some((id, _)) = existing
-        .into_iter()
-        .find(|(_, text)| normalize_question(text) == wanted)
-    {
-        return Ok(id);
-    }
-    let id = new_question_id();
-    sqlx::query(
-        "INSERT INTO spec_questions (id, spec_id, question, status, created_at) \
-         VALUES (?, ?, ?, 'open', ?)",
-    )
-    .bind(&id)
-    .bind(spec_id)
-    .bind(question)
-    .bind(now())
-    .execute(pool)
-    .await?;
-    Ok(id)
-}
+pub use super::triage::{QuestionDetail, add_question, add_question_with};
 
 /// Makes `questions` the open questions of a spec among those whose text starts with `prefix`, each
 /// open once. A text already open keeps its row (the oldest, if an earlier audit left copies), a

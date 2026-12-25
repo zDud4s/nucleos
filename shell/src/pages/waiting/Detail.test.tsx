@@ -77,6 +77,12 @@ describe("Detail", () => {
     expect(foot.textContent).toContain("it was right");
   });
 
+  it("draws no .wp-well when the item has no evidence", async () => {
+    mount({ item: item({ evidence: [] }) });
+    await screen.findByRole("heading", { level: 2 });
+    expect(document.querySelector(".wp-well")).toBeNull();
+  });
+
   it("S6.9: no disclosure inside article.wp-detail for any evidence fixture", async () => {
     for (const ev of [...EVIDENCE.map((e) => [e]), EVIDENCE, []]) {
       const { unmount } = mount({ item: item({ evidence: ev, impact: { text: "x", blocks: false } }) });
