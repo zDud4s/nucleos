@@ -24,6 +24,7 @@ mod fixture;
 mod green;
 mod landed;
 mod map_claims;
+mod map_conflict;
 mod marker_scan;
 mod ops;
 mod publish;
@@ -44,6 +45,7 @@ pub use self::executor::*;
 use self::green::*;
 pub use self::landed::*;
 use self::map_claims::*;
+pub use self::map_conflict::*;
 pub(crate) use self::marker_scan::conflict_block_files;
 use self::marker_scan::*;
 use self::ops::*;
@@ -183,6 +185,16 @@ pub mod tests {
     // module, so the glob imports nothing and the helpers below would not resolve it.
     use std::path::{Path, PathBuf};
     use std::process::Command;
+
+    /// The merge for a test that asks nothing about the test map's audit.
+    async fn compute_merge(
+        project_root: &Path,
+        source: &str,
+        target: &str,
+        deadline: std::time::Instant,
+    ) -> Result<Computed, Outcome> {
+        super::compute::compute_merge(project_root, source, target, deadline, &mut None).await
+    }
 
     pub struct WorktreeRootEnv {
         previous: Option<OsString>,

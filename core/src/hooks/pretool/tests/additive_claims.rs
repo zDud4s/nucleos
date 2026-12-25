@@ -5,6 +5,8 @@ use super::*;
 use crate::execution::git_exec::testkit::git_ok;
 use std::ffi::OsStr;
 
+mod merge_resolution;
+
 const BASE: &str = "version: 1
 tests:
   groups:
@@ -17,15 +19,22 @@ tests:
       command: bash scripts/gates.sh docs
 ";
 
-struct Fixture {
-    state: AppState,
-    run_id: i64,
-    root: std::path::PathBuf,
+pub(super) struct Fixture {
+    pub(super) state: AppState,
+    pub(super) run_id: i64,
+    pub(super) root: std::path::PathBuf,
     _tmp: tempfile::TempDir,
 }
 
+/// An empty file at `path` under the fixture's worktree, with its folders.
+fn touch(root: &std::path::Path, path: &str) {
+    let file = root.join(path);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, "").unwrap();
+}
+
 impl Fixture {
-    async fn new(owned: &[&str]) -> Self {
+    pub(super) async fn new(owned: &[&str]) -> Self {
         let state = test_state().await;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
@@ -43,9 +52,8 @@ impl Fixture {
             .await
             .unwrap();
         std::fs::write(root.join("nucleos.tests.yaml"), BASE).unwrap();
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("src/new.rs"), "").unwrap();
-        std::fs::write(root.join("other.rs"), "").unwrap();
+        touch(&root, "src/new.rs");
+        touch(&root, "other.rs");
         Self {
             state,
             run_id,
@@ -54,7 +62,7 @@ impl Fixture {
         }
     }
 
-    fn file(&self) -> String {
+    pub(super) fn file(&self) -> String {
         self.root
             .join("nucleos.tests.yaml")
             .to_str()
@@ -62,18 +70,18 @@ impl Fixture {
             .to_owned()
     }
 
-    async fn edit(&self, old: &str, new: &str) -> Decision {
+    pub(super) async fn edit(&self, old: &str, new: &str) -> Decision {
         let input = json!({"file_path": self.file(), "old_string": old, "new_string": new});
         decide(&self.state, self.run_id, "Edit", input).await
     }
 
-    async fn write(&self, content: &str) -> Decision {
+    pub(super) async fn write(&self, content: &str) -> Decision {
         let input = json!({"file_path": self.file(), "content": content});
         decide(&self.state, self.run_id, "Write", input).await
     }
 }
 
-fn allowed(decision: &Decision) {
+pub(super) fn allowed(decision: &Decision) {
     assert_eq!(decision.decision, "allow", "got {:?}", decision.reason);
     assert!(
         decision.reason.contains("only gains claims"),
@@ -156,7 +164,7 @@ async fn a_path_outside_the_fence_or_a_run_without_one_is_refused() {
 }
 
 /// [`BASE`] with a `reads` list in `core` and a `no_test` list holding a duplicate.
-const LISTS: &str = "version: 1
+pub(super) const LISTS: &str = "version: 1
 tests:
   groups:
     core:
@@ -230,18 +238,24 @@ async fn a_removal_or_change_around_reads_and_no_test_is_refused() {
     }
 }
 
-fn git(fixture: &Fixture, args: &[&str]) -> bool {
+pub(super) fn git(fixture: &Fixture, args: &[&str]) -> bool {
     let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
     git_ok(&fixture.root, &args)
 }
 
-fn side(entry: &str) -> String {
+pub(super) fn side(entry: &str) -> String {
     LISTS.replace("VERSION]", &format!("VERSION, {entry}]"))
 }
 
 /// A run with no declared paths whose worktree holds a conflicted merge of [`LISTS`]: ours added
 /// `ours.rs` to `core.reads`, theirs added `theirs.rs`. Neither file exists.
-async fn conflicted() -> Fixture {
+pub(super) async fn conflicted() -> Fixture {
+    conflicted_between(LISTS, &side("ours.rs"), &side("theirs.rs")).await
+}
+
+/// A run with no declared paths whose worktree holds a conflicted merge of the two sides over
+/// `base`.
+pub(super) async fn conflicted_between(base: &str, ours: &str, theirs: &str) -> Fixture {
     let fixture = Fixture::new(&[]).await;
     let commit = |content: &str| {
         std::fs::write(fixture.root.join("nucleos.tests.yaml"), content).unwrap();
@@ -257,11 +271,11 @@ async fn conflicted() -> Fixture {
     ] {
         assert!(git(&fixture, &["config", key, value]));
     }
-    commit(LISTS);
+    commit(base);
     assert!(git(&fixture, &["checkout", "-qb", "theirs"]));
-    commit(&side("theirs.rs"));
+    commit(theirs);
     assert!(git(&fixture, &["checkout", "-q", "-"]));
-    commit(&side("ours.rs"));
+    commit(ours);
     assert!(!git(&fixture, &["merge", "theirs"]), "the merge conflicts");
     fixture
 }

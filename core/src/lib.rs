@@ -140,6 +140,7 @@ pub mod themes;
 #[cfg(any(test, feature = "testkit"))]
 pub use nucleos_base::testdb;
 pub use nucleos_base::tests_map;
+pub mod tests_map_merge;
 pub mod token_efficiency;
 pub use nucleos_base::token_store;
 pub mod tool_loadout;

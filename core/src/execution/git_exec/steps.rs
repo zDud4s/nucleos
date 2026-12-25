@@ -462,6 +462,17 @@ mod tests {
     use crate::execution::git_exec::tests::{WorktreeRootEnv, sha_of};
     use std::process::Command;
 
+    /// The merge for a test that asks nothing about the test map's audit.
+    async fn compute_merge(
+        project_root: &Path,
+        source: &str,
+        target: &str,
+        deadline: std::time::Instant,
+    ) -> Result<Computed, Outcome> {
+        crate::execution::git_exec::compute_merge(project_root, source, target, deadline, &mut None)
+            .await
+    }
+
     const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 
     /// A `program: git` step: no scripts, so it runs the same on every OS.

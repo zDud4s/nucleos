@@ -1,0 +1,10 @@
+# A header only this side has.
+version: 1
+tests:
+  groups:
+    alpha:
+      # Why alpha runs.
+      paths:
+        - a/
+        - b/
+      command: run alpha

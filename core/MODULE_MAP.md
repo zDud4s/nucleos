@@ -526,6 +526,8 @@ the contract, not a snapshot.
 | `execution/git_exec/green.rs` | Which published green shas of the post-land gate free a push of the integration branch: the newest one holding the tip, and the newest one behind it that is ahead of the remote. |
 | `execution/git_exec/landed.rs` | "Already landed" for single-parent landing commits: the `Landed-Branch` / `Landed-Tip` trailers, `is_landed` / `landing_of` / `landed_base` (ancestry as fallback, nested squashes followed) and `landing_message`. Read-only. |
 | `execution/git_exec/map_claims.rs` | Refuses a merge into the integration branch that adds or renames files while the result's `nucleos.tests.yaml` leaves files unclaimed. Runs no tests. |
+| `execution/git_exec/map_conflict.rs` | TODO: say what this file is responsible for. |
+| `execution/git_exec/map_conflict/tests.rs` | TODO: say what this file is responsible for. |
 | `execution/git_exec/marker_scan.rs` | Scanning what a merge brought in for committed conflict markers (ticket #908): reads the whole `git diff -U0` between two commits (not the 8 KiB `output_tail` of `diff --check`) and names the files whose added lines carry a complete `<<<<<<<` / `=======` / `>>>>>>>` block. |
 | `execution/git_exec/ops.rs` | The other queued operations: rebase, fetch, branch delete, tag and push. |
 | `execution/git_exec/publish.rs` | Publishing a computed result onto the target branch, by update-ref or by fast-forward. |
@@ -717,6 +719,7 @@ the contract, not a snapshot.
 | `hooks/pretool/additive_claims.rs` | The second lift over `self-governing-file` for a tree run: an edit to `nucleos.tests.yaml` passes without an approved ticket when the only change is new existing file paths appended to existing groups, inside the run's fenced paths. Anything else answers `Err`. |
 | `hooks/pretool/additive_claims/merge_union.rs` | Merge half of the additive-claims lift: with `MERGE_HEAD` open and markers in `nucleos.tests.yaml`, a resolution passes only as the structural union of `HEAD` and `MERGE_HEAD`. |
 | `hooks/pretool/approved_ticket.rs` | The one lift a tree or resolver run has over `self-governing-file` (#483): a file-tool write to a path the owner approved on a ticket bound to the run or its tree, inside the paths its work node declares. Every refusal, lookup errors included, names the condition that failed. |
+| `hooks/pretool/approved_ticket/merge_audit.rs` | TODO: say what this file is responsible for. |
 | `hooks/pretool/filter_rewrite.rs` | The `--filter-run` rewrite of a recognized test/check/build command of an in-flight run (`filter_rewrite`): best effort, fails open and leaves any other command untouched. |
 | `hooks/pretool/generated_context.rs` | The PreToolUse rule that refuses any run's Write/Edit of `memory.md`, `decisions.md` and `memory-archive.md` under the state dir (they are generated from context entries) and names `memory_append` / `decision_append` / `supersedes`; `is_generated_context_file` is the path test. |
 | `hooks/pretool/hook_budget.rs` | Bounds each wait of the PreToolUse decision by what is left of `HOOK_BUDGET` (`within` / `bounded`, with a floor per step) and logs the step that ran out or was slow, so a slow probe cannot push the answer past the hook's timeout. `record_shadow` writes on its own task. |
@@ -731,6 +734,7 @@ the contract, not a snapshot.
 | `hooks/pretool/queued_git.rs` | The PreToolUse admission that hands a run's git operation to the VCS queue and refuses the command naming the request: any queueable operation of a call that would park, a merge alone of an allowed one; a retry names the unfinished request. |
 | `hooks/pretool/run_cache.rs` | The per-run cache of what PreToolUse reads about a run: one joined read of the run row, its tree node and the job's `requested` flag, kept 3 s for an in-flight run, keyed by pool and run id. Rules, grants and notices are read fresh. Entries of runs that left `run_handles` are evicted. |
 | `hooks/pretool/tests/additive_claims.rs` | Tests of the additive-claims lift: an added path in an existing group is allowed; a new group, a changed command, a removed entry, a path outside the fence, a whole-file rewrite with another change and bad YAML are refused. |
+| `hooks/pretool/tests/additive_claims/merge_resolution.rs` | TODO: say what this file is responsible for. |
 | `hooks/pretool/tests/approved_scope.rs` | Tests of the owner-approval lift (#483): approval and declared scope together, never-approvable files, and the condition each refusal names. |
 | `hooks/pretool/tests/tree_binding.rs` | Tests that an approved ticket held by an earlier run of the same tree binds for a later run, and not across trees or for a session holder. |
 | `hooks/pretool/web_builtin.rs` | The PreToolUse branch that lets a job node whose agent declares `web` use Claude's `WebFetch`/`WebSearch`, recording the untrusted read first (a failure to record it refuses the call). |
@@ -1160,6 +1164,8 @@ the contract, not a snapshot.
 | `team/trigger.rs` | What starts a department when nobody is asking. Separate from `scheduler_tick` because a department works over a FOLDER, not a repository; reuses only `next_fire` and `rule_timezone`. The spend ceiling is per-tree and a chain is braked statically and dynamically. |
 | `telemetry_writer.rs` | Batched writer for shadow decisions/outcomes and `context_fill`: telemetry is queued and flushed in batches so it never holds the write connection per row. |
 | `test_wiring.rs` | Binary-only, beside `main.rs`, compiled under `cfg(test)` only: declares the file-reading guards under `core/tests/` so they run inside the daemon's unit-test binary. Holds no code of its own. |
+| `tests_map_merge.rs` | Pure three-way classifier for `nucleos.tests.yaml` merges: auto-merges additions only, otherwise names the owner-bound reasons; also the audit and owner-diff text helpers. |
+| `tests_map_merge/tests.rs` | Unit tests of the tests-map classifier over the fixture cases. |
 | `themes.rs` | Themes above the entities: `themes` and `theme_members`, groups of owner notes and knowledge rows close in embedding space. It PROPOSES only: a weekly pass clusters vectors and the owner accepts, refuses, renames or merges. Never writes knowledge, the feed or the outbox. |
 | `token_efficiency.rs` | Watches per-run spend and reports when it stops making sense (uncached large prompt, run past the handoff ceiling, turns spent reaching a failure, total far above median). Observation only; never pauses a run. |
 | `tool_loadout.rs` | The tools an agent or team holds beyond its box's base set: `loadout_tools` rows and events, a run's `request`, the owner's `approve`/`reject`/`revoke`, and the fail-closed `run_lists_tool` read. Does not decide which tools a box serves. |

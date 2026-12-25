@@ -151,8 +151,21 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
                 )
                 .await
                 .ok();
-                match compute_merge(project_root, source.as_str(), target.as_str(), deadline).await
-                {
+                let mut map_audit = None;
+                let merged = compute_merge(
+                    project_root,
+                    source.as_str(),
+                    target.as_str(),
+                    deadline,
+                    &mut map_audit,
+                )
+                .await;
+                // Recorded before the outcome is acted on: what the merge decided about the test
+                // map holds whether or not it is published afterwards.
+                if let (Some(pool), Some(audit)) = (self.pool.as_ref(), map_audit.as_ref()) {
+                    record_map_audit(pool, request, source.as_str(), target.as_str(), audit).await;
+                }
+                match merged {
                     Ok(mut computed) => {
                         // Read now: the integration steps move `computed.new` off the merge.
                         let landed_tip = if landing && computed.new != computed.old {

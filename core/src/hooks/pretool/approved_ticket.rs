@@ -6,6 +6,8 @@
 use super::*;
 use crate::task_claims::{HolderKind, Status, approved_paths, store};
 
+mod merge_audit;
+
 type LookupError = Box<dyn std::error::Error + Send + Sync>;
 
 const ROUTE: &str = "/projects/{id}/tasks/{task}/approve-paths";
@@ -126,8 +128,12 @@ async fn additive_claims_allow(
     .await
     {
         Ok(lift) => lift,
-        Err(why) => {
+        Err(additive_claims::Refusal::Other(why)) => {
             tracing::info!(run_id, %why, "tests.yaml edit is not purely additive: needs a ticket");
+            return None;
+        }
+        Err(additive_claims::Refusal::NeedsOwner(reasons)) => {
+            merge_audit::needs_owner(state, run_id, &reasons).await;
             return None;
         }
     };
@@ -139,8 +145,8 @@ async fn additive_claims_allow(
                 format!("{target} only gains claims for {list}, inside this run's own paths"),
             )
         }
-        additive_claims::Lift::MergeUnion => (
-            "merge resolution keeping both sides".to_owned(),
+        additive_claims::Lift::MergeUnion(merged) => (
+            merge_audit::resolved(state, run_id, &merged).await,
             format!("{target} only gains claims: it is the union of both sides of the merge"),
         ),
     };

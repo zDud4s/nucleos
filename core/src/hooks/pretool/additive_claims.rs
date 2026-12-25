@@ -12,6 +12,8 @@ use std::path::Path;
 
 mod merge_union;
 
+pub(super) use merge_union::{Merged, Refusal, reasons_text};
+
 /// The file the lift is about, at the worktree root.
 pub(super) const TEST_MAP: &str = "nucleos.tests.yaml";
 
@@ -20,7 +22,7 @@ pub(super) enum Lift {
     /// The new entries, each a file inside the run's own paths.
     Claims(Vec<String>),
     /// The union of both sides of the merge in progress.
-    MergeUnion,
+    MergeUnion(Merged),
 }
 
 /// What the edit described by `tool`/`input` applied to `current` adds, or why it is not purely
@@ -34,19 +36,19 @@ pub(super) async fn new_claims(
     root: &Path,
     owned: &[String],
     shared: &[String],
-) -> Result<Lift, String> {
+) -> Result<Lift, Refusal> {
     let after = apply(tool, input, current)
         .ok_or_else(|| "the edit cannot be applied to the current file unambiguously".to_owned())?;
-    if let Some((ours, theirs)) = merge_union::sides(root, current).await? {
-        merge_union::check(&ours, &theirs, &after)?;
-        return Ok(Lift::MergeUnion);
+    if let Some(sides) = merge_union::sides(root, current).await? {
+        return merge_union::check(sides, root, &after).map(Lift::MergeUnion);
     }
     if owned.is_empty() {
-        return Err("the run declares no paths, so there is no fence to claim inside".to_owned());
+        let why = "the run declares no paths, so there is no fence to claim inside";
+        return Err(Refusal::Other(why.to_owned()));
     }
     let added = additions(current, &after)?;
     if added.is_empty() {
-        return Err("the edit adds no claim".to_owned());
+        return Err(Refusal::Other("the edit adds no claim".to_owned()));
     }
     for path in &added {
         claimable(path, root, owned, shared).map_err(|why| format!("`{path}`: {why}"))?;
@@ -63,9 +65,14 @@ fn apply(tool: &str, input: &serde_json::Value, current: &str) -> Option<String>
     }
 }
 
+/// Line endings are compared as LF: a Windows checkout holds the file with CRLF while the tool
+/// input is LF, and matched literally no multi-line `old_string` (every conflict resolution) is
+/// ever found.
 fn replace(text: &str, edit: &serde_json::Value) -> Option<String> {
-    let old = edit.get("old_string")?.as_str()?;
-    let new = edit.get("new_string")?.as_str()?;
+    let lf = |text: &str| text.replace("\r\n", "\n");
+    let text = lf(text);
+    let old = &lf(edit.get("old_string")?.as_str()?);
+    let new = &lf(edit.get("new_string")?.as_str()?);
     let all = match edit.get("replace_all") {
         None => false,
         Some(flag) => flag.as_bool()?,

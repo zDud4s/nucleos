@@ -1,0 +1,9 @@
+version: 1
+tests:
+  groups:
+    alpha:
+      paths: [a/, b/]
+      command: run alpha
+    beta:
+      paths: [c/]
+      command: run beta

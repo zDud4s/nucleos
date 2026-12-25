@@ -182,13 +182,17 @@ pub async fn compute_revert(
 /// for a child merge), so the merge commit's first parent is the old target and every publish is a
 /// fast-forward (even merging `master` into an agent's own branch). A landing's merge commit is then
 /// replaced by its squash (`squash.rs`).
+///
+/// `audit` says what became of a conflict in the test map alone; it is set on `Ok` and on `Err`
+/// alike.
 pub async fn compute_merge(
     project_root: &Path,
     source: &str,
     target: &str,
     deadline: std::time::Instant,
+    audit: &mut Option<MapAudit>,
 ) -> Result<Computed, Outcome> {
-    compute_merge_of(project_root, source, source, target, deadline).await
+    merge_into(project_root, source, source, target, deadline, audit).await
 }
 
 /// Config the owner's queue merge runs under: the LFS filter driver is neutral (an imported
@@ -259,6 +263,17 @@ pub async fn compute_merge_of(
     target: &str,
     deadline: std::time::Instant,
 ) -> Result<Computed, Outcome> {
+    merge_into(project_root, source, merge_ref, target, deadline, &mut None).await
+}
+
+async fn merge_into(
+    project_root: &Path,
+    source: &str,
+    merge_ref: &str,
+    target: &str,
+    deadline: std::time::Instant,
+    audit: &mut Option<MapAudit>,
+) -> Result<Computed, Outcome> {
     let integration = prepare_integration_worktree(project_root, deadline).await?;
 
     // Detach rather than checkout: `--detach` is permitted even when `target` is checked out in
@@ -287,63 +302,52 @@ pub async fn compute_merge_of(
     let merge_words = merge_args_with(source, target, merge_ref, fast_forward);
     let merge_words: Vec<&str> = merge_words.iter().map(String::as_str).collect();
     let merge = git(&integration, &merge_words, deadline).await?;
+    // What the test map's resolver has to add to git's account.
+    let mut map_note = String::new();
     if !merge.succeeded() {
-        // The conflicted index is read BEFORE the abort, which destroys it: both questions below
-        // (did anything conflict, do the two sides agree about line endings) are asked of it.
+        // The conflicted index is read BEFORE the abort, which destroys it: every question asked of
+        // it (the test map, whether anything conflicted, line endings) comes first.
         let unmerged = match git(&integration, &["ls-files", "--unmerged"], deadline).await {
             Ok(listed) if listed.succeeded() => Some(listed.stdout),
             // Could not look: escalate and say only what git said.
             _ => None,
         };
-        let note = match unmerged.as_deref() {
-            Some(listing) => endings_note(&integration, listing, source, target, deadline).await,
-            None => String::new(),
+        let resolution = match unmerged.as_deref() {
+            Some(listing) => {
+                resolve_map_conflict(&integration, listing, &merge, source, target, deadline).await
+            }
+            None => MapResolution::NotOurs,
         };
-        // Best-effort: the next operation resets this worktree anyway, and a failure to abort must
-        // not replace the conflict — the conflict is what the caller needs to read.
-        let _ = git(&integration, &["merge", "--abort"], deadline).await;
-
-        // A merge that never started (e.g. a branch name that does not exist) is not a conflict:
-        // `Escalated` promises a resolution agent, which would have nothing staged to resolve. Two
-        // signals: an empty unmerged index, and no "CONFLICT" in git's output.
-        if unmerged
-            .as_deref()
-            .is_some_and(|listing| listing.trim().is_empty())
-            && !merge.output_tail.contains("CONFLICT")
-        {
-            return Err(Outcome::Failed {
-                reason: format!(
-                    "merging {source} into {target} did not happen at all: git refused the merge \
-                     before starting it, and nothing anywhere is left conflicted. It is the \
-                     request that is wrong rather than the branches — most often a name no branch \
-                     has — and what git printed says which."
-                ),
-                exit_code: merge.exit_code,
-                output_tail: merge.output_tail.clone(),
-            });
+        let done = match resolution {
+            MapResolution::Resolved(done) => done,
+            other => {
+                if let MapResolution::Unresolved {
+                    audit: refused,
+                    note,
+                } = other
+                {
+                    *audit = refused;
+                    map_note = note;
+                }
+                let listing = unmerged.as_deref();
+                return Err(abort_conflict(
+                    &integration,
+                    listing,
+                    &merge,
+                    source,
+                    target,
+                    &map_note,
+                    deadline,
+                )
+                .await);
+            }
+        };
+        if let MapAudit::Resolved { summary, .. } = &done {
+            map_note = format!("\n{summary}\n");
         }
-
-        // The reason names the queue as the owner: the merge ran in an integration worktree the asker
-        // does not have, and merging the other direction meets the same conflict.
-        return Err(Outcome::Escalated {
-            reason: format!(
-                "merging {source} into {target} conflicts, so nothing was published and no copy \
-                 was left conflicted. This is the queue's to carry and not yours to fix from \
-                 here — the merge ran in an integration worktree you do not have, and there is no \
-                 conflicted state in your copy to resolve. What happens next is not yours to start \
-                 either: a resolution starts as soon as the project has a free slot, in a \
-                 worktree of its own with the conflict already staged, and if one cannot be started \
-                 then this row is what asks a person to look. Do not re-run the merge, and do not \
-                 merge the \
-                 other direction to get at the conflict — it is the same conflict, and it is \
-                 computed here too."
-            ),
-            exit_code: merge.exit_code,
-            // The note rides with git's own output: `resolver.rs` hands the tail to the resolution
-            // agent as "git's own account of the conflict".
-            output_tail: format!("{}{note}", merge.output_tail),
-        });
+        *audit = Some(done);
     }
+    let output_tail = format!("{}{map_note}", merge.output_tail);
 
     let new = revision(&integration, "HEAD", deadline).await?;
     // Every queued merge is checked, resolution or not (#908): a clean-looking merge can still
@@ -361,15 +365,74 @@ pub async fn compute_merge_of(
                     hits.join(", ")
                 ),
                 exit_code: merge.exit_code,
-                output_tail: merge.output_tail,
+                output_tail,
             });
         }
     }
     Ok(Computed {
         old,
         new,
-        output_tail: merge.output_tail,
+        output_tail,
     })
+}
+
+/// Aborts a merge that did not go through and says what it was: a conflict, or a merge git never
+/// started.
+async fn abort_conflict(
+    integration: &Path,
+    unmerged: Option<&str>,
+    merge: &CommandResult,
+    source: &str,
+    target: &str,
+    map_note: &str,
+    deadline: std::time::Instant,
+) -> Outcome {
+    let note = match unmerged {
+        Some(listing) => endings_note(integration, listing, source, target, deadline).await,
+        None => String::new(),
+    };
+    // Best-effort: the next operation resets this worktree anyway, and a failure to abort must
+    // not replace the conflict — the conflict is what the caller needs to read.
+    let _ = git(integration, &["merge", "--abort"], deadline).await;
+
+    // A merge that never started (e.g. a branch name that does not exist) is not a conflict:
+    // `Escalated` promises a resolution agent, which would have nothing staged to resolve. Two
+    // signals: an empty unmerged index, and no "CONFLICT" in git's output.
+    if unmerged.is_some_and(|listing| listing.trim().is_empty())
+        && !merge.output_tail.contains("CONFLICT")
+    {
+        return Outcome::Failed {
+            reason: format!(
+                "merging {source} into {target} did not happen at all: git refused the merge \
+                 before starting it, and nothing anywhere is left conflicted. It is the \
+                 request that is wrong rather than the branches — most often a name no branch \
+                 has — and what git printed says which."
+            ),
+            exit_code: merge.exit_code,
+            output_tail: merge.output_tail.clone(),
+        };
+    }
+
+    // The reason names the queue as the owner: the merge ran in an integration worktree the asker
+    // does not have, and merging the other direction meets the same conflict.
+    Outcome::Escalated {
+        reason: format!(
+            "merging {source} into {target} conflicts, so nothing was published and no copy \
+             was left conflicted. This is the queue's to carry and not yours to fix from \
+             here — the merge ran in an integration worktree you do not have, and there is no \
+             conflicted state in your copy to resolve. What happens next is not yours to start \
+             either: a resolution starts as soon as the project has a free slot, in a \
+             worktree of its own with the conflict already staged, and if one cannot be started \
+             then this row is what asks a person to look. Do not re-run the merge, and do not \
+             merge the \
+             other direction to get at the conflict — it is the same conflict, and it is \
+             computed here too."
+        ),
+        exit_code: merge.exit_code,
+        // The notes ride with git's own output: `resolver.rs` hands the tail to the resolution
+        // agent as "git's own account of the conflict".
+        output_tail: format!("{}{note}{map_note}", merge.output_tail),
+    }
 }
 
 /// What a conflict's two sides do about line endings, when they do not do the same thing.

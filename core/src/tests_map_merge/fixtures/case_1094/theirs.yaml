@@ -1,0 +1,71 @@
+# Which tests each change in this repository needs, read by the NucleOS daemon.
+version: 1
+tests:
+  groups:
+    core:
+      # The declared flows map::flows checks against core/.
+      paths: [core/, Cargo.toml, Cargo.lock, rust-toolchain.toml, .config/, .nucleos/flows.yaml, scripts/route_index_gate.py]
+      reads:
+        - core/
+        - Cargo.toml
+        - Cargo.lock
+        - .nucleos/flows.yaml
+        - scripts/route_index_gate.py
+        - scripts/gates.sh
+      check: cargo clippy -p nucleos-core --all-targets -- -D warnings
+      command: bash scripts/gates.sh core
+      select: bash scripts/gates.sh core --filter {filter}
+      filters:
+        - paths: [core/src/channels/**]
+          expr: 'test(/^channels::/)'
+        - paths: [core/src/execution/job/**]
+          expr: 'test(/^execution::job::/)'
+    devtime-bench:
+      paths:
+        - scripts/devtime_tick_bench.py
+        - scripts/tests/test_devtime_tick_bench.py
+      reads:
+        - scripts/devtime_tick_bench.py
+        - scripts/context_fit_measure.py
+        - scripts/tests/test_devtime_tick_bench.py
+      command: python scripts/tests/test_devtime_tick_bench.py
+    gate-threads:
+      paths:
+        - scripts/gate_threads.py
+        - scripts/tests/test_gate_threads.py
+      reads:
+        - scripts/gate_threads.py
+        - scripts/tests/test_gate_threads.py
+      command: python scripts/tests/test_gate_threads.py
+    heavy_disk_io:
+      paths:
+        - scripts/heavy_disk.py
+        - scripts/tests/test_heavy_disk_io.py
+      reads:
+        - scripts/heavy_disk.py
+        - scripts/heavy_watch.py
+        - scripts/tests/test_heavy_disk_io.py
+      command: python scripts/tests/test_heavy_disk_io.py
+    pwa_icons:
+      paths: [scripts/gen-pwa-icons.mjs]
+      reads: [scripts/gen-pwa-icons.mjs]
+      command: node --check scripts/gen-pwa-icons.mjs
+    sidecars:
+      paths: [sidecars/, scripts/build-sidecars.sh]
+      reads: [sidecars/, scripts/build-sidecars.sh]
+      command: bash scripts/gates.sh sidecars
+    shell:
+      paths: [shell/, scripts/csp-gate.mjs, README.md]
+      reads: [shell/, scripts/csp-gate.mjs, README.md]
+      command: bash scripts/gates.sh shell
+    tauri:
+      paths: [shell/src-tauri/]
+      reads: [shell/src-tauri/]
+      command: bash scripts/gates.sh tauri
+  gate_entrypoints: [scripts/gates.sh, scripts/gate-diff.sh]
+  full_sweep: [scripts/gates.sh, scripts/gate-diff.sh, .github/workflows/]
+  no_test:
+    # A measuring tool run by hand before and after a refactor; no gate calls it.
+    - scripts/code_metrics.py
+    # A live viewer of the verify and heavy queues, run by hand; no gate calls it.
+    - scripts/queues.py
