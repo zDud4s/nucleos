@@ -174,10 +174,10 @@ pub async fn run(data_dir: &Path, port: u16, call: Invocation) -> Outcome {
     };
     pool.close().await;
     match result {
-        Ok((Activation::Activated, release)) => outcome(
+        Ok((Activation::Activated { rerouted }, release)) => outcome(
             EXIT_OK,
             format!(
-                "release: {project_id} now lands on `{integration}`; `{release}` moves by promotion only. Start the daemon.\n"
+                "release: {project_id} now lands on `{integration}`; `{release}` moves by promotion only. {rerouted} parked request(s) rerouted. Start the daemon.\n"
             ),
             String::new(),
         ),

@@ -9,12 +9,14 @@ use std::time::Instant;
 use sqlx::SqlitePool;
 
 use crate::execution::git_exec;
+use crate::execution::vcs::{Branch, Op};
 
 /// What an activation did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Activation {
-    /// Every effect of spec section 6 is in place.
-    Activated,
+    /// Every effect of spec section 6 is in place. `rerouted` parked requests that targeted the
+    /// release branch now target the integration branch.
+    Activated { rerouted: u64 },
     /// The release branch was not an ancestor of the source, so the queue was asked (request id)
     /// to merge it into the source first. Nothing else was written; run the activation again once
     /// that request has landed.
@@ -64,17 +66,20 @@ pub async fn activate_release(
         return Ok(Activation::AlreadyActive);
     }
 
-    // Only work whose stored target literally names a branch this activation touches blocks it.
+    // Only work whose stored target literally names a branch this activation touches matters.
     // Whatever resolves the integration branch when it lands (`land::integration_branch`) follows
     // the switch by itself.
     //
-    // A request stores its target in `args`, resolved at admission. One in flight that writes the
-    // release branch would move it under the switch; one landing on `source` would be missed by the
-    // integration branch born from its tip (this includes the merge this function queues).
+    // A request stores its target in `args`, resolved at admission. One git may be working on
+    // (`running`, `awaiting_gate`) blocks: startup recovery asks whether it landed on the stored
+    // target. A `queued` one into `source` blocks too, or the integration branch born from that tip
+    // would miss it (this includes the merge this function queues). A `queued` one into the release
+    // branch does not: nothing runs it while the daemon is stopped, and `reroute_parked` moves it.
     let busy_requests: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM vcs_requests
          WHERE project_id = ?1 AND status IN ('queued', 'running', 'awaiting_gate')
-           AND ((op IN ('merge', 'revert') AND json_extract(args, '$.target') IN (?2, ?3))
+           AND ((op IN ('merge', 'revert') AND json_extract(args, '$.target') IN (?2, ?3)
+                 AND NOT (status = 'queued' AND json_extract(args, '$.target') = ?2))
              OR (op = 'rebase' AND json_extract(args, '$.branch') = ?2))",
     )
     .bind(project_id)
@@ -108,17 +113,11 @@ pub async fn activate_release(
     }
 
     // A tree stores no land target either: `land` is only "hold" or "integration", resolved when
-    // it lands. The two literal ones are a feature branch that is the release branch (its nodes
-    // merge into it) and a landing already filed against the release branch that the queue has
-    // not finished with (escalated or waiting on a person).
+    // it lands. The literal one is a feature branch that is the release branch (its nodes merge
+    // into it); a landing already filed against the release branch is rerouted with the rest.
     let open_trees: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM tree_jobs t
-         WHERE t.project_id = ?1 AND t.state != 'finished'
-           AND (t.feature_branch = ?2
-             OR EXISTS (SELECT 1 FROM vcs_requests r
-                        WHERE r.id = json_extract(t.manifest, '$.land_id')
-                          AND r.status IN ('awaiting_approval', 'escalated', 'awaiting_owner')
-                          AND json_extract(r.args, '$.target') = ?2))",
+        "SELECT COUNT(*) FROM tree_jobs
+         WHERE project_id = ? AND state != 'finished' AND feature_branch = ?",
     )
     .bind(project_id)
     .bind(release)
@@ -127,7 +126,7 @@ pub async fn activate_release(
     .map_err(|e| e.to_string())?;
     if open_trees > 0 {
         return Err(format!(
-            "{open_trees} open tree(s) of {project_id} target `{release}` explicitly; \
+            "{open_trees} open tree(s) of {project_id} are built on `{release}`; \
              wait for them to finish"
         ));
     }
@@ -187,9 +186,9 @@ pub async fn activate_release(
         release_is_ancestor || needs_merge,
     )?;
     if needs_merge {
-        let op = crate::execution::vcs::Op::Merge {
-            source: crate::execution::vcs::Branch::new(release)?,
-            target: crate::execution::vcs::Branch::new(source)?,
+        let op = Op::Merge {
+            source: Branch::new(release)?,
+            target: Branch::new(source)?,
         };
         let id = sqlx::query(
             "INSERT INTO vcs_requests (op, args, project_id, project_root, origin, status, created_at)
@@ -247,12 +246,24 @@ pub async fn activate_release(
             ));
         }
     }
+    // Rows a later success already answers are matched by identical `args` or target, so they are
+    // settled while those still agree; a settled row is history and is not rerouted.
+    crate::execution::vcs::settle_by_record(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    // One transaction: the column never names the integration branch while a parked request still
+    // names the release branch, which `land` would refuse for good.
+    let mut tx = crate::storage::begin_write(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    let rerouted = reroute_parked(&mut tx, project_id, release, integration).await?;
     sqlx::query("UPDATE autopilot_state SET integration_branch = ? WHERE project_id = ?")
         .bind(integration)
         .bind(project_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
     git_exec::set_integration_config(root, integration, deadline).await?;
     git_exec::set_release_config(root, release, deadline).await?;
 
@@ -290,7 +301,51 @@ pub async fn activate_release(
         .await
         .map_err(|e| e.to_string())?;
     }
-    Ok(Activation::Activated)
+    Ok(Activation::Activated { rerouted })
+}
+
+/// Points every parked or waiting merge and revert of `project_id` that targets `release` at
+/// `integration`, and returns how many. The integration branch contains the release tip at this
+/// moment, so each request means what it meant. `running` and `awaiting_gate` rows are refused
+/// before this, and terminal or settled rows are history.
+async fn reroute_parked(
+    tx: &mut sqlx::SqliteConnection,
+    project_id: &str,
+    release: &str,
+    integration: &str,
+) -> Result<u64, String> {
+    let new_target = Branch::new(integration)?;
+    let rows: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT id, op, args FROM vcs_requests
+         WHERE project_id = ? AND settled_at IS NULL AND op IN ('merge', 'revert')
+           AND status IN ('queued', 'awaiting_approval', 'awaiting_owner', 'escalated', 'blocked')",
+    )
+    .bind(project_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut rerouted = 0;
+    for (id, kind, args) in rows {
+        // A payload that does not parse can never execute, so it does not hold the activation.
+        let Ok(mut op) = Op::from_stored(&kind, &args) else {
+            continue;
+        };
+        let (Op::Merge { target, .. } | Op::Revert { target, .. }) = &mut op else {
+            continue;
+        };
+        if target.as_str() != release {
+            continue;
+        }
+        *target = new_target.clone();
+        sqlx::query("UPDATE vcs_requests SET args = ? WHERE id = ?")
+            .bind(op.to_args())
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        rerouted += 1;
+    }
+    Ok(rerouted)
 }
 
 /// Reverses an activation (spec section 6, "Reversão"): the roster column and the integration
@@ -698,7 +753,7 @@ mod tests {
         let outcome = activate_release(&pool, "alpha", &repo, "master", "integration", LOTE)
             .await
             .expect("every precondition holds");
-        assert_eq!(outcome, Activation::Activated);
+        assert_eq!(outcome, Activation::Activated { rerouted: 0 });
 
         deactivate_release(&pool, "alpha", &repo, "master")
             .await
@@ -735,8 +790,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn activation_refuses_with_queued_requests() {
-        for status in ["queued", "running", "awaiting_gate"] {
+    async fn activation_refuses_with_requests_in_flight() {
+        for status in ["running", "awaiting_gate"] {
             let pool = test_pool().await;
             let (_keep, repo) = repo_with_lote("rb-p5-queue-", false);
             seed_project(&pool, "alpha", &repo).await;
@@ -801,7 +856,7 @@ mod tests {
             .await
             .expect("nothing names the release branch");
 
-        assert_eq!(outcome, Activation::Activated);
+        assert_eq!(outcome, Activation::Activated { rerouted: 0 });
     }
 
     #[tokio::test]
@@ -828,7 +883,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn activation_refuses_with_a_tree_landing_escalated_against_the_release_branch() {
+    async fn activation_reroutes_a_tree_landing_escalated_against_the_release_branch() {
         let pool = test_pool().await;
         let (_keep, repo) = repo_with_lote("rb-d8-esc-", false);
         seed_project(&pool, "alpha", &repo).await;
@@ -842,11 +897,75 @@ mod tests {
         )
         .await;
 
+        let outcome = activate_release(&pool, "alpha", &repo, "master", "integration", LOTE)
+            .await
+            .expect("the tree's landing is rerouted");
+
+        assert_eq!(outcome, Activation::Activated { rerouted: 1 });
+        assert_eq!(target_of(&pool, id).await, "integration");
+    }
+
+    async fn target_of(pool: &sqlx::SqlitePool, id: i64) -> String {
+        sqlx::query_scalar("SELECT json_extract(args, '$.target') FROM vcs_requests WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("read the request's target")
+    }
+
+    #[tokio::test]
+    async fn activation_reroutes_parked_merges_into_the_release_branch() {
+        let pool = test_pool().await;
+        let (_keep, repo) = repo_with_lote("rb-reroute-", false);
+        seed_project(&pool, "alpha", &repo).await;
+        let _home = publish_release_rules("alpha");
+        let mut parked = Vec::new();
+        for status in [
+            "queued",
+            "awaiting_approval",
+            "awaiting_owner",
+            "escalated",
+            "blocked",
+        ] {
+            parked.push(queue_request(&pool, "alpha", &repo, status, "master").await);
+        }
+        let elsewhere = queue_request(&pool, "alpha", &repo, "escalated", "feat/tree").await;
+        let finished = queue_request(&pool, "alpha", &repo, "failed", "master").await;
+        let other_project = queue_request(&pool, "beta", &repo, "escalated", "master").await;
+
+        let outcome = activate_release(&pool, "alpha", &repo, "master", "integration", "master")
+            .await
+            .expect("parked work is rerouted");
+
+        assert_eq!(outcome, Activation::Activated { rerouted: 5 });
+        for id in parked {
+            assert_eq!(target_of(&pool, id).await, "integration");
+        }
+        assert_eq!(target_of(&pool, elsewhere).await, "feat/tree");
+        assert_eq!(target_of(&pool, finished).await, "master");
+        assert_eq!(target_of(&pool, other_project).await, "master");
+        let again = activate_release(&pool, "alpha", &repo, "master", "integration", "master")
+            .await
+            .expect("an active project is left alone");
+        assert_eq!(again, Activation::AlreadyActive);
+    }
+
+    #[tokio::test]
+    async fn activation_refuses_a_running_merge_and_reroutes_nothing() {
+        let pool = test_pool().await;
+        let (_keep, repo) = repo_with_lote("rb-reroute-run-", false);
+        seed_project(&pool, "alpha", &repo).await;
+        let _home = publish_release_rules("alpha");
+        let running = queue_request(&pool, "alpha", &repo, "running", "master").await;
+        let escalated = queue_request(&pool, "alpha", &repo, "escalated", "master").await;
+
         let err = activate_release(&pool, "alpha", &repo, "master", "integration", LOTE)
             .await
             .unwrap_err();
 
-        assert!(err.contains("1 open tree(s)"), "{err}");
+        assert!(err.contains("still in flight"), "{err}");
+        assert_eq!(target_of(&pool, running).await, "master");
+        assert_eq!(target_of(&pool, escalated).await, "master");
     }
 
     #[tokio::test]
@@ -1224,7 +1343,7 @@ mod tests {
             .await
             .expect("the release branch is its own ancestor");
 
-        assert_eq!(outcome, Activation::Activated);
+        assert_eq!(outcome, Activation::Activated { rerouted: 0 });
         assert_eq!(sha_of(&repo, "integration"), sha_of(&repo, "master"));
     }
 
