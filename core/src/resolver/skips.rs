@@ -19,7 +19,6 @@
 //! needed. The owner hears of a skipped row once per skip, in the feed.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// How long a refused row stays out of `next_conflict_except`. Long enough that a permanent refusal
@@ -27,25 +26,44 @@ use std::time::{Duration, Instant};
 /// picked up again without a restart.
 const SKIP_FOR: Duration = Duration::from_secs(60 * 60);
 
-static SKIPPED: Mutex<Option<HashMap<i64, Instant>>> = Mutex::new(None);
+#[cfg(not(test))]
+static SKIPPED: std::sync::Mutex<Option<HashMap<i64, Instant>>> = std::sync::Mutex::new(None);
+
+// The set is keyed by row id and every test database numbers its rows from 1, so under test each
+// thread has its own (as `shutdown` does with draining): a row one test refuses is not another's.
+#[cfg(test)]
+thread_local! {
+    static SKIPPED_IN_THIS_TEST: std::cell::RefCell<HashMap<i64, Instant>> = Default::default();
+}
+
+#[cfg(not(test))]
+fn with_skipped<R>(f: impl FnOnce(&mut HashMap<i64, Instant>) -> R) -> R {
+    let mut guard = SKIPPED.lock().unwrap_or_else(|e| e.into_inner());
+    f(guard.get_or_insert_with(HashMap::new))
+}
+
+#[cfg(test)]
+fn with_skipped<R>(f: impl FnOnce(&mut HashMap<i64, Instant>) -> R) -> R {
+    SKIPPED_IN_THIS_TEST.with_borrow_mut(f)
+}
 
 /// The ids currently set aside; forgets the ones whose time is up.
 pub(super) fn active() -> Vec<i64> {
-    let mut guard = SKIPPED.lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
-    let now = Instant::now();
-    map.retain(|_, until| *until > now);
-    map.keys().copied().collect()
+    with_skipped(|map| {
+        let now = Instant::now();
+        map.retain(|_, until| *until > now);
+        map.keys().copied().collect()
+    })
 }
 
 /// Sets `id` aside until `until`; true when it was not already set aside.
 fn skip_until(id: i64, until: Instant) -> bool {
-    let mut guard = SKIPPED.lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
-    let now = Instant::now();
-    let fresh = map.get(&id).is_none_or(|old| *old <= now);
-    map.insert(id, until);
-    fresh
+    with_skipped(|map| {
+        let now = Instant::now();
+        let fresh = map.get(&id).is_none_or(|old| *old <= now);
+        map.insert(id, until);
+        fresh
+    })
 }
 
 /// `[1,2,3]` for `json_each`, which is how a list of ids is bound to one placeholder.
@@ -115,7 +133,6 @@ mod tests {
 
     #[test]
     fn a_skipped_id_is_listed_until_its_time_is_up() {
-        // Ids far from anything the other tests insert: the set is process-wide.
         let (live, gone) = (9_000_001, 9_000_002);
         assert!(skip_until(live, Instant::now() + Duration::from_secs(60)));
         assert!(skip_until(gone, Instant::now() - Duration::from_secs(1)));
