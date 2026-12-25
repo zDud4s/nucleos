@@ -64,45 +64,71 @@ pub async fn activate_release(
         return Ok(Activation::AlreadyActive);
     }
 
-    // Quiet project: no queued, running or gate-waiting request, no live run worktree.
+    // Only work whose stored target literally names a branch this activation touches blocks it.
+    // Whatever resolves the integration branch when it lands (`land::integration_branch`) follows
+    // the switch by itself.
+    //
+    // A request stores its target in `args`, resolved at admission. One in flight that writes the
+    // release branch would move it under the switch; one landing on `source` would be missed by the
+    // integration branch born from its tip (this includes the merge this function queues).
     let busy_requests: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM vcs_requests
-         WHERE project_id = ? AND status IN ('queued', 'running', 'awaiting_gate')",
+         WHERE project_id = ?1 AND status IN ('queued', 'running', 'awaiting_gate')
+           AND ((op IN ('merge', 'revert') AND json_extract(args, '$.target') IN (?2, ?3))
+             OR (op = 'rebase' AND json_extract(args, '$.branch') = ?2))",
     )
     .bind(project_id)
+    .bind(release)
+    .bind(source)
     .fetch_one(pool)
     .await
     .map_err(|e| e.to_string())?;
     if busy_requests > 0 {
         return Err(format!(
-            "{busy_requests} request(s) of {project_id} are still in flight; wait for the queue to drain"
+            "{busy_requests} request(s) of {project_id} into `{release}` or `{source}` are still \
+             in flight; wait for them to settle"
         ));
     }
+    // A worktree stores no land target (a run names or resolves one when it lands). Only a
+    // checkout of the release branch itself commits straight onto it.
     let live_worktrees: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM worktrees WHERE project_id = ? AND removed_at IS NULL",
+        "SELECT COUNT(*) FROM worktrees
+         WHERE project_id = ? AND removed_at IS NULL AND branch = ?",
     )
     .bind(project_id)
+    .bind(release)
     .fetch_one(pool)
     .await
     .map_err(|e| e.to_string())?;
     if live_worktrees > 0 {
         return Err(format!(
-            "{live_worktrees} run worktree(s) of {project_id} are still live; wait for the runs to finish"
+            "{live_worktrees} run worktree(s) of {project_id} are still live on `{release}`; \
+             wait for the runs to finish"
         ));
     }
 
-    // Every tree still open lands on the current integration branch (the release branch today), so
-    // it would finish against the wrong target.
+    // A tree stores no land target either: `land` is only "hold" or "integration", resolved when
+    // it lands. The two literal ones are a feature branch that is the release branch (its nodes
+    // merge into it) and a landing already filed against the release branch that the queue has
+    // not finished with (escalated or waiting on a person).
     let open_trees: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM tree_jobs WHERE project_id = ? AND state != 'finished'",
+        "SELECT COUNT(*) FROM tree_jobs t
+         WHERE t.project_id = ?1 AND t.state != 'finished'
+           AND (t.feature_branch = ?2
+             OR EXISTS (SELECT 1 FROM vcs_requests r
+                        WHERE r.id = json_extract(t.manifest, '$.land_id')
+                          AND r.status IN ('awaiting_approval', 'escalated', 'awaiting_owner')
+                          AND json_extract(r.args, '$.target') = ?2))",
     )
     .bind(project_id)
+    .bind(release)
     .fetch_one(pool)
     .await
     .map_err(|e| e.to_string())?;
     if open_trees > 0 {
         return Err(format!(
-            "{open_trees} tree(s) of {project_id} are still open and land on `{release}`; wait for them to finish"
+            "{open_trees} open tree(s) of {project_id} target `{release}` explicitly; \
+             wait for them to finish"
         ));
     }
 
@@ -491,17 +517,61 @@ mod tests {
         home
     }
 
-    async fn queue_request(pool: &sqlx::SqlitePool, project_id: &str, root: &Path, status: &str) {
+    async fn queue_request(
+        pool: &sqlx::SqlitePool,
+        project_id: &str,
+        root: &Path,
+        status: &str,
+        target: &str,
+    ) -> i64 {
+        let op = crate::execution::vcs::Op::Merge {
+            source: "feat/x".into(),
+            target: target.into(),
+        };
         sqlx::query(
             "INSERT INTO vcs_requests (op, args, project_id, project_root, origin, status, created_at)
-             VALUES ('merge', '{}', ?, ?, 'daemon', ?, '2026-11-11 00:00:00')",
+             VALUES ('merge', ?, ?, ?, 'daemon', ?, '2026-11-11 00:00:00')",
         )
+        .bind(op.to_args())
         .bind(project_id)
         .bind(root.to_string_lossy().into_owned())
         .bind(status)
         .execute(pool)
         .await
-        .expect("insert a vcs request");
+        .expect("insert a vcs request")
+        .last_insert_rowid()
+    }
+
+    async fn open_tree(
+        pool: &sqlx::SqlitePool,
+        project_id: &str,
+        feature_branch: &str,
+        manifest: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO tree_jobs (id, root_node_id, project_id, feature_branch, goal, state, manifest, created_at, updated_at)
+             VALUES ('t1', 'n1', ?, ?, 'g', 'running', ?, '2026-11-11', '2026-11-11')",
+        )
+        .bind(project_id)
+        .bind(feature_branch)
+        .bind(manifest)
+        .execute(pool)
+        .await
+        .expect("insert an open tree");
+    }
+
+    async fn live_worktree(pool: &sqlx::SqlitePool, project_id: &str, root: &Path, branch: &str) {
+        sqlx::query(
+            "INSERT INTO worktrees (owner_kind, owner_id, project_id, project_root, path, branch, created_at)
+             VALUES ('run', 7, ?, ?, ?, ?, '2026-11-11 00:00:00')",
+        )
+        .bind(project_id)
+        .bind(root.to_string_lossy().into_owned())
+        .bind(root.join("wt7").to_string_lossy().into_owned())
+        .bind(branch)
+        .execute(pool)
+        .await
+        .expect("insert a live run worktree");
     }
 
     async fn integration_column(pool: &sqlx::SqlitePool, project_id: &str) -> Option<String> {
@@ -671,7 +741,7 @@ mod tests {
             let (_keep, repo) = repo_with_lote("rb-p5-queue-", false);
             seed_project(&pool, "alpha", &repo).await;
             let _home = publish_release_rules("alpha");
-            queue_request(&pool, "alpha", &repo, status).await;
+            queue_request(&pool, "alpha", &repo, status, "master").await;
 
             let result =
                 activate_release(&pool, "alpha", &repo, "master", "integration", LOTE).await;
@@ -695,28 +765,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn activation_refuses_with_a_run_in_flight() {
+    async fn activation_refuses_with_a_live_worktree_on_the_release_branch() {
         let pool = test_pool().await;
         let (_keep, repo) = repo_with_lote("rb-p5-run-", false);
         seed_project(&pool, "alpha", &repo).await;
         let _home = publish_release_rules("alpha");
-        // A run whose worktree is still live (not removed) targets the project's current branch.
-        sqlx::query(
-            "INSERT INTO worktrees (owner_kind, owner_id, project_id, project_root, path, branch, created_at)
-             VALUES ('run', 7, 'alpha', ?, ?, 'run/7', '2026-11-11 00:00:00')",
-        )
-        .bind(repo.to_string_lossy().into_owned())
-        .bind(repo.join("wt7").to_string_lossy().into_owned())
-        .execute(&pool)
-        .await
-        .expect("insert a live run worktree");
+        live_worktree(&pool, "alpha", &repo, "master").await;
 
-        let result = activate_release(&pool, "alpha", &repo, "master", "integration", LOTE).await;
+        let err = activate_release(&pool, "alpha", &repo, "master", "integration", LOTE)
+            .await
+            .unwrap_err();
 
-        assert!(
-            result.is_err(),
-            "a run in flight must refuse the activation"
-        );
+        assert!(err.contains("1 run worktree(s)"), "{err}");
         assert!(!git_in(
             &repo,
             &["show-ref", "--verify", "--quiet", "refs/heads/integration"]
@@ -728,24 +788,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn activation_refuses_with_an_open_tree() {
+    async fn activation_ignores_work_that_resolves_its_target_at_land_time() {
+        let pool = test_pool().await;
+        let (_keep, repo) = repo_with_lote("rb-p5-follow-", false);
+        seed_project(&pool, "alpha", &repo).await;
+        let _home = publish_release_rules("alpha");
+        open_tree(&pool, "alpha", "feat/tree", r#"{"landing":"integration"}"#).await;
+        live_worktree(&pool, "alpha", &repo, "run/7").await;
+        queue_request(&pool, "alpha", &repo, "queued", "feat/tree").await;
+
+        let outcome = activate_release(&pool, "alpha", &repo, "master", "integration", LOTE)
+            .await
+            .expect("nothing names the release branch");
+
+        assert_eq!(outcome, Activation::Activated);
+    }
+
+    #[tokio::test]
+    async fn activation_refuses_with_an_open_tree_on_the_release_branch() {
         let pool = test_pool().await;
         let (_keep, repo) = repo_with_lote("rb-d8-tree-", false);
         seed_project(&pool, "alpha", &repo).await;
         let _home = publish_release_rules("alpha");
-        sqlx::query(
-            "INSERT INTO tree_jobs (id, root_node_id, project_id, goal, state, manifest, created_at, updated_at)
-             VALUES ('t1', 'n1', 'alpha', 'g', 'running', '{}', '2026-11-11', '2026-11-11')",
-        )
-        .execute(&pool)
-        .await
-        .expect("insert an open tree");
+        open_tree(&pool, "alpha", "master", "{}").await;
 
         let err = activate_release(&pool, "alpha", &repo, "master", "integration", LOTE)
             .await
             .unwrap_err();
 
-        assert!(err.contains("tree"), "{err}");
+        assert!(err.contains("1 open tree(s)"), "{err}");
         assert!(!git_in(
             &repo,
             &["show-ref", "--verify", "--quiet", "refs/heads/integration"]
@@ -754,6 +825,28 @@ mod tests {
             integration_column(&pool, "alpha").await.as_deref(),
             Some("master")
         );
+    }
+
+    #[tokio::test]
+    async fn activation_refuses_with_a_tree_landing_escalated_against_the_release_branch() {
+        let pool = test_pool().await;
+        let (_keep, repo) = repo_with_lote("rb-d8-esc-", false);
+        seed_project(&pool, "alpha", &repo).await;
+        let _home = publish_release_rules("alpha");
+        let id = queue_request(&pool, "alpha", &repo, "escalated", "master").await;
+        open_tree(
+            &pool,
+            "alpha",
+            "feat/tree",
+            &format!(r#"{{"land_id":{id}}}"#),
+        )
+        .await;
+
+        let err = activate_release(&pool, "alpha", &repo, "master", "integration", LOTE)
+            .await
+            .unwrap_err();
+
+        assert!(err.contains("1 open tree(s)"), "{err}");
     }
 
     #[tokio::test]
