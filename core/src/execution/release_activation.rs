@@ -1,7 +1,7 @@
 //! Switching a project to the release-branch flow: create the
-//! integration branch from the tip of the lote branch, point the roster row and the git config at
-//! it, and seed the postgate for the new target. Nothing here runs at startup; an owner command
-//! calls it once, on a quiet project.
+//! integration branch from a source branch, point the roster row and the git config at it, and
+//! seed the postgate for the new target. Nothing here runs at startup; the owner command
+//! `--release-activate` (`release_cli.rs`) calls it, on a quiet project.
 
 use std::path::Path;
 use std::time::Instant;
@@ -10,23 +10,21 @@ use sqlx::SqlitePool;
 
 use crate::execution::git_exec;
 
-/// The branch the integration branch is born from. Hard-coded on purpose: the activation is a
-/// one-off migration of the existing lote, not a general feature.
-const LOTE_BRANCH: &str = "land/lote1-1111";
-
 /// What an activation did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Activation {
     /// Every effect of spec section 6 is in place.
     Activated,
-    /// The release branch was not an ancestor of the lote, so the queue was asked (request id) to
-    /// merge it into the lote first. Nothing else was written; run the activation again once that
-    /// request has landed.
+    /// The release branch was not an ancestor of the source, so the queue was asked (request id)
+    /// to merge it into the source first. Nothing else was written; run the activation again once
+    /// that request has landed.
     MergeQueued(i64),
+    /// The project already lands on `integration`; nothing was written.
+    AlreadyActive,
 }
 
 /// Activates the release flow for `project_id`: `release` stays the promoted branch and
-/// `integration` becomes the landing target. Every precondition is measured before anything is
+/// `integration` becomes the landing target, born from the tip of `source`. Every precondition is measured before anything is
 /// written, so a refusal leaves the repository and the database untouched.
 pub async fn activate_release(
     pool: &SqlitePool,
@@ -34,6 +32,7 @@ pub async fn activate_release(
     root: &Path,
     release: &str,
     integration: &str,
+    source: &str,
 ) -> Result<Activation, String> {
     let deadline = Instant::now() + git_exec::OPERATION_TIMEOUT;
 
@@ -58,6 +57,11 @@ pub async fn activate_release(
         return Err(format!(
             "release_branch must differ from the integration branch (both are `{release}`)"
         ));
+    }
+
+    // A repeat of a finished activation must not reset the postgate history.
+    if is_active(pool, project_id, root, release, integration, deadline).await? {
+        return Ok(Activation::AlreadyActive);
     }
 
     // Quiet project: no queued, running or gate-waiting request, no live run worktree.
@@ -119,47 +123,47 @@ pub async fn activate_release(
 
     // Git facts.
     let release_exists = git_exec::branch_exists(root, release, deadline).await?;
-    let lote_exists = git_exec::branch_exists(root, LOTE_BRANCH, deadline).await?;
-    if !lote_exists {
-        return Err(format!("the lote branch `{LOTE_BRANCH}` does not exist"));
+    let source_exists = git_exec::branch_exists(root, source, deadline).await?;
+    if !source_exists {
+        return Err(format!("the source branch `{source}` does not exist"));
     }
     // An integration branch left by a partial earlier activation is accepted only when it still
-    // sits exactly on the lote tip; at any other sha it is refused.
+    // sits exactly on the source tip; at any other sha it is refused.
     let integration_exists = git_exec::branch_exists(root, integration, deadline).await?;
     if integration_exists {
         let integration_tip = branch_tip(root, integration, deadline).await?;
-        let lote_tip = branch_tip(root, LOTE_BRANCH, deadline).await?;
-        if integration_tip != lote_tip {
+        let source_tip = branch_tip(root, source, deadline).await?;
+        if integration_tip != source_tip {
             return Err(format!(
-                "integration branch `{integration}` already exists at another commit than `{LOTE_BRANCH}`"
+                "integration branch `{integration}` already exists at another commit than `{source}`"
             ));
         }
     }
     let release_is_ancestor =
-        release_exists && git_exec::is_ancestor(root, release, LOTE_BRANCH, deadline).await?;
-    // A release branch the lote has not absorbed is merged into the lote by the queue first (spec
+        release_exists && git_exec::is_ancestor(root, release, source, deadline).await?;
+    // A release branch the source has not absorbed is merged into the source by the queue first (spec
     // section 6, step 1); every other precondition is still measured before that request is made.
     let needs_merge = release_exists && !integration_exists && !release_is_ancestor;
     // A squash landing absorbs the work without making `release` an ancestor, and promotion
     // fast-forwards `release`: merging it again would change nothing.
-    if needs_merge && git_exec::is_landed(root, release, LOTE_BRANCH, deadline).await? {
+    if needs_merge && git_exec::is_landed(root, release, source, deadline).await? {
         return Err(format!(
-            "`{release}` already landed on `{LOTE_BRANCH}` as a squash commit, so it is not an \
+            "`{release}` already landed on `{source}` as a squash commit, so it is not an \
              ancestor and could never be fast-forwarded; join the two histories by hand first"
         ));
     }
-    // The integration branch is about to be born from the lote, so it counts as existing here.
+    // The integration branch is about to be born from the source, so it counts as existing here.
     crate::config::release_activation_preconditions(
         &rules,
         integration,
         release_exists,
-        lote_exists,
+        source_exists,
         release_is_ancestor || needs_merge,
     )?;
     if needs_merge {
         let op = crate::execution::vcs::Op::Merge {
             source: crate::execution::vcs::Branch::new(release)?,
-            target: crate::execution::vcs::Branch::new(LOTE_BRANCH)?,
+            target: crate::execution::vcs::Branch::new(source)?,
         };
         let id = sqlx::query(
             "INSERT INTO vcs_requests (op, args, project_id, project_root, origin, status, created_at)
@@ -205,14 +209,14 @@ pub async fn activate_release(
             &[
                 std::ffi::OsStr::new("branch"),
                 std::ffi::OsStr::new(integration),
-                std::ffi::OsStr::new(LOTE_BRANCH),
+                std::ffi::OsStr::new(source),
             ],
             deadline.saturating_duration_since(Instant::now()),
         )
         .await?;
         if !created.succeeded() {
             return Err(format!(
-                "could not create `{integration}` from `{LOTE_BRANCH}`: {}",
+                "could not create `{integration}` from `{source}`: {}",
                 created.output_tail.trim()
             ));
         }
@@ -329,6 +333,51 @@ pub async fn deactivate_release(
     .await
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Whether every effect of an activation is already in place: the roster column, both config keys
+/// and the postgate target. A partial earlier activation answers no and is redone.
+async fn is_active(
+    pool: &SqlitePool,
+    project_id: &str,
+    root: &Path,
+    release: &str,
+    integration: &str,
+    deadline: Instant,
+) -> Result<bool, String> {
+    let recorded: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM autopilot_state a
+         JOIN postgate_state p ON p.project_id = a.project_id
+         WHERE a.project_id = ?1 AND a.integration_branch = ?2 AND p.target = ?2",
+    )
+    .bind(project_id)
+    .bind(integration)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    if recorded == 0 || !git_exec::branch_exists(root, integration, deadline).await? {
+        return Ok(false);
+    }
+    for (key, wanted) in [
+        ("nucleos.integrationBranch", integration),
+        ("nucleos.releaseBranch", release),
+    ] {
+        let read = git_exec::run_git(
+            root,
+            &[
+                std::ffi::OsStr::new("config"),
+                std::ffi::OsStr::new("--local"),
+                std::ffi::OsStr::new("--get"),
+                std::ffi::OsStr::new(key),
+            ],
+            deadline.saturating_duration_since(Instant::now()),
+        )
+        .await?;
+        if !read.succeeded() || read.stdout.trim() != wanted {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The commit a local branch points at.
@@ -470,7 +519,7 @@ mod tests {
         seed_project(&pool, "alpha", &repo).await;
         let _home = publish_release_rules("alpha");
 
-        activate_release(&pool, "alpha", &repo, "master", "integration")
+        activate_release(&pool, "alpha", &repo, "master", "integration", LOTE)
             .await
             .expect("every precondition holds");
 
@@ -495,7 +544,7 @@ mod tests {
         assert!(git_in(&repo, &["merge", "-q", "--squash", "master"]));
         assert!(git_in(&repo, &["commit", "-q", "-m", &message]));
 
-        let refusal = activate_release(&pool, "alpha", &repo, "master", "integration")
+        let refusal = activate_release(&pool, "alpha", &repo, "master", "integration", LOTE)
             .await
             .expect_err("a squashed release cannot be fast-forwarded");
 
@@ -515,7 +564,7 @@ mod tests {
         let _home = publish_release_rules("alpha");
         let master_before = sha_of(&repo, "master");
 
-        let outcome = activate_release(&pool, "alpha", &repo, "master", "integration")
+        let outcome = activate_release(&pool, "alpha", &repo, "master", "integration", LOTE)
             .await
             .expect("the merge is queued, not refused");
 
@@ -531,7 +580,7 @@ mod tests {
         assert_eq!((op.as_str(), status.as_str()), ("merge", "queued"));
         // With that request in flight a second activation is refused.
         assert!(
-            activate_release(&pool, "alpha", &repo, "master", "integration")
+            activate_release(&pool, "alpha", &repo, "master", "integration", LOTE)
                 .await
                 .is_err()
         );
@@ -564,7 +613,7 @@ mod tests {
             "alpha",
             "gate_after_land: true\ngate_command: gate\nrelease_branch: nothere\n",
         );
-        let err = activate_release(&pool, "alpha", &repo, "nothere", "integration")
+        let err = activate_release(&pool, "alpha", &repo, "nothere", "integration", LOTE)
             .await
             .unwrap_err();
         assert!(err.contains("does not exist"), "{err}");
@@ -576,7 +625,7 @@ mod tests {
         let (_keep, repo) = repo_with_lote("rb-p5-undo-", false);
         seed_project(&pool, "alpha", &repo).await;
         let _home = publish_release_rules("alpha");
-        let outcome = activate_release(&pool, "alpha", &repo, "master", "integration")
+        let outcome = activate_release(&pool, "alpha", &repo, "master", "integration", LOTE)
             .await
             .expect("every precondition holds");
         assert_eq!(outcome, Activation::Activated);
@@ -624,7 +673,8 @@ mod tests {
             let _home = publish_release_rules("alpha");
             queue_request(&pool, "alpha", &repo, status).await;
 
-            let result = activate_release(&pool, "alpha", &repo, "master", "integration").await;
+            let result =
+                activate_release(&pool, "alpha", &repo, "master", "integration", LOTE).await;
 
             assert!(
                 result.is_err(),
@@ -661,7 +711,7 @@ mod tests {
         .await
         .expect("insert a live run worktree");
 
-        let result = activate_release(&pool, "alpha", &repo, "master", "integration").await;
+        let result = activate_release(&pool, "alpha", &repo, "master", "integration", LOTE).await;
 
         assert!(
             result.is_err(),
@@ -691,7 +741,7 @@ mod tests {
         .await
         .expect("insert an open tree");
 
-        let err = activate_release(&pool, "alpha", &repo, "master", "integration")
+        let err = activate_release(&pool, "alpha", &repo, "master", "integration", LOTE)
             .await
             .unwrap_err();
 
@@ -726,7 +776,7 @@ mod tests {
             let _home = crate::project::rules::testing::Home::new();
             crate::project::rules::testing::publish_rules("alpha", rules);
 
-            let err = activate_release(&pool, "alpha", &repo, "master", "integration")
+            let err = activate_release(&pool, "alpha", &repo, "master", "integration", LOTE)
                 .await
                 .unwrap_err();
 
@@ -746,7 +796,7 @@ mod tests {
         let (_keep, repo) = repo_with_lote("rb-d8-same-", false);
         seed_project(&pool, "alpha", &repo).await;
         let _home = publish_release_rules("alpha");
-        let err = activate_release(&pool, "alpha", &repo, "master", "master")
+        let err = activate_release(&pool, "alpha", &repo, "master", "master", LOTE)
             .await
             .unwrap_err();
         assert!(err.contains("must differ"), "{err}");
@@ -761,7 +811,7 @@ mod tests {
         // A pre-existing integration branch on the lote tip does not contain the moved master.
         assert!(git_in(&repo, &["branch", "integration", LOTE]));
 
-        let err = activate_release(&pool, "alpha", &repo, "master", "integration")
+        let err = activate_release(&pool, "alpha", &repo, "master", "integration", LOTE)
             .await
             .unwrap_err();
 
@@ -791,7 +841,7 @@ mod tests {
                 .is_empty()
         );
 
-        activate_release(&pool, "alpha", &repo, "master", "integration")
+        activate_release(&pool, "alpha", &repo, "master", "integration", LOTE)
             .await
             .expect("every precondition holds");
 
@@ -809,7 +859,7 @@ mod tests {
         seed_project(&pool, "alpha", &repo).await;
         let _home = publish_release_rules("alpha");
 
-        activate_release(&pool, "alpha", &repo, "master", "integration")
+        activate_release(&pool, "alpha", &repo, "master", "integration", LOTE)
             .await
             .expect("every precondition holds");
 
@@ -831,7 +881,7 @@ mod tests {
         seed_project(&pool, "alpha", &repo).await;
         let _home = publish_release_rules("alpha");
 
-        activate_release(&pool, "alpha", &repo, "master", "integration")
+        activate_release(&pool, "alpha", &repo, "master", "integration", LOTE)
             .await
             .expect("every precondition holds");
 
@@ -866,7 +916,7 @@ mod tests {
             "gate_after_land: true\ngate_command: gate\n",
         );
 
-        let err = activate_release(&pool, "alpha", &repo, "master", "integration")
+        let err = activate_release(&pool, "alpha", &repo, "master", "integration", LOTE)
             .await
             .unwrap_err();
 
@@ -892,7 +942,7 @@ mod tests {
             "gate_after_land: true\ngate_command: gate\nrelease_branch: main\n",
         );
 
-        let err = activate_release(&pool, "alpha", &repo, "master", "integration")
+        let err = activate_release(&pool, "alpha", &repo, "master", "integration", LOTE)
             .await
             .unwrap_err();
 
@@ -924,7 +974,8 @@ mod tests {
                 .await
                 .expect("seed a busy postgate row");
 
-            let result = activate_release(&pool, "alpha", &repo, "master", "integration").await;
+            let result =
+                activate_release(&pool, "alpha", &repo, "master", "integration", LOTE).await;
 
             assert!(result.is_err(), "{column} set must refuse the activation");
             assert!(!git_in(
@@ -953,7 +1004,7 @@ mod tests {
         .await
         .expect("seed a master-era row");
 
-        activate_release(&pool, "alpha", &repo, "master", "integration")
+        activate_release(&pool, "alpha", &repo, "master", "integration", LOTE)
             .await
             .expect("every precondition holds");
 
@@ -991,7 +1042,7 @@ mod tests {
         let _home = publish_release_rules("alpha");
         assert!(git_in(&repo, &["branch", "integration", LOTE]));
 
-        activate_release(&pool, "alpha", &repo, "master", "integration")
+        activate_release(&pool, "alpha", &repo, "master", "integration", LOTE)
             .await
             .expect("an integration branch on the lote tip is accepted");
 
@@ -1010,7 +1061,7 @@ mod tests {
             "gate_after_land: true\ngate_command: gate\nrelease_branch: master\n",
         );
         assert!(git_in(&repo2, &["branch", "integration", "master"]));
-        let result = activate_release(&pool, "beta", &repo2, "master", "integration").await;
+        let result = activate_release(&pool, "beta", &repo2, "master", "integration", LOTE).await;
         assert!(result.is_err());
         assert_eq!(
             integration_column(&pool, "beta").await.as_deref(),
@@ -1030,7 +1081,7 @@ mod tests {
             .await
             .unwrap();
 
-        activate_release(&pool, "alpha", &repo, "master", "integration")
+        activate_release(&pool, "alpha", &repo, "master", "integration", LOTE)
             .await
             .expect("every precondition holds");
 
@@ -1053,7 +1104,7 @@ mod tests {
             "gate_after_land: true\ngate_command: gate\nrelease_branch: master\n",
         );
 
-        activate_release(&pool, "beta", &repo2, "master", "integration")
+        activate_release(&pool, "beta", &repo2, "master", "integration", LOTE)
             .await
             .expect("every precondition holds");
 
@@ -1067,5 +1118,69 @@ mod tests {
             assert_eq!(target, "integration");
             assert_eq!(green, None, "an unknown master must not be seeded green");
         }
+    }
+
+    #[tokio::test]
+    async fn activation_from_the_release_branch_itself_needs_no_other_branch() {
+        let pool = test_pool().await;
+        let (_keep, repo) = repo_with_lote("rb-from-master-", true);
+        seed_project(&pool, "alpha", &repo).await;
+        let _home = publish_release_rules("alpha");
+
+        let outcome = activate_release(&pool, "alpha", &repo, "master", "integration", "master")
+            .await
+            .expect("the release branch is its own ancestor");
+
+        assert_eq!(outcome, Activation::Activated);
+        assert_eq!(sha_of(&repo, "integration"), sha_of(&repo, "master"));
+    }
+
+    #[tokio::test]
+    async fn a_repeated_activation_writes_nothing() {
+        let pool = test_pool().await;
+        let (_keep, repo) = repo_with_lote("rb-again-", false);
+        seed_project(&pool, "alpha", &repo).await;
+        let _home = publish_release_rules("alpha");
+        activate_release(&pool, "alpha", &repo, "master", "integration", LOTE)
+            .await
+            .expect("every precondition holds");
+        crate::verify::postgate::mark_covered(&pool, "alpha", "integration", "g1")
+            .await
+            .unwrap();
+        // The integration branch has moved on since, as it does with the first land.
+        assert!(git_in(&repo, &["checkout", "-q", "integration"]));
+        commit_file(&repo, "after.txt");
+        assert!(git_in(&repo, &["checkout", "-q", "master"]));
+
+        let outcome = activate_release(&pool, "alpha", &repo, "master", "integration", "master")
+            .await
+            .expect("an active project is left alone");
+
+        assert_eq!(outcome, Activation::AlreadyActive);
+        let green: Option<String> = sqlx::query_scalar(
+            "SELECT last_green_sha FROM postgate_state WHERE project_id = 'alpha'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("the postgate row");
+        assert_eq!(green.as_deref(), Some("g1"));
+    }
+
+    #[tokio::test]
+    async fn activation_refuses_a_source_branch_that_does_not_exist() {
+        let pool = test_pool().await;
+        let (_keep, repo) = repo_with_lote("rb-nosource-", false);
+        seed_project(&pool, "alpha", &repo).await;
+        let _home = publish_release_rules("alpha");
+
+        let err = activate_release(&pool, "alpha", &repo, "master", "integration", "nothere")
+            .await
+            .unwrap_err();
+
+        assert!(err.contains("source branch `nothere`"), "{err}");
+        assert_eq!(
+            integration_column(&pool, "alpha").await.as_deref(),
+            Some("master")
+        );
     }
 }

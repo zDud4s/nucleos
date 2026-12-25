@@ -1053,6 +1053,13 @@ pub(super) async fn run_subcommand() -> bool {
     if let Some(code) = sandbox_cli::dispatch(&std::env::args().collect::<Vec<_>>()).await {
         std::process::exit(code);
     }
+    // `--release-activate`: the owner's offline switch to the integration/release flow; same
+    // contract, it exits with its own code.
+    if let Some(code) =
+        nucleos_core::release_cli::dispatch(&std::env::args().collect::<Vec<_>>()).await
+    {
+        std::process::exit(code);
+    }
     false
 }
 

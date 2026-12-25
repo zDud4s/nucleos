@@ -105,6 +105,7 @@ pub mod proposals;
 pub mod quota;
 pub use nucleos_base::recurrence;
 pub mod relaunch;
+pub mod release_cli;
 pub mod remote;
 pub mod repo_trigger;
 pub mod resolver;

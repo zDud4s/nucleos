@@ -142,6 +142,13 @@ def git(*args):
     return out.stdout
 
 
+def integration_branch():
+    """The branch `git config nucleos.integrationBranch` names, else master."""
+    out = subprocess.run(["git", "config", "--get", "nucleos.integrationBranch"],
+                         capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return out.stdout.strip() or "master"
+
+
 def check(base, worktree=False):
     """Return the list of problem strings for the diff against `base`."""
     rng = [base] if worktree else [f"{base}...HEAD"]
@@ -162,7 +169,7 @@ def check(base, worktree=False):
 
 def main(argv):
     args = [a for a in argv if not a.startswith("--")]
-    problems = check(args[0] if args else "master", "--worktree" in argv)
+    problems = check(args[0] if args else integration_branch(), "--worktree" in argv)
     for p in problems:
         print(p)
     return 1 if problems else 0

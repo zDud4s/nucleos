@@ -329,6 +329,15 @@ def test_installer_writes_config_and_hook():
         check("installer: override wins", config(repo, "nucleos.integrationBranch") == "trunk",
               config(repo, "nucleos.integrationBranch"))
 
+        repo = installed_repo(temp, "configured")
+        git(repo, "config", "nucleos.integrationBranch", "integration")
+        git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop")
+        done = run_installer(repo)
+        check("installer: configured runs", done.returncode == 0, done.stdout + done.stderr)
+        check("installer: configured value kept",
+              config(repo, "nucleos.integrationBranch") == "integration",
+              config(repo, "nucleos.integrationBranch"))
+
 
 def release_repo(temp, release="master"):
     """A repo guarded on two branches: `integration` (the queue's land target) and `release`.

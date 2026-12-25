@@ -134,6 +134,15 @@ with tempfile.TemporaryDirectory() as tmp:
             code = run_hook(sh, hook, msg, repo).returncode
             if (code != 0) != expect_fail:
                 failures.append(f"{'refused' if expect_fail else 'accepted'} expected on {branch}: {text!r} (exit {code})")
+    # A configured integration branch is held to the same rules, and master stays held to them.
+    subprocess.run(["git", "config", "nucleos.integrationBranch", "integration"], cwd=repo, check=True)
+    for branch in ("integration", "master"):
+        subprocess.run(["git", "symbolic-ref", "HEAD", f"refs/heads/{branch}"], cwd=repo, check=True)
+        for i, text in enumerate(GENERATED + ["merge fix/x into integration", "merge fix/x into master"]):
+            msg = Path(tmp) / f"cfg-{branch[:3]}{i}"
+            msg.write_text(text + "\n", encoding="utf-8", newline="\n")
+            if run_hook(sh, hook, msg, repo).returncode == 0:
+                failures.append(f"refused expected on {branch}: {text!r}")
     subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/feature/x"], cwd=repo, check=True)
     # The refusal names the whole offending word.
     msg = Path(tmp) / "msg-word"

@@ -30,10 +30,15 @@ EXCLUDED_LINES = [
     # installer fallback when no landing branch is configured
     ("scripts/install-hooks.sh", re.compile(r"refs/heads/master")),
     ("scripts/install-hooks.sh", re.compile(r'branch="master"')),
+    # commit-msg subject rules: the fallback, and master held to them beside the integration branch
+    ("scripts/install-hooks.sh", re.compile(r'\$\{integration:-master\}|\(master\|\$integration_re\)|"\$branch" != "master"')),
+    # base fallback when no landing branch is configured
+    ("scripts/gate-impact.py", re.compile(r'or "master"$')),
+    ("scripts/comment_only_diff.py", re.compile(r'or "master"$')),
     # Rule 7 speaks of a red master / `master-red`, the shared-problem label, not a branch decision
     (".nucleos/workflow/workflow.md", re.compile(r"master-red|red master")),
-    # gate base default when NUCLEOS_GATE_BASE is unset
-    ("scripts/gate-diff.sh", re.compile(r"NUCLEOS_GATE_BASE:-master")),
+    # gate base fallback when neither NUCLEOS_GATE_BASE nor a landing branch is configured
+    ("scripts/gate-diff.sh", re.compile(r"\$\{base:-master\}")),
 ]
 
 

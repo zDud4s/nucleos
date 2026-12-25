@@ -19,7 +19,7 @@ nucleos.tests.yaml; a group without a `scanners` key falls back to SEED_SCANNERS
 carries them. The crate closure comes from `scripts/gate-diff.sh --dry-run` (fed B or M through
 NUCLEOS_GATE_PATHS_FILE).
 
-Usage: scripts/gate-impact.py [--root DIR] [--yaml FILE] [--base-ref master] [--branch-ref HEAD]
+Usage: scripts/gate-impact.py [--root DIR] [--yaml FILE] [--base-ref REF] [--branch-ref HEAD]
                               [--master-ref REF] [--log FILE | --no-log] [--no-gate-diff]
 Writes the verdicts as JSON on stdout and appends one JSONL line per group to the D5 log
 (--log, else $NUCLEOS_GATE_IMPACT_LOG, else $NUCLEOS_DATA_DIR/gate-impact.jsonl,
@@ -416,6 +416,13 @@ def _git(root, *args):
     return r.stdout
 
 
+def integration_branch(root):
+    """The branch `git config nucleos.integrationBranch` names, else master."""
+    r = subprocess.run(["git", "-C", root, "config", "--get", "nucleos.integrationBranch"],
+                       capture_output=True, text=True, timeout=120)
+    return r.stdout.strip() or "master"
+
+
 def diff_changes(root, a, b):
     """Changes from tree-ish a to tree-ish b (commits or trees)."""
     return parse_name_status(_git(root, "diff-tree", "-r", "-M", "--name-status", a, b))
@@ -507,7 +514,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--root", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     ap.add_argument("--yaml")
-    ap.add_argument("--base-ref", default=os.environ.get("NUCLEOS_GATE_BASE", "master"),
+    ap.add_argument("--base-ref", default=os.environ.get("NUCLEOS_GATE_BASE"),
                     help="the master tip M is measured to")
     ap.add_argument("--branch-ref", default="HEAD")
     ap.add_argument("--master-ref", help="alias of --base-ref")
@@ -515,9 +522,9 @@ def main(argv=None):
     ap.add_argument("--no-log", action="store_true")
     ap.add_argument("--no-gate-diff", action="store_true")
     a = ap.parse_args(argv)
-    master = a.master_ref or a.base_ref
     root = a.root
     try:
+        master = a.master_ref or a.base_ref or integration_branch(root)
         mb = _git(root, "merge-base", a.branch_ref, master).strip()
         tip = _git(root, "rev-parse", master).strip()
         head = _git(root, "rev-parse", a.branch_ref).strip()

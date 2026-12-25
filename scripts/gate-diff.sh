@@ -19,8 +19,9 @@
 #               a word of the gate_command line and the daemon's tamper check (`worktree_scripts`
 #               in core/src/gate.rs) still compares it; called only from in here it would not be.
 #
-# Changed paths = working tree vs `git merge-base HEAD $NUCLEOS_GATE_BASE` (default master), so
-# uncommitted edits count, plus untracked files. If the merge-base cannot be found the answer is the
+# Changed paths = working tree vs `git merge-base HEAD $NUCLEOS_GATE_BASE` (default: the branch
+# `git config nucleos.integrationBranch` names, else master), so uncommitted edits count, plus
+# untracked files. If the merge-base cannot be found the answer is the
 # conservative one: `core`, with a warning.
 #
 # When `core` is selected it is also narrowed to the workspace crates the change reaches (printed as
@@ -43,7 +44,8 @@ done
 
 cd "$(cd "$(dirname "$0")/.." && pwd)" || exit 2
 
-base="${NUCLEOS_GATE_BASE:-master}"
+base="${NUCLEOS_GATE_BASE:-$(git config --get nucleos.integrationBranch 2>/dev/null)}"
+base="${base:-master}"
 declare -A why=()   # target -> paths that selected it
 add() { # add <target> <path>
   case " ${why[$1]:-} " in *" $2 "*) ;; *) why[$1]="${why[$1]:-}${why[$1]:+ }$2" ;; esac

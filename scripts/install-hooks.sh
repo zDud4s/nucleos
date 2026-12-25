@@ -203,20 +203,24 @@ if [ -n "$word" ]; then
   exit 1
 fi
 
-# The subject has to say what changed: not just a branch name, not "merge X into master". Merging
-# master into a branch stays allowed (feature branches sync from master).
+# The subject has to say what changed: not just a branch name, not "merge X into <target>". Merging
+# master into a branch stays allowed (feature branches sync from master). The integration branch and
+# master are held to the same subject rules.
+integration="$(git config --get nucleos.integrationBranch 2>/dev/null || true)"
+integration="${integration:-master}"
+integration_re="$(printf '%s' "$integration" | sed 's/[][\.*^$()+?{}|]/\\&/g')"
 subject="$(printf '%s\n' "$body" | LC_ALL=C grep -av '^$' | head -n 1)"
 if printf '%s\n' "$subject" | LC_ALL=C grep -aqE \
-  '^[a-z0-9._-]+/[A-Za-z0-9._/-]+$|^merge .+ into master$|^Merge branch .* into master'; then
+  "^[a-z0-9._-]+/[A-Za-z0-9._/-]+\$|^merge .+ into (master|$integration_re)\$|^Merge branch .* into (master|$integration_re)"; then
   echo "commit blocked: the subject has to say what changed, not only name a branch or a merge ($subject)." >&2
   exit 1
 fi
 
 # Conventional subject: type(scope)!: lowercase summary, no trailing period, at most 72 chars.
-# Git-generated subjects (merge, revert, fixup!, squash!) pass on any branch but master, where the
-# queue's own commits are the only merges and every subject has to match.
+# Git-generated subjects (merge, revert, fixup!, squash!) pass on any branch but the integration
+# branch and master, where the queue's own commits are the only merges and every subject has to match.
 branch="$(git symbolic-ref --short HEAD 2>/dev/null || true)"
-if [ "$branch" != "master" ] && printf '%s\n' "$subject" | LC_ALL=C grep -aqE \
+if [ "$branch" != "master" ] && [ "$branch" != "$integration" ] && printf '%s\n' "$subject" | LC_ALL=C grep -aqE \
   '^(Merge branch |Merge remote-tracking branch |Revert "|fixup! |squash! )'; then
   exit 0
 fi
@@ -545,8 +549,12 @@ chmod +x "$target"/pre-commit "$target"/commit-msg "$target"/pre-merge-commit \
   "$target"/pre-push "$target"/pre-rebase "$target"/post-checkout "$target"/reference-transaction
 
 # The branch reference-transaction keeps closed. An explicit NUCLEOS_INTEGRATION_BRANCH wins; then
-# the remote's default branch; then master, then main. Repository config, so every worktree shares it.
+# the value already configured; then the remote's default branch; then master, then main. Repository
+# config, so every worktree shares it.
 branch="${NUCLEOS_INTEGRATION_BRANCH:-}"
+if [ -z "$branch" ]; then
+  branch="$(git config --get nucleos.integrationBranch 2>/dev/null || true)"
+fi
 if [ -z "$branch" ]; then
   branch="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
   branch="${branch#origin/}"
