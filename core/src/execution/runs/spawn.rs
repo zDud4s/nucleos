@@ -318,7 +318,8 @@ pub(super) fn spawn_run(
         let model = resolved.model;
         let effort = resolved.effort;
         // What an outcome is reported against once the run has ended: both `Some` only for a run
-        // the router actually advised, so a fallback or an unrouted run reports nothing.
+        // that launched what the router advised (`route_advice::reportable_decision`), so an
+        // unrouted run, a fallback or a launch that differs from the advice reports nothing.
         let route_decision = resolved.decision_id.zip(resolved.router);
         // A launch the router plumbing cannot honour (a pin to an engine this daemon does not hold)
         // ends the run here, before any CLI exists: the sentence goes in `stderr`, the node above

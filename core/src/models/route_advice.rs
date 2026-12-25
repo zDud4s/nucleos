@@ -891,6 +891,7 @@ pub struct Resolved {
     pub runner: Arc<dyn CommandRunner>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// The decision an outcome may be reported against, as [`reportable_decision`] yields it.
     pub decision_id: Option<String>,
     pub router: Option<Arc<Router>>,
     /// Why the launch cannot happen at all (a pin to an engine this daemon does not hold). `spawn_run`
@@ -1122,7 +1123,7 @@ async fn resolve_with(
         runner: chosen_runner,
         model: choice.model,
         effort: choice.effort,
-        decision_id: advised.map(|advice| advice.decision_id.clone()),
+        decision_id: reportable_decision(pool, run_id).await,
         router: Some(router),
         refused: None,
     }
@@ -1963,7 +1964,7 @@ mod tests {
             "shadow launches exactly as configured"
         );
         assert_eq!(resolved.effort, None);
-        assert_eq!(resolved.decision_id.as_deref(), Some("rt_9"));
+        assert_eq!(resolved.decision_id, None);
         assert_eq!(
             route_row(&pool, run_id).await,
             (
@@ -1981,6 +1982,75 @@ mod tests {
         assert_eq!(sent["runners"], serde_json::json!(["claude", "codex"]));
         assert_eq!(sent["models"], serde_json::json!(["claude-*", "gpt-*"]));
         assert_eq!(sent["task"], "implement the thing");
+    }
+
+    /// Resolves one run on Claude against a router that advises `claude-opus-5` at
+    /// `advised_effort`, configured with `model` and `effort`.
+    async fn resolve_advised_opus(
+        mode: Mode,
+        advised_effort: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> (Resolved, RouteRow) {
+        let pool = pool().await;
+        let run_id = seed_run(&pool).await;
+        let (url, _received) = stub_router(
+            200,
+            serde_json::json!({"decision_id": "rt_1", "runner": "claude",
+                               "model": "claude-opus-5", "effort": advised_effort}),
+        )
+        .await;
+        let (runner, _) = routed(config(mode, &url), Arc::new(Probe));
+        let resolved = resolve(
+            &pool,
+            run_id,
+            runner,
+            model.map(str::to_owned),
+            effort.map(str::to_owned),
+            Some(query()),
+            shape(),
+            Speed::Normal,
+        )
+        .await;
+        let row = route_row(&pool, run_id).await;
+        (resolved, row)
+    }
+
+    #[tokio::test]
+    async fn shadow_advice_that_differs_from_the_launch_yields_no_report_decision() {
+        let (resolved, row) = resolve_advised_opus(Mode::Shadow, "high", None, None).await;
+
+        assert_eq!(row.4.as_deref(), Some("rt_1"), "the decision is recorded");
+        assert_eq!(resolved.decision_id, None);
+    }
+
+    #[tokio::test]
+    async fn shadow_advice_identical_to_the_launch_keeps_the_report_decision() {
+        let (resolved, row) =
+            resolve_advised_opus(Mode::Shadow, "high", Some("claude-opus-5"), Some("high")).await;
+
+        assert_eq!(row.3.as_deref(), Some("shadow"));
+        assert_eq!(resolved.decision_id.as_deref(), Some("rt_1"));
+    }
+
+    #[tokio::test]
+    async fn an_applied_route_keeps_the_report_decision() {
+        let (resolved, row) = resolve_advised_opus(Mode::Apply, "low", None, None).await;
+
+        assert_eq!(row.3.as_deref(), Some("apply"));
+        assert_eq!(resolved.model.as_deref(), Some("claude-opus-5"));
+        assert_eq!(resolved.effort.as_deref(), Some("low"));
+        assert_eq!(resolved.decision_id.as_deref(), Some("rt_1"));
+    }
+
+    #[tokio::test]
+    async fn an_applied_route_with_a_clamped_effort_yields_no_report_decision() {
+        let (resolved, row) = resolve_advised_opus(Mode::Apply, "high", None, None).await;
+
+        assert_eq!(row.1.as_deref(), Some("medium"), "what launched");
+        assert_eq!(row.7.as_deref(), Some("high"), "what was advised");
+        assert_eq!(row.4.as_deref(), Some("rt_1"));
+        assert_eq!(resolved.decision_id, None);
     }
 
     /// A resume continues a session the configured model and effort started: under `apply` it is
@@ -2084,7 +2154,7 @@ mod tests {
         assert!(Arc::ptr_eq(&resolved.runner, &codex));
         assert_eq!(resolved.model.as_deref(), Some("gpt-5.6-terra"));
         assert_eq!(resolved.effort.as_deref(), Some("medium"));
-        assert_eq!(resolved.decision_id.as_deref(), Some("rt_2"));
+        assert_eq!(resolved.decision_id, None);
         assert_eq!(
             route_row(&pool, run_id).await,
             (
@@ -3174,7 +3244,7 @@ mod tests {
         assert!(Arc::ptr_eq(&resolved.runner, &runner));
         assert_eq!(resolved.model.as_deref(), Some("claude-sonnet-5"));
         assert_eq!(resolved.effort.as_deref(), Some("medium"));
-        assert_eq!(resolved.decision_id.as_deref(), Some("rt_1"));
+        assert_eq!(resolved.decision_id, None);
         assert!(resolved.refused.is_none());
         let row = route_row(&pool, run_id).await;
         assert_eq!(row.3.as_deref(), Some("shadow"));
@@ -3209,7 +3279,7 @@ mod tests {
         .await;
 
         assert_eq!(resolved.effort.as_deref(), Some("low"));
-        assert_eq!(resolved.decision_id.as_deref(), Some("rt_1"));
+        assert_eq!(resolved.decision_id, None);
         // An effort this daemon cannot launch is ignored rather than handed to the CLI.
         let resolved = resolve(
             &pool,
@@ -3245,8 +3315,9 @@ mod tests {
 //
 // What became of a routed run, told back to the router so it can learn from it. Every report is
 // fire-and-forget: it is spawned, never awaited, and a failure only warns — a router that is down
-// must never cost a run, a gate or a job tick a single second. Only a run that holds a decision id
-// reports; a run launched with routing off, or on a fallback, has nothing to report against.
+// must never cost a run, a gate or a job tick a single second. Only a run that
+// `reportable_decision` yields a decision id for reports: one that launched what was advised. A run
+// launched with routing off, or on a fallback, has nothing to report against.
 
 pub use crate::router_client::Outcome;
 
@@ -3317,6 +3388,32 @@ pub fn outcome_at_run_end(
     }
 }
 
+/// The decision id a run's outcome may be reported against: `Some` only when what the run
+/// persisted as launched (`runner`, `model`, `effort`) is what the router advised (`advised_*`).
+/// The outcome of anything else says nothing about the advice, so it is not reported, whatever the
+/// mode: a `shadow` run that launched its configuration, or an `apply` run changed on the way to
+/// the launch. An `apply` run whose effort the speed ceiling lowered is deliberately not reported
+/// (owner's decision).
+///
+/// `runner` and `model` compare with `=`, so a row missing either side matches nothing; `effort`
+/// compares with `IS`, because no effort advised and none launched are the same launch.
+///
+/// A failed read only warns and yields `None`.
+pub async fn reportable_decision(pool: &SqlitePool, run_id: i64) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT route_decision_id FROM runs
+          WHERE id = ? AND route_decision_id <> ''
+            AND advised_runner = runner AND advised_model = model AND advised_effort IS effort",
+    )
+    .bind(run_id)
+    .fetch_optional(pool)
+    .await
+    .unwrap_or_else(|error| {
+        tracing::warn!(run_id, %error, "could not read a run's route decision");
+        None
+    })
+}
+
 /// Reports `outcome` for `decision_id` on a task of its own and returns at once.
 pub fn report_detached(router: Arc<Router>, decision_id: String, outcome: Outcome) {
     tokio::spawn(async move {
@@ -3332,7 +3429,8 @@ pub fn report_detached(router: Arc<Router>, decision_id: String, outcome: Outcom
 }
 
 /// Reports a sequential job item's gate verdict against the decision of the run the item points
-/// at. One DB read and a spawn: it cannot block on the network, and an unreadable row only warns.
+/// at, if [`reportable_decision`] yields one. DB reads and a spawn: it cannot block on the network,
+/// and an unreadable row only warns.
 pub async fn report_item_gate(
     pool: &SqlitePool,
     router: Arc<Router>,
@@ -3340,42 +3438,34 @@ pub async fn report_item_gate(
     ordinal: i64,
     outcome: &crate::gate::GateOutcome,
 ) {
-    let decision: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT r.route_decision_id FROM job_nodes i JOIN runs r ON r.id = i.run_id
-          WHERE i.job_id = ? AND i.ordinal = ?",
-    )
-    .bind(job_id)
-    .bind(ordinal)
-    .fetch_optional(pool)
-    .await
-    .unwrap_or_else(|error| {
-        tracing::warn!(job_id, ordinal, %error, "could not read an item's route decision");
-        None
-    });
-    if let Some(decision_id) = decision.flatten().filter(|id| !id.is_empty()) {
+    let run_id: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT run_id FROM job_nodes WHERE job_id = ? AND ordinal = ?")
+            .bind(job_id)
+            .bind(ordinal)
+            .fetch_optional(pool)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(job_id, ordinal, %error, "could not read an item's run");
+                None
+            });
+    let Some(run_id) = run_id.flatten() else {
+        return;
+    };
+    if let Some(decision_id) = reportable_decision(pool, run_id).await {
         report_detached(router, decision_id, outcome_of_gate(outcome));
     }
 }
 
 /// Reports a run something stopped — the user's cancel, or the daemon's hook ending a run that kept
-/// probing denied actions — against its decision, if it holds one. Same shape as
-/// `report_item_gate`: one DB read and a spawn, and an unreadable row only warns.
+/// probing denied actions — against its decision, if [`reportable_decision`] yields one. Same shape
+/// as `report_item_gate`: a DB read and a spawn, and an unreadable row only warns.
 ///
 /// Always `error`, never `fail`: a cancel is a human changing their mind and a hook stop is a
 /// policy verdict on the run's behaviour, neither a verdict on the work — the run never got as far
 /// as being judged, exactly as with a deadline (`outcome_at_run_end`). Counting it as `fail` would
 /// teach the router that a model is bad at whatever people happen to stop.
 pub async fn report_stopped(pool: &SqlitePool, router: Arc<Router>, run_id: i64) {
-    let decision: Option<Option<String>> =
-        sqlx::query_scalar("SELECT route_decision_id FROM runs WHERE id = ?")
-            .bind(run_id)
-            .fetch_optional(pool)
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(run_id, %error, "could not read a stopped run's route decision");
-                None
-            });
-    if let Some(decision_id) = decision.flatten().filter(|id| !id.is_empty()) {
+    if let Some(decision_id) = reportable_decision(pool, run_id).await {
         report_detached(router, decision_id, Outcome::Error);
     }
 }
@@ -3565,8 +3655,10 @@ mod outcome_tests {
         .unwrap()
         .last_insert_rowid();
         let run_id = sqlx::query(
-            "INSERT INTO runs (project_id, prompt, status, mode, created_at, route_decision_id)
-             VALUES ('p', 'x', 'completed', 'worktree', '2026-09-30T00:00:00Z', ?)",
+            "INSERT INTO runs (project_id, prompt, status, mode, created_at, route_decision_id,
+                               runner, model, advised_runner, advised_model)
+             VALUES ('p', 'x', 'completed', 'worktree', '2026-09-30T00:00:00Z', ?,
+                     'claude', 'claude-sonnet-5', 'claude', 'claude-sonnet-5')",
         )
         .bind(decision)
         .execute(pool)
@@ -3620,8 +3712,10 @@ mod outcome_tests {
             let pool = pool.clone();
             async move {
                 sqlx::query(
-                    "INSERT INTO runs (project_id, prompt, status, mode, created_at, route_decision_id)
-                     VALUES ('p', 'x', 'cancelled', 'worktree', '2026-10-01T00:00:00Z', ?)",
+                    "INSERT INTO runs (project_id, prompt, status, mode, created_at, route_decision_id,
+                                       runner, model, advised_runner, advised_model)
+                     VALUES ('p', 'x', 'cancelled', 'worktree', '2026-10-01T00:00:00Z', ?,
+                             'claude', 'claude-sonnet-5', 'claude', 'claude-sonnet-5')",
                 )
                 .bind(decision)
                 .execute(&pool)
@@ -3664,6 +3758,52 @@ mod outcome_tests {
             tokio::time::timeout(Duration::from_millis(300), received.recv())
                 .await
                 .is_err()
+        );
+    }
+
+    /// Makes every seeded run's advice name a model other than the one it launched.
+    async fn advise_another_model(pool: &SqlitePool) {
+        sqlx::query("UPDATE runs SET advised_model = 'claude-opus-5'")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stopped_run_launched_unlike_its_advice_reports_nothing() {
+        let pool = pool().await;
+        let (url, mut received) = outcome_router(200).await;
+        seed_item(&pool, Some("rt_1")).await;
+        advise_another_model(&pool).await;
+        let run_id: i64 = sqlx::query_scalar("SELECT id FROM runs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        report_stopped(&pool, router_at(&url), run_id).await;
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), received.recv())
+                .await
+                .is_err(),
+            "a report was sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_item_gate_on_a_run_launched_unlike_its_advice_reports_nothing() {
+        let pool = pool().await;
+        let (url, mut received) = outcome_router(200).await;
+        let job_id = seed_item(&pool, Some("rt_1")).await;
+        advise_another_model(&pool).await;
+
+        report_item_gate(&pool, router_at(&url), job_id, 0, &GateOutcome::Passed).await;
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), received.recv())
+                .await
+                .is_err(),
+            "a report was sent"
         );
     }
 }

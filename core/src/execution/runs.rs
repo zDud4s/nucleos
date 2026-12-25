@@ -9238,8 +9238,10 @@ tests:
     /// Inserts a `running` row carrying `decision` as its route decision.
     async fn seed_routed_running(pool: &sqlx::SqlitePool, decision: Option<&str>) -> i64 {
         sqlx::query(
-            "INSERT INTO runs (prompt, status, mode, created_at, route_decision_id)
-             VALUES ('x', 'running', 'real', ?, ?)",
+            "INSERT INTO runs (prompt, status, mode, created_at, route_decision_id,
+                               runner, model, advised_runner, advised_model)
+             VALUES ('x', 'running', 'real', ?, ?,
+                     'claude', 'claude-sonnet-5', 'claude', 'claude-sonnet-5')",
         )
         .bind(chrono::Utc::now().to_rfc3339())
         .bind(decision)

@@ -26,7 +26,8 @@ use sqlx::SqlitePool;
 use crate::execution::runner::RunRequest;
 use crate::models::route_advice::{
     Mode, Outcome, RouteQuery, Router, RunnerKind, Surface, clamp_effort, effort_ceiling,
-    glob_match, outcome_of_run_end, report_detached, speed_of, without_headroom,
+    glob_match, outcome_of_run_end, report_detached, reportable_decision, speed_of,
+    without_headroom,
 };
 use crate::router_client::{RouteAdvice, RouteRequest};
 
@@ -142,9 +143,10 @@ async fn record(
 
 /// Routes a cloud team seat, rewriting `request.model`/`request.effort` only under `apply`.
 ///
-/// Returns the router's `decision_id` when there was usable advice — what an outcome would later be
-/// reported against. With no router or the `team` surface off it returns `None` having made no call
-/// and written nothing.
+/// Returns the decision an outcome may later be reported against, as `reportable_decision` yields
+/// it once the row is written: the router's `decision_id` only when what launches is what was
+/// advised. With no router or the `team` surface off it returns `None` having made no call and
+/// written nothing.
 ///
 /// The effort is held under the ceiling of the speed the seat is launched with (`request.env`,
 /// written by `speed::Capacity::env`), exactly as a run's is.
@@ -194,13 +196,13 @@ pub async fn route_team_seat(
         advice.as_ref(),
     )
     .await;
-    advice.map(|advice| advice.decision_id)
+    reportable_decision(pool, run_id).await
 }
 
 /// Routes a team seat whose agent pins no engine: the router chooses among `runners` (the agent's
 /// own, already narrowed by `agents::launch`), and the runner it names is the one that launches.
 ///
-/// Returns the runner to launch on and the `decision_id` when there was usable advice. Without
+/// Returns the runner to launch on and the decision `reportable_decision` yields for it. Without
 /// advice (router down, 400/422, an answer outside what was sent, or `shadow`) the default engine
 /// launches, but only when it is one of `runners` (`fallback_engine`); `off` asks nothing and
 /// launches the primary. Under `apply` the model and effort are rewritten as `route_team_seat` does.
@@ -266,12 +268,14 @@ pub async fn route_agent_seat(
         advised.as_ref().map(|(advice, _)| advice),
     )
     .await;
-    Ok((kind, advised.map(|(advice, _)| advice.decision_id)))
+    Ok((kind, reportable_decision(pool, run_id).await))
 }
 
 /// Routes a cloud council seat, whose `request.model` is its `model_ref`. Under `apply` only the
 /// EFFORT changes, and it is not held under a speed ceiling: a council has no speed of its own (its
 /// seats launch with `Capacity::solo()`, which is a default, not a choice anybody made).
+///
+/// Returns the decision `reportable_decision` yields once the row is written.
 pub async fn route_council_seat(
     pool: &SqlitePool,
     router: Option<Arc<Router>>,
@@ -305,7 +309,7 @@ pub async fn route_council_seat(
         advice.as_ref(),
     )
     .await;
-    advice.map(|advice| advice.decision_id)
+    reportable_decision(pool, run_id).await
 }
 
 /// What a director's recruit is described by, as the task the router reads.
@@ -410,9 +414,10 @@ pub async fn recruit_default(
 // ---- outcomes ----
 //
 // What became of a routed seat, told back to the router with P2's fire-and-forget report. A seat
-// reports only when its launch holds a decision id, once, against that one decision: every team
-// item and every council stage opens its own run, and so its own decision. Nothing here awaits the
-// network — a router that is down never costs a seat, a round or a council a second.
+// reports only when `reportable_decision` yields its run a decision id (it launched what was
+// advised), once, against that one decision: every team item and every council stage opens its own
+// run, and so its own decision. Nothing here awaits the network — a router that is down never costs
+// a seat, a round or a council a second.
 
 /// The router's word for how a team item's run ended. `completed` is the item filed; `failed` is
 /// the specialist's own failure unless the run ended on a 429 or a transient API error, or never
@@ -444,31 +449,29 @@ pub fn council_seat_outcome(status: &str, stdout: &str) -> Option<Outcome> {
     }
 }
 
-/// Reports a landed team item against the decision on its run's row. One DB read and a spawn; an
-/// unreadable row only warns, and a row with no decision reports nothing.
+/// Reports a landed team item against the decision on its run's row. DB reads and a spawn; an
+/// unreadable row only warns, and a row `reportable_decision` yields nothing for reports nothing.
 pub async fn report_team_item(pool: &SqlitePool, router: Option<Arc<Router>>, run_id: i64) {
     let Some(router) = router else {
         return;
     };
-    let row: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT status, route_decision_id FROM runs WHERE id = ?")
-            .bind(run_id)
-            .fetch_optional(pool)
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(run_id, %error, "could not read a team item's route decision");
-                None
-            });
-    let Some((status, Some(decision_id))) = row else {
+    let row: Option<String> = sqlx::query_scalar("SELECT status FROM runs WHERE id = ?")
+        .bind(run_id)
+        .fetch_optional(pool)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(run_id, %error, "could not read how a team item's run ended");
+            None
+        });
+    let Some(status) = row else {
         return;
     };
     let stdout = crate::execution::runs::run_output::stdout(pool, run_id)
         .await
         .unwrap_or_default();
-    if decision_id.is_empty() {
-        return;
-    }
-    if let Some(outcome) = team_item_outcome(&status, stdout.as_deref().unwrap_or_default()) {
+    if let Some(outcome) = team_item_outcome(&status, stdout.as_deref().unwrap_or_default())
+        && let Some(decision_id) = reportable_decision(pool, run_id).await
+    {
         report_detached(router, decision_id, outcome);
     }
 }
@@ -642,7 +645,7 @@ mod tests {
 
         let decision = route_team_seat(&pool, Some(router), run_id, &mut launch).await;
 
-        assert_eq!(decision.as_deref(), Some("rt_seat"));
+        assert_eq!(decision, None);
         assert_eq!(launch.model, None);
         assert_eq!(launch.effort, None);
         let body = sent.try_recv().expect("the router was asked");
@@ -672,8 +675,9 @@ mod tests {
         let router = router(&url, &[("team", Mode::Apply)], 2500);
         let mut launch = request(Some("claude-sonnet-5"), crate::speed::Speed::Fast);
 
-        route_team_seat(&pool, Some(router), run_id, &mut launch).await;
+        let decision = route_team_seat(&pool, Some(router), run_id, &mut launch).await;
 
+        assert_eq!(decision, None, "the ceiling changed what was advised");
         assert_eq!(launch.model.as_deref(), Some("claude-opus-5"));
         assert_eq!(launch.effort.as_deref(), Some("low"));
         let row = recorded(&pool, run_id).await;
@@ -985,8 +989,10 @@ mod tests {
         decision: Option<&str>,
     ) -> i64 {
         sqlx::query(
-            "INSERT INTO runs (prompt, status, mode, created_at, stdout, route_decision_id)
-             VALUES ('x', ?, 'team', '2026-09-30T00:00:00Z', ?, ?)",
+            "INSERT INTO runs (prompt, status, mode, created_at, stdout, route_decision_id,
+                               runner, model, advised_runner, advised_model)
+             VALUES ('x', ?, 'team', '2026-09-30T00:00:00Z', ?, ?,
+                     'claude', 'claude-sonnet-5', 'claude', 'claude-sonnet-5')",
         )
         .bind(status)
         .bind(stdout)
@@ -1100,8 +1106,10 @@ mod tests {
         let router = router(&url, &[], 1000);
 
         let never = sqlx::query(
-            "INSERT INTO runs (prompt, status, mode, created_at, stderr, route_decision_id)
-             VALUES ('x', 'failed', 'team', '2026-09-30T00:00:00Z', 'spawn failed', 'rt_never')",
+            "INSERT INTO runs (prompt, status, mode, created_at, stderr, route_decision_id,
+                               runner, model, advised_runner, advised_model)
+             VALUES ('x', 'failed', 'team', '2026-09-30T00:00:00Z', 'spawn failed', 'rt_never',
+                     'claude', 'claude-sonnet-5', 'claude', 'claude-sonnet-5')",
         )
         .execute(&pool)
         .await
@@ -1133,6 +1141,23 @@ mod tests {
         report_team_item(&pool, Some(router), cancelled + 99).await;
         let routed = seed_ended(&pool, "completed", "x", Some("rt_off")).await;
         report_team_item(&pool, None, routed).await;
+
+        nothing_reported(&mut received).await;
+    }
+
+    #[tokio::test]
+    async fn a_team_item_launched_unlike_its_advice_reports_nothing() {
+        let pool = pool().await;
+        let (url, mut received) = outcome_router(200).await;
+        let router = router(&url, &[], 1000);
+        let done = seed_ended(&pool, "completed", "the draft", Some("rt_done")).await;
+        sqlx::query("UPDATE runs SET advised_model = 'claude-opus-5' WHERE id = ?")
+            .bind(done)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        report_team_item(&pool, Some(router), done).await;
 
         nothing_reported(&mut received).await;
     }

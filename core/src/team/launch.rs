@@ -583,8 +583,9 @@ pub(super) async fn spawn_agent(
         let _mcp_guard = mcp_guard;
         // Asked inside the task, so a slow adviser delays this seat and never the caller handing
         // out a round. `off` asks nothing and leaves the request as built above.
-        // Its outcome is reported by `ingest_landed_items`, against the `route_decision_id` this
-        // writes on the run's row, once the item lands.
+        // Its outcome is reported by `ingest_landed_items` once the item lands, against the
+        // `route_decision_id` this writes on the run's row, and only if the item launched what was
+        // advised (`route_advice::reportable_decision`).
         let mut request = request;
         let seat = match pick_seat(&seat_state, run_id, pin_kind, &runners, &mut request).await {
             Ok(seat) => seat,

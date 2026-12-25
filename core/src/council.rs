@@ -1001,7 +1001,7 @@ mod tests {
             crate::models::route_advice::RouterConfig {
                 mode: crate::models::route_advice::Mode::Off,
                 url,
-                surfaces: [("council", crate::models::route_advice::Mode::Shadow)]
+                surfaces: [("council", crate::models::route_advice::Mode::Apply)]
                     .into_iter()
                     .collect(),
                 ..crate::models::route_advice::RouterConfig::off()
@@ -4944,7 +4944,7 @@ mod tests {
             crate::models::route_advice::RouterConfig {
                 mode: crate::models::route_advice::Mode::Off,
                 url,
-                surfaces: [("council", crate::models::route_advice::Mode::Shadow)]
+                surfaces: [("council", crate::models::route_advice::Mode::Apply)]
                     .into_iter()
                     .collect(),
                 ..crate::models::route_advice::RouterConfig::off()

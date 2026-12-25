@@ -5033,7 +5033,9 @@ mod tests {
         ] {
             let (run_id, _) = open_run(&state, &id, "work", false).await.unwrap();
             sqlx::query(
-                "UPDATE runs SET status = ?, stdout = 'the draft', route_decision_id = ?
+                "UPDATE runs SET status = ?, stdout = 'the draft', route_decision_id = ?,
+                        runner = 'claude', model = 'claude-sonnet-5',
+                        advised_runner = 'claude', advised_model = 'claude-sonnet-5'
                  WHERE id = ?",
             )
             .bind(status)
