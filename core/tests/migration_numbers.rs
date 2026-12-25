@@ -19,6 +19,11 @@ fn prefix(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// Appended to every message that names the script, which an unattended run may not run.
+const UNATTENDED_FALLBACK: &str = "An unattended run is refused that script: there, create core/migrations/<id>_<name>.sql \
+    with the Write tool, where <id> is the output of `date -u +%Y%m%d%H%M%S` (never guessed, \
+    hand-typed or max+1) that no existing migration uses, and <name> is snake_case.";
+
 /// One message per prefix shared by two or more names.
 fn collisions(names: &[String]) -> Vec<String> {
     let mut by_prefix: BTreeMap<u64, Vec<&str>> = BTreeMap::new();
@@ -32,7 +37,7 @@ fn collisions(names: &[String]) -> Vec<String> {
         .filter(|(_, files)| files.len() > 1)
         .map(|(p, files)| {
             format!(
-                "migration number {p:04} is used by {}; rename one with a fresh id: create it with python scripts/new-migration.py <name>",
+                "migration number {p:04} is used by {}; rename one with a fresh id: create it with python scripts/new-migration.py <name>. {UNATTENDED_FALLBACK}",
                 files.join(", ")
             )
         })
@@ -52,7 +57,7 @@ fn above_legacy(names: &[String]) -> Vec<String> {
         })
         .map(|name| {
             format!(
-                "{name} uses the retired 4-digit numbering (frozen at {LEGACY_MAX:04}); create it with python scripts/new-migration.py <name>"
+                "{name} uses the retired 4-digit numbering (frozen at {LEGACY_MAX:04}); create it with python scripts/new-migration.py <name>. {UNATTENDED_FALLBACK}"
             )
         })
         .collect()

@@ -12,6 +12,11 @@ use crate::task_claims::detect::colliding_numbers;
 
 const MIGRATIONS_DIR: &str = "core/migrations";
 
+/// Appended to every message that names `scripts/new-migration.py`, which an unattended run may not run.
+pub(super) const UNATTENDED_FALLBACK: &str = "An unattended run is refused that script: there, create core/migrations/<id>_<name>.sql \
+    with the Write tool, where <id> is the output of `date -u +%Y%m%d%H%M%S` (never guessed, \
+    hand-typed or max+1) that no existing migration uses, and <name> is snake_case.";
+
 /// The fix message for the first collision between the migrations `target` has and the ones the
 /// branch has, or `None` when no number is shared by two different files. Only file names are
 /// compared, so a 14-digit timestamp id never collides with a 4-digit one.
@@ -26,7 +31,7 @@ pub(super) fn collision_message(
     Some(format!(
         "{MIGRATIONS_DIR}/{} uses version {}, which {target} already has as {MIGRATIONS_DIR}/{}. \
          Rename it with a fresh id: python scripts/new-migration.py <name> (move the SQL into the \
-         new file and delete the old one), commit, and end.",
+         new file and delete the old one), commit, and end. {UNATTENDED_FALLBACK}",
         first.branch_file, first.number, first.target_file
     ))
 }
@@ -98,6 +103,7 @@ mod tests {
             message.contains("python scripts/new-migration.py"),
             "{message}"
         );
+        assert!(message.contains("date -u +%Y%m%d%H%M%S"), "{message}");
     }
 
     #[test]

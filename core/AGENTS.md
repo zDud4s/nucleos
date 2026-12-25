@@ -34,7 +34,10 @@ build against them, don't reshape them:
   The untyped `discover_autopilot_config` this line used to name was superseded and is gone.
 - **New tables** (`feed`, `proposals`, `budget_ledger`, …) → a new migration under
   `migrations/` — create it with `python scripts/new-migration.py <name>` (a UTC timestamp id,
-  never `max+1`; the legacy 4-digit files keep their numbers) — **and a new domain module each, owning its own SQL** (the `runs.rs` pattern) — never
+  never `max+1`; the legacy 4-digit files keep their numbers. An unattended run is refused the
+  script: instead create `core/migrations/<id>_<name>.sql` with the Write tool, where `<id>` is the
+  output of `date -u +%Y%m%d%H%M%S` (never guessed or hand-typed) that no existing migration uses,
+  and `<name>` is snake_case) — **and a new domain module each, owning its own SQL** (the `runs.rs` pattern) — never
   bloat `storage.rs`, which stays table-agnostic.
 - **Data backfills** → **migrations carry DDL only; data backfills go through the background backfill
   runner with a done marker.** A migration never `UPDATE`s / `DELETE`s / `INSERT … SELECT`s existing

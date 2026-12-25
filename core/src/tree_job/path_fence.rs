@@ -76,8 +76,9 @@ pub(super) fn check_leaf_diff(
     }
     if !duplicates.is_empty() {
         reasons.push(format!(
-            "it adds a migration whose number the parent already has: {}. Give it a fresh id: create it with python scripts/new-migration.py <name>",
-            duplicates.join(", ")
+            "it adds a migration whose number the parent already has: {}. Give it a fresh id: create it with python scripts/new-migration.py <name>. {}",
+            duplicates.join(", "),
+            super::migration_precheck::UNATTENDED_FALLBACK
         ));
     }
     if reasons.is_empty() {
@@ -722,6 +723,7 @@ mod tests {
         let reason = check_leaf_diff(&owned(), &changed, &parent).unwrap_err();
         assert!(reason.contains("0302_mine.sql"), "{reason}");
         assert!(reason.contains("scripts/new-migration.py"), "{reason}");
+        assert!(reason.contains("date -u +%Y%m%d%H%M%S"), "{reason}");
     }
 
     #[test]

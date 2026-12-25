@@ -113,7 +113,9 @@ pub async fn check(
             }
         };
         parts.push(format!(
-            "branch {source} adds {branch_file} but {target} already has {} with the same number; ticket #{} `{}` is yours to renumber (the branch owner). Give it a fresh id (create it with python scripts/new-migration.py <name>) and land again.",
+            "branch {source} adds {branch_file} but {target} already has {} with the same number; ticket #{} `{}` is yours to renumber (the branch owner). Give it a fresh id (create it with python scripts/new-migration.py <name>) and land again. An unattended run is refused that script: there, create core/migrations/<id>_<name>.sql \
+             with the Write tool, where <id> is the output of `date -u +%Y%m%d%H%M%S` (never guessed, \
+             hand-typed or max+1) that no existing migration uses, and <name> is snake_case.",
             collision.target_file, ticket.id, key
         ));
     }
