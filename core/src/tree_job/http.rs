@@ -341,6 +341,7 @@ async fn post_tree(
         Ok(project_id) => project_id,
         Err(_) => project_of_root(&state, &project_root).await?,
     };
+    crate::execution::capacity_reserve::note_demand(&project_id);
     let launching_session = body.launching_session_id.clone();
     let land = match body.land.as_deref().map(str::trim) {
         None | Some("") => LAND_MODES[0].to_owned(),
@@ -517,7 +518,7 @@ pub(super) async fn get_tree(
             .await
             .map_err(db_refusal)?
             .unwrap_or((None, None));
-    Ok(Json(json!({
+    let mut status = json!({
         "id": job.id,
         "root_node_id": job.root_node_id,
         "project_id": job.project_id,
@@ -539,7 +540,12 @@ pub(super) async fn get_tree(
         "parallelism_possible": job.manifest.extra.get("parallelism_possible"),
         "open_decisions": open_decisions,
         "ladder": ladder,
-    })))
+    });
+    // Present only while some project reserves capacity.
+    if let Some(capacity) = crate::execution::capacity_reserve::capacity(&state.pool).await {
+        status["capacity"] = json!(capacity);
+    }
+    Ok(Json(status))
 }
 
 // ----- POST /trees/{id}/abandon -----
@@ -3692,6 +3698,54 @@ mod tests {
         assert_eq!(nodes[0]["depth"], json!(0));
         assert_eq!(nodes[0]["descent"], Value::Null);
         assert_eq!(body["start_refusals"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn tree_status_shows_capacity_reserve_and_clamped_flag() {
+        let state = test_state().await;
+        seed_one_branch(&state.pool, "queued").await;
+        let uri = format!("/trees/{JOB}");
+        let (_, body) = get(&app(&state), &uri).await;
+        assert_eq!(body.get("capacity"), None, "nothing is reserved yet");
+
+        sqlx::query(
+            "UPDATE autopilot_global SET max_concurrent_slots = 3, max_concurrent_total = 2",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        for (project_id, slots, gates) in [("show-a", 1, 0), ("show-b", 1, 0), ("show-gates", 0, 2)]
+        {
+            sqlx::query(
+                "INSERT INTO autopilot_state (project_id, mode, reserved_slots, reserved_gates)
+                 VALUES (?, 'off', ?, ?)",
+            )
+            .bind(project_id)
+            .bind(slots)
+            .bind(gates)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        }
+        crate::execution::concurrency::claim(
+            &state.pool,
+            "show-a",
+            crate::execution::worktree::Owner::Run(1),
+        )
+        .await
+        .unwrap();
+
+        let (status, body) = get(&app(&state), &uri).await;
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(
+            body["capacity"]["reserve"],
+            json!({
+                "show-a": { "slots": 1, "gates": 0, "held": 1, "clamped": false },
+                "show-b": { "slots": 0, "gates": 0, "held": 0, "clamped": true },
+                "show-gates": { "slots": 0, "gates": 2, "held": 0, "clamped": false },
+            })
+        );
     }
 
     #[tokio::test]

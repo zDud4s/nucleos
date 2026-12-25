@@ -10,8 +10,8 @@
 //!
 //! Judges whether there is room to start, never what to start or when.
 
-use crate::execution::capacity_auto;
 use crate::execution::worktree::Owner;
+use crate::execution::{capacity_auto, capacity_reserve};
 use sqlx::{SqliteConnection, SqlitePool};
 
 /// Why there was no slot.
@@ -37,6 +37,13 @@ pub enum NoRoom {
     /// want of one a moment ago: new starts wait so that the next freed slot reaches it (drain
     /// before fill). Expires on its own (`FINISHER_TTL`).
     FinishersWaiting,
+    /// The free slots are kept for other projects that have demand (`capacity_reserve`).
+    /// `reserved` is what they still hold back, `in_use` the slots taken in the house.
+    Reserved {
+        reserved: i64,
+        in_use: i64,
+        house: i64,
+    },
 }
 
 /// What a request for a slot is for. A `Finish` completes work already done (a conflict resolution,
@@ -126,6 +133,14 @@ impl NoRoom {
                 "a conflict resolution or landing fix is waiting for a slot in this project"
                     .to_owned()
             }
+            Self::Reserved {
+                reserved,
+                in_use,
+                house,
+            } => format!(
+                "house capacity: {in_use} of {house} slots are in use and {reserved} are reserved \
+                 for other projects"
+            ),
         }
     }
 }
@@ -150,7 +165,10 @@ pub async fn slots_limit(pool: &SqlitePool, project_id: &str) -> sqlx::Result<i6
     slots_limit_on(&mut *pool.acquire().await?, project_id).await
 }
 
-async fn slots_limit_on(conn: &mut SqliteConnection, project_id: &str) -> sqlx::Result<i64> {
+pub(super) async fn slots_limit_on(
+    conn: &mut SqliteConnection,
+    project_id: &str,
+) -> sqlx::Result<i64> {
     let project_override: Option<(Option<i64>, String)> = sqlx::query_as(
         "SELECT max_concurrent_slots, max_concurrent_slots_mode FROM autopilot_state
          WHERE project_id = ?",
@@ -266,6 +284,7 @@ pub async fn claim_on_as(
     }
 
     if let Some(full) = room_for_on(conn, project_id, class).await? {
+        capacity_reserve::note_demand_refused(project_id);
         return Ok(ClaimOutcome::Full(full));
     }
 
@@ -292,6 +311,7 @@ pub async fn claim_on_as(
             Err(error) => return Err(error),
         }
     }
+    capacity_reserve::note_demand_refused(project_id);
     Ok(ClaimOutcome::Full(NoRoom::Project { limit }))
 }
 
@@ -309,7 +329,11 @@ pub async fn room_for_as(
     project_id: &str,
     class: Class,
 ) -> sqlx::Result<Option<NoRoom>> {
-    room_for_on(&mut *pool.acquire().await?, project_id, class).await
+    let full = room_for_on(&mut *pool.acquire().await?, project_id, class).await?;
+    if full.is_some() {
+        capacity_reserve::note_demand_refused(project_id);
+    }
+    Ok(full)
 }
 
 async fn room_for_on(
@@ -339,18 +363,42 @@ async fn room_for_on(
         return Ok(Some(NoRoom::FinishersWaiting));
     }
     let house = house_limit_on(conn).await?;
-    if slots_in_flight_on(conn).await? >= house {
+    let in_use = slots_in_flight_on(conn).await?;
+    if in_use >= house {
         return Ok(Some(NoRoom::House { limit: house }));
     }
     let limit = slots_limit_on(conn, project_id).await? + reserve_for(class);
-    let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM project_slots WHERE project_id = ?")
-        .bind(project_id)
-        .fetch_one(&mut *conn)
-        .await?;
-    if held >= limit {
+    if held_on(conn, project_id).await? >= limit {
         return Ok(Some(NoRoom::Project { limit }));
     }
+    // Last, so the walls above keep their own texts. A finisher completes work already done and
+    // ignores what is kept for others.
+    if class == Class::Start {
+        let reserve = capacity_reserve::evaluate_on(conn, house).await?;
+        let reserved = reserve.blocked_for(project_id);
+        if reserved > 0 && in_use.saturating_add(reserved) >= house {
+            tracing::debug!(
+                %project_id,
+                projects = ?reserve.projects,
+                clamped = reserve.clamped,
+                "refused: the free slots are reserved for other projects"
+            );
+            return Ok(Some(NoRoom::Reserved {
+                reserved,
+                in_use,
+                house,
+            }));
+        }
+    }
     Ok(None)
+}
+
+/// How many slots `project_id` holds.
+pub(super) async fn held_on(conn: &mut SqliteConnection, project_id: &str) -> sqlx::Result<i64> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM project_slots WHERE project_id = ?")
+        .bind(project_id)
+        .fetch_one(&mut *conn)
+        .await
 }
 
 /// Gives the slot back. Idempotent — releasing what was never claimed is not an error, because the
@@ -508,6 +556,9 @@ pub struct HouseReadout {
 pub struct ProjectReadout {
     pub project_id: String,
     pub limit: i64,
+    /// What this project keeps free from the others (`capacity_reserve`); 0 reserves nothing.
+    pub reserved_slots: i64,
+    pub reserved_gates: i64,
     pub slots: Vec<HeldSlot>,
     pub collision: crate::execution::collision::Collisions,
 }
@@ -537,6 +588,7 @@ pub async fn readout(pool: &SqlitePool) -> sqlx::Result<Readout> {
     }
     ids.sort();
 
+    let reservations = capacity_reserve::reservations(pool).await;
     let mut projects = Vec::with_capacity(ids.len());
     for project_id in ids {
         let limit = slots_limit(pool, &project_id).await?;
@@ -556,9 +608,15 @@ pub async fn readout(pool: &SqlitePool) -> sqlx::Result<Readout> {
                 crate::execution::collision::Collisions::unmeasured()
             }
         };
+        let (reserved_slots, reserved_gates) = reservations
+            .iter()
+            .find(|reservation| reservation.project_id == project_id)
+            .map_or((0, 0), |found| (found.reserved_slots, found.reserved_gates));
         projects.push(ProjectReadout {
             project_id,
             limit,
+            reserved_slots,
+            reserved_gates,
             slots,
             collision,
         });

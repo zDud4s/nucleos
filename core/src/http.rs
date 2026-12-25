@@ -2230,6 +2230,41 @@ mod tests {
         assert_eq!(put("slots%3Anobody", fixed).await, StatusCode::NOT_FOUND);
     }
 
+    #[tokio::test]
+    async fn put_reserve_writes_both_columns_and_404s_for_an_unknown_project() {
+        let state = test_state().await;
+        sqlx::query("INSERT INTO autopilot_state (project_id, mode) VALUES ('rsv-http', 'off')")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let put = |project: &'static str, slots: i64| {
+            let state = state.clone();
+            async move {
+                api_token_request(
+                    state,
+                    "PUT",
+                    &format!("/concurrency/reserve/{project}"),
+                    "test-token",
+                    Some(serde_json::json!({ "slots": slots, "gates": 2 })),
+                )
+                .await
+                .status()
+            }
+        };
+
+        assert_eq!(put("rsv-http", 1).await, StatusCode::NO_CONTENT);
+        let columns: (i64, i64) = sqlx::query_as(
+            "SELECT reserved_slots, reserved_gates FROM autopilot_state
+             WHERE project_id = 'rsv-http'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(columns, (1, 2));
+        assert_eq!(put("rsv-http", 99).await, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(put("rsv-nobody", 1).await, StatusCode::NOT_FOUND);
+    }
+
     /// The state machines come back grouped by (table, column), with the absolute folder the shell
     /// opens VS Code from. An unknown project is a 404, not an empty answer.
     #[tokio::test]

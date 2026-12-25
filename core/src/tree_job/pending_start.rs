@@ -117,6 +117,9 @@ pub(super) async fn retry_pending_starts(state: &AppState, job_id: &str) -> Resu
         if !is_due(record) {
             continue;
         }
+        if let Some(project_id) = job.project_id.as_deref() {
+            crate::execution::capacity_reserve::note_demand(project_id);
+        }
         match retry_pending_start(state, &job, name, record).await {
             Ok(Replay::Refused) => break,
             Ok(Replay::Settled) => {}

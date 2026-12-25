@@ -8,12 +8,14 @@ use std::path::Path as FsPath;
 use serde_json::Value;
 
 use crate::execution::admission::AdmissionBook;
+use crate::execution::capacity_reserve::reserved_slots;
 use crate::execution::concurrency::LIVE_RUN_STATUSES;
 use crate::tree_job::budget::{Admission, check_admission, layer_cost_gb};
 use crate::tree_job::engine::overlapping_branch;
 use crate::tree_job::http::DOCS_LAYER;
 use crate::tree_job::model::{Branch, Manifest, TERMINAL_STATES};
-use crate::tree_job::root::ROOT_BRANCH;
+use crate::tree_job::root::{ROOT_BRANCH, ROOT_START_KEY, start_exhausted};
+use crate::tree_job::root_disk::is_admission_refusal;
 use crate::tree_job::store;
 use crate::work_nodes::sets_overlap;
 
@@ -52,6 +54,9 @@ const DEFAULT_MAX_LIVE_BRANCHES: usize = 4;
 const DEFAULT_MAX_LIVE_BRANCHES_GLOBAL: usize = 4;
 /// Live leaves allowed across the project's VIP trees (`tree.max_live_vip`).
 pub(crate) const DEFAULT_MAX_LIVE_VIP: usize = 4;
+/// What a refusal by each project cap starts with.
+const GLOBAL_CAP_LABEL: &str = "max_live_branches_global";
+const VIP_CAP_LABEL: &str = "max_live_vip";
 /// The manifest key a VIP (priority) launch is stored under.
 pub(crate) const PRIORITY_KEY: &str = "priority";
 
@@ -589,22 +594,18 @@ pub fn apply_global_cap(
     project_live: usize,
     cap: usize,
 ) -> Admission {
-    apply_cap(
-        admission,
-        layer,
-        project_live,
-        cap,
-        "max_live_branches_global",
-    )
+    apply_cap(admission, layer, project_live, cap, GLOBAL_CAP_LABEL)
 }
 
 /// The VIP counterpart of [`apply_global_cap`]: `vip_live` counts only VIP leaves and `cap` is
 /// `tree.max_live_vip`; the refusal starts with `max_live_vip`.
 pub fn apply_vip_cap(admission: Admission, layer: &str, vip_live: usize, cap: usize) -> Admission {
-    apply_cap(admission, layer, vip_live, cap, "max_live_vip")
+    apply_cap(admission, layer, vip_live, cap, VIP_CAP_LABEL)
 }
 
 /// Applies the project-wide cap that fits `manifest`: the shared one, or for a VIP tree the VIP one.
+/// In a project with reserved slots, the last free one is held while the root of another tree waits
+/// for it ([`held_for_waiting_root`]).
 pub(crate) async fn apply_project_cap(
     pool: &sqlx::SqlitePool,
     manifest: &Manifest,
@@ -612,17 +613,72 @@ pub(crate) async fn apply_project_cap(
     layer: &str,
 ) -> Admission {
     let root = &manifest.project_root;
-    if is_vip(manifest) {
+    let (live, cap, label) = if is_vip(manifest) {
         let live = project_live_vip_branches(pool, root).await;
-        apply_vip_cap(admission, layer, live, vip_cap(root))
+        (live, vip_cap(root), VIP_CAP_LABEL)
     } else {
         let live = project_live_branches(pool, root).await;
-        apply_global_cap(admission, layer, live, global_cap(root))
+        (live, global_cap(root), GLOBAL_CAP_LABEL)
+    };
+    // The waiting root counts as one more live leaf, which only matters at the last free slot.
+    if layer != DOCS_LAYER && live + 1 == cap && held_for_waiting_root(pool, manifest, label).await
+    {
+        let reason = format!(
+            "{label}: {live} leaves are live in the project, the limit is {cap}, and the free \
+             slot is held for a waiting root"
+        );
+        return refuse_for_cap(admission, reason);
+    }
+    if is_vip(manifest) {
+        apply_vip_cap(admission, layer, live, cap)
+    } else {
+        apply_global_cap(admission, layer, live, cap)
     }
 }
 
+/// Whether the root start record of `manifest` is a wait that the project cap `label` refused. A
+/// short disk or a busy database is not one: a freed slot would not start that root.
+fn root_waits_for_cap(manifest: &Manifest, label: &str) -> bool {
+    manifest.extra.get(ROOT_START_KEY).is_some_and(|record| {
+        let error = record["error"].as_str().unwrap_or_default();
+        record["busy"].as_bool() != Some(true)
+            && (record["wait"].as_bool() == Some(true) || is_admission_refusal(error))
+            && error.contains(&format!("{label}: "))
+            && !error.contains("disk: ")
+    })
+}
+
+/// Whether the tree of `manifest` must leave a free slot to the waiting root of another tree: a
+/// non-terminal, unpaused, not start-exhausted job of the same project and VIP class, in a project
+/// with reserved slots. A tree whose own root waits is never held, so two waiting roots cannot
+/// deadlock. A store fault holds nothing: the cap itself still applies.
+async fn held_for_waiting_root(pool: &sqlx::SqlitePool, manifest: &Manifest, label: &str) -> bool {
+    if root_waits_for_cap(manifest, label) {
+        return false;
+    }
+    let Ok(jobs) = store::list_non_terminal(pool).await else {
+        return false;
+    };
+    let wanted = normalize_root(&manifest.project_root);
+    let waiting = jobs
+        .into_iter()
+        .filter(|job| job.manifest.tree_id != manifest.tree_id)
+        .filter(|job| normalize_root(&job.manifest.project_root) == wanted)
+        .filter(|job| is_vip(&job.manifest) == is_vip(manifest))
+        .filter(|job| root_waits_for_cap(&job.manifest, label) && !start_exhausted(job))
+        .collect();
+    for job in super::pause::unpaused(pool, waiting).await {
+        if let Some(project_id) = job.project_id.as_deref()
+            && reserved_slots(pool, project_id).await > 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn apply_cap(
-    mut admission: Admission,
+    admission: Admission,
     layer: &str,
     project_live: usize,
     cap: usize,
@@ -631,15 +687,153 @@ fn apply_cap(
     if layer == DOCS_LAYER || !global_cap_reached(project_live, cap) {
         return admission;
     }
+    let reason =
+        format!("{label}: {project_live} leaves are live in the project, the limit is {cap}");
+    refuse_for_cap(admission, reason)
+}
+
+/// Turns `admission` into a cap refusal, with `reason` first.
+fn refuse_for_cap(mut admission: Admission, reason: String) -> Admission {
     // A refusal that was already not waitable stays so.
     admission.waitable = admission.admit || admission.waitable;
     admission.admit = false;
     admission.disk_only = false;
-    admission.reasons.insert(
-        0,
-        format!("{label}: {project_live} leaves are live in the project, the limit is {cap}"),
-    );
+    admission.reasons.insert(0, reason);
     admission
+}
+
+#[cfg(test)]
+mod waiting_root_tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::tree_job::store::TreeJob;
+
+    const PROJECT: &str = "waiting-root-project";
+    const AT: &str = "2026-12-24T10:00:00+00:00";
+    const CAP_REFUSAL: &str = "the branch is not admitted: max_live_branches_global: 2 leaves \
+                               are live in the project, the limit is 2";
+
+    fn job(id: &str, root: &str) -> TreeJob {
+        TreeJob {
+            id: id.to_owned(),
+            root_node_id: format!("{id}-root"),
+            project_id: Some(PROJECT.to_owned()),
+            feature_branch: None,
+            goal: "goal".to_owned(),
+            state: "open".to_owned(),
+            manifest: Manifest::new(id, "feat/t", "goal", root, &[]),
+            contract: None,
+            created_at: AT.to_owned(),
+            updated_at: AT.to_owned(),
+        }
+    }
+
+    fn waiting(id: &str, root: &str, error: &str) -> TreeJob {
+        let mut job = job(id, root);
+        job.manifest.extra.insert(
+            ROOT_START_KEY.to_owned(),
+            json!({ "attempts": 0, "wait": true, "busy": false, "error": error, "at": AT }),
+        );
+        job
+    }
+
+    /// A project capped at two leaves with one live (in the tree `holder`) and `reserved` slots.
+    async fn project(reserved: i64) -> (sqlx::SqlitePool, tempfile::TempDir, String) {
+        let pool = crate::testdb::fresh_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let workflow = dir.path().join(".nucleos/workflow");
+        std::fs::create_dir_all(&workflow).unwrap();
+        std::fs::write(
+            workflow.join("speed.yaml"),
+            "tree:\n  max_live_branches_global: 2\n",
+        )
+        .unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        sqlx::query(
+            "INSERT INTO autopilot_state (project_id, mode, reserved_slots) VALUES (?, 'off', ?)",
+        )
+        .bind(PROJECT)
+        .bind(reserved)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut holder = job("holder", &root);
+        let mut leaf = Branch::new("leaf", &[], "core", None);
+        leaf.state = "building".to_owned();
+        holder.manifest.branches.insert("leaf".to_owned(), leaf);
+        store::save(&pool, &holder).await.unwrap();
+        (pool, dir, root)
+    }
+
+    async fn start_of(pool: &sqlx::SqlitePool, job: &TreeJob) -> Admission {
+        let admitted = Admission {
+            admit: true,
+            cost_gb: 1.0,
+            reasons: Vec::new(),
+            disk_only: false,
+            waitable: false,
+        };
+        apply_project_cap(pool, &job.manifest, admitted, "core").await
+    }
+
+    #[tokio::test]
+    async fn a_freed_slot_is_held_for_the_waiting_root() {
+        let (pool, _dir, root) = project(1).await;
+        let other = job("other", &root);
+        let waiter = waiting("waiter", &root, CAP_REFUSAL);
+        store::save(&pool, &other).await.unwrap();
+        store::save(&pool, &waiter).await.unwrap();
+
+        let held = start_of(&pool, &other).await;
+
+        assert!(!held.admit);
+        assert!(held.waitable);
+        assert!(!held.disk_only);
+        assert_eq!(
+            held.reasons,
+            [
+                "max_live_branches_global: 1 leaves are live in the project, the limit is 2, and \
+              the free slot is held for a waiting root"
+            ]
+        );
+        assert!(start_of(&pool, &waiter).await.admit);
+    }
+
+    #[tokio::test]
+    async fn without_a_reserve_a_waiting_root_holds_nothing() {
+        let (pool, _dir, root) = project(0).await;
+        store::save(&pool, &waiting("waiter", &root, CAP_REFUSAL))
+            .await
+            .unwrap();
+
+        assert!(start_of(&pool, &job("other", &root)).await.admit);
+    }
+
+    #[tokio::test]
+    async fn two_waiting_roots_do_not_hold_each_other() {
+        let (pool, _dir, root) = project(1).await;
+        let first = waiting("first", &root, CAP_REFUSAL);
+        let second = waiting("second", &root, CAP_REFUSAL);
+        store::save(&pool, &first).await.unwrap();
+        store::save(&pool, &second).await.unwrap();
+
+        assert!(start_of(&pool, &first).await.admit);
+        assert!(start_of(&pool, &second).await.admit);
+    }
+
+    #[tokio::test]
+    async fn a_disk_refused_root_holds_nothing() {
+        let (pool, _dir, root) = project(1).await;
+        let refusal = format!(
+            "{CAP_REFUSAL}; disk: 1.0 GB free minus 8.0 GB cost is below the 15.0 GB floor"
+        );
+        store::save(&pool, &waiting("waiter", &root, &refusal))
+            .await
+            .unwrap();
+
+        assert!(start_of(&pool, &job("other", &root)).await.admit);
+    }
 }
 
 #[cfg(test)]

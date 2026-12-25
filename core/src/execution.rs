@@ -2,6 +2,7 @@
 
 pub mod admission;
 pub mod capacity_auto;
+pub mod capacity_reserve;
 pub mod collision;
 pub mod concurrency;
 pub mod git_exec;

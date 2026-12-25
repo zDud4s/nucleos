@@ -48,6 +48,9 @@ pub(super) fn routes() -> Router<AppState> {
         // `wave_workers`, `slots:<project>`). Admin by being in no table in `auth.rs`: it changes
         // how much the fleet runs at once.
         .route("/concurrency/capacity/{key}", put(put_capacity_mode))
+        // The slots and gate units a project keeps free from the others (`capacity_reserve`). Admin
+        // by being in no table in `auth.rs`: it changes who may start.
+        .route("/concurrency/reserve/{project}", put(put_capacity_reserve))
         // The heavy-command budget the runs and verify share: who holds it, who waits. Control/Admin
         // by being in no table in `auth.rs`.
         .route("/admission", get(get_admission))
@@ -82,6 +85,9 @@ pub(super) struct AutopilotStateRequest {
 pub(super) struct AutopilotStateResponse {
     pub(super) project_id: String,
     pub(super) mode: Mode,
+    /// Present only while some project reserves capacity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) capacity: Option<crate::execution::capacity_reserve::Capacity>,
 }
 
 #[derive(Deserialize)]
@@ -143,6 +149,7 @@ pub(super) async fn get_autopilot_state(
     Ok(Json(AutopilotStateResponse {
         project_id: query.project_id,
         mode,
+        capacity: crate::execution::capacity_reserve::capacity(&state.pool).await,
     }))
 }
 
@@ -168,6 +175,7 @@ pub(super) async fn post_autopilot_state(
     Ok(Json(AutopilotStateResponse {
         project_id: body.project_id,
         mode,
+        capacity: crate::execution::capacity_reserve::capacity(&state.pool).await,
     }))
 }
 
@@ -605,9 +613,56 @@ pub(super) async fn post_fleet_exclusion(
     }
 }
 
-/// The auto capacity readout of the scheduler's last tick: in memory, so it never fails.
-pub(super) async fn get_capacity() -> Json<crate::execution::capacity_auto::Readout> {
-    Json(crate::execution::capacity_auto::readout())
+#[derive(serde::Serialize)]
+pub(super) struct CapacityView {
+    #[serde(flatten)]
+    readout: crate::execution::capacity_auto::Readout,
+    /// Each project's `reserved_slots`/`reserved_gates`.
+    reserves: Vec<crate::execution::capacity_reserve::Reservation>,
+}
+
+/// Each concurrency number's mode and live value (`capacity_auto`), and why.
+///
+/// The readout is the scheduler's last tick (in memory), with each project's reserved capacity
+/// beside it; a failed read of that shows none, so it never fails.
+pub(super) async fn get_capacity(State(state): State<AppState>) -> Json<CapacityView> {
+    Json(CapacityView {
+        readout: crate::execution::capacity_auto::readout(),
+        reserves: crate::execution::capacity_reserve::reservations(&state.pool).await,
+    })
+}
+
+#[derive(Deserialize)]
+pub(super) struct ReserveRequest {
+    pub(super) slots: i64,
+    pub(super) gates: i64,
+}
+
+/// `PUT /concurrency/reserve/{project}`: the slots and gate units a project keeps free from the
+/// others. 204 once written; 422 for a negative number or when the slot reserves would not leave one
+/// slot of the configured house unreserved; 404 for a project with no autopilot state row.
+pub(super) async fn put_capacity_reserve(
+    State(state): State<AppState>,
+    Path(project): Path<String>,
+    Json(body): Json<ReserveRequest>,
+) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
+    use crate::execution::capacity_reserve::{SetError, set};
+    match set(&state.pool, &project, body.slots, body.gates).await {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(SetError::Negative) => Err(refusal(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "negative_reserve",
+        )),
+        Err(SetError::OverHouse) => Err(refusal(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "reserve_over_house",
+        )),
+        Err(SetError::NoSuchProject) => Err(refusal(StatusCode::NOT_FOUND, "no_such_project")),
+        Err(SetError::Database(error)) => {
+            tracing::warn!(%project, %error, "saving a capacity reserve failed");
+            Err(refusal(StatusCode::INTERNAL_SERVER_ERROR, "database"))
+        }
+    }
 }
 
 #[derive(Deserialize)]

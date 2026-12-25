@@ -65,6 +65,71 @@ fn key(
     )
 }
 
+/// What [`reserve_filter`] let through.
+pub struct Filtered<'a> {
+    /// The candidates [`pick`] may choose from, in the order they came.
+    pub eligible: Vec<Candidate<'a>>,
+    /// Empty unless the reserve held a candidate back: then each project with units still kept
+    /// free for it, and how many.
+    pub held: Vec<(String, usize)>,
+}
+
+/// Drops the candidates that would take a unit kept free for another project.
+///
+/// `reserved` is each project's configured number of units and `limit` the ceiling on units in
+/// flight, `running` of which are taken (`running_by_project` says by whom). All reserves together
+/// take at most `limit - 1`, handed out by ascending project id. A project's reserve counts only
+/// while it has demand (a candidate here or a unit running), minus what it already runs. A
+/// candidate of priority `exempt_priority` or better, or of a project still below its reserve, is
+/// never held. Whether there is room at all stays the caller's question.
+pub fn reserve_filter<'a>(
+    candidates: Vec<Candidate<'a>>,
+    reserved: &[(String, i64)],
+    running: usize,
+    running_by_project: &HashMap<Option<String>, usize>,
+    limit: usize,
+    exempt_priority: i64,
+) -> Filtered<'a> {
+    let mut ordered: Vec<&(String, i64)> = reserved.iter().collect();
+    ordered.sort();
+    let mut budget = limit.saturating_sub(1);
+    let mut unmet: Vec<(String, usize)> = Vec::new();
+    for (project, wanted) in ordered {
+        let share = usize::try_from((*wanted).max(0))
+            .unwrap_or(usize::MAX)
+            .min(budget);
+        budget -= share;
+        let used = running_by_project
+            .get(&Some(project.clone()))
+            .copied()
+            .unwrap_or(0);
+        let demand = used > 0
+            || candidates
+                .iter()
+                .any(|c| c.project == Some(project.as_str()));
+        if demand && share > used {
+            unmet.push((project.clone(), share - used));
+        }
+    }
+    let total: usize = unmet.iter().map(|(_, units)| units).sum();
+    let before = candidates.len();
+    let eligible: Vec<Candidate<'a>> = candidates
+        .into_iter()
+        .filter(|c| {
+            c.priority <= exempt_priority
+                || unmet.iter().any(|(p, _)| c.project == Some(p.as_str()))
+                || running.saturating_add(total) < limit
+        })
+        .collect();
+    if eligible.len() == before {
+        unmet.clear();
+    }
+    Filtered {
+        eligible,
+        held: unmet,
+    }
+}
+
 /// The id to start now, or `None` when the queue is empty or its head does not fit.
 /// A head that does not fit blocks the queue: nothing behind it jumps ahead.
 pub fn pick(
@@ -272,5 +337,105 @@ mod tests {
     #[test]
     fn an_empty_queue_picks_nothing() {
         assert_eq!(pick(&[], 4, &HashMap::new(), 10, AGING), None);
+    }
+
+    /// The priority that is exempt from the reserve here: a fix re-gate (1) or better.
+    const EXEMPT: i64 = 1;
+
+    fn running(pairs: &[(&str, usize)]) -> HashMap<Option<String>, usize> {
+        pairs
+            .iter()
+            .map(|(p, n)| (Some((*p).to_owned()), *n))
+            .collect()
+    }
+
+    fn reserve(pairs: &[(&str, i64)]) -> Vec<(String, i64)> {
+        pairs.iter().map(|(p, n)| ((*p).to_owned(), *n)).collect()
+    }
+
+    fn ids(filtered: &Filtered) -> Vec<i64> {
+        filtered.eligible.iter().map(|c| c.id).collect()
+    }
+
+    #[test]
+    fn gate_reserve_keeps_a_unit_for_the_reserved_project() {
+        let reserved = reserve(&[("vip", 1)]);
+        // Two of three units run `a`; `vip` has a unit queued, so the third is its own.
+        let cs = vec![cand(1, "a", 2, 0), cand(2, "vip", 3, 1)];
+        let out = reserve_filter(cs, &reserved, 2, &running(&[("a", 2)]), 3, EXEMPT);
+        assert_eq!(ids(&out), [2]);
+        assert_eq!(out.held, [("vip".to_owned(), 1)]);
+        // Without demand from `vip` nothing is kept.
+        let cs = vec![cand(1, "a", 2, 0)];
+        let out = reserve_filter(cs, &reserved, 2, &running(&[("a", 2)]), 3, EXEMPT);
+        assert_eq!(ids(&out), [1]);
+        assert!(out.held.is_empty());
+        // A running unit is demand, and it already fills the reserve of 1.
+        let cs = vec![cand(1, "a", 2, 0)];
+        let by = running(&[("a", 1), ("vip", 1)]);
+        assert_eq!(ids(&reserve_filter(cs, &reserved, 2, &by, 3, EXEMPT)), [1]);
+        // Reserves that do not fit are truncated by ascending project id, leaving one unit free.
+        let reserved = reserve(&[("y", 5), ("x", 5)]);
+        let cs = vec![cand(1, "a", 2, 0), cand(2, "x", 2, 0), cand(3, "y", 2, 0)];
+        let out = reserve_filter(cs, &reserved, 1, &running(&[("a", 1)]), 3, EXEMPT);
+        assert_eq!(out.held, [("x".to_owned(), 2)]);
+        assert_eq!(ids(&out), [2]);
+    }
+
+    #[test]
+    fn gate_reserve_exempts_fix_regate_and_interactive() {
+        let cs = vec![
+            cand(1, "a", 0, 0),
+            cand(2, "a", 1, 0),
+            cand(3, "a", 2, 0),
+            cand(4, "a", 3, 0),
+            cand(5, "vip", 3, 0),
+        ];
+        let reserved = reserve(&[("vip", 1)]);
+        let out = reserve_filter(cs, &reserved, 1, &running(&[("a", 1)]), 2, EXEMPT);
+        assert_eq!(ids(&out), [1, 2, 5]);
+    }
+
+    #[test]
+    fn gate_reserve_without_reserve_picks_as_before() {
+        let cs = || vec![cand(1, "a", 2, 0), cand(2, "b", 3, 1), cand(3, "b", 2, 2)];
+        let ls = starts(&[("a", 4)]);
+        for reserved in [reserve(&[]), reserve(&[("b", 0)])] {
+            let out = reserve_filter(cs(), &reserved, 3, &running(&[("a", 3)]), 4, EXEMPT);
+            assert_eq!(ids(&out), [1, 2, 3]);
+            assert!(out.held.is_empty());
+            assert_eq!(
+                pick(&out.eligible, 4, &ls, 10, AGING),
+                pick(&cs(), 4, &ls, 10, AGING)
+            );
+        }
+    }
+
+    #[test]
+    fn gate_reserve_does_not_reorder_within_eligible_candidates() {
+        // Two reserved projects below their reserve: they keep pick's own order between them.
+        let reserved = reserve(&[("x", 1), ("y", 1)]);
+        let cs = vec![
+            cand(1, "a", 2, 0),
+            cand(2, "y", 2, 5),
+            cand(3, "x", 3, 0),
+            cand(4, "x", 2, 9),
+        ];
+        let out = reserve_filter(cs, &reserved, 1, &running(&[("a", 1)]), 3, EXEMPT);
+        assert_eq!(ids(&out), [2, 3, 4]);
+        assert_eq!(pick(&out.eligible, 4, &HashMap::new(), 10, AGING), Some(2));
+        assert_eq!(
+            pick(&out.eligible, 4, &starts(&[("y", 3)]), 10, AGING),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn gate_reserve_is_zero_when_max_units_is_one() {
+        let cs = vec![cand(1, "a", 2, 0), cand(2, "vip", 2, 1)];
+        let reserved = reserve(&[("vip", 4)]);
+        let out = reserve_filter(cs, &reserved, 0, &HashMap::new(), 1, EXEMPT);
+        assert_eq!(ids(&out), [1, 2]);
+        assert!(out.held.is_empty());
     }
 }

@@ -179,6 +179,13 @@ pub(super) const BUSY_START_CAP: u64 = 20;
 /// (`retry_failed_starts`) instead of leaving an open job that nothing moves.
 pub async fn start(state: &AppState, job: &TreeJob) -> Result<i64, String> {
     let outcome = start_steps(state, job).await;
+    // A refused root is demand: it keeps the project's reserve held until the retry.
+    if let (Err(failure), Some(project_id)) = (&outcome, job.project_id.as_deref())
+        && failure.wait
+        && !failure.busy
+    {
+        crate::execution::capacity_reserve::note_demand(project_id);
+    }
     note_start(state, &job.id, &outcome).await;
     outcome.map_err(|failure| failure.message)
 }

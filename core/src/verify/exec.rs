@@ -35,6 +35,7 @@ use crate::verify_sched::{self, Candidate};
 use crate::warm;
 
 mod gate_anomaly;
+mod gate_reserve;
 mod orphan_reaper;
 mod stall;
 mod warm_sweep;
@@ -119,6 +120,10 @@ struct InFlight {
     /// How many units are reserved or running: held under the global cap
     /// (`VerifyConfig::max_concurrent_units`).
     units: usize,
+    /// `units` split by project, for the gate reserve.
+    units_by_project: gate_reserve::ByProject,
+    /// `brokered_units` split by project, for the gate reserve.
+    brokered_by_project: gate_reserve::ByProject,
     /// Warm worktree dirs the sweep is removing right now; no unit may hold one.
     removing: HashSet<PathBuf>,
     /// Ids of the rows this executor claimed and whose unit has not ended: a `running` row outside
@@ -169,6 +174,8 @@ struct Reservation {
     weight: i64,
     /// The unit runs behind a broker: it holds a `brokered_units` slot and no weight or cap slot.
     brokered: bool,
+    /// Whose unit this is, to take it back off the per-project count.
+    project: Option<String>,
     dirs: Vec<PathBuf>,
     /// Dirs held through a start marker instead of `dirs` ([`Self::hold_dir_queued`]).
     queued: Vec<(PathBuf, warm::StartMarker)>,
@@ -219,9 +226,11 @@ impl Drop for Reservation {
             let mut state = self.executor.lock();
             if self.brokered {
                 state.brokered_units = state.brokered_units.saturating_sub(1);
+                gate_reserve::remove(&mut state.brokered_by_project, &self.project);
             } else {
                 state.used -= self.weight;
                 state.units = state.units.saturating_sub(1);
+                gate_reserve::remove(&mut state.units_by_project, &self.project);
             }
             state.live.remove(&self.id);
             self.executor.cancels.remove(self.id);
@@ -481,6 +490,7 @@ impl Executor {
                 })
                 .map(|q| q.id)
                 .collect();
+            let reserved = gate_reserve::configured(&self.pool).await;
             // Pick and reserve under one short lock, so two passes never overcommit.
             let picked = 'pick: {
                 let mut state = self.lock();
@@ -502,8 +512,17 @@ impl Executor {
                             enqueued_ms: q.enqueued_ms,
                         })
                         .collect();
+                    let filtered = verify_sched::reserve_filter(
+                        candidates,
+                        &reserved,
+                        state.brokered_units,
+                        &state.brokered_by_project,
+                        self.broker_ceiling,
+                        verify_runs::PRIORITY_FIX_REGATE,
+                    );
+                    gate_reserve::log_held(&filtered.held);
                     if let Some(id) = verify_sched::pick(
-                        &candidates,
+                        &filtered.eligible,
                         i64::MAX,
                         &state.last_start,
                         now_ms(),
@@ -514,6 +533,7 @@ impl Executor {
                             .iter()
                             .find(|q| q.id == id)
                             .and_then(|q| q.project_id.clone());
+                        gate_reserve::add(&mut state.brokered_by_project, &project);
                         break 'pick Some((id, 0, project, None, true));
                     }
                 }
@@ -548,6 +568,16 @@ impl Executor {
                         enqueued_ms: q.enqueued_ms,
                     })
                     .collect();
+                let filtered = verify_sched::reserve_filter(
+                    candidates,
+                    &reserved,
+                    state.units,
+                    &state.units_by_project,
+                    max_units,
+                    verify_runs::PRIORITY_FIX_REGATE,
+                );
+                gate_reserve::log_held(&filtered.held);
+                let candidates = filtered.eligible;
                 let own_free = capacity - state.used;
                 // With a shared book a unit also needs the runs' budget to have room.
                 let free = match book {
@@ -577,6 +607,7 @@ impl Executor {
                         };
                         state.used += weight;
                         state.units += 1;
+                        gate_reserve::add(&mut state.units_by_project, &chosen.project_id);
                         Some((chosen.id, weight, chosen.project_id.clone(), grant, false))
                     }
                     (None, Some(book)) => {
@@ -604,6 +635,7 @@ impl Executor {
                 id,
                 weight,
                 brokered,
+                project: project.clone(),
                 dirs: Vec::new(),
                 queued: Vec::new(),
                 _admission: grant,
@@ -2716,6 +2748,7 @@ mod tests {
             cancel: Arc::new(Notify::new()),
             weight: 0,
             brokered: true,
+            project: None,
             dirs: Vec::new(),
             queued: Vec::new(),
             _admission: None,
@@ -2754,6 +2787,7 @@ mod tests {
             cancel: Arc::new(Notify::new()),
             weight: 0,
             brokered: true,
+            project: None,
             dirs: Vec::new(),
             queued: vec![(dir.clone(), marker.clone())],
             _admission: None,
@@ -2854,6 +2888,7 @@ mod tests {
             cancel: Arc::new(Notify::new()),
             weight: 0,
             brokered: true,
+            project: None,
             dirs: Vec::new(),
             queued: Vec::new(),
             _admission: None,

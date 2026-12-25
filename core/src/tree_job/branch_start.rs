@@ -462,6 +462,9 @@ pub(super) async fn remember_pending_start(
         tracing::warn!(%error, job = job_id, branch = name, "could not record a pending start");
         return Ok(());
     }
+    if let Some(project_id) = job.project_id.as_deref() {
+        crate::execution::capacity_reserve::note_demand(project_id);
+    }
     // A start that waits for its base, or for a slot or the disk, asks nobody: the driver replays it
     // when the base merges or the room appears.
     if pending.waits_for_base.is_some() || pending.congestion {

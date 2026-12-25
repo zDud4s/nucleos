@@ -823,6 +823,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "put_capacity_mode",
     },
     RouteEntry {
+        method: "PUT",
+        path: "/concurrency/reserve/{project}",
+        purpose: "The slots and gate units a project keeps free from the others (`capacity_reserve`).",
+        body: Body::Shapeless("ReserveRequest"),
+        handler: "put_capacity_reserve",
+    },
+    RouteEntry {
         method: "POST",
         path: "/concurrency/waves",
         purpose: "A controller's wave asks here for the slots its workers will hold, keeps them by renewing, and gives them back.",
