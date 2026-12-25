@@ -181,6 +181,46 @@ WARM_ARGV = ["cargo", "test", "-p", "nucleos-core", "-p", "nucleos-app", "-p", "
 # --------------------------------------------------------------------------- liveness
 
 
+def _win_nt_ctime(pid: int):
+    """Creation time (FILETIME units, as GetProcessTimes) from the system process snapshot,
+    which needs no handle on the target; None when it cannot be read."""
+    try:
+        import ctypes
+
+        ntdll = ctypes.WinDLL("ntdll")
+        query = ntdll.NtQuerySystemInformation
+        query.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong,
+                          ctypes.POINTER(ctypes.c_ulong)]
+        query.restype = ctypes.c_long
+        SYSTEM_PROCESS_INFORMATION = 5
+        STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
+        # SYSTEM_PROCESS_INFORMATION: NextEntryOffset (ULONG) at 0, CreateTime at 32, ImageName
+        # (UNICODE_STRING) at 56, BasePriority, then UniqueProcessId: 80 on x64, 68 on x86.
+        pid_at = 80 if ctypes.sizeof(ctypes.c_void_p) == 8 else 68
+        size = 1 << 20
+        for _ in range(8):
+            buf = ctypes.create_string_buffer(size)
+            needed = ctypes.c_ulong()
+            status = query(SYSTEM_PROCESS_INFORMATION, buf, size,
+                           ctypes.byref(needed)) & 0xFFFFFFFF
+            if status != STATUS_INFO_LENGTH_MISMATCH:
+                break
+            # Processes can appear between the two calls: ask for more than was needed.
+            size = max(size * 2, needed.value + (1 << 16))
+        if status != 0:
+            return None
+        at = 0
+        while True:
+            if ctypes.c_void_p.from_buffer(buf, at + pid_at).value == pid:
+                return ctypes.c_longlong.from_buffer(buf, at + 32).value or None
+            step = ctypes.c_ulong.from_buffer(buf, at).value
+            if not step:
+                return None
+            at += step
+    except Exception:
+        return None
+
+
 def _win_proc_identity(pid: int):
     import ctypes
     from ctypes import wintypes
@@ -197,8 +237,12 @@ def _win_proc_identity(pid: int):
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
-        # Access denied still means the process exists; anything else means it is gone.
-        return (ctypes.get_last_error() == 5), None
+        # Access denied still means the process exists; anything else means it is gone. The
+        # creation time is still needed (a dead holder's pid gets reused by service processes,
+        # which deny access), so it is read without a handle.
+        if ctypes.get_last_error() != 5:
+            return False, None
+        return True, _win_nt_ctime(pid)
     try:
         code = wintypes.DWORD()
         if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
@@ -251,6 +295,36 @@ def is_alive(pid, ctime=None) -> bool:
     if ctime is not None and now is not None and ctime != now:
         return False
     return True
+
+
+def _start_unix(start):
+    """A proc_identity creation time as unix seconds, or None where it cannot be converted."""
+    try:
+        if os.name == "nt":
+            return start / 1e7 - 11644473600
+        # /proc starttime counts clock ticks since boot; btime is truncated to the second,
+        # so the result errs early (towards keeping the record).
+        btime = next(int(line.split()[1])
+                     for line in Path("/proc/stat").read_text().splitlines()
+                     if line.startswith("btime "))
+        return btime + start / os.sysconf("SC_CLK_TCK")
+    except Exception:
+        return None
+
+
+def _legacy_reused(pid, rec: dict, path: Path) -> bool:
+    """A record with no creation time whose pid now belongs to a process that started after
+    the record was last written, so cannot be the one that wrote it. False on any doubt."""
+    if rec.get("ctime") is not None:
+        return False
+    _, now = proc_identity(pid)
+    if now is None:
+        return False
+    started = _start_unix(now)
+    try:
+        return started is not None and started > path.stat().st_mtime
+    except OSError:
+        return False
 
 
 # ----------------------------------------------------------------------------- mutex
@@ -963,7 +1037,7 @@ def _entries(directory: Path, reap: bool = True, alive=None) -> list[tuple[Path,
             pid = rec["pid"]
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        if not alive(pid, rec.get("ctime")):
+        if not alive(pid, rec.get("ctime")) or _legacy_reused(pid, rec, f):
             if reap:
                 try:
                     _unlink(f)
@@ -2477,7 +2551,7 @@ def _read_lock(lock: Path, alive=None) -> dict | None:
         pid = rec["pid"]
     except (OSError, ValueError, KeyError, TypeError):
         return None
-    if not (alive or is_alive)(pid, rec.get("ctime")):
+    if not (alive or is_alive)(pid, rec.get("ctime")) or _legacy_reused(pid, rec, lock):
         try:
             _unlink(lock)
         except OSError:

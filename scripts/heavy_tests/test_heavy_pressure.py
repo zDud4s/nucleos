@@ -63,19 +63,20 @@ class Bypass(unittest.TestCase):
         self.heavy = load_heavy()
         self.holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
         self.addCleanup(lambda: (self.holder.kill(), self.holder.wait()))
+        self.holder_ctime = self.heavy.proc_identity(self.holder.pid)[1]
         (self.state / "held").mkdir(parents=True)
         (self.state / "queue").mkdir(parents=True)
 
     def hold(self, n=4, cls=SUITE, **extra):
         for i in range(n):
             f = self.state / "held" / f"h{i}"
-            f.write_text(json.dumps({"pid": self.holder.pid, "weight": 1, "cls": cls,
+            f.write_text(json.dumps({"pid": self.holder.pid, "ctime": self.holder_ctime, "weight": 1, "cls": cls,
                                      "admitted_at": 1.0, **extra}), encoding="utf-8")
             os.utime(f, (1000, 1000))
 
     def queue_head(self, **extra) -> Path:
         f = self.state / "queue" / f"1-1000-{self.holder.pid}"
-        f.write_text(json.dumps({"pid": self.holder.pid, "weight": 1, "prio": 1, "cls": SUITE,
+        f.write_text(json.dumps({"pid": self.holder.pid, "ctime": self.holder_ctime, "weight": 1, "prio": 1, "cls": SUITE,
                                  **extra}), encoding="utf-8")
         return f
 
@@ -222,7 +223,7 @@ class Bypass(unittest.TestCase):
         os.environ["NUCLEOS_HEAVY_FAKE_PROBE"] = json.dumps(probe())
         self.hold(2)
         (self.state / "held" / "hs").write_text(json.dumps(
-            {"pid": self.holder.pid, "weight": 1, "suspended": 3.0}), encoding="utf-8")
+            {"pid": self.holder.pid, "ctime": self.holder_ctime, "weight": 1, "suspended": 3.0}), encoding="utf-8")
         ok, _ = self.waiter()
         self.assertFalse(ok)
 

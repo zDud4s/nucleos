@@ -112,16 +112,17 @@ class HeadReserveAdmission(unittest.TestCase):
         self.heavy = load_heavy()
         self.holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
         self.addCleanup(lambda: (self.holder.kill(), self.holder.wait()))
+        self.holder_ctime = self.heavy.proc_identity(self.holder.pid)[1]
         (self.state / "held").mkdir(parents=True)
         (self.state / "queue").mkdir(parents=True)
         for i in range(4):
             f = self.state / "held" / f"h{i}"
-            f.write_text(json.dumps({"pid": self.holder.pid, "weight": 1, "cls": SUITE,
+            f.write_text(json.dumps({"pid": self.holder.pid, "ctime": self.holder_ctime, "weight": 1, "cls": SUITE,
                                      "admitted_at": 1.0}), encoding="utf-8")
             os.utime(f, (1000, 1000))
         # Arrival stamp 1000 ns after the epoch: the head has waited far over 600 s.
         (self.state / "queue" / f"1-1000-{self.holder.pid}").write_text(json.dumps(
-            {"pid": self.holder.pid, "weight": 1, "prio": 1, "cls": SUITE, "pred_cores": 8,
+            {"pid": self.holder.pid, "ctime": self.holder_ctime, "weight": 1, "prio": 1, "cls": SUITE, "pred_cores": 8,
              "pred_mem_mb": 1000}), encoding="utf-8")
 
     def waiter(self, **extra):
