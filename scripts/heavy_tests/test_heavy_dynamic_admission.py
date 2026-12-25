@@ -518,13 +518,13 @@ class Pure(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("NUCLEOS_HEAVY_CARGO_JOBS", None)
             cargo = ["cargo", "test", "-p", "x"]
-            # Auto: ceil(pred) clamped to [4, logical].
+            # Auto, four cargo jobs held: ceil(pred) clamped to [share 16 // 4, logical].
             for pred, want in ((0.2, 4), (6.1, 7), (50.0, 16)):
                 env: dict = {}
-                self.assertEqual(heavy.apply_cargo_jobs(env, cargo, pred, 16), want)
+                self.assertEqual(heavy.apply_cargo_jobs(env, cargo, pred, 16, cargo_held=4), want)
                 self.assertEqual(env["CARGO_BUILD_JOBS"], str(want))
             env = {}
-            self.assertEqual(heavy.apply_cargo_jobs(env, cargo, None, 16), 4)
+            self.assertEqual(heavy.apply_cargo_jobs(env, cargo, None, 16, cargo_held=4), 4)
             # The caller's own choices win.
             env = {"CARGO_BUILD_JOBS": "3"}
             self.assertIsNone(heavy.apply_cargo_jobs(env, cargo, 9.0, 16))
@@ -535,7 +535,7 @@ class Pure(unittest.TestCase):
                 self.assertNotIn("CARGO_BUILD_JOBS", env)
             # A -j after `--` belongs to the test binary, not cargo.
             env = {}
-            self.assertEqual(heavy.apply_cargo_jobs(env, ["cargo", "test", "--", "-j2"], 1.0, 16), 4)
+            self.assertEqual(heavy.apply_cargo_jobs(env, ["cargo", "test", "--", "-j2"], 1.0, 16), 16)
             # Not cargo: untouched.
             env = {}
             self.assertIsNone(heavy.apply_cargo_jobs(env, ["npm", "test"], 9.0, 16))

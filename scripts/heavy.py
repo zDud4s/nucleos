@@ -4045,11 +4045,14 @@ def _argv_sets_jobs(argv: list[str]) -> bool:
 
 
 def apply_cargo_jobs(env: dict | None, argv: list[str], pred_cores,
-                     logical: int | None = None) -> int | None:
-    """Cap a cargo child's parallelism: set CARGO_BUILD_JOBS in `env` to
-    clamp(ceil(pred_cores), 4, logical cores), unless the caller's env already has it or argv
-    has -j/--jobs. NUCLEOS_HEAVY_CARGO_JOBS: unset = that rule, an integer = a fixed value,
-    0 = off. Returns the value set, or None when nothing was. Never raises."""
+                     logical: int | None = None, cargo_held: int = 0) -> int | None:
+    """Cap a cargo child's parallelism: set CARGO_BUILD_JOBS in `env` to its machine share,
+    logical // `cargo_held` (the cargo jobs holding a token, this one included), raised to
+    ceil(pred_cores) or 4 when the share is smaller, and at most the logical cores; unless the
+    caller's env already has it or argv has -j/--jobs. The share does not come from history on
+    purpose: pred_cores is measured on runs this very variable capped, so sizing the cap from it
+    alone could only ratchet down. NUCLEOS_HEAVY_CARGO_JOBS: unset = that rule, an integer = a
+    fixed value, 0 = off. Returns the value set, or None when nothing was. Never raises."""
     try:
         if (env is None or not _is_cargo(argv) or env.get("CARGO_BUILD_JOBS")
                 or _argv_sets_jobs(argv)):
@@ -4063,7 +4066,9 @@ def apply_cargo_jobs(env: dict | None, argv: list[str], pred_cores,
         else:
             if not isinstance(pred_cores, (int, float)) or isinstance(pred_cores, bool):
                 pred_cores = 0
-            n = min(max(4, -int(-float(pred_cores) // 1)), lg)
+            hc = _cost_mod()
+            share = int(hc.cpu_share(lg, cargo_held)) if hc is not None else 0
+            n = min(max(4, share, -int(-float(pred_cores) // 1)), lg)
         env["CARGO_BUILD_JOBS"] = str(n)
         return n
     except Exception:
@@ -6564,7 +6569,9 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         own_held = holding and not (nested or held or light)
         held_extra = None
         if own_held:
-            cj = apply_cargo_jobs(env, run_argv, rec.get("pred_cores"))
+            cargo_held = sum(1 for _f, r in _entries(directory / "held", reap=False)
+                             if _is_cargo(r.get("argv") or []))
+            cj = apply_cargo_jobs(env, run_argv, rec.get("pred_cores"), cargo_held=cargo_held)
             if cj is not None:
                 held_extra = {"cargo_jobs": cj}
                 row["cargo_jobs"] = cj
