@@ -98,11 +98,11 @@ export function TabBar({
           className="tab"
           aria-haspopup="dialog"
           aria-expanded={moreOpen}
-          aria-label={moreAlert ? "More, needs attention" : undefined}
+          aria-label={moreAlert ? "Mais, needs attention" : undefined}
           onClick={() => setMoreOpen(true)}
         >
           <Ellipsis className="tab-icon" strokeWidth={1.7} aria-hidden="true" />
-          <span className="tab-label">More</span>
+          <span className="tab-label">Mais</span>
           {moreAlert ? <span className="tab-dot" aria-hidden="true" /> : null}
         </button>
       </nav>

@@ -471,8 +471,14 @@
     right: var(--space-2);
   }
 
+  .brain-legend,
   .brain-stage.has-drawer .brain-legend {
     display: none;
+  }
+
+  .brain-head .ui-button,
+  .brain-aside-close {
+    min-height: var(--hit-min, 2.75rem);
   }
 }
 

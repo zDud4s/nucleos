@@ -21,6 +21,7 @@ import {
   Button,
   ErrorNote,
   Field,
+  FilterSheet,
   PageHeader,
   readState,
   RefusalNote,
@@ -36,6 +37,7 @@ import {
 } from "../ui";
 import "./mail.css";
 import { plural } from "../lib/plural";
+import { useIsPhone } from "../lib/useIsPhone";
 
 /**
  * Mail — the inbound queue, one triage button, and the configuration that
@@ -115,6 +117,7 @@ function queueSentence(rows: QueuedEmail[]): string {
 export function Mail() {
   const [q, setQ] = useState<string | undefined>(undefined);
   const [filter, setFilter] = useState<MailFilter>("all");
+  const phone = useIsPhone();
   const queue = useMailQueue(q);
   const triage = useTriage();
   const config = useEmailConfig();
@@ -149,7 +152,11 @@ export function Mail() {
         <div className="mail-toolbar">
           <MailSearchBar q={q} onSearch={setQ} />
           {answered && rows.length > 0 && (
-            <MailFilterBar rows={rows} filter={filter} onFilter={setFilter} />
+            phone ? (
+              <MailFilterSheet rows={rows} filter={filter} onFilter={setFilter} />
+            ) : (
+              <MailFilterBar rows={rows} filter={filter} onFilter={setFilter} />
+            )
           )}
         </div>
 
@@ -365,6 +372,26 @@ function MailFilterBar({
         </Button>
       ))}
     </div>
+  );
+}
+
+/**
+ * The phone's filter: the same segmented control, inside the shared bottom sheet "Filtro"
+ * (`ui/FilterSheet`) instead of spending the first screen on the toolbar.
+ */
+function MailFilterSheet({
+  rows,
+  filter,
+  onFilter,
+}: {
+  rows: QueuedEmail[];
+  filter: MailFilter;
+  onFilter: (filter: MailFilter) => void;
+}) {
+  return (
+    <FilterSheet active={filter === "all" ? 0 : 1} onClear={() => onFilter("all")}>
+      <MailFilterBar rows={rows} filter={filter} onFilter={onFilter} />
+    </FilterSheet>
   );
 }
 

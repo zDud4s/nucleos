@@ -4840,3 +4840,15 @@ button.agent-card:hover {
     padding-bottom: var(--kb, 0px);
   }
 }
+
+/* Phone: 16px composer text stops iOS zooming on focus, and the tab close target reaches 44px.
+   The tab strip already scrolls sideways. */
+@media (max-width: 40rem), (pointer: coarse) {
+  .chats-composer-text {
+    font-size: 16px;
+  }
+  .chats-tab-close {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}

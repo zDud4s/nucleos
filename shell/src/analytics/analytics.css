@@ -1004,3 +1004,18 @@
     margin-top: 0;
   }
 }
+
+/* Phone (spec R7.15): a vertical swipe on a chart scrolls the page instead of being taken by the
+   pointer-move tooltip, a tap still fixes it; the ranked rows never push the page wide. */
+@media (max-width: 40rem) {
+  .ui-area-svg,
+  .ui-area svg {
+    touch-action: pan-y;
+    max-width: 100%;
+  }
+
+  .an-top-link {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    overflow-wrap: anywhere;
+  }
+}

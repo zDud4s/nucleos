@@ -1449,3 +1449,90 @@
 .runs-crumb {
   margin-bottom: var(--space-1);
 }
+
+/* ------------------------------------------------------------- phone (R7.3) --
+   Under 40rem only; the desktop page is as above. The bar is the search and the shared
+   "Filtro" button (`ui/FilterSheet`): the status segments and the other filters are in the sheet. */
+@media (max-width: 40rem) {
+  /* The state track follows its badge instead of reserving 8rem of a 360px row. */
+  .runs-index {
+    --runs-state: auto;
+  }
+
+  .runs-search .ui-list-filter-input {
+    font-size: max(1rem, 16px);
+  }
+
+  .runs-bar > .runs-search {
+    flex: 1 1 10rem;
+  }
+
+  /* The sheet's body: the segments wrap, the selects fill the width. */
+  .runs-sheet {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+  }
+
+  .runs-sheet .runs-scope {
+    flex-wrap: wrap;
+  }
+
+  .runs-sheet .runs-scope .ui-switch-seg {
+    min-height: var(--hit-min);
+  }
+
+  .runs-sheet .runs-more {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-3);
+  }
+
+  .runs-sheet .runs-more .ui-field input,
+  .runs-sheet .runs-more .ui-field .ui-select {
+    width: 100%;
+    min-width: 0;
+    min-height: var(--hit-min);
+    font-size: max(1rem, 16px);
+  }
+
+  .runs-facts {
+    grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr));
+  }
+
+  .runs-briefing-signals {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .runs-event {
+    grid-template-columns: 4.5rem minmax(0, 1fr);
+    gap: var(--space-2);
+  }
+
+  /* The label column stacks over its value: 9rem of a 360px row is the value's room. */
+  .runs-kv {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .runs-kv dt {
+    padding-bottom: 0;
+    border-bottom: 0;
+  }
+
+  .runs-end .ui-section-title {
+    float: none;
+    width: auto;
+    margin-bottom: var(--space-1);
+  }
+
+  .runs-end .ui-section > :not(.ui-section-title) {
+    margin-left: 0;
+  }
+
+  /* A stream wider than the screen scrolls in its own box, never the page. */
+  .runs-pre,
+  .runs-events-well {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+}

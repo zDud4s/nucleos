@@ -1396,6 +1396,28 @@
   }
 }
 
+/* Phone (spec R7.16): the question gets its own line over state and age; the SVG room is hidden and
+   the roll plus the dossier summary stay. */
+@media (max-width: 40rem) {
+  .council-row-link {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .council-row-question,
+  .council-row-outcome {
+    grid-column: 1 / -1;
+  }
+
+  .council-court-stage {
+    display: none;
+  }
+
+  .council-court-roll {
+    display: grid;
+    gap: var(--space-1);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .council-court-beam,
   .council-court-plate {

@@ -1614,3 +1614,66 @@
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
+
+/* ------------------------------------------------------------- phone (R7.5) --
+   Only under 40rem (or on touch), so the desktop feed is unchanged. The filters live in the shared
+   Filtro sheet (`ui/FilterSheet`); the search is the one control left in the toolbar. */
+@media (max-width: 40rem) {
+  .feed-tools {
+    gap: var(--space-2);
+  }
+
+  .feed-search-bar {
+    flex: 1 1 100%;
+    min-width: 0;
+    margin-left: 0;
+  }
+
+  .feed-search-bar .ui-field {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .feed-search-bar .ui-field input {
+    width: 100%;
+    font-size: max(1rem, 16px);
+  }
+
+  /* The sheet's form: one column, every control the sheet's width. */
+  .feed-filters-sheet {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 0;
+    border: none;
+    background: none;
+  }
+
+  .feed-filter .ui-select,
+  .feed-filter input {
+    width: 100%;
+    min-width: 0;
+    font-size: max(1rem, 16px);
+  }
+
+  /* The owner and the door take a sub-line under the summary, not a column beside it. */
+  .feed-line-body {
+    flex-wrap: wrap;
+  }
+
+  .feed-line-meta {
+    flex: 1 1 100%;
+    grid-template-columns: minmax(0, 1fr) var(--hit-min);
+    justify-content: stretch;
+    min-width: 0;
+  }
+
+  .feed-line-meta > .feed-line-owner,
+  .feed-line-meta > .feed-line-owner-none {
+    justify-self: start;
+  }
+
+  /* A line is a tap target: the whole row is at least a finger tall. */
+  .feed-line {
+    min-height: var(--hit-min);
+  }
+}

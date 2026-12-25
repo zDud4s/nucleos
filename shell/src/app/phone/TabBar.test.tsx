@@ -27,7 +27,7 @@ describe("TabBar", () => {
     await renderWithRouter(<TabBar />);
     const bar = screen.getByRole("navigation", { name: "Sections" });
     const labels = Array.from(bar.querySelectorAll(".tab-label")).map((el) => el.textContent);
-    expect(labels).toEqual(["Home", "Waiting", "Chats", "Runs", "More"]);
+    expect(labels).toEqual(["Home", "Waiting", "Chats", "Runs", "Mais"]);
   });
 
   it("marks the tab of the current route", async () => {
@@ -44,13 +44,13 @@ describe("TabBar", () => {
 
   it("puts a dot on More when something outside the tabs wants attention", async () => {
     await renderWithRouter(<TabBar systemAlert />);
-    expect(screen.getByRole("button", { name: "More, needs attention" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Mais, needs attention" })).toBeDefined();
   });
 
   it("opens the sheet from More", async () => {
     await renderWithRouter(<TabBar />);
     expect(screen.queryByRole("dialog")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    fireEvent.click(screen.getByRole("button", { name: "Mais" }));
     expect(await screen.findByRole("dialog")).toBeDefined();
   });
 

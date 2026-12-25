@@ -138,6 +138,28 @@
   }
 }
 
+@media (max-width: 40rem) {
+  /* The label column leaves ~170px to the value at 360px: narrower label, wrapping value. */
+  .agent-detail-facts {
+    grid-template-columns: 5.5rem minmax(0, 1fr);
+  }
+
+  .agent-detail-facts dd {
+    overflow-wrap: anywhere;
+  }
+
+  .agent-detail-hero {
+    max-width: 100%;
+  }
+}
+
+@media (pointer: coarse) {
+  .agent-detail-main .ui-button,
+  .agent-detail-main button {
+    min-height: var(--hit-min, 2.75rem);
+  }
+}
+
 /* A compact Delete: the reduced-motion "Keep holding…" text must not set its width. */
 .agent-detail-delete .ui-confirm-keep {
   display: none;

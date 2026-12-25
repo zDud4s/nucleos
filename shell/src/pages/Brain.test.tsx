@@ -224,6 +224,27 @@ describe("Brain", () => {
     await waitFor(() => expect(second.router.state.location.search).toEqual({ view: "graph" }));
   });
 
+  it("on a phone the Graph segment is gone and a 'Ver grafo' button opens it", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(max-width: 40rem)",
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    try {
+      daemon.apiFetch.mockImplementation(daemonWith());
+      const { router } = await renderWithRouter(<Brain />, { initialPath: "/brain?view=list" });
+      await screen.findByRole("button", { name: "List" });
+      expect(screen.queryByRole("button", { name: "Graph" })).toBeNull();
+
+      fireEvent.click(screen.getByRole("button", { name: "Ver grafo" }));
+      await waitFor(() => expect(router.state.location.search).toEqual({ view: "graph" }));
+      expect(await screen.findByRole("list", { name: "Graph nodes" })).toBeTruthy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("a storage that throws is ignored", async () => {
     vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
       throw new Error("denied");

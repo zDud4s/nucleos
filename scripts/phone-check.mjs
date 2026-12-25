@@ -18,6 +18,8 @@
  *                                                   hashes with the baseline in C:\nucleos-dev\scratch\
  *                                                   (outside git). A missing baseline is written.
  *   node scripts/phone-check.mjs --desktop --update-baseline   accept the current render
+ *   node scripts/phone-check.mjs --ci               gate mode: tier 1/2 routes only; exits 0 (skips)
+ *                                                   when no browser exists. Not wired into gates.sh yet.
  *   node scripts/phone-check.mjs /runs /feed        only these routes
  *
  * Exit codes: 0 clean (or --report), 1 findings, 2 the harness failed (no browser, no bundle, the
@@ -80,7 +82,7 @@ const SKIPPED_ROUTES = new Set(["/waiting"]);
 
 const argv = process.argv.slice(2);
 const flags = new Set(argv.filter((a) => a.startsWith("--")));
-const KNOWN = new Set(["--build", "--report", "--desktop", "--update-baseline"]);
+const KNOWN = new Set(["--build", "--report", "--desktop", "--update-baseline", "--ci"]);
 const unknown = [...flags].find((f) => !KNOWN.has(f));
 const only = argv.filter((a) => !a.startsWith("--"));
 
@@ -98,7 +100,12 @@ const allRoutes = [...new Set([...navSource.matchAll(/\bpath:\s*"(\/[^"]*)"/g)].
 if (allRoutes.length === 0) die("found no routes in shell/src/app/nav.ts");
 const untiered = allRoutes.filter((r) => !SKIPPED_ROUTES.has(r) && !(r in ROUTE_TIER));
 if (untiered.length > 0) die("routes with no tier in phone-check.mjs: " + untiered.join(", "));
-const routes = allRoutes.filter((r) => !SKIPPED_ROUTES.has(r) && (only.length === 0 || only.includes(r)));
+const routes = allRoutes.filter(
+  (r) =>
+    !SKIPPED_ROUTES.has(r) &&
+    (only.length === 0 || only.includes(r)) &&
+    (!flags.has("--ci") || [1, 2].includes(ROUTE_TIER[r])), // --ci: tier 1/2 only
+);
 if (routes.length === 0) die("no route selected");
 
 /* ------------------------------------------------------------------ the build */
@@ -149,6 +156,11 @@ function findBrowser() {
           .flatMap((name) => (process.env.PATH ?? "").split(delimiter).map((dir) => join(dir, name)))
           .find((path) => existsSync(path));
   if (browser) return browser;
+  if (flags.has("--ci")) {
+    // Fails open: a machine without a browser cannot run this check, which is not a finding.
+    console.warn("phone-check: --ci: no Chromium found, skipping (fail open).");
+    process.exit(0);
+  }
   die(
     "no Chromium found. Looked for " + browsers.join(", ") + ".\n" +
       "  Set NUCLEOS_PHONE_CHECK_BROWSER to a browser executable to override this search.",

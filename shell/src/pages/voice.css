@@ -701,6 +701,35 @@
   }
 }
 
+/* Phone (spec R7.17): facts stack, the meter takes the line, the dock keeps clear of the home bar and
+   caps its height so the orb stays visible, and the capture buttons are at least 56px tall. */
+@media (max-width: 40rem) {
+  .voice-config-fact {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .voice-meter {
+    width: 100%;
+    max-width: 8rem;
+  }
+
+  .voice-dock {
+    padding: var(--space-3) var(--space-3) calc(var(--space-3) + env(safe-area-inset-bottom));
+    max-height: 45vh;
+    max-height: 45dvh;
+    overflow-y: auto;
+  }
+
+  .voice-capture-buttons .ui-button {
+    min-height: 3.5rem;
+  }
+
+  /* No keyboard on the phone: the shortcut hints go. */
+  .voice-kbd {
+    display: none;
+  }
+}
+
 /* ----------------------------------------------------------------- archive -- */
 
 /* `Drawer` is fixed, and the room's size containment makes the room its containing block, so it

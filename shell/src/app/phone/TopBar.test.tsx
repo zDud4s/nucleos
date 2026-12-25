@@ -30,7 +30,7 @@ describe("TopBar", () => {
   it("titles the page by its nav label and offers no Back on a top-level page", async () => {
     await renderWithRouter(<TopBar projects={[]} />, { initialPath: "/runs" });
     expect(screen.getByRole("banner").querySelector(".topbar-title")?.textContent).toBe("Runs");
-    expect(screen.queryByRole("button", { name: "Back" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Voltar" })).toBeNull();
   });
 
   it("opens the palette from Search", async () => {

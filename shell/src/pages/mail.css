@@ -514,3 +514,52 @@
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
 }
+
+/* ================================================================== phone == */
+
+@media (max-width: 40rem) {
+  /* The message is read wrapped, never slid sideways. */
+  .mail-detail-body {
+    max-width: 100%;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  /* Class and time on the first line, the subject under them: ~190px to a subject was too few. */
+  .mail-row-head {
+    grid-template-columns: 5.5rem minmax(0, 1fr);
+    row-gap: var(--space-1);
+  }
+
+  .mail-row-what {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .mail-row-meta {
+    min-width: 0;
+  }
+
+  .mail-toolbar {
+    flex-wrap: wrap;
+  }
+
+  .mail-search {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .mail-row-head,
+  .mail-row-subject {
+    min-height: var(--hit-min, 2.75rem);
+  }
+}
+
+@media (pointer: coarse) {
+  .mail-row-subject {
+    display: inline-block;
+    padding-block: var(--space-2);
+  }
+}

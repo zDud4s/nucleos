@@ -2593,6 +2593,24 @@
     grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr));
   }
 
+  /* R7.1: two quiet readings fit a 360px row; the figure and the card's padding come down a step.
+     The doubled class outranks both `app.css` and `b2.css` whichever loads last. */
+  .app-home-stats .app-home-quiet {
+    grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
+  }
+
+  .app-home-stats .app-home-cell .ui-stat {
+    padding: var(--space-4);
+  }
+
+  .app-home-stats .app-home-cell .ui-stat-value {
+    font-size: 2.25rem;
+  }
+
+  .app-home-stats .app-home-quiet .ui-stat-value {
+    font-size: var(--text-xl);
+  }
+
   /* R6.9: code never makes the page slide sideways. */
   pre {
     max-width: 100%;

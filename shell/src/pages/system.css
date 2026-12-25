@@ -1648,3 +1648,69 @@ p.sy-notify-pop {
   white-space: nowrap;
   text-align: center;
 }
+
+/* ================================================================ phone == */
+
+/* Spec R7.7, phone half: every fixed-column row becomes a two-line card (`1fr auto`, meta
+   underneath), nested scroll regions give way to the page, the device table drops its fixed
+   widths and the row actions reach the touch minimum. Desktop is untouched. */
+@media (max-width: 40rem) {
+  .ui-rows-row.sy-backup-row,
+  .ui-rows-row.sy-token-row,
+  .ui-rows-row.sy-sidecar-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: var(--space-1);
+  }
+
+  .ui-rows-row.sy-sidecar-row > *,
+  .ui-rows-row.sy-backup-row > *,
+  .ui-rows-row.sy-token-row > * {
+    min-width: 0;
+  }
+
+  .ui-rows-row.sy-backup-row .sy-backup-name {
+    grid-column: 1 / -1;
+  }
+
+  .ui-rows-row.sy-backup-row > .sy-backup-meta:nth-of-type(3) {
+    text-align: start;
+  }
+
+  .sy-attn-row,
+  .sy-limit-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .sy-dcol-name,
+  .sy-dcol-state,
+  .sy-dcol-since {
+    width: auto;
+  }
+
+  .sy-list-scroll {
+    max-block-size: none;
+    overflow-y: visible;
+  }
+
+  .sy-token-row .sy-token-meta {
+    white-space: normal;
+  }
+
+  .sy-prefrow-control.sy-prefrow-pair {
+    width: 100%;
+  }
+
+  .sy-remote-on {
+    flex-wrap: wrap;
+  }
+
+  .sy-token-row button,
+  .sy-backup-action button,
+  .sy-sidecar-row button,
+  .sy-prefrow-control button,
+  .sy-mint-form input,
+  .sy-mint-form select,
+  .sy-mint-form > button {
+    min-height: var(--hit-min);
+  }
+}

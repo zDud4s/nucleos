@@ -1139,3 +1139,62 @@
   font-size: var(--text-xs);
   color: var(--text-muted);
 }
+
+/* ================================================================ phone == */
+
+/* Spec R7.6, phone half: the decorative stage gives its height back, fixed-column rows become
+   two-line cards, and the controls reach the touch minimum. Desktop is untouched: all of it sits
+   under the phone query. */
+@media (max-width: 40rem) {
+  .ap-fan-stage {
+    --ap-fan-card-w: 148px;
+    --ap-fan-card-h: 176px;
+    height: calc(var(--ap-fan-card-h) + 1.5rem);
+  }
+
+  .ap-fan-focus .ui-switch,
+  .ap-judge-control .ui-switch {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    width: 100%;
+  }
+
+  .ap-trigger-row,
+  .ui-rows-row.ap-trigger-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: var(--space-2);
+  }
+
+  .ap-trigger-row > button {
+    grid-column: 1 / -1;
+    min-height: var(--hit-min);
+  }
+
+  .ap-feed-line {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .ap-feed-line > :nth-child(n + 3) {
+    grid-column: 2;
+  }
+
+  .ui-panel-inset.ap-job {
+    flex-flow: column nowrap;
+    align-items: stretch;
+    gap: var(--space-2);
+  }
+
+  .ap-job > .ap-actions {
+    flex-wrap: wrap;
+  }
+
+  .ap-job .ui-button,
+  .ap-fan-focus .ui-switch-seg,
+  .ap-judge-control .ui-switch-seg {
+    min-height: var(--hit-min);
+  }
+
+  .ap-agree {
+    min-width: 0;
+  }
+}

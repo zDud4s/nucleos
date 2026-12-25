@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { pluralWord } from "../lib/plural";
+import { useIsPhone } from "../lib/useIsPhone";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { X } from "lucide-react";
 import { BrainPanel } from "../brain/BrainPanel";
@@ -48,6 +49,9 @@ export function Brain() {
   const { view, item, area } = useBrainSearch();
   const navigate = useNavigate();
   const rawView = (useSearch({ strict: false }) as Record<string, unknown>).view;
+  // On a phone the graph is optional: it leaves the switch and waits behind "Ver grafo".
+  const phone = useIsPhone();
+  const options = phone && view !== "graph" ? VIEWS.filter(([id]) => id !== "graph") : VIEWS;
 
   // A bare /brain opens on the last view chosen. Only on arrival: the address then
   // carries it, so back/forward and shared links keep meaning what they say.
@@ -96,7 +100,12 @@ export function Brain() {
           <div className="brain-head">
             <Tally />
             <Themes />
-            <Segments label="View" value={view} options={VIEWS} onChange={showView} />
+            <Segments label="View" value={view} options={options} onChange={showView} />
+            {phone && view !== "graph" && (
+              <Button variant="ghost" onClick={() => showView("graph")}>
+                Ver grafo
+              </Button>
+            )}
           </div>
         }
       />

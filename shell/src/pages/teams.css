@@ -2186,3 +2186,106 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* ================================================================== phone == */
+
+@media (max-width: 40rem) {
+  /* A live task: team + state on one line, the request under them, then when and spend. */
+  .teams-flt {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: var(--space-2) var(--space-3);
+  }
+
+  .teams-flt > :nth-child(2) {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .teams-flt > :nth-child(3) {
+    grid-column: 1;
+    grid-row: 3;
+    white-space: normal;
+  }
+
+  .teams-flt > :nth-child(4) {
+    grid-column: 2;
+    grid-row: 3;
+    min-width: 7rem;
+  }
+
+  .teams-flt > :nth-child(5) {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  /* The department table becomes cards: a row is a block, the head is gone. */
+  .teams-table-scroller {
+    overflow-x: visible;
+  }
+
+  .teams-table-scroller .ui-table,
+  .teams-table-scroller .ui-table tbody {
+    display: block;
+    width: 100%;
+  }
+
+  .teams-table-scroller .ui-table thead {
+    display: none;
+  }
+
+  .teams-table-scroller .ui-table tbody tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1) var(--space-3);
+    padding: var(--space-2) 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .teams-table-scroller .ui-table tbody tr > th {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  .teams-table-scroller .ui-table tbody tr > td {
+    flex: 0 0 auto;
+    width: auto;
+    padding: var(--space-1) var(--space-3);
+  }
+
+  .teams-row-name {
+    min-width: 0;
+    max-width: none;
+    min-height: var(--hit-min, 2.75rem);
+  }
+
+  /* The matrix keeps its scroll; its first column stays put while the marks slide. */
+  .teams-matrix-row,
+  .teams-matrix-corner {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    background: var(--bg, var(--surface));
+  }
+
+  .teams-action-raw {
+    overflow-x: auto;
+    max-width: 100%;
+    white-space: pre-wrap;
+  }
+
+  .teams-task-what {
+    flex-basis: 100%;
+  }
+}
+
+@media (pointer: coarse) {
+  .teams-flt-dept,
+  .teams-flt-what {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--hit-min, 2.75rem);
+  }
+}

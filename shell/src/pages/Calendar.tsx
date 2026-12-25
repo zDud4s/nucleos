@@ -2,6 +2,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { ChevronLeft, ChevronRight } from "lucide-react";
+import { AgendaList } from "../calendar/AgendaList";
+import { useIsPhone } from "../lib/useIsPhone";
 import { DaySheet } from "../calendar/DaySheet";
 import { MonthGrid } from "../calendar/MonthGrid";
 import { WeekGrid } from "../calendar/WeekGrid";
@@ -160,6 +162,7 @@ export function workingHours(config: CalendarConfigView): string {
 
 export function Calendar() {
   const now = useMinuteClock();
+  const phone = useIsPhone();
   /*
     Validated HERE, and not merely at the route.
 
@@ -420,7 +423,18 @@ export function Calendar() {
             />
           )
         )}
+        {events.data !== undefined && phone && (
+          <AgendaList
+            days={view === "week" ? weekOf(anchor) : monthMatrix(anchor).flat()}
+            occurrences={view === "week" ? rows : rows.filter((row) => placementOf(row).day.getMonth() === anchor.getMonth())}
+            selected={selected}
+            onSelect={select}
+            onNew={openSheet}
+            miniMonth={view === "month" ? anchor : undefined}
+          />
+        )}
         {events.data !== undefined &&
+          !phone &&
           (view === "week" ? (
             <WeekGrid
               anchor={anchor}

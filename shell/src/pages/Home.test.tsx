@@ -358,4 +358,22 @@ describe("Home", () => {
     expect(screen.getByRole("link", { name: /^Shadow decisions pending/ }).getAttribute("href")).toBe("/autopilot");
     expect(screen.getByRole("link", { name: /^Waiting on you/ }).getAttribute("href")).toBe("/waiting");
   });
+
+  it("folds the subsystem and project lists behind a disclosure on a phone", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query.includes("40rem"),
+      media: query,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    }));
+    try {
+      daemon.apiFetch.mockImplementation(daemonFetch(daemonState({ projects: [project()] })));
+      await renderWithRouter(<Home />);
+      await card("Projects");
+      const toggle = screen.getByRole("button", { name: "Subsystems and projects" });
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

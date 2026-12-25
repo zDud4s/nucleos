@@ -937,3 +937,91 @@ span.calendar-skeleton-event {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* ------------------------------------------------------------- phone -- */
+/* R7.13: the agenda list (calendar/AgendaList.tsx) replaces the grids under 40rem. */
+.calendar-agenda {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.calendar-mini {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: var(--space-1);
+}
+
+.calendar-mini-day {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 0.125rem;
+  min-height: var(--hit-min, 2.75rem);
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm, 0.375rem);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-sm);
+}
+
+.calendar-mini-day[data-outside] {
+  color: var(--text-muted);
+}
+
+.calendar-mini-day[aria-pressed="true"] {
+  background: var(--surface-raised, var(--surface));
+  outline: 1px solid var(--border-strong, currentColor);
+}
+
+.calendar-mini-dot {
+  width: 0.3125rem;
+  height: 0.3125rem;
+  border-radius: 50%;
+  background: transparent;
+}
+
+.calendar-mini-dot[data-on] {
+  background: currentColor;
+}
+
+.calendar-agenda-heading {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.calendar-agenda-heading[data-selected] {
+  color: var(--text);
+}
+
+.calendar-agenda-empty {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.calendar-agenda .calendar-occurrence-head {
+  min-height: var(--hit-min, 2.75rem);
+}
+
+@media (max-width: 40rem) {
+  .calendar-nav {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+
+  .calendar-agenda .calendar-occurrence-title {
+    overflow-wrap: anywhere;
+  }
+}
+
+@media (pointer: coarse) {
+  .calendar-step .ui-button,
+  .calendar-nav .ui-button {
+    min-height: var(--hit-min, 2.75rem);
+  }
+}

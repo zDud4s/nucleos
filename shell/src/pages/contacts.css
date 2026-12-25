@@ -302,3 +302,31 @@
 .contacts-problem > .ui-note {
   margin: 0;
 }
+
+/* R7.14: one column on a phone, actions on their own line, long text wraps. */
+@media (max-width: 40rem) {
+  .contacts-question {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .contacts-question-actions {
+    flex-wrap: wrap;
+  }
+
+  .contacts-sides {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .contacts-question,
+  .contacts-question-who,
+  .contacts-sides dd {
+    overflow-wrap: anywhere;
+  }
+}
+
+@media (pointer: coarse) {
+  .contacts-question .ui-button,
+  .contacts-question button {
+    min-height: var(--hit-min, 2.75rem);
+  }
+}

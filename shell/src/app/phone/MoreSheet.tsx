@@ -6,6 +6,7 @@ import { KillSwitchControl } from "../KillSwitchControl";
 import { NotificationsDrawer } from "../NotificationsDrawer";
 import { OwnerDecisionsInbox } from "../OwnerDecisionsInbox";
 import { ShellBriefing } from "../BriefingPanel";
+import { UpdateButton } from "../../remote/UpdateBar";
 import { UpdateNotice } from "../UpdateNotice";
 import { NAV_ITEMS, PHONE_TABS, type NavBadge } from "../nav";
 import { BADGE_NOUN, spokenName } from "../Sidebar";
@@ -81,7 +82,7 @@ export function MoreSheet({
   onOpenDecisions?: () => void;
 }) {
   return (
-    <Sheet open={open} onOpenChange={onOpenChange} title="More">
+    <Sheet open={open} onOpenChange={onOpenChange} title="Mais">
       <nav className="more-grid" aria-label="More sections">
         {MORE_ITEMS.map((entry) => {
           const count = entry.badge === undefined ? undefined : badges?.[entry.badge];
@@ -127,6 +128,7 @@ export function MoreSheet({
       </div>
       <QuotaReading />
       <UpdateNotice />
+      <UpdateButton />
       <div className="more-stop">
         <KillSwitchControl />
       </div>

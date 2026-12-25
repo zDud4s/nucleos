@@ -11,6 +11,7 @@ import { keys } from "../data/keys";
 import { UI_LOCALE } from "../lib/locale";
 import { plural, pluralWord } from "../lib/plural";
 import { useNow } from "../lib/useNow";
+import { useIsPhone } from "../lib/useIsPhone";
 import {
   FEED_KIND_NAMES,
   FEED_LIMIT_MAX,
@@ -55,6 +56,7 @@ import {
   Field,
   FilterBar,
   FEED_LANES,
+  FilterSheet,
   PageHeader,
   RefusalNote,
   Segmented,
@@ -638,6 +640,7 @@ function FeedSearchForm({
     filters.until !== undefined ||
     filters.limit !== undefined;
   const [open, setOpen] = useState(carries);
+  const phone = useIsPhone();
   /** The filters in force, one chip each, so a closed panel still says what shaped the page. */
   const active: { key: keyof FeedSearch; label: string }[] = [];
   if (filters.kind !== undefined) active.push({ key: "kind", label: `kind: ${filters.kind}` });
@@ -658,6 +661,12 @@ function FeedSearchForm({
           const value = form.get(name);
           return typeof value === "string" ? value : undefined;
         };
+        // On a phone this form holds only the text: the other filters live in the Filtro
+        // sheet, and a search must not clear what the sheet set.
+        if (phone) {
+          onChange({ q: read("q") });
+          return;
+        }
         onChange({
           q: read("q"),
           kind: read("kind"),
@@ -672,16 +681,51 @@ function FeedSearchForm({
         <Field label="Search the feed" labelHidden>
           <input name="q" type="search" defaultValue={filters.q ?? ""} key={filters.q ?? ""} placeholder="Search the feed" />
         </Field>
-        <button
-          type="button"
-          className="feed-search-more"
-          aria-expanded={open}
-          aria-controls={panelId}
-          onClick={() => setOpen(!open)}
-        >
-          More
-          <ChevronDown className="feed-search-chevron" size={14} aria-hidden="true" />
-        </button>
+        {phone ? (
+          <FilterSheet
+            active={active.length}
+            onClear={() =>
+              onChange({ kind: undefined, project: undefined, since: undefined, until: undefined, limit: undefined })
+            }
+          >
+            <form
+              className="feed-filters feed-filters-sheet"
+              onSubmit={(event) => {
+                // The portal's submit would otherwise bubble through React to the search form.
+                event.preventDefault();
+                event.stopPropagation();
+                const form = new FormData(event.currentTarget);
+                const read = (name: string) => {
+                  const value = form.get(name);
+                  return typeof value === "string" ? value : undefined;
+                };
+                onChange({
+                  kind: read("kind"),
+                  project: read("project"),
+                  since: boundToRfc3339(read("since") ?? ""),
+                  until: boundToRfc3339(read("until") ?? ""),
+                  limit: read("limit"),
+                });
+              }}
+            >
+              <FeedFilterFields fieldId={`${fieldId}-sheet`} filters={filters} projects={projects} />
+              <div className="feed-filter-submit">
+                <Button type="submit">Apply</Button>
+              </div>
+            </form>
+          </FilterSheet>
+        ) : (
+          <button
+            type="button"
+            className="feed-search-more"
+            aria-expanded={open}
+            aria-controls={panelId}
+            onClick={() => setOpen(!open)}
+          >
+            More
+            <ChevronDown className="feed-search-chevron" size={14} aria-hidden="true" />
+          </button>
+        )}
       </div>
 
       {active.length > 0 ? (
@@ -702,88 +746,108 @@ function FeedSearchForm({
         </div>
       ) : null}
 
-      <div className="feed-filters" id={panelId} hidden={!open}>
-        <div className="feed-filter">
-          <label htmlFor={`${fieldId}-kind`}>Kind</label>
-          {/* A `datalist` and not a `select`: the núcleo writes kinds this shell
-              has never heard of — `email_<class>` is configuration — so the list
-              has to suggest without refusing anything. */}
-          <input
-            id={`${fieldId}-kind`}
-            name="kind"
-            list="feed-kind-options"
-            defaultValue={filters.kind ?? ""}
-            key={filters.kind ?? ""}
-            placeholder="any kind"
-          />
-          <datalist id="feed-kind-options">
-            {FEED_KIND_NAMES.map((kind) => (
-              <option key={kind} value={kind} />
-            ))}
-          </datalist>
-        </div>
+      {/* On a phone the same fields live in the Filtro sheet, so the panel is not mounted. */}
+      {phone ? null : (
+        <div className="feed-filters" id={panelId} hidden={!open}>
+          <FeedFilterFields fieldId={fieldId} filters={filters} projects={projects} />
 
-        <div className="feed-filter">
-          <label htmlFor={`${fieldId}-project`}>Project</label>
-          <Select
-            id={`${fieldId}-project`}
-            name="project"
-            defaultValue={filters.project ?? ""}
-            key={filters.project ?? ""}
-          >
-            <option value="">every scope</option>
-            {(projects ?? []).map((project) => (
-              <option key={project.project_id} value={project.project_id}>
-                {project.project_id}
-              </option>
-            ))}
-          </Select>
+          <div className="feed-filter-submit">
+            <Button type="submit">Apply</Button>
+          </div>
         </div>
-
-        <div className="feed-filter">
-          <label htmlFor={`${fieldId}-since`}>Since</label>
-          <input
-            id={`${fieldId}-since`}
-            name="since"
-            type="datetime-local"
-            /** The browser's date placeholder follows the element language, for both bounds. */
-            lang={UI_LOCALE}
-            defaultValue={rfc3339ToBoundInput(filters.since)}
-            key={filters.since ?? ""}
-          />
-        </div>
-
-        <div className="feed-filter">
-          <label htmlFor={`${fieldId}-until`}>Until</label>
-          <input
-            id={`${fieldId}-until`}
-            name="until"
-            type="datetime-local"
-            lang={UI_LOCALE}
-            defaultValue={rfc3339ToBoundInput(filters.until)}
-            key={filters.until ?? ""}
-          />
-        </div>
-
-        <div className="feed-filter feed-filter-narrow">
-          <label htmlFor={`${fieldId}-limit`}>Limit</label>
-          <input
-            id={`${fieldId}-limit`}
-            name="limit"
-            type="number"
-            min={1}
-            max={FEED_LIMIT_MAX}
-            defaultValue={filters.limit ?? ""}
-            key={filters.limit ?? ""}
-            placeholder={String(FEED_LIST_LIMIT)}
-          />
-        </div>
-
-        <div className="feed-filter-submit">
-          <Button type="submit">Apply</Button>
-        </div>
-      </div>
+      )}
     </form>
+  );
+}
+
+/** The five filter controls, shared by the desktop panel and the phone's Filtro sheet. */
+function FeedFilterFields({
+  fieldId,
+  filters,
+  projects,
+}: {
+  fieldId: string;
+  filters: FeedFilters;
+  projects: ProjectSummary[] | undefined;
+}) {
+  return (
+    <>
+      <div className="feed-filter">
+        <label htmlFor={`${fieldId}-kind`}>Kind</label>
+        {/* A `datalist` and not a `select`: the núcleo writes kinds this shell
+            has never heard of — `email_<class>` is configuration — so the list
+            has to suggest without refusing anything. */}
+        <input
+          id={`${fieldId}-kind`}
+          name="kind"
+          list={`${fieldId}-kind-options`}
+          defaultValue={filters.kind ?? ""}
+          key={filters.kind ?? ""}
+          placeholder="any kind"
+        />
+        <datalist id={`${fieldId}-kind-options`}>
+          {FEED_KIND_NAMES.map((kind) => (
+            <option key={kind} value={kind} />
+          ))}
+        </datalist>
+      </div>
+
+      <div className="feed-filter">
+        <label htmlFor={`${fieldId}-project`}>Project</label>
+        <Select
+          id={`${fieldId}-project`}
+          name="project"
+          defaultValue={filters.project ?? ""}
+          key={filters.project ?? ""}
+        >
+          <option value="">every scope</option>
+          {(projects ?? []).map((project) => (
+            <option key={project.project_id} value={project.project_id}>
+              {project.project_id}
+            </option>
+          ))}
+        </Select>
+      </div>
+
+      <div className="feed-filter">
+        <label htmlFor={`${fieldId}-since`}>Since</label>
+        <input
+          id={`${fieldId}-since`}
+          name="since"
+          type="datetime-local"
+          /** The browser's date placeholder follows the element language, for both bounds. */
+          lang={UI_LOCALE}
+          defaultValue={rfc3339ToBoundInput(filters.since)}
+          key={filters.since ?? ""}
+        />
+      </div>
+
+      <div className="feed-filter">
+        <label htmlFor={`${fieldId}-until`}>Until</label>
+        <input
+          id={`${fieldId}-until`}
+          name="until"
+          type="datetime-local"
+          lang={UI_LOCALE}
+          defaultValue={rfc3339ToBoundInput(filters.until)}
+          key={filters.until ?? ""}
+        />
+      </div>
+
+      <div className="feed-filter feed-filter-narrow">
+        <label htmlFor={`${fieldId}-limit`}>Limit</label>
+        <input
+          id={`${fieldId}-limit`}
+          name="limit"
+          type="number"
+          min={1}
+          max={FEED_LIMIT_MAX}
+          defaultValue={filters.limit ?? ""}
+          key={filters.limit ?? ""}
+          placeholder={String(FEED_LIST_LIMIT)}
+        />
+      </div>
+    </>
   );
 }
 

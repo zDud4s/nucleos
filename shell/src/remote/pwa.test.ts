@@ -16,7 +16,7 @@ const PRECACHE = ["/offline.html", "/offline.css", "/icons/icon-192.png", "/asse
 type Listener = (event: any) => void;
 
 /** Run the real sw.js in a vm with a fake worker scope; returns what it registered. */
-function loadWorker() {
+function loadWorker(reply: { status?: number; type?: string; headers?: Record<string, string> } = {}) {
   const listeners: Record<string, Listener> = {};
   const stored: string[] = [];
   const fetched: string[] = [];
@@ -39,7 +39,14 @@ function loadWorker() {
     },
     fetch: async (r: any) => {
       fetched.push(r.url);
-      return { status: 200, type: "basic", headers: new Headers(), clone() { return this; } };
+      return {
+        status: reply.status ?? 200,
+        type: reply.type ?? "basic",
+        headers: new Headers(reply.headers),
+        clone() {
+          return this;
+        },
+      };
     },
   };
   scope.self = scope;
@@ -104,6 +111,44 @@ describe("service worker routing", () => {
     event.request.url = "https://elsewhere.example/assets/a-1.js";
     worker.listeners.fetch(event);
     expect(event.responded).toBe(false);
+  });
+});
+
+describe("service worker storage", () => {
+  /** Fire a fetch and let the worker's promise chain settle; returns what it put in the cache. */
+  async function storedAfter(
+    url: string,
+    init: Parameters<typeof fetchEvent>[1],
+    reply?: Parameters<typeof loadWorker>[0],
+  ) {
+    const worker = loadWorker(reply);
+    const event = fetchEvent(url, init);
+    let response: Promise<unknown> = Promise.resolve();
+    let work: Promise<unknown> = Promise.resolve();
+    event.respondWith = ((p: Promise<unknown>) => (response = p)) as never;
+    event.waitUntil = ((p: Promise<unknown>) => (work = p)) as never;
+    worker.listeners.fetch(event);
+    await response;
+    await work;
+    return worker.stored;
+  }
+
+  it("stores a clean 200 asset", async () => {
+    expect(await storedAfter("/assets/a-1.js", {})).toEqual([ORIGIN + "/assets/a-1.js"]);
+  });
+
+  it.each([
+    ["Set-Cookie", { status: 200 }, { "Set-Cookie": "a=b" }],
+    ["404", { status: 404 }, {}],
+    ["500", { status: 500 }, {}],
+    ["redirect", { status: 302 }, {}],
+    ["opaque", { type: "opaque" }, {}],
+  ])("never stores a response with %s", async (_name, reply, headers) => {
+    expect(await storedAfter("/assets/a-1.js", {}, { ...reply, headers })).toEqual([]);
+  });
+
+  it("never stores a navigation (index.html carries a per-request nonce)", async () => {
+    expect(await storedAfter("/", { mode: "navigate" })).toEqual([]);
   });
 });
 

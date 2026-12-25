@@ -1238,6 +1238,9 @@ if [ "$target" = shell ] || [ "$target" = all ]; then
     # installs a build. Three of this app's surfaces were in exactly that state when this gate
     # first ran. Builds its own bundle (~30s) rather than trusting one on disk.
     run "shell: csp"       . node scripts/csp-gate.mjs
+    # Promotion stub (spec R9.5), off: enable once `phone-check --report` is stable and tier 1/2 are
+    # clean. --ci fails open without a browser; then add scripts/phone-check.mjs to the shell reads:.
+    # if [ "${NUCLEOS_PHONE_GATE:-0}" = 1 ]; then run "shell: phone" . node scripts/phone-check.mjs --ci; fi
   fi
 fi
 

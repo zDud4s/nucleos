@@ -41,6 +41,7 @@ import { routeTriple } from "../data/route";
 import { keys } from "../data/keys";
 import { registerPrefetcher } from "../lib/prefetch";
 import { useGuardedAction } from "../lib/useGuardedAction";
+import { useIsPhone } from "../lib/useIsPhone";
 import { usePageKeys } from "../project/pageKeys";
 import { plural } from "../lib/plural";
 import { dayHeading, dayKey } from "../lib/timeline";
@@ -51,6 +52,7 @@ import {
   Disclosure,
   ErrorNote,
   Field,
+  FilterSheet,
   ListFilter,
   Modal,
   PageHeader,
@@ -340,6 +342,7 @@ function RunFilterBar({
   // Open on arrival when a filter it holds is in force: a project, a mode, chat
   // turns shown, or a status the chips have no entry for. Otherwise the list
   // would be narrowed by a control nobody can see.
+  const phone = useIsPhone();
   const otherStatus =
     filters.status !== undefined && !SCOPE_STATUSES.has(filters.status)
       ? filters.status
@@ -388,18 +391,19 @@ function RunFilterBar({
     (value): value is string => value !== undefined,
   );
 
-  return (
-    <div className="runs-bar">
-      <div className="runs-search">
-        <ListFilter
-          noun="runs"
-          query={draft}
-          onQueryChange={setDraft}
-          selected={inForce}
-          onClear={clearAll}
-        />
-      </div>
+  const search = (
+    <div className="runs-search">
+      <ListFilter
+        noun="runs"
+        query={draft}
+        onQueryChange={setDraft}
+        selected={inForce}
+        onClear={clearAll}
+      />
+    </div>
+  );
 
+  const scopeSwitch = (
       <div className="ui-switch runs-scope" role="group" aria-label="Status">
         {SCOPES.map((scope) => (
           <button
@@ -419,8 +423,9 @@ function RunFilterBar({
           </button>
         ))}
       </div>
+  );
 
-      {otherStatus !== undefined && (
+  const otherChip = otherStatus !== undefined && (
         // A status the chips cannot show, kept in sight and removable, so the
         // list is never narrowed by something that is not on screen.
         <Button
@@ -431,9 +436,9 @@ function RunFilterBar({
           Status: {readState("run", otherStatus)?.label ?? otherStatus}{" "}
           <span aria-hidden="true">×</span>
         </Button>
-      )}
+  );
 
-      <Disclosure label="More filters" open={more} onOpenChange={setMore}>
+  const moreFields = (
         <div className="runs-more">
           <Field label="Project">
             <Select
@@ -491,6 +496,32 @@ function RunFilterBar({
             />
           </div>
         </div>
+  );
+
+  // On a phone the bar is the search and one "Filtro" button: the status, the
+  // other filters and the chat turns all live in the sheet (R7.3).
+  if (phone) {
+    return (
+      <div className="runs-bar">
+        {search}
+        <FilterSheet active={inForce.length + (showChats ? 1 : 0)} onClear={clearAll}>
+          <div className="runs-sheet">
+            {scopeSwitch}
+            {otherChip}
+            {moreFields}
+          </div>
+        </FilterSheet>
+      </div>
+    );
+  }
+
+  return (
+    <div className="runs-bar">
+      {search}
+      {scopeSwitch}
+      {otherChip}
+      <Disclosure label="More filters" open={more} onOpenChange={setMore}>
+        {moreFields}
       </Disclosure>
     </div>
   );

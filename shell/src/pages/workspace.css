@@ -890,3 +890,10 @@ button.ws-li:hover,
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* R7.4: the keyboard hints mean nothing without a keyboard. */
+@media (pointer: coarse) {
+  .ws-tab-keys {
+    display: none;
+  }
+}

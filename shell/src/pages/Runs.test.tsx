@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -323,6 +323,34 @@ describe("Runs - the filters live in the route", () => {
     ).toBe(false);
     // And the filter in force is in sight, with a way to take it off.
     expect(screen.getByRole("button", { name: "Remove status filter: cancelled" })).toBeDefined();
+  });
+});
+
+describe("Runs - the phone filter bar", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps the search in the bar and moves the filters into the Filtro sheet", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query.includes("40rem"),
+      media: query,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    }));
+    daemon.apiFetch.mockImplementation(runsFetch(world({ rows: [row()] })));
+
+    const { router } = await renderRuns();
+    await screen.findByRole("searchbox", { name: "Search runs" });
+    // Nothing but the search and the one button is left on the bar.
+    expect(screen.queryByRole("group", { name: "Status" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "More filters" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /^Filtro/ }));
+    const dialog = await screen.findByRole("dialog", { name: "Filtro" });
+    fireEvent.click(within(within(dialog).getByRole("group", { name: "Status" })).getByRole("button", { name: "Failed" }));
+
+    await waitFor(() => expect(searchOf(router)).toEqual({ status: "failed" }));
   });
 });
 

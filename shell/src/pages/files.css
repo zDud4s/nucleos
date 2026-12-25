@@ -554,6 +554,32 @@
   }
 }
 
+/* Phone (spec R7.18): the header is one column (title, search, making), the table scrolls inside its
+   wrap and the context menu never leaves the screen. `useNarrow` already folds the tree under 46rem. */
+@media (max-width: 40rem) {
+  .ui-page-header:has(> .ui-page-actions > .fi-toolbar),
+  .ui-page-header:has(> .ui-page-actions > .fi-toolbar):has(~ .fi-body-narrow) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .ui-page-actions > .fi-toolbar > .fi-search,
+  .ui-page-actions > .fi-toolbar > .fi-make,
+  .ui-page-header:has(~ .fi-body-narrow) > .ui-page-actions > .fi-toolbar > .fi-make {
+    grid-column: 1;
+    grid-row: auto;
+    justify-self: stretch;
+  }
+
+  .fi-table-wrap {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  .fi-context-menu {
+    max-width: calc(100vw - 1rem);
+  }
+}
+
 /* ============================================================ selection == */
 
 /**

@@ -18,7 +18,8 @@ import {
 import { DAEMON_NAME } from "../copy";
 import { plural } from "../lib/plural";
 import { useWaitingCount } from "../data/waiting";
-import { ErrorNote, Meter, PageHeader, Panel, Skeleton, StaleNote, StatCard, Term, ceilingShare, usd, usePaletteGroup, useDelayedLoading } from "../ui";
+import { useIsPhone } from "../lib/useIsPhone";
+import { Disclosure, ErrorNote, Meter, PageHeader, Panel, Skeleton, StaleNote, StatCard, Term, ceilingShare, usd, usePaletteGroup, useDelayedLoading } from "../ui";
 import { usePageKeys } from "../project/pageKeys";
 
 /**
@@ -48,6 +49,7 @@ registerPrefetcher("/", (qc) =>
 );
 
 export function Home() {
+  const phone = useIsPhone();
   // The three places the machine is driven from, one key each. Home itself mutates nothing.
   const navigate = useNavigate();
   const go = (to: "/chats" | "/runs") => () => void navigate({ to });
@@ -271,13 +273,22 @@ export function Home() {
           and none of them answers. Five lines, not the cockpit's ten: this is the last
           block of the first screen, not a feed reader. */}
       <div className="app-home-body">
-        <FeedEmbed lines={8} />
+        <FeedEmbed lines={phone ? 5 : 8} />
         <div className="app-home-side">
           <Cell stale={budgetStale}>
             <SpendRow spend={spend} read={budget} />
           </Cell>
-          <SubsystemsCard subsystems={subsystems} pending={health.isPending} />
-          <ProjectsCard roster={roster} pending={projects.isPending} />
+          {phone ? (
+            <Disclosure label="Subsystems and projects">
+              <SubsystemsCard subsystems={subsystems} pending={health.isPending} />
+              <ProjectsCard roster={roster} pending={projects.isPending} />
+            </Disclosure>
+          ) : (
+            <>
+              <SubsystemsCard subsystems={subsystems} pending={health.isPending} />
+              <ProjectsCard roster={roster} pending={projects.isPending} />
+            </>
+          )}
         </div>
       </div>
     </>

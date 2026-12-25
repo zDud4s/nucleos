@@ -126,6 +126,29 @@ describe("Feed - filter layout", () => {
   });
 });
 
+describe("Feed - the phone filter sheet", () => {
+  it("replaces More with the Filtro sheet, which holds the filters", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query.includes("40rem"),
+      media: query,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    }));
+    try {
+      useLines([entry()]);
+      await renderFeed();
+      await screen.findByRole("search", { name: "Search the feed" });
+      expect(screen.queryByRole("button", { name: "More" })).toBeNull();
+
+      fireEvent.click(screen.getByRole("button", { name: /^Filtro/ }));
+      const dialog = await screen.findByRole("dialog", { name: "Filtro" });
+      expect(within(dialog).getByRole("button", { name: "Apply" })).toBeDefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 /* ------------------------------------------------------------- verdict -- */
 
 describe("Feed - the verdict names the window and what in it wants a look", () => {

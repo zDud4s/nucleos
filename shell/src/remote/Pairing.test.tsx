@@ -38,6 +38,7 @@ function setup(routes: Record<string, () => Response>) {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   document.body.innerHTML = "";
 });
 
@@ -117,6 +118,44 @@ describe("the pairing gate", () => {
 
     await waitFor(() => expect(screen.getByLabelText("Pairing code")).toBeTruthy());
     expect(queryClient.getQueryData(["x"])).toBeUndefined();
+    stop();
+  });
+});
+
+describe("installing", () => {
+  const unpaired = { "/auth/session": () => json(401, { error: "session_invalid" }) };
+
+  it("shows Instalar only after beforeinstallprompt, and taps run the prompt", async () => {
+    const { stop } = setup(unpaired);
+    await screen.findByLabelText("Pairing code");
+    expect(screen.queryByRole("button", { name: "Instalar" })).toBeNull();
+
+    const prompt = vi.fn(async () => undefined);
+    const event = Object.assign(new Event("beforeinstallprompt", { cancelable: true }), { prompt });
+    act(() => void window.dispatchEvent(event));
+    expect(event.defaultPrevented).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Instalar" }));
+    expect(prompt).toHaveBeenCalledTimes(1);
+
+    act(() => void window.dispatchEvent(new Event("appinstalled")));
+    expect(screen.queryByRole("button", { name: "Instalar" })).toBeNull();
+    stop();
+  });
+
+  it("explains Add to Home Screen on iOS that is not installed, and only there", async () => {
+    // Spreading navigator would drop its prototype getters (platform), so spy on the one getter instead.
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)");
+    const { stop } = setup(unpaired);
+    await screen.findByLabelText("Pairing code");
+    expect(screen.getByText("Instalar")).toBeTruthy();
+    stop();
+  });
+
+  it("shows nothing about installing on an ordinary desktop browser", async () => {
+    const { stop } = setup(unpaired);
+    await screen.findByLabelText("Pairing code");
+    expect(screen.queryByText("Instalar")).toBeNull();
     stop();
   });
 });

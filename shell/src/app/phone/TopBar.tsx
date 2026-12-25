@@ -5,6 +5,7 @@ import { DETAIL_ROUTES } from "../../router";
 import { IconButton, usePaletteOpen } from "../../ui";
 import { NAV_ITEMS, navItemForPath } from "../nav";
 import { ProjectSwitcher, type ProjectNavEntry } from "../ProjectSwitcher";
+import { UpdateButton } from "../../remote/UpdateBar";
 import { useRegisteredTitle } from "./page-title";
 import "./phone.css";
 
@@ -69,7 +70,7 @@ export function TopBar({ projects, action }: { projects: ProjectNavEntry[] | und
   return (
     <header className="topbar">
       {showBack ? (
-        <IconButton label="Back" icon={ArrowLeft} onClick={back} />
+        <IconButton label="Voltar" icon={ArrowLeft} onClick={back} />
       ) : (
         <ProjectSwitcher
           compact
@@ -83,6 +84,7 @@ export function TopBar({ projects, action }: { projects: ProjectNavEntry[] | und
       )}
       <div className="topbar-title">{title}</div>
       <div className="topbar-actions">
+        <UpdateButton />
         {action}
         <IconButton label="Search" icon={Search} onClick={openPalette} />
       </div>

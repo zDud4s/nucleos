@@ -1,8 +1,9 @@
 import React from "react";
 import type { Root } from "react-dom/client";
-import type { QueryClient } from "@tanstack/react-query";
+import { QueryClientProvider, type QueryClient } from "@tanstack/react-query";
 import { onSessionLost } from "../data/transport";
 import { Pairing } from "./Pairing";
+import { TowerBanner } from "./TowerBanner";
 import { fetchSession } from "./session";
 
 export type MountMain = (root: Root, queryClient: QueryClient) => void;
@@ -20,7 +21,10 @@ export function startRemoteApp(root: Root, queryClient: QueryClient, mountMain: 
   const showPairing = () => {
     root.render(
       <React.StrictMode>
-        <Pairing onPaired={() => mountMain(root, queryClient)} />
+        <QueryClientProvider client={queryClient}>
+          <TowerBanner />
+          <Pairing onPaired={() => mountMain(root, queryClient)} />
+        </QueryClientProvider>
       </React.StrictMode>,
     );
   };

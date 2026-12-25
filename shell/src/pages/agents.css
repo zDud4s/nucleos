@@ -462,4 +462,24 @@
   .agents-pair {
     grid-template-columns: minmax(0, 1fr);
   }
+
+  /* One card per row: 15rem columns leave a ragged second track at 360px. */
+  .agents-deck {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .agents-card .agents-name,
+  .agents-card .agents-id {
+    overflow-wrap: anywhere;
+  }
+}
+
+@media (pointer: coarse) {
+  .agents-filter input,
+  .agents-filter select,
+  .agents-filter .ui-button,
+  .agents-form .ui-button,
+  .agents-capability {
+    min-height: var(--hit-min, 2.75rem);
+  }
 }

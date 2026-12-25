@@ -242,3 +242,23 @@
     display: none;
   }
 }
+
+/* The shared "Filtro" sheet: the controls, then Limpar / Fechar at full width. */
+@media (max-width: 40rem) {
+  .ui-filter-sheet {
+    display: grid;
+    gap: 0.75rem;
+    min-width: 0;
+  }
+
+  .ui-filter-sheet-foot {
+    display: flex;
+    gap: 0.5rem;
+    margin-top: 1rem;
+  }
+
+  .ui-filter-sheet-foot > * {
+    flex: 1 1 0;
+    min-height: var(--hit-min, 2.75rem);
+  }
+}

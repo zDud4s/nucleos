@@ -119,6 +119,23 @@ describe("Mail — panel order", () => {
     expect(screen.getByRole("link", { name: "Mail settings" })).toBeDefined();
   });
 
+  it("on a phone the filter lives behind a 'Filtro' sheet button", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(max-width: 40rem)",
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    try {
+      daemon.apiFetch.mockImplementation(mailFetch(mailWorld({ queue: [queuedEmail({ id: 1 })] })));
+      await renderMail();
+      await screen.findByRole("list", { name: "Mail queue" });
+      expect(screen.getByRole("button", { name: /Filtro/ })).toBeDefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("says an empty queue with a way to look again", async () => {
     daemon.apiFetch.mockImplementation(mailFetch(mailWorld()));
 
