@@ -50,17 +50,23 @@ pub fn pending_starts_view(manifest: &super::model::Manifest) -> Value {
     else {
         return json!([]);
     };
-    let mut rows: Vec<(&String, Value, Value)> = pending
-        .iter()
-        .map(|(name, record)| {
-            let field = |key: &str| record.get(key).cloned().unwrap_or(Value::Null);
-            (name, field("queued_at"), field("reason"))
-        })
-        .collect();
-    rows.sort_by(|a, b| queued_at_order(&a.1, &b.1).then_with(|| a.0.cmp(b.0)));
+    let mut rows: Vec<(&String, &Value)> = pending.iter().collect();
+    rows.sort_by(|a, b| {
+        queued_at_order(&a.1["queued_at"], &b.1["queued_at"]).then_with(|| a.0.cmp(b.0))
+    });
     Value::Array(
         rows.into_iter()
-            .map(|(name, since, reason)| json!({ "name": name, "since": since, "reason": reason }))
+            .map(|(name, record)| {
+                let mut row = json!({
+                    "name": name,
+                    "since": record["queued_at"],
+                    "reason": record["reason"],
+                });
+                if let Some(base_reason) = record["base_reason"].as_str() {
+                    row["base_reason"] = json!(base_reason);
+                }
+                row
+            })
             .collect(),
     )
 }

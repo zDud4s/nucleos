@@ -786,7 +786,9 @@ impl NucleosTools {
                        your prompt, not a node id (a node id is refused). Adds the branch `name`, makes its \
                        worktree, opens a work node for it as a child of your `node_id` and starts \
                        its agent with `prompt`. `owned_paths` are the globs it may write; `layer` \
-                       (default `code`) and `base` are optional. Calling it again with the same \
+                       (default `code`) and `base` are optional. `base` is only for a part that \
+                       imports or calls code the base creates; say which symbol in `base_reason`. \
+                       Calling it again with the same \
                        `name` repeats nothing and finishes any step an earlier call did not reach. \
                        Refused when the job is finished, `node_id` is not a node of this tree, or \
                        the branch is refused outright. Transient congestion (no free slot, disk) \
@@ -812,6 +814,7 @@ impl NucleosTools {
             prompt,
             layer,
             base,
+            base_reason,
             node_id,
             kind,
             estimate_tokens,
@@ -829,6 +832,7 @@ impl NucleosTools {
                         "prompt": prompt,
                         "layer": layer,
                         "base": base,
+                        "base_reason": base_reason,
                         "node_id": node_id,
                         "kind": kind,
                         "estimate_tokens": estimate_tokens,

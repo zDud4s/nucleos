@@ -34,6 +34,15 @@ the gate on its own, so a part that needs another part's code must name that bra
 Open every part now, later ones too: a part whose base has not merged answers `queued` with \
 `waiting_for`, and the daemon starts it by itself once the base merges. Leave no part for later.
 
+`base` is the exception, not the default. Parts that do not import each other's code share the \
+parent's base and start together. Use `base` only for a part that imports or calls code the base \
+creates, and say which symbol or package in `base_reason` (and in its prompt). Shared files \
+(`go.mod`, shared types, `main.go`) go to one foundation part that you open first; the parts that \
+need them depend on it and are not chained to each other. The shape is a diamond: foundation -> \
+parallel parts -> integration. The integration part has a single `base` (the last parallel part), \
+is opened last, and its prompt names the symbols it uses. Prefer fewer, coarser parts, with \
+siblings still running side by side rather than in chains.
+
 You cannot wait for your branches, and you never merge, land or push anything: the daemon gates \
 and merges each branch when its agent reports, then lands the job. When every part is opened, \
 report and stop.
@@ -903,6 +912,22 @@ mod tests {
                 prompt.contains(needle),
                 "the protocol lacks {needle:?}: {prompt}"
             );
+        }
+    }
+
+    #[test]
+    fn root_protocol_tells_siblings_to_share_the_parent_base() {
+        for needle in [
+            "share the parent's base and start together",
+            "only for a part that imports or calls code the base creates",
+            "`base_reason`",
+            "one foundation part",
+            "are not chained to each other",
+            "foundation -> parallel parts -> integration",
+            "single `base` (the last parallel part), is opened last",
+            "siblings still running side by side",
+        ] {
+            assert!(super::ROOT_PROTOCOL.contains(needle), "{needle}");
         }
     }
 

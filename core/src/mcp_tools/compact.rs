@@ -227,6 +227,9 @@ fn branch_entry(name: &str, branch: &Value, nodes: &[Value], deep: bool) -> Valu
             entry.insert(key.to_owned(), value.clone());
         }
     }
+    if let Some(reason) = text_of(branch.get("base_reason"), 200) {
+        entry.insert("base_reason".to_owned(), json!(reason));
+    }
     let waiting = branch
         .get("gate_progress")
         .and_then(Value::as_array)
@@ -333,6 +336,7 @@ pub fn summarize_tree(status: Value, node_id: Option<&str>) -> Value {
         "feature_branch",
         "state",
         "capacity",
+        "parallelism_possible",
         "created_at",
         "updated_at",
     ] {
@@ -345,6 +349,15 @@ pub fn summarize_tree(status: Value, node_id: Option<&str>) -> Value {
     }
     if let Some(failure) = text_of(status.get("root_start_failure"), 300) {
         out.insert("root_start_failure".to_owned(), json!(failure));
+    }
+    if let Some(advice) = status
+        .get("advice")
+        .filter(|advice| advice.as_array().is_some_and(|list| !list.is_empty()))
+    {
+        out.insert(
+            "advice".to_owned(),
+            compact_value(advice.clone(), 200, 6, 1500, FULL_HINT),
+        );
     }
     out.insert("counts".to_owned(), json!(counts));
     if node_id.is_some() {
@@ -378,11 +391,15 @@ pub fn summarize_tree(status: Value, node_id: Option<&str>) -> Value {
         let rows: Vec<Value> = pending
             .iter()
             .map(|p| {
-                json!({
+                let mut row = json!({
                     "name": p.get("name"),
                     "since": p.get("since"),
                     "reason": text_of(p.get("reason"), 300),
-                })
+                });
+                if let Some(base_reason) = text_of(p.get("base_reason"), 200) {
+                    row["base_reason"] = json!(base_reason);
+                }
+                row
             })
             .collect();
         out.insert("pending_starts".to_owned(), Value::Array(rows));

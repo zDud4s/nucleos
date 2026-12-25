@@ -57,6 +57,9 @@ pub struct Branch {
     pub paths: Vec<String>,
     pub layer: String,
     pub base: Option<String>,
+    /// Which symbol of the base this branch imports or calls; `None` when none was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_reason: Option<String>,
     /// The orchestrator branch that started this one; `None` for a stem-level branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
@@ -104,6 +107,7 @@ impl Branch {
             paths: paths.to_vec(),
             layer: layer.to_owned(),
             base: base.map(str::to_owned),
+            base_reason: None,
             parent: None,
             state: "queued".to_owned(),
             git_branch: None,
@@ -342,6 +346,50 @@ mod tests {
         old["rescue"] = json!({"at": "2026-12-16T11:00:00+00:00", "after_run": "run-9"});
         let branch: Branch = serde_json::from_value(old.clone()).unwrap();
         assert_eq!(serde_json::to_value(&branch).unwrap(), old);
+    }
+
+    #[test]
+    fn manifest_roundtrips_base_reason_and_old_manifest_still_reads() {
+        // A branch written before the field reads, and writes back without it.
+        let old = serde_json::to_value(Branch::new("ui", &[], "shell", Some("api"))).unwrap();
+        assert!(old.get("base_reason").is_none());
+        let branch: Branch = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(branch.base_reason, None);
+        assert_eq!(serde_json::to_value(&branch).unwrap(), old);
+
+        let mut new = old.clone();
+        new["base_reason"] = json!("calls list_items");
+        let branch: Branch = serde_json::from_value(new.clone()).unwrap();
+        assert_eq!(branch.base_reason.as_deref(), Some("calls list_items"));
+        assert!(!branch.extra.contains_key("base_reason"));
+        assert_eq!(serde_json::to_value(&branch).unwrap(), new);
+
+        // A reader without the field keeps it in its flattened `extra` and writes it back.
+        #[derive(Serialize, Deserialize)]
+        struct Before {
+            base: Option<String>,
+            #[serde(flatten)]
+            extra: BTreeMap<String, Value>,
+        }
+        let before: Before = serde_json::from_value(new.clone()).unwrap();
+        assert_eq!(before.extra["base_reason"], "calls list_items");
+        assert_eq!(serde_json::to_value(&before).unwrap(), new);
+
+        // Pending starts live in the manifest's `extra`, with and without the key.
+        let mut manifest = Manifest::new("tree-1", "feat/tree", "Ship it", "C:/p", &[]);
+        manifest.extra.insert(
+            "pending_starts".to_owned(),
+            json!({
+                "old": {"base": "api"},
+                "new": {"base": "api", "base_reason": "calls list_items"},
+            }),
+        );
+        let text = serde_json::to_string(&manifest).unwrap();
+        let back: Manifest = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            back.extra["pending_starts"],
+            manifest.extra["pending_starts"]
+        );
     }
 
     /// `tree.py` adds `finish`, `root_closed` and `integration_reviews` to a manifest after

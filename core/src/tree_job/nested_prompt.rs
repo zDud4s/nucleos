@@ -33,7 +33,12 @@ pub fn orchestrator_preamble(
          whose estimate is at most {leaf_budget} tokens is a leaf: start it with `kind: leaf` (or no \
          kind). Start a piece as `kind: orchestrator` only when its estimate exceeds {leaf_budget} \
          tokens; it will split itself again. Fold pieces smaller than {small} tokens into a \
-         neighbour instead of starting a run for each. {limit} At the limit, make the best leaf you \
+         neighbour instead of starting a run for each.\n\
+         Pieces that do not import each other's code share your base and start together. Use `base` \
+         only for a piece that imports or calls code the base creates, and say which symbol or \
+         package in `base_reason` (and in its prompt). Shared files go to one foundation piece \
+         opened first; the pieces that depend on it are not chained to each other.\n\
+         {limit} At the limit, make the best leaf you \
          can and say in your summary that it exceeded the budget. A child merges into your branch; \
          when every child has ended, your branch is gated and merged for you."
     )
@@ -56,6 +61,19 @@ mod tests {
             "150000",
             "30000",
             "deepest level allowed is 6",
+        ] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+    }
+
+    #[test]
+    fn nested_prompt_mentions_when_to_use_base() {
+        let text = orchestrator_preamble(2, None, 120_000, 150_000, "n", "t");
+        for needle in [
+            "share your base and start together",
+            "Use `base` only for a piece that imports or calls code the base creates",
+            "`base_reason`",
+            "not chained to each other",
         ] {
             assert!(text.contains(needle), "{needle}: {text}");
         }

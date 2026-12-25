@@ -262,8 +262,11 @@ pub(super) struct TreeBranchStartParams {
     pub(super) prompt: String,
     /// The branch's layer; absent is `code`. `docs` takes only docs paths and builds nothing.
     pub(super) layer: Option<String>,
-    /// A branch of this tree this one is based on; it opens once that one is merged.
+    /// A branch of this tree this one is based on; it opens once that one is merged. Only for a
+    /// part that imports or calls code the base creates; say which symbol in `base_reason`.
     pub(super) base: Option<String>,
+    /// Which symbol of `base` this branch imports or calls.
+    pub(super) base_reason: Option<String>,
     /// Your own work node: the new branch's node becomes its child.
     pub(super) node_id: String,
     /// `leaf` (the default) or `orchestrator`. Use `orchestrator` only for a piece whose estimate

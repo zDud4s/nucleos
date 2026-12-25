@@ -1187,7 +1187,7 @@ the contract, not a snapshot.
 | `tree_job/boot_counter.rs` | The durable per-node count of boot relaunches (`boot_relaunches`, migration 0333): `gate` counts each relaunch `relaunch_resumed` makes, refuses the 4th (`CAP` 3) and asks the owner once; reset by progress (context peak grows) or a real owner answer (`decisions::last_owner_answer_seq`). |
 | `tree_job/branch_dropped.rs` | The triage rule `branch_dropped`: closes the open `d-*` and `stale-park-*` decisions whose branches are dropped from their job (terminal jobs too), run by `spec_backlog::triage_rules::run_rules`. |
 | `tree_job/branch_size.rs` | Measures the disk a branch's target directory takes (`dir_size_bytes`): a linked root is resolved first, links met inside the walk are not followed. |
-| `tree_job/branch_start.rs` | `POST /trees/{id}/branch_start`, the whole start of one branch in a single idempotent call for the `tree_branch_start` tool: add, open, node, bind, launch. |
+| `tree_job/branch_start.rs` | `POST /trees/{id}/branch_start`, the whole start of one branch in a single idempotent call for the `tree_branch_start` tool: add, open, node, bind, launch. An accepted start (started, queued or pending) may carry `advice` from `plan_shape.rs`. |
 | `tree_job/budget.rs` | Stub, not implemented yet (wave 5): the admission budget of a tree's branches, per layer, with a docs branch costing nothing. |
 | `tree_job/capped_notice.rs` | Tells the owner once per pending start (marker on the record) when it has stayed refused on the live-branch cap for over an hour; called from `retry_pending_starts`. |
 | `tree_job/checklist.rs` | The node checklist close rule: a node closes only with all items `[x]` or one `[!]`. No database. |
@@ -1278,6 +1278,7 @@ the contract, not a snapshot.
 | `tree_job/pending_order.rs` | The project-wide order of pending starts: a start competing for a project-wide cap yields to older eligible starts of other trees (oldest `queued_at` first), and a start waiting over two days is announced once in the feed. |
 | `tree_job/pending_rebase.rs` | `POST /trees/{id}/pending-rebase` (MCP `tree_pending_rebase`): re-points the base of a pending start to another branch or the feature branch, under the job lock. 409 once opened or for an invalid base. Owner-level only. |
 | `tree_job/pending_start.rs` | The driver's replay of pending branch starts (`manifest.extra.pending_starts`): a start the disk refused is retried once the disk admits it, a start waiting for a base waits until the base merges, and one whose base was dropped is dropped with it. |
+| `tree_job/plan_shape.rs` | Warnings, never refusals, about a tree's plan (unexplained `base`, pure chain of parts) and the `parallelism_possible` its base forest has allowed. |
 | `tree_job/planned_routes.rs` | Planned branches (unmerged or pending) and the routes they add; writes `.nucleos-planned-routes.json` into a branch worktree before its gate, never the main checkout. |
 | `tree_job/queue_order.rs` | Owner-reorderable pending start queue: stores the owner rank on a tree manifest, lists waiting trees in start order and moves one to front/back/rank; serves `GET /trees/queue` and `POST /trees/{id}/queue_move`. |
 | `tree_job/queue_order_tests.rs` | Tests for the owner queue order: lane and rank sorting, move front/back, refusal of non-waiting trees, routes and next-sweep admission. |

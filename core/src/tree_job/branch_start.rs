@@ -39,6 +39,7 @@ pub(super) use super::pending_start::{
     GENERATION_KEY, current_generation, heal_pending_decision, pending_decision_id,
 };
 use super::pending_start::{ask_for_pending, consume_started, set_decision_id, unmerged_base};
+use super::plan_shape;
 use super::start_log::{self, StartShape};
 use super::store::{self, StoreError, launch_recovering};
 use crate::auth::Scope;
@@ -68,6 +69,8 @@ struct StartBody {
     prompt: Option<String>,
     layer: Option<String>,
     base: Option<String>,
+    /// Which symbol of `base` this branch imports or calls.
+    base_reason: Option<String>,
     node_id: Option<String>,
     /// `leaf` (the default) or `orchestrator`.
     kind: Option<String>,
@@ -370,6 +373,7 @@ pub(super) struct PendingStart<'a> {
     pointers: &'a [String],
     layer: &'a str,
     base: Option<&'a str>,
+    base_reason: Option<&'a str>,
     /// Set when the start waits for this base branch to merge rather than for the disk.
     waits_for_base: Option<&'a str>,
     /// Set when admission refused the start for a slot or the disk (a waitable refusal): it queues
@@ -436,6 +440,7 @@ pub(super) async fn remember_pending_start(
         "pointers": pending.pointers,
         "layer": pending.layer,
         "base": pending.base,
+        "base_reason": pending.base_reason,
         "waits_for_base": pending.waits_for_base,
         "kind": pending.kind.as_str(),
         "estimate_tokens": pending.estimate,
@@ -487,6 +492,35 @@ pub(super) async fn remember_pending_start(
     Ok(())
 }
 
+/// Writes `base_reason` on the branch the start added. The first reason given stays. A failure is
+/// logged, never the request's: the reason only informs.
+async fn keep_base_reason(state: &AppState, job_id: &str, name: &str, base_reason: Option<&str>) {
+    let Some(why) = base_reason else {
+        return;
+    };
+    let lock = job_lock(job_id);
+    let _guard = lock.lock().await;
+    let mut job = match store::load(&state.pool, job_id).await {
+        Ok(Some(job)) => job,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(%error, job = job_id, "could not read the job to record a base reason");
+            return;
+        }
+    };
+    let Some(branch) = job.manifest.branches.get_mut(name) else {
+        return;
+    };
+    if branch.base_reason.is_some() {
+        return;
+    }
+    branch.base_reason = Some(why.to_owned());
+    job.updated_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    if let Err(error) = store::update(&state.pool, &job).await {
+        tracing::warn!(%error, job = job_id, branch = name, "could not record a base reason");
+    }
+}
+
 /// [`start_pending_status`] with the refusal folded into one string, for tests that only need to
 /// know whether a replay passed.
 #[cfg(test)]
@@ -521,6 +555,7 @@ pub(super) async fn start_pending_status(
         "pointers": record["pointers"],
         "layer": record["layer"],
         "base": record["base"],
+        "base_reason": record["base_reason"],
         "node_id": record["caller"],
         // Records written before nesting carry neither: a leaf with no estimate. The parent is
         // worked out again from the caller.
@@ -569,13 +604,17 @@ async fn post_branch_start(
             let (work_state, work_id) = (state.clone(), id.clone());
             let scope = scope.map(|Extension(scope)| scope);
             let direct_name = body.name.clone().filter(|_| replay.is_none());
+            let (name, speak) = (body.name.clone(), replay.is_none());
             crate::door::uncancellable(async move {
-                let outcome = start_branch(&work_state, &work_id, scope, body).await;
+                let mut outcome = start_branch(&work_state, &work_id, scope, body).await;
                 if let (Ok(Json(answer)), Some(name)) = (&outcome, direct_name)
                     && answer["queued"] != json!(true)
                     && let Err(error) = consume_started(&work_state.pool, &work_id, &name).await
                 {
                     tracing::warn!(job = %work_id, branch = %name, %error, "could not consume the pending record of a started branch");
+                }
+                if let (Ok(Json(answer)), Some(name)) = (&mut outcome, name) {
+                    plan_shape::advise_start(&work_state, &work_id, &name, speak, answer).await;
                 }
                 outcome
             })
@@ -647,6 +686,7 @@ async fn start_branch(
         .filter(|layer| !layer.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_LAYER.to_owned());
     let base = body.base.filter(|base| !base.trim().is_empty());
+    let base_reason = body.base_reason.filter(|why| !why.trim().is_empty());
     let kind_omitted = body
         .kind
         .as_deref()
@@ -868,6 +908,7 @@ async fn start_branch(
             pointers: &pointers,
             layer: &layer,
             base: Some(base),
+            base_reason: base_reason.as_deref(),
             waits_for_base: Some(base),
             congestion: false,
             kind: requested,
@@ -925,6 +966,7 @@ async fn start_branch(
                     pointers: &pointers,
                     layer: &layer,
                     base: Some(base),
+                    base_reason: base_reason.as_deref(),
                     waits_for_base: Some(base),
                     congestion: false,
                     kind: requested,
@@ -957,6 +999,7 @@ async fn start_branch(
                     pointers: &pointers,
                     layer: &layer,
                     base: base.as_deref(),
+                    base_reason: base_reason.as_deref(),
                     waits_for_base: None,
                     congestion: true,
                     kind: requested,
@@ -977,6 +1020,7 @@ async fn start_branch(
         }
     };
     let mut replayed = added["replayed"].as_bool().unwrap_or(false);
+    keep_base_reason(&state, &id, &name, base_reason.as_deref()).await;
     // The shape of the start goes on the branch before its node exists, so that a crash between
     // the two leaves it and the replay does not write it twice.
     start_log::record_start(&state, &id, &shape).await;
@@ -1007,6 +1051,7 @@ async fn start_branch(
             pointers: &pointers,
             layer: &layer,
             base: Some(base),
+            base_reason: base_reason.as_deref(),
             waits_for_base: Some(base),
             congestion: false,
             kind: requested,
@@ -1034,6 +1079,7 @@ async fn start_branch(
         pointers: &pointers,
         layer: &layer,
         base: base.as_deref(),
+        base_reason: base_reason.as_deref(),
         waits_for_base: None,
         congestion: true,
         kind: requested,
@@ -1515,6 +1561,112 @@ mod tests {
             record["decision_id"].is_null(),
             "no owner question: {record:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn base_reason_is_stored_on_branch_and_pending_and_shown_in_waiting_text() {
+        let (state, app, caller, _repo) = tree().await;
+        let (status, first) = post(&app, &uri(), body(&caller)).await;
+        assert_eq!(status, StatusCode::OK, "{first:?}");
+        // A base with a branch: the dependent is added now and remembered too.
+        let dependent = with(
+            dependent_body(&caller),
+            "base_reason",
+            json!("calls write_notes"),
+        );
+        let (status, waiting) = post(&app, &uri(), dependent).await;
+        assert_eq!(status, StatusCode::OK, "{waiting:?}");
+        let job = job_of(&state).await;
+        assert_eq!(
+            job.manifest.branches["later"].base_reason.as_deref(),
+            Some("calls write_notes")
+        );
+        assert_eq!(
+            job.manifest.extra["pending_starts"]["later"]["base_reason"],
+            "calls write_notes"
+        );
+
+        crate::tree_job::pending_start::retry_pending_starts(&state, TREE)
+            .await
+            .unwrap();
+
+        let extra = serde_json::to_string(&job_of(&state).await.manifest.extra).unwrap();
+        assert!(
+            extra.contains("waiting for base notes: calls write_notes"),
+            "{extra}"
+        );
+    }
+
+    /// A base still pending has no branch, so the dependent's branch is built by the replay alone.
+    #[tokio::test]
+    async fn a_base_reason_reaches_the_branch_a_replay_opens() {
+        let (state, app, caller, _repo) = tree().await;
+        let mut job = job_of(&state).await;
+        job.manifest.costs_gb.insert("core".to_owned(), json!(1e20));
+        crate::tree_job::store::update(&state.pool, &job)
+            .await
+            .unwrap();
+        let first = code_body(&caller, "first", "Build first", &["core/a/**"]);
+        let (status, queued) = post(&app, &uri(), first).await;
+        assert_eq!(status, StatusCode::OK, "{queued:?}");
+        let mut second = code_body(&caller, "second", "Build second", &["core/a/**"]);
+        second["base"] = json!("first");
+        second["base_reason"] = json!("calls build_first");
+        let (status, waiting) = post(&app, &uri(), second).await;
+        assert_eq!(status, StatusCode::OK, "{waiting:?}");
+
+        let mut job = job_of(&state).await;
+        assert!(!job.manifest.branches.contains_key("second"));
+        job.manifest.costs_gb.insert("core".to_owned(), json!(0.0));
+        crate::tree_job::store::update(&state.pool, &job)
+            .await
+            .unwrap();
+        crate::tree_job::pending_start::retry_pending_starts(&state, TREE)
+            .await
+            .unwrap();
+        let mut job = job_of(&state).await;
+        let first = job.manifest.branches.get_mut("first").unwrap();
+        first.state = "merged".to_owned();
+        sqlx::query("UPDATE work_nodes SET status = 'done' WHERE id = ?")
+            .bind(first.node_id.clone().unwrap())
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        crate::tree_job::store::update(&state.pool, &job)
+            .await
+            .unwrap();
+        crate::tree_job::pending_start::retry_pending_starts(&state, TREE)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            job_of(&state).await.manifest.branches["second"]
+                .base_reason
+                .as_deref(),
+            Some("calls build_first")
+        );
+    }
+
+    #[tokio::test]
+    async fn start_without_base_reason_keeps_working() {
+        let (state, app, caller, _repo) = tree().await;
+        let (status, first) = post(&app, &uri(), body(&caller)).await;
+        assert_eq!(status, StatusCode::OK, "{first:?}");
+
+        // A blank reason is the same as none.
+        let dependent = with(dependent_body(&caller), "base_reason", json!("  "));
+        let (status, waiting) = post(&app, &uri(), dependent).await;
+
+        assert_eq!(status, StatusCode::OK, "{waiting:?}");
+        assert_eq!(waiting["waiting_for"], "notes", "{waiting:?}");
+        let job = job_of(&state).await;
+        assert_eq!(job.manifest.branches["later"].base_reason, None);
+        assert!(job.manifest.extra["pending_starts"]["later"]["base_reason"].is_null());
+        crate::tree_job::pending_start::retry_pending_starts(&state, TREE)
+            .await
+            .unwrap();
+        let extra = serde_json::to_string(&job_of(&state).await.manifest.extra).unwrap();
+        assert!(extra.contains("waiting for base notes\""), "{extra}");
     }
 
     /// A base that is itself queued for room has no branch yet: the dependent is stored behind it,
@@ -2352,6 +2504,51 @@ mod tests {
         body
     }
 
+    #[tokio::test]
+    async fn siblings_with_no_base_start_together_up_to_max_live_branches() {
+        let (state, app, caller, repo) = tree().await;
+        std::fs::write(
+            repo.path.join(".nucleos/workflow/speed.yaml"),
+            "tree:\n  floor_gb: 0\n  max_live_branches: 2\n",
+        )
+        .unwrap();
+        let mut queued = Vec::new();
+        for name in ["one", "two", "three"] {
+            let paths = format!("{name}/**");
+            let body = code_body(&caller, name, &format!("Build {name}"), &[&paths]);
+            let (status, answer) = post(&app, &uri(), body).await;
+            assert_eq!(status, StatusCode::OK, "{answer:?}");
+            queued.push(answer["queued"] == json!(true));
+        }
+        assert_eq!(queued, [false, false, true]);
+        let job = job_of(&state).await;
+        assert_eq!(job.manifest.extra["parallelism_possible"], 3);
+    }
+
+    #[tokio::test]
+    async fn parallelism_possible_is_stored_in_manifest_extra() {
+        let (state, app, caller, repo) = tree().await;
+        std::fs::write(
+            repo.path.join(".nucleos/workflow/speed.yaml"),
+            "tree:\n  floor_gb: 0\n  max_live_branches: 4\n  chain_advice_min_branches: 2\n",
+        )
+        .unwrap();
+        let (status, first) = post(&app, &uri(), body(&caller)).await;
+        assert_eq!(status, StatusCode::OK, "{first:?}");
+        assert_eq!(first["advice"], Value::Null);
+        let (status, second) = post(&app, &uri(), dependent_body(&caller)).await;
+        assert_eq!(status, StatusCode::OK, "{second:?}");
+        assert_eq!(
+            second["advice"],
+            json!([
+                "base notes owns no path of this part; confirm a real dependency or drop base",
+                "plan is a pure chain of 2 parts, parallelism will be 1 with max_live_branches 4",
+            ])
+        );
+        let job = job_of(&state).await;
+        assert_eq!(job.manifest.extra["parallelism_possible"], 1);
+    }
+
     async fn post_as(app: &Router, body: Value, scope: Scope) -> (StatusCode, Value) {
         let mut request = Request::builder()
             .method("POST")
@@ -2526,6 +2723,7 @@ mod tests {
             pointers: &[],
             layer: "core",
             base: None,
+            base_reason: None,
             waits_for_base: Some("api"),
             congestion: false,
             kind: Kind::Orchestrator,
@@ -3161,6 +3359,7 @@ mod tests {
             pointers: &[],
             layer: "core",
             base: None,
+            base_reason: None,
             waits_for_base: None,
             congestion: true,
             kind: Kind::Leaf,

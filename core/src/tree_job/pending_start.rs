@@ -281,7 +281,8 @@ async fn retry_pending_start(
         // Waiting for a base is not waiting for room: it does not hold the queue back. But the wait
         // is shown in the tree's start refusals, once, so a base parked on a decision is not silent.
         let parked_on = parked_decision(pool, &job.manifest, base).await;
-        let reason = waiting_reason(base, parked_on.as_deref());
+        let why = record["base_reason"].as_str();
+        let reason = waiting_reason(base, why, parked_on.as_deref());
         if let Err(error) = note_waiting(pool, &job.id, name, &reason).await {
             tracing::warn!(job = %job.id, branch = name, %error, "could not record the wait for a base");
         }
@@ -584,12 +585,17 @@ pub(super) fn base_still_unmerged(manifest: &Manifest, base: &str) -> bool {
     }
 }
 
-/// PURE: why a start is still queued behind `base`, with the decision the base is parked on if known.
-fn waiting_reason(base: &str, parked_on: Option<&str>) -> String {
-    match parked_on {
-        Some(decision) => format!("waiting for base {base} (parked on {decision})"),
-        None => format!("waiting for base {base}"),
+/// PURE: why a start is still queued behind `base`, with what it needs from the base and the decision
+/// the base is parked on, each if known.
+fn waiting_reason(base: &str, base_reason: Option<&str>, parked_on: Option<&str>) -> String {
+    let mut reason = format!("waiting for base {base}");
+    if let Some(why) = base_reason {
+        reason.push_str(&format!(": {why}"));
     }
+    if let Some(decision) = parked_on {
+        reason.push_str(&format!(" (parked on {decision})"));
+    }
+    reason
 }
 
 /// The open decision of the node bound to branch `base` when it is parked; None otherwise.
@@ -884,6 +890,7 @@ async fn drop_waiting_branch(
             .unwrap_or_default();
         let layer = record["layer"].as_str().unwrap_or("code");
         let mut branch = super::model::Branch::new(name, &paths, layer, record["base"].as_str());
+        branch.base_reason = record["base_reason"].as_str().map(str::to_owned);
         branch.state = "queued".to_owned();
         job.manifest.branches.insert(name.to_owned(), branch);
     }
@@ -1199,11 +1206,11 @@ mod tests {
     #[test]
     fn a_wait_for_a_base_is_recorded_once_per_reason() {
         let mut extra = std::collections::BTreeMap::new();
-        let plain = waiting_reason("api", None);
+        let plain = waiting_reason("api", None, None);
         assert_eq!(plain, "waiting for base api");
         assert!(push_wait(&mut extra, "ui", &plain));
         assert!(!push_wait(&mut extra, "ui", &plain), "a sweep repeats it");
-        let parked = waiting_reason("api", Some("d-1"));
+        let parked = waiting_reason("api", None, Some("d-1"));
         assert_eq!(parked, "waiting for base api (parked on d-1)");
         assert!(push_wait(&mut extra, "ui", &parked));
         assert!(push_wait(&mut extra, "other", &plain));
