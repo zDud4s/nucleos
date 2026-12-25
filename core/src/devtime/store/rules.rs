@@ -468,7 +468,8 @@ async fn rule_changes(
         .extend(current.into_keys());
     for (annotation, ids) in &marks {
         changes.extend(
-            statements(ids).map(|ids| RuleChange::MarkSpans(annotation.clone(), ids)),
+            statements(ids)
+                .map(|ids| RuleChange::MarkSpans(annotation.clone(), ids)),
         );
     }
 
@@ -580,9 +581,7 @@ pub async fn write_rule_results(
                 .await?;
         }
         for change in batch {
-            change
-                .apply(&mut tx, &head.session_id, fingerprint)
-                .await?;
+            change.apply(&mut tx, &head.session_id, fingerprint).await?;
         }
         if n == last {
             sqlx::query(

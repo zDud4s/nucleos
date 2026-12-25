@@ -2241,7 +2241,11 @@ mod tests {
         watch_rule_writes(&pool).await;
 
         changed.cost_ms = 1;
-        write.findings = vec![kept, changed, finding("new", "A1", "s1", "session", "exact")];
+        write.findings = vec![
+            kept,
+            changed,
+            finding("new", "A1", "s1", "session", "exact"),
+        ];
         write.span_marks = vec![span_mark(id, "B1", "new")];
         write.attempt_marks[0].verified = "passed".to_string();
         write.turn_stats.clear();
