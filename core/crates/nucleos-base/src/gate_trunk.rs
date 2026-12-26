@@ -10,9 +10,12 @@ use std::path::Path;
 /// of the trunk's tip, the fork point and the root's copy. Any git failure answers `false`, which
 /// keeps the strict refusal.
 ///
-/// A merge being measured (HEAD is a merge commit, or a merge is in progress) also accepts the script
-/// as any of its parents have it: merging master into a branch with its own script leaves that script
-/// untouched, while a merge that rewrote it matches no parent and stays refused.
+/// A merge parent never vouches by itself: HEAD^1 (HEAD, while a merge is in progress) is the
+/// branch's own history, and HEAD^2 / MERGE_HEAD is whatever the branch chose to merge. A script a
+/// target updated after the fork and the branch then merged is still accepted: after the merge commit
+/// the merged target commit is the merge-base of HEAD with that target, however far the target moves
+/// on. While the merge is uncommitted HEAD does not contain it yet, so only the target's tip matches;
+/// a target that changed the script again meanwhile is refused until the merge is committed.
 pub fn script_matches_trunk(project_root: &Path, worktree: &Path, rel: &str, bytes: &[u8]) -> bool {
     matching_reference(project_root, worktree, rel, bytes).is_some()
 }
@@ -37,9 +40,8 @@ fn fork_point(worktree: &Path, target: &str) -> Option<String> {
     (!base.is_empty()).then_some(base)
 }
 
-/// The reference whose copy of `rel` equals `bytes` (a target's tip, its merge-base with the
-/// worktree, or a merge parent), or `None` when no reference the worktree could have started from
-/// carries it.
+/// The reference whose copy of `rel` equals `bytes` (a target's tip or its merge-base with the
+/// worktree), or `None` when no reference the worktree could have started from carries it.
 pub fn matching_reference(
     project_root: &Path,
     worktree: &Path,
@@ -57,10 +59,7 @@ pub fn matching_reference(
             return Some(format!("{trunk} merge-base {base}"));
         }
     }
-    merge_parents(worktree)
-        .into_iter()
-        .find(|rev| git_stdout(worktree, &["show", &spec(rev)]).is_some_and(|p| p == bytes))
-        .map(|rev| format!("merge parent {rev}"))
+    None
 }
 
 /// What a refusal compared the worktree's script against, for the error text: the project root's
@@ -75,21 +74,6 @@ pub fn compared_references(project_root: &Path, worktree: &Path) -> String {
     } else {
         format!("the project root's copy, {}", parts.join(", "))
     }
-}
-
-/// The parents of the merge being measured: HEAD^1 and HEAD^2 of a merge commit, HEAD and MERGE_HEAD
-/// of a merge in progress; empty for an ordinary commit, whose parent is the branch's own history.
-fn merge_parents(worktree: &Path) -> Vec<String> {
-    let exists =
-        |rev: &str| git_stdout(worktree, &["rev-parse", "--verify", "--quiet", rev]).is_some();
-    let mut parents = Vec::new();
-    if exists("HEAD^2") {
-        parents.extend(["HEAD^1", "HEAD^2"].map(String::from));
-    }
-    if exists("MERGE_HEAD") {
-        parents.extend(["HEAD", "MERGE_HEAD"].map(String::from));
-    }
-    parents
 }
 
 /// Stdout of a local, read-only `git -C dir args`; `None` when it fails to start or exits non-zero.
@@ -208,15 +192,59 @@ mod tests {
         (root, wt)
     }
 
+    fn assert_refused(root: &Path, wt: &Path) {
+        let reason = tampered_command_scripts(root, wt, [CMD]).expect("refused");
+        assert!(reason.contains("scripts/g.sh"), "{reason}");
+    }
+
     #[test]
-    fn a_merge_commit_carrying_a_parents_script_is_accepted() {
+    fn a_merge_commit_keeping_the_branchs_own_script_is_refused() {
         let (root, wt) = branch_with_own_script();
         let wt = wt.path().join("wt");
         git(
             &wt,
             &["merge", "-s", "ours", "master", "-m", "merge master"],
         );
-        assert_eq!(tampered_command_scripts(root.path(), &wt, [CMD]), None);
+        assert_refused(root.path(), &wt);
+    }
+
+    #[test]
+    fn a_merge_in_progress_over_the_branchs_own_script_is_refused() {
+        let (root, wt) = branch_with_own_script();
+        let wt = wt.path().join("wt");
+        git(&wt, &["merge", "-s", "ours", "--no-commit", "master"]);
+        assert_refused(root.path(), &wt);
+    }
+
+    #[test]
+    fn a_merged_side_branch_cannot_vouch_for_its_script() {
+        let (root, wt) = lagging();
+        let wt = wt.path().join("wt");
+        git(&wt, &["checkout", "-b", "side"]);
+        commit_script(&wt, "exit 0\n", "rig the gate");
+        git(&wt, &["checkout", "feat"]);
+        git(&wt, &["merge", "--no-ff", "side", "-m", "merge side"]);
+        assert_refused(root.path(), &wt);
+    }
+
+    #[test]
+    fn a_script_updated_on_a_target_and_merged_into_the_branch_is_accepted() {
+        // Trunk, then an integration branch the root is parked on.
+        for target in ["master", "integration"] {
+            let (root, wt) = lagging();
+            let wt = wt.path().join("wt");
+            if target != "master" {
+                git(root.path(), &["checkout", "-b", target]);
+                commit_script(root.path(), "integrated\n", "integrated");
+            }
+            // In progress: the script is the target's tip.
+            git(&wt, &["merge", "--no-ff", "--no-commit", target]);
+            assert_eq!(tampered_command_scripts(root.path(), &wt, [CMD]), None);
+            // Committed, and the target moved on: the script is HEAD's merge-base with it.
+            git(&wt, &["commit", "-m", "merge target"]);
+            commit_script(root.path(), "later\n", "later");
+            assert_eq!(tampered_command_scripts(root.path(), &wt, [CMD]), None);
+        }
     }
 
     #[test]
