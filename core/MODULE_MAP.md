@@ -528,6 +528,7 @@ the contract, not a snapshot.
 | `execution/git_exec/executor.rs` | `GitExecutor`, the queue's executor, and the merge gate it runs before publishing. |
 | `execution/git_exec/fixture.rs` | Test support: builds the one-commit test repository (`seed.txt`, identity written into `.git/config`) in three git spawns the first time and zero afterwards (a keyed, race-safe on-disk template copied with `std::fs`), with a per-thread spawn counter. |
 | `execution/git_exec/green.rs` | Which published green shas of the post-land gate free a push of the integration branch: the newest one holding the tip, and the newest one behind it that is ahead of the remote. |
+| `execution/git_exec/key_gate.rs` | Runs the `unique_keys` detector against git: refuses a queued merge that brings in a new key collision, and answers a tree gate with it before any test. |
 | `execution/git_exec/landed.rs` | "Already landed" for single-parent landing commits: the `Landed-Branch` / `Landed-Tip` trailers, `is_landed` / `landing_of` / `landed_base` (ancestry as fallback, nested squashes followed) and `landing_message`. Read-only. |
 | `execution/git_exec/map_claims.rs` | Refuses a merge into the integration branch that adds or renames files while the result's `nucleos.tests.yaml` leaves files unclaimed. Runs no tests. |
 | `execution/git_exec/map_conflict.rs` | TODO: say what this file is responsible for. |
@@ -540,7 +541,6 @@ the contract, not a snapshot.
 | `execution/git_exec/squash.rs` | Which merges are landings (into master/main, the integration branch, or a tree leaf into its parent) and the one single-parent commit each becomes, with its `Landed-*` trailers (the subject is `squash_subject.rs`'s); the landed branch is never rewritten. |
 | `execution/git_exec/squash_subject.rs` | The subject of a landing commit, at most 72 characters: the tree's title, else the cleaned work subjects, else its purpose or `Land <branch>`, skipping candidates with Portuguese letters. |
 | `execution/git_exec/stale_locks.rs` | Removes stale `*.lock` files (older than two minutes, or thirty for common-directory files while our git runs) and an old `packed-refs.new` before the queue uses a worktree; a failed removal is logged. |
-| `execution/git_exec/step_renumber.rs` | The `renumber-sequence` factory step: files added with a number already taken (migrations) are renumbered after the target's highest, the references to their old stems are rewritten; idempotent, knows nothing about SQL. Not registered as a builtin here (`steps.rs` does that). |
 | `execution/git_exec/steps.rs` | Integration steps: runs the project's declared steps on the merged tree in the integration worktree, reports the files each changed, refuses a step that moves HEAD, and makes the one `integrate:` commit on top of the merge. Never decides whether a land runs steps or is gated (`executor.rs`). |
 | `execution/git_exec/transport.rs` | Spawning git under a deadline: the operation budget, the spawn and in-flight counters, stale `index.lock` removal, `run_git` and what a command printed. |
 | `execution/git_exec/worktrees.rs` | Preparing the worktrees the queue works in: integration, postgate and fix branches, reset or create, and the outcomes a failure becomes. |
@@ -577,8 +577,7 @@ the contract, not a snapshot.
 | `execution/job/views.rs` | The read side the routes serve: job summaries, the live list and one job's detail. |
 | `execution/land.rs` | Decides which branch a landing merges into and whether it may be admitted; the only site that builds `Op::Merge`. `vcs.rs` decides when it runs, `git_exec.rs` how. |
 | `execution/land/claim_gate.rs` | The land gate of the task claims: a branch whose changed files cross the `guard_paths` of a live, claimed task is refused unless it comes from that task's owner; `hint_paths` only appear in the message. Fail-open: if git or the claims store cannot answer, the landing goes ahead. |
-| `execution/land/migration_gate.rs` | Land gate that refuses repeated migration numbers with a ticket, unless a `renumber-sequence` step covers `core/migrations`. Fail-open. |
-| `execution/land/tree_migrations.rs` | Identifies tree feature branches and gives them an implicit migration renumber step; the gate and the executor share that one predicate. |
+| `execution/land/tree_branch.rs` | Which branches are the feature branch of an unfinished tree job; `delete_refusal` refuses a queued delete of one. Fail-open. |
 | `execution/output_filter.rs` | Filtering what a test, check or build command prints before a model reads it: the streaming view (tail plus failure windows), the Bash and PowerShell wrappers, the Codex instruction, the per-run log directory and its pruning. |
 | `execution/output_filter/run.rs` | `nucleos-core --filter-run`: the runtime behind the wrappers. Stdin mode (output plus the exit sentinel), PowerShell-spawn and argv modes; keeps a tail-bounded raw log, prints the filtered view and fails open when the log cannot be written. |
 | `execution/release_activation.rs` | One-shot activation of the integration/release branch split: refuses while VCS requests, live worktrees, open trees or a running or red postgate exist; creates the integration branch from a source branch, resets the postgate history, and does nothing on a project already switched. |
@@ -1133,7 +1132,6 @@ the contract, not a snapshot.
 | `task_claims/branch_gc.rs` | Deletes the daemon's leftover `tree/*`, `fix/ticket-*` and `nucleos/run-<n>` branches. `gc_all` runs `gc_project` per project: a branch goes only if no live tree job, run or worktree holds it and it is merged or old. A project's first pass only logs a dry run. |
 | `task_claims/competence.rs` | Who is competent to fix a ticket: `candidates` loads the live holders touching its paths; a `migration:` ticket has only the branch owner. `rank` (pure) orders by source then recency, dropping declined holders; `context` is what `claim_task`/`list_tasks` attach. |
 | `task_claims/dedup.rs` | Keeps agent-declared tickets from duplicating: attach a new report or claim to a live ticket with the same title fingerprint or overlapping paths, and refuse a ticket whose paths all lie inside what a spec tree already plans. |
-| `task_claims/detect.rs` | Pure detectors over file-name lists; `colliding_numbers` finds migration numbers used by two different files. No I/O. |
 | `task_claims/direct_write.rs` | The daemon's half of "master is closed": `scan_all` (run by the resolver tick, fail-open) runs `scan_project` per project, finding commits on the target not produced by a succeeded request. A direct commit opens a ticket and one feed line; the owner closes it. Never auto-launched. |
 | `task_claims/keys.rs` | Canonical task keys (`master-red`, `test:`, `file:`, `spec-item:`, `topic:` and daemon-only machine keys): lowercase prefix, `\` to `/`, project-relative paths, slug in `[a-z0-9-]`; unknown prefixes refused; `TaskKey::is_machine` marks daemon kinds. Pure string work. |
 | `task_claims/launch.rs` | Automatic launch of an unowned ticket, capped at 2 per key in 7 days, then parking. `run_launch_loop` runs `tick`: reopens lapsed claims, then the pure `due` decides per open ticket (never `master-red` or `migration:` keys); a launch starts a tree on `fix/ticket-<id>`. |
@@ -1261,6 +1259,7 @@ the contract, not a snapshot.
 | `tree_job/infra_red_tests.rs` | Test-only: tests for `infra_red.rs` and `retry::infra_red_step`. |
 | `tree_job/inherited_wait.rs` | Whose red a branch gate's is (a failing file in the diff, or none named: the branch's), and the hold that keeps a branch with its base's red waiting: no fix, decision, merge or slot. |
 | `tree_job/journal_facts.rs` | The daemon-written facts of the tree journal: branch start, runs, gate verdicts, parks and unparks with their reason, decisions and who answered, path widening, brakes, merge and abandon, appended through `tree_journal::append`; a failed append is logged and never breaks the main path. |
+| `tree_job/key_precheck.rs` | Before a branch gate starts: a branch that adds a key of the project's declared `unique_keys` the integration branch already uses is answered as a red the fix run renames, so no doomed test run takes a broker slot. Fail-open. |
 | `tree_job/ladder.rs` | The one autonomy ladder for every retry limit of the tree driver: per kind it retries after a backoff, then runs one diagnose-and-decide rescue, then parks. Call sites keep their own persisted counts. |
 | `tree_job/ladder_view.rs` | The `ladder` key of `GET /trees/{id}`: per branch with a gate fix since the owner's last answer, `{fixes, fix_cap, rescued}`, counted the way the driver counts them. |
 | `tree_job/land_conflict.rs` | A tree landing that conflicts with the integration branch (ticket #245): the grace keyed to the land request id, one attempt plus an in-tree resolve-conflict run when it runs out, and the `conflict:<feature>-><integration>` ticket. |
@@ -1273,7 +1272,6 @@ the contract, not a snapshot.
 | `tree_job/merge_base.rs` | `POST /trees/{id}/merge-base` (MCP `tree_merge_base`): merges a held branch's base into it through the VCS queue, instead of a leaf's `git merge`. 404 unknown job/branch, 409 finished or not held; a repeat replays. |
 | `tree_job/merge_gate.rs` | Before a green branch is submitted: merges the target's tip into the leaf branch in its own worktree (a conflict returns to the same node as a resolve-conflict run) and holds a source/target pair that keeps failing in the queue. |
 | `tree_job/merge_recovery.rs` | What the driver does when a green branch does not merge: backs a passing-cause refusal off on the `Kind::Merge` ladder and resubmits, and restarts the branch's node as a resolve-conflict run for an unclaimed conflict. |
-| `tree_job/migration_precheck.rs` | Before a branch gate starts: a migration the branch adds under a version the integration branch already uses is answered as a red the fix run renames, so no doomed test run takes a broker slot. Fail-open. |
 | `tree_job/mod.rs` | Tree jobs (migration 0262): the daemon-side driver of a tree of work nodes, from manifest to landing. Module root; declares the submodules and holds no logic. |
 | `tree_job/model.rs` | The durable tree manifest: the serde port of `tree_state.py`'s branch and manifest shapes. |
 | `tree_job/nested_prompt.rs` | The preamble an orchestrator branch's agent gets on top of its task: its depth, its own node id, how to split with `tree_branch_start`, the 25% floor and the depth limit; pure text. |
@@ -1350,6 +1348,21 @@ the contract, not a snapshot.
 | `tuner/mod.rs` | Generic tuner gate: `evaluate(&Change, &Ceiling)` returns a `Verdict` (apply, proposal with a `ProposalReason`, or rejected). Pure; no project-specific key. |
 | `tuner/proposals.rs` | Tier 3 (and untrusted) changes prepared as a `Proposal` with measurements of the four metrics for the owner; no apply path. |
 | `tuner/proposals/tests.rs` | Tests for proposal preparation and rendering. |
+| `unique_keys/alembic.rs` | Minimal Alembic reader: revision/down_revision lines and multiple-heads detection. |
+| `unique_keys/applied.rs` | Applied helper: on the base branch, in any tag, or in a declared environment. |
+| `unique_keys/config.rs` | `unique_keys` schema parsed from project.json. |
+| `unique_keys/detect.rs` | Pure detector: `detect(set, base, branch)` returns collisions and gaps with a recipe hint per kind. |
+| `unique_keys/glob.rs` | Path glob matching for unique-key sets. |
+| `unique_keys/mod.rs` | Unique-key collision detector module root and public API. |
+| `unique_keys/tests.rs` | Unit tests for the unique-key detector. |
+| `unique_keys_bootstrap/mod.rs` | Read-only bootstrap proposal of `unique_keys` sets for owner approval: `propose` and its rendering. |
+| `unique_keys_bootstrap/recognise.rs` | Recognises each migration tool from a repository listing and builds the proposed sets and recommendations. |
+| `unique_keys_bootstrap/scan.rs` | Read-only repository listing grouped by directory, skipping dependency and build folders. |
+| `unique_keys_bootstrap/tests.rs` | One sample project per tool, plus the read-only and false-positive tests of the bootstrap proposal. |
+| `unique_keys_recipes/mod.rs` | TODO: say what this file is responsible for. |
+| `unique_keys_recipes/plan.rs` | TODO: say what this file is responsible for. |
+| `unique_keys_recipes/run.rs` | TODO: say what this file is responsible for. |
+| `unique_keys_recipes/tests.rs` | TODO: say what this file is responsible for. |
 | `verify.rs` | Parent of `verify/`. The `verify` / `verify_status` tools: resolves the worktree and base, asks `verify_plan` for units, answers from the green cache (`verify_store`), queues the rest on `verify_exec` and hands back a ticket derived from `verify_runs`. |
 | `verify/batch.rs` | **Pure.** Which commits one post-merge gate covers: `decide` answers idle, mark-covered or start a batch from the target's tip, last green, last attempted and the first-parent commits since. No I/O; driven by `verify_postgate_worker`. |
 | `verify/bisect.rs` | **Pure.** Which merge of a red batch broke a group: a stepper over the first-parent merges since the last green; `next` asks for one sha or answers the verdict, `record` takes green, red or inconclusive. Runs and reverts nothing. |

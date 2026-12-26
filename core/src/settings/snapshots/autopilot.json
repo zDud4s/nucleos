@@ -113,12 +113,12 @@
           "type": "string"
         },
         "kind": {
-          "description": "`program`, or `builtin:<name>` (one of `KNOWN_BUILTIN_STEPS`).",
+          "description": "`program`, the only kind.",
           "type": "string"
         },
         "program": {
           "default": null,
-          "description": "`kind: program` only: a path relative to the repo root (run from the merged tree) or a\nbare command on PATH.",
+          "description": "A path relative to the repo root (run from the merged tree) or a\nbare command on PATH.",
           "type": [
             "string",
             "null"

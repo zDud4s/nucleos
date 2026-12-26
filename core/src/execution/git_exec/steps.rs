@@ -76,7 +76,7 @@ pub async fn run_integration_steps(
     let mut reports = Vec::with_capacity(steps.len());
 
     for step in steps {
-        let summary = run_one(run, step, git_timeout).await?;
+        let summary = run_one(run, step).await?;
 
         let deadline = fresh();
         let head = revision(run.integration, "HEAD", deadline).await?;
@@ -153,24 +153,7 @@ pub async fn run_integration_steps(
 }
 
 /// Runs one step and returns its output tail, or the terminal outcome when it did not succeed.
-async fn run_one(
-    run: &StepRun<'_>,
-    step: &IntegrationStep,
-    git_timeout: Duration,
-) -> Result<String, Outcome> {
-    if let Some(name) = step.kind.strip_prefix("builtin:") {
-        return run_builtin(name, run, &step.config, git_timeout)
-            .await
-            .map_err(|reason| Outcome::Failed {
-                reason: format!(
-                    "integration step `{}` failed ({reason}); nothing was published",
-                    step.id
-                ),
-                exit_code: None,
-                output_tail: String::new(),
-            });
-    }
-
+async fn run_one(run: &StepRun<'_>, step: &IntegrationStep) -> Result<String, Outcome> {
     let Some(program) = step.program.as_deref() else {
         return Err(Outcome::Failed {
             reason: format!(
@@ -225,19 +208,6 @@ async fn run_one(
             exit_code: ran.exit_code,
             output_tail: ran.tail,
         }),
-    }
-}
-
-/// The factory steps. An unknown name never runs as a no-op.
-async fn run_builtin(
-    name: &str,
-    run: &StepRun<'_>,
-    config: &serde_json::Value,
-    git_timeout: Duration,
-) -> Result<String, String> {
-    match name {
-        "renumber-sequence" => super::step_renumber::run(run, config, git_timeout).await,
-        _ => Err(format!("unknown builtin step `{name}`")),
     }
 }
 

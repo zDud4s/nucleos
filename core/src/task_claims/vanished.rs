@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
-use super::detect::colliding_numbers;
 use super::{Closer, Status, TaskRow, store};
 use crate::execution::git_exec;
 use crate::execution::land::{self, IntegrationBranch};
@@ -20,7 +19,7 @@ use crate::execution::land::{self, IntegrationBranch};
 /// The git time one ticket may take.
 const GIT_BUDGET: Duration = Duration::from_secs(10);
 
-/// Where the numbered migrations live, as `land::migration_gate` lists them.
+/// Where the numbered migrations of a `migration:` ticket live.
 const MIGRATIONS_DIR: &str = "core/migrations";
 
 /// The reason the subject of `row` is gone, or `None` when it is still there or cannot be told.
@@ -123,9 +122,11 @@ async fn collision_vanished(
     let branch = branch?;
     if git_exec::branch_exists(root, branch, deadline).await.ok()? {
         let on_branch = migration_names(root, branch, deadline).await?;
-        if colliding_numbers(&on_target, &on_branch)
-            .iter()
-            .any(|collision| collision.number == number)
+        // A file under the number that only one side has, while the target holds the number too.
+        if on_target.iter().any(|name| name.starts_with(&prefix))
+            && on_branch
+                .iter()
+                .any(|name| name.starts_with(&prefix) && !on_target.contains(name))
         {
             return None;
         }

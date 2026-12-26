@@ -190,20 +190,6 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
                             Ok(steps) => steps,
                             Err(outcome) => return outcome,
                         };
-                        // A tree's own feature branch renumbers a colliding migration here (one
-                        // predicate, shared with `migration_gate`); no pool leaves the steps as is.
-                        let steps = match self.pool.as_ref() {
-                            Some(pool) => {
-                                crate::execution::land::steps_for(
-                                    pool,
-                                    &request.project_id,
-                                    source.as_str(),
-                                    steps,
-                                )
-                                .await
-                            }
-                            None => steps,
-                        };
                         let mut step_reports: Vec<StepReport> = Vec::new();
                         let mut deadline = deadline;
                         // The map blob a combined step-and-map approval already covered.
@@ -303,6 +289,13 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
                         if lands_on_the_integration_branch(request, target)
                             && let Err(outcome) =
                                 refuse_unclaimed_files(project_root, &computed, deadline).await
+                        {
+                            return outcome;
+                        }
+                        // Every merge, catch-ups included, after the integration steps ran: a key
+                        // collision the target does not have stops it here.
+                        if let Err(outcome) =
+                            refuse_merge(project_root, &computed.old, &computed.new, deadline).await
                         {
                             return outcome;
                         }

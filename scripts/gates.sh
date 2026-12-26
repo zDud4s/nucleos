@@ -219,10 +219,10 @@ run() {
   # so every later heavy step would wait out its own queue timeout too. Exit 75 early instead.
   # One exception (NUCLEOS_GATE_NO_FAIL_FAST=1): `core: invariants` red on failing tests alone does not
   # skip `core: test`, so one gate reports the failures of both. A compile error still skips it.
-  # Another exception, whatever KEEP_GOING says: a red `test_wiring::migration_numbers` means a duplicate
-  # migration number, which makes every DB test panic, so a suite run would only burn the broker.
-  if [ "$label" = "core: test" ] && [ -n "${invariants_migrations_red:-}" ]; then
-    printf 'skip %s: core: invariants failed test_wiring::migration_numbers (duplicate migration number), so every DB test would fail\n' "$label"
+  # The declared unique keys collide (e.g. a duplicate migration version, which makes every DB test
+  # panic): under KEEP_GOING too the suite is not worth a broker slot.
+  if [ "$label" = "core: test" ] && [ -n "${unique_keys_red:-}" ]; then
+    printf 'skip %s: core: cheap check: unique keys failed (two files claim one key)\n' "$label"
     skipped="$skipped  $label"$'\n'
     return 0
   fi
@@ -336,7 +336,6 @@ run() {
             listed=$'\001'"failed:$failed_n"$'\n'
             if [ "$label" = "core: invariants" ] && ! grep -q 'could not compile' "$capture"; then
               invariants_tests_red=1
-              grep -q 'migration_numbers' "$captures/failed.$failed_n" && invariants_migrations_red=1
             fi
           fi ;;
       esac
@@ -371,9 +370,9 @@ run() {
 #                               `--max-fail=$NUCLEOS_GATE_MAX_FAIL` (default 50; `all` or `0` is
 #                               `--no-fail-fast`), libtest with `--no-fail-fast` (unset: nextest
 #                               `--max-fail=1`, libtest cargo's own fail-fast), `core: test` still
-#                               runs after `core: invariants` failed on tests (not on
-#                               `test_wiring::migration_numbers`), a PARTIAL (failed-first) pass is
-#                               re-run in full, and the summary names the failed tests.
+#                               runs after `core: invariants` failed on tests, a PARTIAL
+#                               (failed-first) pass is re-run in full, and the summary names the
+#                               failed tests.
 #   NUCLEOS_GATE_MAX_FAIL       the nextest failure cap under NO_FAIL_FAST (see above).
 #   NUCLEOS_GATE_SKIP_CLIPPY    `1` skips the `core: clippy` step. Only the verify executor sets it,
 #                               on a test unit whose check unit passed for the same tree
@@ -949,6 +948,89 @@ gate_holds_worktree() {
   esac
 }
 
+# The declared unique keys (`unique_keys` in .nucleos/workflow/project.json) over this checkout's
+# files: the generic detector of `core/src/unique_keys`, in Python so it answers before any cargo
+# step compiles. `graph` sets need the Rust parser and are left to the daemon's checks. A config
+# that cannot be read checks nothing.
+unique_keys_check() {
+  # unique_keys_check <python>
+  "$1" - <<'PY'
+import json, os, re, subprocess, sys
+
+
+def segment(pattern, text):
+    body = "".join("[^/]*" if c == "*" else "[^/]" if c == "?" else re.escape(c) for c in pattern)
+    return re.fullmatch(body, text) is not None
+
+
+def segments(pattern, parts):
+    if not pattern:
+        return not parts
+    if pattern[0] == "**":
+        return any(segments(pattern[1:], parts[skip:]) for skip in range(len(parts) + 1))
+    return bool(parts) and segment(pattern[0], parts[0]) and segments(pattern[1:], parts[1:])
+
+
+def covers(entry, path):
+    return any(segments(g.replace("\\", "/").removeprefix("./").split("/"), path.split("/"))
+               for g in entry["paths"])
+
+
+def recipe(entry):
+    if entry["kind"] == "timestamp":
+        return "timestamp ids: regenerate the id of the newer file with the tool's generator; nothing is renumbered"
+    if entry.get("tool", "unknown") == "unknown":
+        return "unknown tool: open a decision for the owner; nothing is renumbered"
+    return ("sequential: renumber only files never applied anywhere (not on the base branch, any tag "
+            "or a declared environment); otherwise open a decision")
+
+
+def collisions(entry, files):
+    numeric = entry["compare"] == "numeric"
+    by_key = {}
+    for path in files:
+        if covers(entry, path):
+            found = re.search(entry["key"], path.rsplit("/", 1)[-1])
+            if found and found.group(1) is not None:
+                key = found.group(1)
+                if numeric and key.isdigit():
+                    key = str(int(key))
+                by_key.setdefault(key, []).append(path)
+    out = []
+    if entry["kind"] == "sequential" and numeric:
+        numbers = sorted((int(k), v[0]) for k, v in by_key.items() if k.isdigit())
+        for (a, first), (b, second) in zip(numbers, numbers[1:]):
+            if b > a + 1:
+                missing = [str(n) for n in range(a + 1, b)] if b - a <= 100 else [f"{a + 1}..{b - 1}"]
+                out += [("key missing (gap)", n, [first, second]) for n in missing]
+    out += [("key repeated", k, v) for k, v in sorted(by_key.items()) if len(v) > 1]
+    return out
+
+
+try:
+    with open(".nucleos/workflow/project.json", encoding="utf-8") as handle:
+        declared = json.load(handle).get("unique_keys") or []
+    if not declared:
+        sys.exit(0)
+    listed = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        check=True, stdout=subprocess.PIPE,
+    ).stdout.decode("utf-8", "replace")
+    files = sorted({p for p in listed.split("\0") if p and os.path.isfile(p)})
+    red = []
+    for entry in declared:
+        if entry["kind"] != "graph":
+            red += [f"unique_keys `{entry['name']}`: {what} `{key}` in {', '.join(paths)}. "
+                    f"Recipe: {recipe(entry)}" for what, key, paths in collisions(entry, files)]
+except (OSError, ValueError, KeyError, TypeError, IndexError, re.error, subprocess.CalledProcessError) as error:
+    print(f"unique keys not checked: {error}")
+    sys.exit(0)
+for line in red:
+    print(line)
+sys.exit(1 if red else 0)
+PY
+}
+
 # Sourced rather than run: stop here, with the functions above defined and no gate started. That is
 # how scripts/test-gates-summary.py drives them with fake steps. They live in this file and not in
 # one it sources because the daemon's tamper check (`worktree_scripts` in core/src/gate.rs) compares
@@ -1089,11 +1171,15 @@ if [ "$target" = core ] || [ "$target" = all ]; then
     fi
   done
   if [ -n "$cheap_py" ]; then
+    # First of all: a key collision fails in seconds and nothing expensive starts.
+    run "core: cheap check: unique keys" . unique_keys_check "$cheap_py"
+    [ -n "$failures" ] && [ -z "${failures##*unique keys*}" ] && unique_keys_red=1
     run "core: cheap check: repo invariants" . "$cheap_py" scripts/check_invariants.py
     run "core: cheap check: comment history" . "$cheap_py" scripts/comment_history.py
     cheap_checks_done=1
     if [ -n "$failures" ] && [ "${NUCLEOS_GATE_KEEP_GOING:-0}" != 1 ]; then
       printf 'fail fast: cheap repo check red, so no cargo step starts\n' >&2
+      [ -z "${failures##*unique keys*}" ] && printf 'fail fast: unique keys\n' >&2
       [ -z "${failures##*invariants*}" ] && printf 'fail fast: repo invariants\n' >&2
       [ -z "${failures##*comment history*}" ] && printf 'fail fast: comment history\n' >&2
     fi

@@ -29,7 +29,7 @@ mod routes_still_used;
 #[path = "../tests/engine_names.rs"]
 mod engine_names;
 
-// No two migrations share a number (a silent merge of two branches breaks every DB test).
+// The legacy 4-digit migration numbering is frozen.
 #[cfg(test)]
 #[path = "../tests/migration_numbers.rs"]
 mod migration_numbers;

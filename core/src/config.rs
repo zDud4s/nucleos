@@ -254,8 +254,6 @@ pub struct JudgeConfig {
 
 /// How long one integration step may run when its `timeout_secs` is absent.
 pub const DEFAULT_STEP_TIMEOUT_SECS: u64 = 600;
-/// Names a `builtin:<name>` step may carry. The daemon knows nothing else.
-pub const KNOWN_BUILTIN_STEPS: &[&str] = &["renumber-sequence"];
 
 /// One step the VCS queue runs on the merged tree, after the merge and before the gate.
 /// Steps run in the order they are declared.
@@ -264,9 +262,9 @@ pub const KNOWN_BUILTIN_STEPS: &[&str] = &["renumber-sequence"];
 pub struct IntegrationStep {
     /// Stable id: names the step in the feed and in the `integrate:` commit.
     pub id: String,
-    /// `program`, or `builtin:<name>` (one of `KNOWN_BUILTIN_STEPS`).
+    /// `program`, the only kind.
     pub kind: String,
-    /// `kind: program` only: a path relative to the repo root (run from the merged tree) or a
+    /// A path relative to the repo root (run from the merged tree) or a
     /// bare command on PATH.
     #[serde(default)]
     pub program: Option<String>,
@@ -920,32 +918,19 @@ fn validate_integration_steps(steps: &[IntegrationStep]) -> std::io::Result<()> 
         if !seen.insert(step.id.as_str()) {
             return Err(invalid("the id is declared twice; ids must be unique"));
         }
-        if step.kind == "program" {
-            match step.program.as_deref() {
-                Some(program) if !program.trim().is_empty() => {
-                    if let Some(fault) = repo_relative_fault(program) {
-                        return Err(invalid(&format!("program: {fault}")));
-                    }
-                }
-                _ => return Err(invalid("kind: program needs a non-empty program:")),
-            }
-        } else if let Some(name) = step.kind.strip_prefix("builtin:") {
-            if !KNOWN_BUILTIN_STEPS.contains(&name) {
-                return Err(invalid(&format!(
-                    "unknown builtin `{name}`; known: {}",
-                    KNOWN_BUILTIN_STEPS.join(", ")
-                )));
-            }
-            if step.program.is_some() || !step.args.is_empty() {
-                return Err(invalid(
-                    "a builtin step takes no program: and no args:; its settings go in config:",
-                ));
-            }
-        } else {
+        if step.kind != "program" {
             return Err(invalid(&format!(
-                "unknown kind `{}`; use `program` or `builtin:<name>`",
+                "unknown kind `{}`; use `program`",
                 step.kind
             )));
+        }
+        match step.program.as_deref() {
+            Some(program) if !program.trim().is_empty() => {
+                if let Some(fault) = repo_relative_fault(program) {
+                    return Err(invalid(&format!("program: {fault}")));
+                }
+            }
+            _ => return Err(invalid("kind: program needs a non-empty program:")),
         }
         if let Some(config_file) = step.config_file.as_deref() {
             if config_file.trim().is_empty() {
@@ -3319,22 +3304,23 @@ resolve_effort: \"  \"
     }
 
     #[test]
-    fn a_program_step_and_a_builtin_step_parse_with_their_defaults() {
+    fn program_steps_parse_with_their_defaults() {
         let rules = parse_schedule_rules(
             "gate_command: x\n\
              integration_steps:\n\
              \x20 - id: fmt\n\
              \x20   kind: program\n\
              \x20   program: scripts/fmt.sh\n\
-             \x20 - id: renumber\n\
-             \x20   kind: builtin:renumber-sequence\n\
+             \x20 - id: tidy\n\
+             \x20   kind: program\n\
+             \x20   program: tidy\n\
              \x20   config:\n\
              \x20     dir: core/migrations\n\
-             \x20   config_file: .nucleos/renumber.json\n\
+             \x20   config_file: .nucleos/tidy.json\n\
              \x20   timeout_secs: 30\n",
         )
         .unwrap();
-        let [program, builtin] = rules.integration_steps.as_slice() else {
+        let [program, tidy] = rules.integration_steps.as_slice() else {
             panic!("two steps, got {:?}", rules.integration_steps);
         };
         assert_eq!(program.id, "fmt");
@@ -3346,19 +3332,11 @@ resolve_effort: \"  \"
         assert_eq!(program.timeout_secs, None);
         assert!(program.enabled, "a step is on unless it says otherwise");
 
-        assert_eq!(builtin.id, "renumber");
-        assert_eq!(builtin.kind, "builtin:renumber-sequence");
-        assert_eq!(builtin.program, None);
-        assert_eq!(
-            builtin.config,
-            serde_json::json!({ "dir": "core/migrations" })
-        );
-        assert_eq!(
-            builtin.config_file.as_deref(),
-            Some(".nucleos/renumber.json")
-        );
-        assert_eq!(builtin.timeout_secs, Some(30));
-        assert!(builtin.enabled);
+        assert_eq!(tidy.id, "tidy");
+        assert_eq!(tidy.config, serde_json::json!({ "dir": "core/migrations" }));
+        assert_eq!(tidy.config_file.as_deref(), Some(".nucleos/tidy.json"));
+        assert_eq!(tidy.timeout_secs, Some(30));
+        assert!(tidy.enabled);
         assert_eq!(DEFAULT_STEP_TIMEOUT_SECS, 600);
     }
 
@@ -3386,7 +3364,7 @@ resolve_effort: \"  \"
     }
 
     #[test]
-    fn a_builtin_step_with_an_unknown_name_is_refused() {
+    fn a_step_of_an_unknown_kind_is_refused() {
         let err = parse_schedule_rules(
             "integration_steps:\n  - id: s1\n    kind: builtin:no-such-step\n",
         )
@@ -3444,25 +3422,6 @@ resolve_effort: \"  \"
     }
 
     #[test]
-    fn a_builtin_step_that_names_a_program_is_refused() {
-        let with_program = parse_schedule_rules(
-            "integration_steps:\n  - id: s1\n    kind: builtin:renumber-sequence\n    program: fmt\n",
-        )
-        .unwrap_err();
-        assert_eq!(with_program.kind(), std::io::ErrorKind::InvalidData);
-        assert!(
-            with_program.to_string().contains("step `s1`"),
-            "{with_program}"
-        );
-
-        let with_args = parse_schedule_rules(
-            "integration_steps:\n  - id: s1\n    kind: builtin:renumber-sequence\n    args: [x]\n",
-        )
-        .unwrap_err();
-        assert_eq!(with_args.kind(), std::io::ErrorKind::InvalidData);
-    }
-
-    #[test]
     fn release_branch_is_absent_by_default_and_parses_when_set() {
         assert!(AutopilotRules::default().release_branch.is_none());
         assert_eq!(AutopilotRules::default().release_branch(), None);
@@ -3475,7 +3434,8 @@ resolve_effort: \"  \"
         let steps = "gate_command: x\n\
              integration_steps:\n\
              \x20 - id: on\n\
-             \x20   kind: builtin:renumber-sequence\n";
+             \x20   kind: program\n\
+             \x20   program: fmt\n";
         let without = parse_schedule_rules(steps).unwrap();
         assert!(without.merge_gate_required());
         let with = parse_schedule_rules(&format!("{steps}release_branch: master\n")).unwrap();
@@ -3582,7 +3542,8 @@ resolve_effort: \"  \"
              \x20   program: fmt\n\
              \x20   enabled: false\n\
              \x20 - id: on\n\
-             \x20   kind: builtin:renumber-sequence\n",
+             \x20   kind: program\n\
+             \x20   program: fmt\n",
         )
         .unwrap();
         assert!(!rules.gate_before_publish);

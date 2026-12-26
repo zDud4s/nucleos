@@ -82,6 +82,7 @@
 2 core/src/tree_job/open.rs
 1 core/src/tuner/materialize.rs
 1 core/src/tuner/materialize/tests.rs
+1 core/src/unique_keys_bootstrap/tests.rs
 1 core/src/verify/ide_box.rs
 2 core/src/verify/provision.rs
 2 core/src/workflows.rs

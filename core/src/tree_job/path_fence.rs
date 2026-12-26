@@ -16,6 +16,10 @@ use super::tests_manifest_append;
 const FEED_KIND: &str = "work_tree_auto_resolve";
 /// Migrations are numbered centrally: a leaf may add one anywhere in this directory.
 const MIGRATIONS_DIR: &str = "core/migrations/";
+/// Appended to the refusal that names `scripts/new-migration.py`, which an unattended run may not run.
+const UNATTENDED_FALLBACK: &str = "An unattended run is refused that script: there, create core/migrations/<id>_<name>.sql \
+    with the Write tool, where <id> is the output of `date -u +%Y%m%d%H%M%S` (never guessed, \
+    hand-typed or max+1) that no existing migration uses, and <name> is snake_case.";
 
 /// Branch `extra` keys of a fence refusal: its reason, the decision the owner was asked on (kept
 /// after the answer so a repeated refusal reuses it), and the head the refusal was made on.
@@ -78,7 +82,7 @@ pub(super) fn check_leaf_diff(
         reasons.push(format!(
             "it adds a migration whose number the parent already has: {}. Give it a fresh id: create it with python scripts/new-migration.py <name>. {}",
             duplicates.join(", "),
-            super::migration_precheck::UNATTENDED_FALLBACK
+            UNATTENDED_FALLBACK
         ));
     }
     if reasons.is_empty() {

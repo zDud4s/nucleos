@@ -14,12 +14,9 @@ use serde::Serialize;
 use crate::execution::vcs::{Branch, Op, Origin, ResolvedRepo};
 
 pub mod claim_gate;
-pub mod migration_gate;
-mod tree_migrations;
+mod tree_branch;
 
-pub(crate) use tree_migrations::{delete_refusal, is_tree_branch, steps_for};
-#[cfg(test)]
-pub(crate) use tree_migrations::{implicit_migration_step, seed_tree};
+pub(crate) use tree_branch::delete_refusal;
 
 /// The feed kind for a conflict resolution the agent could not produce, or that admission
 /// otherwise refused. Named so it reads as this module's own line among `vcs_request_finished` and
@@ -399,11 +396,6 @@ pub async fn submit_with(
     };
     if let claim_gate::Verdict::Refused(message) =
         claim_gate::check(pool, &landing, owner_override, deadline, chrono::Utc::now()).await
-    {
-        return Err(LandRefusal::Claimed(message));
-    }
-    if let claim_gate::Verdict::Refused(message) =
-        migration_gate::check(pool, &landing, deadline, chrono::Utc::now()).await
     {
         return Err(LandRefusal::Claimed(message));
     }

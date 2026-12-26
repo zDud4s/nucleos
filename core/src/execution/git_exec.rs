@@ -22,6 +22,7 @@ mod executor;
 #[cfg(any(test, feature = "testkit"))]
 mod fixture;
 mod green;
+mod key_gate;
 mod landed;
 mod map_claims;
 mod map_conflict;
@@ -33,7 +34,6 @@ mod resolution;
 mod squash;
 mod squash_subject;
 mod stale_locks;
-mod step_renumber;
 mod steps;
 mod transport;
 mod worktrees;
@@ -43,6 +43,8 @@ use self::clean_move::*;
 pub use self::compute::*;
 pub use self::executor::*;
 use self::green::*;
+pub(crate) use self::key_gate::refusal_against as key_refusal;
+use self::key_gate::refuse_merge;
 pub use self::landed::*;
 use self::map_claims::*;
 pub use self::map_conflict::*;
@@ -7001,8 +7003,6 @@ integration_steps:
         );
     }
 
-    // ---- The `renumber-sequence` builtin through the executor --------------------------------
-
     /// Writes `files` (path, contents) and commits them on `branch`, then goes back to `master`.
     fn commit_on(repo: &Path, branch: &str, files: &[(&str, &str)], message: &str) {
         let run = |args: &[&str]| {
@@ -7027,96 +7027,5 @@ integration_steps:
         run(&["add", "-A"]);
         run(&["commit", "--no-verify", "-m", message]);
         run(&["checkout", "master"]);
-    }
-
-    /// Rules with the factory renumber step over `core/migrations`, and a gate that always passes.
-    const RENUMBER_RULES: &str = "gate_command: git --version
-integration_steps:
-  - id: renumber
-    kind: builtin:renumber-sequence
-    config: { dir: core/migrations, pattern: \"{N:4}_*.sql\", references: [\"core/src/**/*.rs\", \"core/migrations/*.sql\"] }
-";
-
-    #[tokio::test]
-    async fn the_renumber_step_fixes_a_colliding_land_end_to_end() {
-        let _lock = crate::execution::worktree::test_env_lock();
-        let (_container, repo) = repo_with_a_branch_to_merge("nucleos-gitexec-renumber-");
-        let roots = space_free_tempdir("nucleos-gitexec-wt-");
-        let _env = WorktreeRootEnv::set(roots.path());
-        commit_on(
-            &repo,
-            "master",
-            &[
-                ("core/migrations/0001_a.sql", "-- a\n"),
-                ("core/migrations/0002_b.sql", "-- b\n"),
-            ],
-            "base migrations",
-        );
-        commit_on(
-            &repo,
-            "feat/x",
-            &[
-                ("core/migrations/0002_c.sql", "-- c\n"),
-                ("core/src/uses.rs", "const MIGRATION: &str = \"0002_c\";\n"),
-            ],
-            "branch migration",
-        );
-        write_autopilot_rules(RENUMBER_RULES);
-
-        let published = match land_ordinarily(&repo).await {
-            Outcome::Succeeded { sha, .. } => sha.expect("a merge names the commit it published"),
-            other => panic!("the renumbered land must succeed, got {other:?}"),
-        };
-
-        assert_eq!(sha_of(&repo, "master"), published);
-        let listing = git_stdout(
-            &repo,
-            &["ls-tree", "--name-only", "master:core/migrations/"],
-        );
-        let names: Vec<&str> = listing.lines().collect();
-        assert_eq!(
-            names,
-            ["0001_a.sql", "0002_b.sql", "0003_c.sql"],
-            "{listing}"
-        );
-        let reference = git_stdout(&repo, &["show", "master:core/src/uses.rs"]);
-        assert!(reference.contains("0003_c"), "{reference}");
-        assert!(!reference.contains("0002_c"), "{reference}");
-        assert!(
-            git_stdout(&repo, &["log", "-1", "--format=%B", "master"]).contains("Landed-Branch: "),
-            "the published tip is the landing commit"
-        );
-        let parents = git_stdout(&repo, &["rev-list", "--parents", "-n", "1", "master"]);
-        assert_eq!(
-            parents.split_whitespace().count(),
-            2,
-            "the merge and the integrate commit fold into one commit: {parents}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_renumber_step_with_a_bad_config_fails_the_land() {
-        let _lock = crate::execution::worktree::test_env_lock();
-        let (_container, repo) = repo_with_a_branch_to_merge("nucleos-gitexec-renumber-bad-");
-        let roots = space_free_tempdir("nucleos-gitexec-wt-");
-        let _env = WorktreeRootEnv::set(roots.path());
-        write_autopilot_rules(
-            "gate_command: git --version
-integration_steps:
-  - id: renumber
-    kind: builtin:renumber-sequence
-    config: {}
-",
-        );
-        let before = sha_of(&repo, "master");
-
-        match land_ordinarily(&repo).await {
-            Outcome::Failed { reason, .. } => {
-                assert!(reason.contains("renumber"), "{reason}");
-                assert!(reason.contains("nothing was published"), "{reason}");
-            }
-            other => panic!("a bad step config must fail the land, got {other:?}"),
-        }
-        assert_eq!(sha_of(&repo, "master"), before, "master moved");
     }
 }

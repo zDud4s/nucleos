@@ -86,7 +86,6 @@
   "core/src/execution/git_exec.rs": 1,
   "core/src/execution/git_exec/executor.rs": 1,
   "core/src/execution/git_exec/stale_locks.rs": 1,
-  "core/src/execution/git_exec/step_renumber.rs": 1,
   "core/src/execution/git_exec/transport.rs": 1,
   "core/src/execution/git_exec/worktrees.rs": 1,
   "core/src/execution/land.rs": 2,

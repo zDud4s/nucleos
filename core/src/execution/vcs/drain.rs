@@ -219,30 +219,17 @@ pub async fn drain_once(
     } else {
         Origin::Shell
     };
-    let mut held = crate::execution::land::claim_gate::refusal_for_op(
+    let held = crate::execution::land::claim_gate::refusal_for_op(
         pool,
         &claimed.project_id,
         std::path::Path::new(&claimed.project_root),
         &claimed.op,
         claimed.from_resolution,
-        queue_origin.clone(),
+        queue_origin,
         claimed.run_id,
         claimed.integration_branch.as_ref(),
     )
     .await;
-    if held.is_none() {
-        held = crate::execution::land::migration_gate::refusal_for_op(
-            pool,
-            &claimed.project_id,
-            std::path::Path::new(&claimed.project_root),
-            &claimed.op,
-            claimed.from_resolution,
-            queue_origin,
-            claimed.run_id,
-            claimed.integration_branch.as_ref(),
-        )
-        .await;
-    }
     let outcome = if let Some(reason) = held {
         Outcome::Failed {
             reason,

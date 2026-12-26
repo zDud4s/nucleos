@@ -21,7 +21,6 @@ pub mod autoclose;
 pub mod branch_gc;
 pub mod competence;
 pub mod dedup;
-pub mod detect;
 pub mod direct_write;
 pub mod keys;
 pub mod launch;

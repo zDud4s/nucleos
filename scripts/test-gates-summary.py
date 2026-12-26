@@ -718,11 +718,6 @@ def test_red_invariant_tests_do_not_skip_core_test_but_a_compile_error_does() ->
     assert status == 1 and "\nok   core: test\n" in output and "\nskip fake: later\n" in output, output[-2000:]
     status, output = drive_labelled([red, *after], no_fail_fast="")
     assert "\nskip core: test\n" in output, output[-2000:]
-    migrations = ("core: invariants", 100,
-                  nx("FAIL", "test_wiring::migration_numbers::migration_numbers_are_unique"))
-    status, output = drive_labelled([migrations, *after])
-    assert status == 1 and "\nskip core: test: " in output and "migration_numbers" in output, output[-2000:]
-    assert "\nok   core: test\n" not in output and "suite ran" not in output, output[-2000:]
     broken = ("core: invariants", 101, "error[E0432]: x\n" + COULD_NOT)
     status, output = drive_labelled([broken, *after])
     assert "\nskip core: test\n" in output, output[-2000:]
@@ -761,6 +756,47 @@ echo "after full=${NUCLEOS_HEAVY_FULL-unset}"
     assert (status, calls) == (0, 1) and "note core: test: PARTIAL pass" in output, output[-2000:]
 
 
+UNIQUE_KEY_SETS = ('{"unique_keys":[{"name":"migrations","paths":["core/migrations/*.sql"],'
+                   '"key":"^(\\\\d+)_","compare":"numeric","kind":"timestamp","tool":"sqlx"}]}')
+
+
+def test_a_key_collision_fails_first_and_the_suite_never_starts() -> None:
+    # The 0427/0428 case: two files took number 0428.
+    steps = f"""suite() {{ echo "suite ran"; }}
+run "core: cheap check: unique keys" . unique_keys_check "{Path(sys.executable).as_posix()}"
+[ -n "$failures" ] && unique_keys_red=1
+run "core: test" . suite
+"""
+    for keep_going in (False, True):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=work, check=True)
+            (work / ".gitignore").write_text("tmp/\ndev/\n")
+            (work / ".nucleos" / "workflow").mkdir(parents=True)
+            (work / ".nucleos" / "workflow" / "project.json").write_text(UNIQUE_KEY_SETS)
+            (work / "core" / "migrations").mkdir(parents=True)
+            for name in ("0427_a.sql", "0428_answer_check.sql", "0428_capacity_estimates.sql"):
+                (work / "core" / "migrations" / name).write_text("-- sql\n")
+            status, output = drive(steps, work, keep_going=keep_going)
+        assert status == 1, (status, output[-2000:])
+        for part in ("unique_keys `migrations`: key repeated `428` in ", "0428_answer_check.sql",
+                     "0428_capacity_estimates.sql", "Recipe: timestamp ids"):
+            assert part in output, (part, output[-2000:])
+        assert "suite ran" not in output and "skip core: test" in output, output[-2000:]
+
+
+def test_a_project_without_unique_keys_passes_the_check() -> None:
+    steps = f'run "core: cheap check: unique keys" . unique_keys_check "{Path(sys.executable).as_posix()}"'
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        (work / ".nucleos" / "workflow").mkdir(parents=True)
+        (work / ".nucleos" / "workflow" / "project.json").write_text('{"id": "x"}')
+        status, output = drive(steps, work)
+    assert status == 0, (status, output[-2000:])
+
+
+test_a_key_collision_fails_first_and_the_suite_never_starts()
+test_a_project_without_unique_keys_passes_the_check()
 test_the_variable_selects_fail_fast_with_and_without_nextest()
 test_failed_tests_are_grouped_by_file_else_by_module()
 test_other_runners_name_their_failed_tests_too()
