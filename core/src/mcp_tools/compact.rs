@@ -238,8 +238,16 @@ fn branch_entry(name: &str, branch: &Value, nodes: &[Value], deep: bool) -> Valu
                 .iter()
                 .any(|view| view.get("waiting_on_verify") == Some(&json!(true)))
         });
+    let turn_since = branch
+        .get("gate_turn_waiting_since")
+        .filter(|since| !since.is_null());
+    if let Some(since) = turn_since {
+        entry.insert("gate_turn_waiting_since".to_owned(), since.clone());
+    }
     if let Some(reason) = reason_of(branch) {
         entry.insert("reason".to_owned(), json!(reason));
+    } else if turn_since.is_some() {
+        entry.insert("reason".to_owned(), json!("waiting_gate_turn"));
     } else if waiting.is_some() {
         entry.insert("reason".to_owned(), json!("waiting_on_verify"));
     }
@@ -608,6 +616,36 @@ mod tests {
         let text = out.to_string();
         assert!(text.contains("waiting_on_verify"), "{text}");
         assert!(text.contains("Diff in a.rs"), "{text}");
+    }
+
+    #[test]
+    fn a_branch_waiting_for_a_gate_turn_says_so_and_since_when() {
+        let status = json!({"manifest": {"branches": {
+            "api": {
+                "state": "green", "gate_turn_waiting_since": 1700,
+                "gate_progress": [{"ticket": 9, "waiting_on_verify": true}],
+            },
+            "held": {
+                "state": "parked", "gate_turn_waiting_since": 1800,
+                "park": {"question": "which way?"},
+            },
+        }}, "nodes": []});
+
+        let out = summarize_tree(status, None);
+
+        let entry = |name: &str| {
+            out["branches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|branch| branch["branch"] == json!(name))
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(entry("api")["reason"], json!("waiting_gate_turn"));
+        assert_eq!(entry("api")["gate_turn_waiting_since"], json!(1700));
+        assert_eq!(entry("held")["reason"], json!("which way?"));
+        assert_eq!(entry("held")["gate_turn_waiting_since"], json!(1800));
     }
 
     fn big_tree() -> Value {

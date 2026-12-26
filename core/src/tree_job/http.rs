@@ -498,12 +498,13 @@ pub(super) async fn get_tree(
     super::stalled::refresh_gate_views(&state.pool, &job.manifest, &mut manifest)
         .await
         .map_err(|error| refuse(StatusCode::INTERNAL_SERVER_ERROR, error))?;
-    let nodes = crate::tree_job::nesting::describe_nodes(&state.pool, &job.manifest)
+    let mut nodes = crate::tree_job::nesting::describe_nodes(&state.pool, &job.manifest)
         .await
         .map_err(|error| refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     let ladder = super::ladder_view::ladder_view(&state.pool, &job.manifest)
         .await
         .map_err(|error| refuse(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    add_gate_waits(&job.id, &mut manifest, &mut nodes);
     let start_refusals = job
         .manifest
         .extra
@@ -547,6 +548,24 @@ pub(super) async fn get_tree(
         status["capacity"] = json!(capacity);
     }
     Ok(Json(status))
+}
+
+/// Marks each branch queued for a gate turn, in the answer only: the wait is never persisted.
+fn add_gate_waits(job_id: &str, manifest: &mut Value, nodes: &mut Value) {
+    const KEY: &str = "gate_turn_waiting_since";
+    let since = |branch: &str| super::gate_queue::waiting_since(job_id, branch);
+    if let Some(branches) = manifest["branches"].as_object_mut() {
+        for (name, branch) in branches {
+            if let Some(at) = since(name) {
+                branch[KEY] = json!(at);
+            }
+        }
+    }
+    for node in nodes.as_array_mut().into_iter().flatten() {
+        if let Some(at) = node["branch"].as_str().and_then(since) {
+            node[KEY] = json!(at);
+        }
+    }
 }
 
 // ----- POST /trees/{id}/abandon -----
@@ -3957,6 +3976,64 @@ mod tests {
         assert_eq!(park["last_run"]["status"], json!("failed"));
         assert_eq!(park["last_run"]["exit_code"], json!(137));
         assert_eq!(body["open_decisions"][0]["id"], json!("d-ended"));
+    }
+
+    #[tokio::test]
+    async fn get_tree_shows_since_when_a_branch_waits_for_a_gate_turn() {
+        use crate::tree_job::gate_queue::{self, Claim, GateClass};
+
+        // Its own id: the gate queue is one per process.
+        const WAITING_JOB: &str = "job-gate-wait";
+        let state = test_state().await;
+        let api = with_node(branch(BRANCH, "green", CORE, &[CODE_PATH], None), NODE);
+        seed_job(&state.pool, WAITING_JOB, "open", vec![api], &[]).await;
+        let uri = format!("/trees/{WAITING_JOB}");
+        let since = gate_queue::now_secs();
+        let hold = |job: &str, name: String, class| {
+            let claim = Claim {
+                key: (job.to_owned(), name),
+                class,
+                project: None,
+                since,
+            };
+            tokio::spawn(async move {
+                let _permit = gate_queue::acquire(claim).await;
+                std::future::pending::<()>().await;
+            })
+        };
+        // Far more holders than there are turns, all ranked above the waiter.
+        let holders: Vec<_> = (0..64)
+            .map(|i| hold("job-gate-holder", i.to_string(), GateClass::Conflict))
+            .collect();
+        tokio::task::yield_now().await;
+        let waiter = hold(WAITING_JOB, BRANCH.to_owned(), GateClass::Ticket);
+        while gate_queue::waiting_since(WAITING_JOB, BRANCH).is_none() {
+            tokio::task::yield_now().await;
+        }
+
+        let (status, body) = get(&app(&state), &uri).await;
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let expected = json!(since);
+        let entry = &body["manifest"]["branches"][BRANCH];
+        assert_eq!(entry["gate_turn_waiting_since"], expected);
+        assert_eq!(body["nodes"][0]["gate_turn_waiting_since"], expected);
+        let stored = loaded(&state.pool, WAITING_JOB).await;
+        assert!(
+            !stored.manifest.branches[BRANCH]
+                .extra
+                .contains_key("gate_turn_waiting_since")
+        );
+
+        waiter.abort();
+        let _ = waiter.await;
+        let (_, body) = get(&app(&state), &uri).await;
+        let entry = &body["manifest"]["branches"][BRANCH];
+        assert!(entry.get("gate_turn_waiting_since").is_none(), "{entry}");
+        assert!(body["nodes"][0].get("gate_turn_waiting_since").is_none());
+        for holder in holders {
+            holder.abort();
+        }
     }
 
     #[tokio::test]

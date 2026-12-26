@@ -78,6 +78,108 @@ fn ageing_lets_an_old_ticket_pass_a_fresh_owner_tree() {
     assert!(!granted(&mut owner));
 }
 
+fn ask(q: &mut Queue, n: &str, project: &str, since: u64) -> oneshot::Receiver<()> {
+    q.enqueue_as(
+        k(n),
+        GateClass::Owner,
+        Some(project.to_owned()),
+        since,
+        since,
+    )
+}
+
+#[test]
+fn a_reserved_turn_stays_open_while_others_saturate_the_rest() {
+    let mut q = Queue::new(3);
+    q.set_reserved(["b".to_owned()], 0);
+    let mut a: Vec<_> = (0..4)
+        .map(|i| ask(&mut q, &format!("a{i}"), "a", 0))
+        .collect();
+    assert_eq!(a.iter_mut().map(granted).filter(|g| *g).count(), 2);
+    let mut b = ask(&mut q, "b0", "b", 0);
+    assert!(granted(&mut b));
+    // B's second gate competes like anybody's; its reserve is one turn.
+    let mut b_again = ask(&mut q, "b1", "b", 0);
+    assert!(!granted(&mut b_again));
+    q.release_of(&Some("b".to_owned()), 1);
+    assert!(granted(&mut b_again), "the freed reserve is still B's");
+}
+
+#[test]
+fn reserves_never_take_every_turn() {
+    let mut q = Queue::new(3);
+    q.set_reserved(["d", "c", "b"].map(str::to_owned), 0);
+    // Only b and c, the lowest ids, hold a turn: one is left for a project with no reserve.
+    let mut a = ask(&mut q, "a", "a", 0);
+    assert!(granted(&mut a));
+    let mut d = ask(&mut q, "d", "d", 0);
+    assert!(!granted(&mut d));
+
+    let mut alone = Queue::new(1);
+    alone.set_reserved(["b".to_owned()], 0);
+    let mut only = ask(&mut alone, "a", "a", 0);
+    assert!(granted(&mut only));
+}
+
+#[test]
+fn a_re_queued_wait_keeps_its_age() {
+    let mut q = Queue::new(1);
+    let mut run = q.enqueue(k("run"), GateClass::Owner, 100);
+    assert!(granted(&mut run));
+    let mut newer = ask(&mut q, "newer", "a", 100);
+    let mut older = ask(&mut q, "older", "a", 50);
+    q.release(100);
+    assert!(granted(&mut older));
+    assert!(!granted(&mut newer));
+}
+
+fn claim(n: &str, project: &str) -> Claim {
+    Claim {
+        key: ("off-turn".to_owned(), n.to_owned()),
+        class: GateClass::Owner,
+        project: Some(project.to_owned()),
+        since: now_secs(),
+    }
+}
+
+#[tokio::test]
+async fn gates_waiting_on_their_tickets_do_not_hold_back_another_project() {
+    // Hang guard only: before the turn was given up, the last gate never started.
+    let guard = std::time::Duration::from_secs(60);
+    let (end_tickets, tickets) = tokio::sync::watch::channel(false);
+    let (submitted, mut submissions) = tokio::sync::mpsc::unbounded_channel();
+    let gates: Vec<_> = (0..DEFAULT_MAX_INFLIGHT)
+        .map(|i| {
+            let (mut tickets, submitted) = (tickets.clone(), submitted.clone());
+            tokio::spawn(with_turn(claim(&format!("a{i}"), "a"), async move {
+                off_turn(async {
+                    let _ = submitted.send(());
+                    let _ = tickets.wait_for(|ended| *ended).await;
+                })
+                .await;
+                retake_turn().await;
+            }))
+        })
+        .collect();
+    for _ in 0..DEFAULT_MAX_INFLIGHT {
+        tokio::time::timeout(guard, submissions.recv())
+            .await
+            .expect("A's gates submitted");
+    }
+
+    tokio::time::timeout(guard, with_turn(claim("b", "b"), async {}))
+        .await
+        .expect("B's gate got a turn while A's tickets ran");
+
+    end_tickets.send(true).unwrap();
+    for gate in gates {
+        tokio::time::timeout(guard, gate)
+            .await
+            .expect("A's gate took its turn back")
+            .unwrap();
+    }
+}
+
 #[test]
 fn a_dropped_waiter_takes_no_slot() {
     let mut q = Queue::new(1);

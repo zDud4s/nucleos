@@ -699,7 +699,8 @@ impl GateIo for VerifyIo<'_> {
     }
 
     async fn wait(&self, id: i64, wait: Duration) -> Result<Option<Ticket>, String> {
-        crate::verify::wait_ticket(self.pool, id, wait)
+        // Waiting on the ticket needs no gate turn: other branches submit meanwhile.
+        super::gate_queue::off_turn(crate::verify::wait_ticket(self.pool, id, wait))
             .await
             .map(|read| read.map(|(ticket, _)| ticket))
             .map_err(|e| e.to_string())
@@ -767,6 +768,7 @@ impl GateIo for VerifyIo<'_> {
     }
 
     async fn submit(&self, force: bool) -> Result<i64, String> {
+        super::gate_queue::retake_turn().await;
         // The leaf's own diff: against the fork point from its tree's feature branch, not against
         // master, so sibling leaves already merged do not widen the selection. `None` when git
         // cannot say.

@@ -1,9 +1,11 @@
-//! Admission of tree gates (spec gates-sob-carga §4.2, G2): at most `max_inflight` branches have a
-//! gate in progress; the rest wait here with no process alive, ordered by priority with ageing.
+//! Admission of tree gates (spec gates-sob-carga §4.2, G2): at most `max_inflight` branches hold a
+//! turn to build and submit a gate; the rest wait here with no process alive, ordered by priority
+//! with ageing. A gate waiting on its verify ticket holds no turn.
 
-use std::collections::HashSet;
-use std::sync::{Mutex as StdMutex, OnceLock};
-use std::time::Instant;
+use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
+use std::sync::{Mutex as StdMutex, MutexGuard, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::oneshot;
 
@@ -44,6 +46,8 @@ struct Waiter {
     id: u64,
     key: (String, String),
     class: GateClass,
+    project: Option<String>,
+    /// When the branch started waiting, unix seconds; kept across re-queues and restarts.
     since_secs: u64,
     wake: oneshot::Sender<()>,
 }
@@ -54,6 +58,10 @@ pub(super) struct Queue {
     inflight: usize,
     next_id: u64,
     waiting: Vec<Waiter>,
+    /// Projects with a turn of their own, at most `max - 1` of them.
+    reserved: BTreeSet<String>,
+    /// Turns held per project.
+    running: HashMap<Option<String>, usize>,
 }
 
 impl Queue {
@@ -63,6 +71,8 @@ impl Queue {
             inflight: 0,
             next_id: 0,
             waiting: Vec::new(),
+            reserved: BTreeSet::new(),
+            running: HashMap::new(),
         }
     }
 
@@ -72,11 +82,22 @@ impl Queue {
         w.class as i64 - aged
     }
 
-    /// Asks for a turn; the receiver fires when the gate may start (at once if a slot is free).
-    pub(super) fn enqueue(
+    /// Gives each of `projects` one turn the others cannot take, held even while it has nothing to
+    /// gate: a turn lasts only a submission, so an idle one costs little. Clamped like the verify
+    /// reserves (`capacity_reserve::compute`): by ascending project id, `max - 1` in total at most.
+    pub(super) fn set_reserved(&mut self, projects: impl IntoIterator<Item = String>, now: u64) {
+        let ordered: BTreeSet<String> = projects.into_iter().collect();
+        self.reserved = ordered.into_iter().take(self.max - 1).collect();
+        self.grant(now);
+    }
+
+    /// Asks for a turn; the receiver fires when the gate may start (at once if one is free).
+    pub(super) fn enqueue_as(
         &mut self,
         key: (String, String),
         class: GateClass,
+        project: Option<String>,
+        since_secs: u64,
         now: u64,
     ) -> oneshot::Receiver<()> {
         let (wake, rx) = oneshot::channel();
@@ -85,17 +106,36 @@ impl Queue {
             id: self.next_id,
             key,
             class,
-            since_secs: now,
+            project,
+            since_secs,
             wake,
         });
         self.grant(now);
         rx
     }
 
-    /// A gate ended: frees its slot and starts the best waiters.
-    pub(super) fn release(&mut self, now: u64) {
+    /// A turn of `project` ended: frees it and starts the best waiters.
+    pub(super) fn release_of(&mut self, project: &Option<String>, now: u64) {
         self.inflight = self.inflight.saturating_sub(1);
+        if let Some(held) = self.running.get_mut(project) {
+            *held = held.saturating_sub(1);
+        }
         self.grant(now);
+    }
+
+    #[cfg(test)]
+    pub(super) fn enqueue(
+        &mut self,
+        key: (String, String),
+        class: GateClass,
+        now: u64,
+    ) -> oneshot::Receiver<()> {
+        self.enqueue_as(key, class, None, now, now)
+    }
+
+    #[cfg(test)]
+    pub(super) fn release(&mut self, now: u64) {
+        self.release_of(&None, now);
     }
 
     /// Drops a waiter that went away before its turn.
@@ -103,19 +143,36 @@ impl Queue {
         self.waiting.retain(|w| &w.key != key);
     }
 
+    /// Whether a turn is free for `project` once the unused reserves of others are set aside.
+    fn eligible(&self, project: &Option<String>) -> bool {
+        let held_back = self
+            .reserved
+            .iter()
+            .filter(|r| project.as_ref() != Some(*r))
+            .filter(|r| {
+                self.running
+                    .get(&Some((*r).clone()))
+                    .is_none_or(|held| *held == 0)
+            })
+            .count();
+        self.inflight + held_back < self.max
+    }
+
     fn grant(&mut self, now: u64) {
-        while self.inflight < self.max && !self.waiting.is_empty() {
+        loop {
             let best = self
                 .waiting
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, w)| (Self::rank(w, now), w.id))
-                .map(|(i, _)| i)
-                .unwrap_or(0);
+                .filter(|(_, w)| self.eligible(&w.project))
+                .min_by_key(|(_, w)| (Self::rank(w, now), w.since_secs, w.id))
+                .map(|(i, _)| i);
+            let Some(best) = best else { return };
             let w = self.waiting.remove(best);
-            // A receiver dropped meanwhile does not take a slot.
+            // A receiver dropped meanwhile does not take a turn.
             if w.wake.send(()).is_ok() {
                 self.inflight += 1;
+                *self.running.entry(w.project).or_default() += 1;
             }
         }
     }
@@ -125,14 +182,17 @@ impl Queue {
         self.inflight
     }
 
-    pub(super) fn waiting_keys(&self) -> HashSet<(String, String)> {
+    #[cfg(test)]
+    pub(super) fn waiting_keys(&self) -> std::collections::HashSet<(String, String)> {
         self.waiting.iter().map(|w| w.key.clone()).collect()
     }
 }
 
-fn now_secs() -> u64 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_secs()
+/// Unix seconds, so a wait start persisted before a restart still compares.
+pub(super) fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn max_inflight() -> usize {
@@ -149,12 +209,17 @@ fn with<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
     f(&mut q.lock().unwrap_or_else(|p| p.into_inner()))
 }
 
-/// Holds a gate slot; frees it on drop.
-pub(super) struct GatePermit;
+/// Applies the projects that hold a reserved turn to the daemon's queue.
+pub(super) fn set_reserved(projects: impl IntoIterator<Item = String>) {
+    with(|q| q.set_reserved(projects, now_secs()));
+}
+
+/// Holds a gate turn; frees it on drop.
+pub(super) struct GatePermit(Option<String>);
 
 impl Drop for GatePermit {
     fn drop(&mut self) {
-        with(|q| q.release(now_secs()));
+        with(|q| q.release_of(&self.0, now_secs()));
     }
 }
 
@@ -169,22 +234,81 @@ impl Drop for WaitGuard {
     }
 }
 
-/// Waits for a turn. While it waits the branch is `waiting_gate`: no process exists for it.
-pub(super) async fn acquire(key: (String, String), class: GateClass) -> GatePermit {
-    let rx = with(|q| q.enqueue(key.clone(), class, now_secs()));
-    let mut guard = WaitGuard(key, true);
-    // The sender is only dropped by `cancel`, which this guard alone calls.
-    let _ = rx.await;
-    guard.1 = false;
-    GatePermit
+/// Who is asking for a turn, and since when (unix seconds).
+#[derive(Clone)]
+pub(super) struct Claim {
+    pub(super) key: (String, String),
+    pub(super) class: GateClass,
+    pub(super) project: Option<String>,
+    pub(super) since: u64,
 }
 
-/// Whether `(job, branch)` is waiting for its turn (state `waiting_gate`).
-#[allow(dead_code)]
-pub(super) fn is_waiting_gate(job: &str, branch: &str) -> bool {
+/// Waits for a turn. While it waits the branch is `waiting_gate`: no process exists for it.
+pub(super) async fn acquire(claim: Claim) -> GatePermit {
+    let Claim {
+        key,
+        class,
+        project,
+        since,
+    } = claim;
+    let mut rx = with(|q| q.enqueue_as(key.clone(), class, project.clone(), since, now_secs()));
+    let mut guard = WaitGuard(key, true);
+    if rx.try_recv().is_err() {
+        let (job, branch) = &guard.0;
+        tracing::info!(%job, %branch, "gate waiting for a turn");
+        // The sender is only dropped by `cancel`, which this guard alone calls.
+        let _ = rx.await;
+        let waited_secs = now_secs().saturating_sub(since);
+        tracing::info!(%job, %branch, waited_secs, "gate got its turn");
+    }
+    guard.1 = false;
+    GatePermit(project)
+}
+
+/// The turn of the gate running in this task, given up while it waits on a ticket.
+struct Turn {
+    claim: Claim,
+    permit: StdMutex<Option<GatePermit>>,
+}
+
+impl Turn {
+    fn slot(&self) -> MutexGuard<'_, Option<GatePermit>> {
+        self.permit.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+tokio::task_local! {
+    static TURN: Turn;
+}
+
+/// Runs a gate holding a turn, which `off_turn` and `retake_turn` inside it can move.
+pub(super) async fn with_turn<F: Future>(claim: Claim, gate: F) -> F::Output {
+    let permit = StdMutex::new(Some(acquire(claim.clone()).await));
+    TURN.scope(Turn { claim, permit }, gate).await
+}
+
+/// Runs `wait` without this task's turn. Outside `with_turn` it only runs `wait`.
+pub(super) async fn off_turn<F: Future>(wait: F) -> F::Output {
+    let held = TURN.try_with(|t| t.slot().take()).ok().flatten();
+    drop(held);
+    wait.await
+}
+
+/// Takes the turn back, at the original age, if `off_turn` gave it up.
+pub(super) async fn retake_turn() {
+    let missing = TURN.try_with(|t| t.slot().is_none().then(|| t.claim.clone()));
+    let Ok(Some(claim)) = missing else { return };
+    let permit = acquire(claim).await;
+    TURN.with(|t| *t.slot() = Some(permit));
+}
+
+/// Unix seconds since which `(job, branch)` has been waiting; `Some` only while queued for a turn.
+pub(super) fn waiting_since(job: &str, branch: &str) -> Option<i64> {
     with(|q| {
-        q.waiting_keys()
-            .contains(&(job.to_owned(), branch.to_owned()))
+        q.waiting
+            .iter()
+            .find(|w| w.key.0 == job && w.key.1 == branch)
+            .and_then(|w| i64::try_from(w.since_secs).ok())
     })
 }
 
