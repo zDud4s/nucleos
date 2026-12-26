@@ -378,6 +378,8 @@ async fn park_inner(
     crate::conductor::sweep::wake();
     journal_asked(pool, &decision).await;
     super::journal_facts::park(pool, node_id, &decision.id, question).await;
+    // Still under the job's lock: the parked branch's gate must not stay queued.
+    super::park_withdraw::sweep(pool, tree_id).await;
     Ok(decision)
 }
 

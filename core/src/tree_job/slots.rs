@@ -490,10 +490,10 @@ async fn node_has_live_run(pool: &sqlx::SqlitePool, node_id: &str) -> bool {
 }
 
 /// Whether any verify ticket the branch's gate holds exists, is not done yet and has a unit
-/// running: a ticket whose units are all still queued in the broker runs nothing, so it holds no
-/// slot (it may queue for hours and would fill the cap while nothing starts), and neither does one
-/// with nothing queued or running (its units vanished or were never planned), which no run would
-/// ever finish.
+/// really executing (`verify::broker_wait::holds_slot`): a ticket whose units only queue, in the
+/// executor or in the broker, runs nothing, so it holds no slot (it may queue for hours and would
+/// fill the cap while nothing starts), and neither does one with nothing queued or running (its
+/// units vanished or were never planned), which no run would ever finish.
 async fn gate_in_flight(pool: &sqlx::SqlitePool, branch: &Branch) -> bool {
     for key in super::gate::TICKET_KEYS {
         let Some(id) = branch
@@ -507,7 +507,7 @@ async fn gate_in_flight(pool: &sqlx::SqlitePool, branch: &Branch) -> bool {
         // Read-only: classifying would let a mere count inherit results.
         if let Ok(Some((ticket, _))) = crate::verify::read_ticket_with(pool, None, id, false).await
             && !ticket.done
-            && !ticket.progress.running.is_empty()
+            && crate::verify::broker_wait::holds_slot(pool, &ticket).await
         {
             return true;
         }

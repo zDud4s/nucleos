@@ -16,13 +16,14 @@
 
 use std::io::Write;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::gate_anomaly::Tracker;
 use crate::gate::Watch;
 use crate::resources::kinds::{Creator, Owner, OwnerKind, SiteKind, SiteSpec};
 use crate::resources::sites::ensure_dir;
+use crate::verify::broker_wait;
 
 /// Bounds of the window derived from history; the floor is also the window with no history.
 const WINDOW_FLOOR: Duration = Duration::from_secs(15 * 60);
@@ -95,6 +96,8 @@ struct State {
     logged: usize,
     /// The doomed-step rule (`gate_anomaly.rs`): it reads the same lines.
     anomaly: Tracker,
+    /// Told every line too: whether the current command waits in the broker.
+    command: Option<Arc<broker_wait::Command>>,
 }
 
 impl State {
@@ -115,6 +118,9 @@ impl State {
                 .then(|| now + WAIT_CREDIT);
             self.building = BUILDING.iter().any(|prefix| text.starts_with(prefix));
             self.anomaly.line(text, now);
+            if let Some(command) = &self.command {
+                command.line(text);
+            }
         }
         self.line.clear();
     }
@@ -156,6 +162,7 @@ impl StallWatch {
                 log,
                 logged: 0,
                 anomaly: Tracker::new(),
+                command: None,
             }),
         }
     }
@@ -163,6 +170,11 @@ impl StallWatch {
     /// Where `gates.sh` keeps the finished step logs, the baseline of the doomed-step rule.
     pub(super) fn set_gate_logs(&self, dir: std::path::PathBuf) {
         self.lock().anomaly.set_logs(dir);
+    }
+
+    /// Where the broker wait of this run is kept; it lives as long as the watch.
+    pub(super) fn set_command(&self, command: Arc<broker_wait::Command>) {
+        self.lock().command = Some(command);
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

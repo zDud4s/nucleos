@@ -856,6 +856,10 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
             .and_then(|root| stall::open_log(root, claimed.id, &argv, &claimed.worktree)),
         std::time::Instant::now(),
     ));
+    watch.set_command(crate::verify::broker_wait::track(
+        &claimed.worktree,
+        claimed.id,
+    ));
     // The finished logs of `gates.sh` are what a running step is compared with.
     watch.set_gate_logs(
         crate::tree_job::open::dev_home()

@@ -10,6 +10,7 @@
 pub mod batch;
 pub mod bisect;
 pub mod broker;
+pub mod broker_wait;
 pub mod cancel;
 pub mod doomed;
 pub mod exec;
