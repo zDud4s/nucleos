@@ -903,7 +903,9 @@ pub async fn hold(
     reason: &str,
     summary: &str,
 ) -> sqlx::Result<bool> {
-    let mut tx = pool.begin().await?;
+    // Queued on the write connection: a deferred `begin` on the shared pool waited for SQLite's lock
+    // holding a connection the readers needed.
+    let mut tx = crate::storage::begin_write(pool).await?;
     let done = sqlx::query(
         "INSERT INTO postgate_state (project_id, target, held_note) VALUES (?, ?, ?) \
          ON CONFLICT(project_id) DO UPDATE SET \

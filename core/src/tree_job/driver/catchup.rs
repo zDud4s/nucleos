@@ -12,6 +12,9 @@
 //! through the same queue. That merge failing (a conflict) leaves the feature branch untouched and
 //! the catch-up carries on without it; nothing is forced.
 //!
+//! A red whose build broke (a compile error or a clippy lint, and no failed test) is the branch's
+//! code to fix, not drift to merge away: it takes no catch-up and goes to the fix ladder.
+//!
 //! Each red also records the sorted ids of its failed tests. The same ids twice in a row, with the
 //! fix's diff touching none of those tests' files or modules, mean the fixes are not reaching the
 //! failure, so the owner is asked instead of spending another fix.
@@ -377,6 +380,12 @@ pub(super) async fn catch_up(
         set_extra(job, name, red_hold::SKIPPED_KEY, None);
         persist(pool, job).await?;
     }
+    // A merge already queued is still settled; only a new one is refused.
+    if job.manifest.branches.get(name).is_some_and(|b| {
+        b.state == "red" && build_red(b) && stored_request_id(b, BASE_REQUEST_KEY).is_none()
+    }) {
+        return Ok(Outcome::Proceed);
+    }
     if catch_up_feature(state, job, name).await? {
         return Ok(Outcome::Handled);
     }
@@ -510,6 +519,30 @@ async fn settle(
     }
 }
 
+/// True when the last red gate broke in the build: its output carries a rustc error or cargo's
+/// "could not compile" (which a denied clippy lint ends with too) and it names no failed test. Read
+/// from the gate entry itself: `FAILED_KEY` outlives a red of the build step.
+fn build_red(branch: &Branch) -> bool {
+    let Some(entry) = branch.gates.last() else {
+        return false;
+    };
+    if entry.get("verdict").and_then(Value::as_str) != Some("red") {
+        return false;
+    }
+    let no_failed_test = entry
+        .get("failed_tests")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    no_failed_test
+        && ["failures", "log_tail"]
+            .iter()
+            .filter_map(|key| entry.get(*key).and_then(Value::as_str))
+            .flat_map(str::lines)
+            .any(|line| {
+                line.contains("could not compile") || line.trim_start().starts_with("error[E")
+            })
+}
+
 /// The sorted failed test ids of the last red gate, empty when none were recorded.
 pub(super) fn signature_of(branch: &Branch) -> Vec<String> {
     let mut ids: Vec<String> = branch
@@ -570,7 +603,8 @@ pub(super) async fn repeated_red(
         return Ok(false);
     };
     let ids = signature_of(branch);
-    if ids.is_empty() {
+    // A build red ran no test: the ids on record are an earlier red's.
+    if ids.is_empty() || build_red(branch) {
         return Ok(false);
     }
     let Some(git_branch) = branch.git_branch.clone() else {

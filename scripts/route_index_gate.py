@@ -171,7 +171,8 @@ def _first_sentence(s):
 
 def _doc_of_fn(text, m):
     """First sentence of the `///` doc above the fn matched by m, or None."""
-    lines = text[: m.start()].split("\n")
+    # m.start() is a line start, so the split ends in a "" that is not a line above the fn.
+    lines = text[: m.start()].split("\n")[:-1]
     docs = []
     k = len(lines) - 1
     while k >= 0:
@@ -722,6 +723,25 @@ def _s8():
     committed = emit(scanned)
     problems, ok = diff(scanned, committed, exempt=[("GET", "/not-a-route")])
     assert not ok and any("/not-a-route" in p for p in problems), problems
+
+
+def _s9():
+    src = (
+        "/// Lists the widgets of\n"
+        "/// one project. Second sentence.\n"
+        "#[tracing::instrument]\n"
+        "#[allow(dead_code)]\n"
+        "pub(crate) async fn h1() {}\n"
+        "impl S {\n"
+        "    /// Drops a widget.\n"
+        "    #[inline]\n"
+        "    async fn h2() {}\n"
+        "}\n"
+        '.route("/p1", get(h1))\n.route("/p2", delete(h2))\n'
+    )
+    by = {e["path"]: e["purpose"] for e in scan_source(src)}
+    assert by.get("/p1") == "Lists the widgets of one project.", by
+    assert by.get("/p2") == "Drops a widget.", by
 
 
 def self_test():

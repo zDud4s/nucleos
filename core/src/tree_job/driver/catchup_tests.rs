@@ -85,6 +85,49 @@ async fn a_red_branch_behind_the_feature_branch_catches_up_instead_of_being_fixe
     );
 }
 
+/// A branch behind the feature branch whose build broke with `log_tail`: it is fixed with the
+/// compiler's output in the prompt, not merged. The test ids of an earlier red are still on record.
+async fn a_build_red_is_fixed(job: &str, log_tail: &str) {
+    let fx = Fixture::new().await;
+    commit_file(&fx.repo, "sibling.txt", "moved\n", "sibling work");
+    let mut branch = red_branch();
+    branch.gates = vec![json!({
+        "at": STAMP, "verdict": "red", "exit": 101,
+        "log_tail": log_tail, "failed_tests": [],
+    })];
+    seed(&fx, job, branch).await;
+    let gate = FakeGate::answering(vec![]);
+
+    fx.tick(job, &gate).await;
+
+    assert_eq!(fx.requests().await, 0, "no catch-up merge was queued");
+    assert_eq!(fx.launches(NODE, "fix-").await, 1, "a fix was started");
+    assert_eq!(fx.branch(job, "api").await.state, "fixing");
+    let prompt = fx.prompt_of(fx.current_run(NODE).await).await;
+    assert!(prompt.contains(log_tail), "{prompt}");
+}
+
+#[tokio::test]
+async fn a_test_only_compile_error_is_fixed_instead_of_caught_up() {
+    a_build_red_is_fixed(
+        "drv-build-red",
+        "error[E0308]: mismatched types\n  --> src/a.rs:9:5\n\
+         error: could not compile `nucleos-core` (lib test) due to 1 previous error",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_clippy_lint_is_fixed_instead_of_caught_up() {
+    a_build_red_is_fixed(
+        "drv-clippy-red",
+        "FAIL core: clippy\n  error: this `MutexGuard` is held across an await point\n  \
+         = note: `-D clippy::await-holding-lock` implied by `-D warnings`\n  \
+         error: could not compile `nucleos-core` (lib test) due to 1 previous error",
+    )
+    .await;
+}
+
 /// The same failed tests twice in a row, outside the diff of the fix between them, on a branch that
 /// is already caught up: the owner is asked and no further fix is launched.
 #[tokio::test]

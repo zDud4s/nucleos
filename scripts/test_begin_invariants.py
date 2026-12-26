@@ -53,7 +53,7 @@ class PlainBegin(unittest.TestCase):
             "core/src/channels/streaming.rs",
         ):
             self.assertNotIn(gone, counts)
-        self.assertEqual(counts["core/src/verify/postgate.rs"], 2)
+        self.assertEqual(counts["core/src/verify/postgate.rs"], 1)
 
 
 class RetriedWrites(unittest.TestCase):

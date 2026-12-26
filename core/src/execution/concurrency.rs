@@ -407,7 +407,7 @@ pub async fn release(pool: &SqlitePool, owner: Owner) -> sqlx::Result<()> {
     sqlx::query("DELETE FROM project_slots WHERE owner_kind = ? AND owner_id = ?")
         .bind(owner.kind())
         .bind(owner.id())
-        .execute(pool)
+        .execute(crate::storage::write_db(pool).pool())
         .await?;
     Ok(())
 }
@@ -454,10 +454,12 @@ pub async fn reconcile_orphaned_slots_at(
     now: chrono::DateTime<chrono::Utc>,
 ) -> sqlx::Result<u64> {
     // Safe to retry: one DELETE of what is orphaned at the moment it runs.
+    // On the write connection: a sweep waiting for SQLite's lock must not hold a shared one.
+    let writer = crate::storage::write_db(pool);
     let swept = crate::storage::retry_write(|| {
         sqlx::query(ORPHANED_SLOTS_SQL)
             .bind(crate::execution::wave::cutoff(now))
-            .execute(pool)
+            .execute(writer.pool())
     })
     .await?;
     Ok(swept.rows_affected())
@@ -646,6 +648,42 @@ mod tests {
 
     async fn test_pool() -> SqlitePool {
         crate::testdb::fresh_pool().await
+    }
+
+    /// The daemon's "pool timed out" reproduced: while another connection holds SQLite's write
+    /// lock, more background writers than the shared pool has connections must leave every one of
+    /// those connections free. Writing on the shared pool, they each held one while waiting for the
+    /// lock, and a plain read waited behind them.
+    #[tokio::test]
+    async fn writers_waiting_for_the_lock_hold_no_shared_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("contention.db");
+        let pool = crate::storage::open_split_for_test(&path, std::time::Duration::from_secs(60))
+            .await
+            .unwrap();
+        let other = crate::storage::open_background(&path).await.unwrap();
+        let lock = other.begin_with("BEGIN IMMEDIATE").await.unwrap();
+
+        let writers: Vec<_> = (0..i64::from(crate::storage::POOL_MAX_CONNECTIONS) + 4)
+            .map(|_| {
+                let pool = pool.clone();
+                tokio::spawn(async move { reconcile_orphaned_slots(&pool).await })
+            })
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+        let held = pool.size() as usize - pool.num_idle();
+        let read =
+            tokio::time::timeout(std::time::Duration::from_secs(2), slots_limit(&pool, "p")).await;
+
+        lock.rollback().await.unwrap();
+        for writer in writers {
+            writer.await.unwrap().unwrap();
+        }
+        assert_eq!(held, 0, "waiting writers hold shared connections");
+        read.expect("a read waited behind the writers").unwrap();
+        other.close().await;
+        crate::storage::close_pools(&pool).await;
     }
 
     /// A fresh install has room for a job and two of its items, with no setting

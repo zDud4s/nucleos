@@ -63,6 +63,9 @@ mod fresh_gate;
 mod fresh_gate_tests;
 mod red_hold;
 pub(super) mod red_streak;
+mod regate;
+#[cfg(test)]
+mod regate_tests;
 use conflict::{conflict_attempts, park_if_unclaimed};
 #[cfg(test)]
 mod blocked_base_tests;
@@ -444,7 +447,10 @@ async fn branch_step(
             Ok(())
         }
         "gating" => resync::held_step(state, job, name, parks).await,
-        "red" => red(state, job, name, parks).await,
+        "red" => match regate::on_new_head(state, job, name).await? {
+            true => Ok(()),
+            false => red(state, job, name, parks).await,
+        },
         "green" => merge(state, job, name, parks).await,
         _ => Ok(()),
     }

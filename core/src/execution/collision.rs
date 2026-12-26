@@ -441,7 +441,7 @@ async fn store(pool: &sqlx::SqlitePool, tree: &LiveTree, paths: &[String]) -> sq
     .bind(&tree.project_id)
     .bind(serde_json::to_string(paths).unwrap_or_else(|_| "[]".to_string()))
     .bind(chrono::Utc::now().to_rfc3339())
-    .execute(pool)
+    .execute(crate::storage::write_db(pool).pool())
     .await?;
     Ok(())
 }
@@ -452,7 +452,7 @@ pub async fn forget(pool: &sqlx::SqlitePool, owner_kind: &str, owner_id: i64) ->
     sqlx::query("DELETE FROM worktree_touched_paths WHERE owner_kind = ? AND owner_id = ?")
         .bind(owner_kind)
         .bind(owner_id)
-        .execute(pool)
+        .execute(crate::storage::write_db(pool).pool())
         .await?;
     Ok(())
 }

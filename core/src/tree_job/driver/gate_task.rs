@@ -7,7 +7,7 @@ use std::sync::{Mutex as StdMutex, OnceLock};
 use super::super::decisions;
 use super::super::gate_queue::{self, Claim, classify};
 use super::super::http::job_lock;
-use super::{AppState, GateFn, GateVerdict, NotMeasured};
+use super::{AppState, GateFn, GateVerdict, NotMeasured, regate};
 use crate::execution::capacity_reserve;
 
 /// `Branch.extra` key: unix seconds since the branch first asked for a turn, kept until a verdict
@@ -61,8 +61,13 @@ pub(super) fn spawn_gate(state: &AppState, gate: &GateFn, job_id: &str, branch: 
         // is `waiting_gate` and the gate future is not polled, so no bash/heavy.py is alive.
         set_reserved(&state).await;
         let claim = claim(&state, &job_id, &branch).await;
-        let verdict = gate_queue::with_turn(claim, gate(job_id.clone(), branch.clone())).await;
-        record_verdict(&state, &job_id, &branch, verdict).await;
+        // The head is read once the turn is held: it is the one the gate is about to measure.
+        let (head, verdict) = gate_queue::with_turn(claim, async {
+            let head = regate::head_to_measure(&state, &job_id, &branch).await;
+            (head, gate(job_id.clone(), branch.clone()).await)
+        })
+        .await;
+        record_verdict(&state, &job_id, &branch, head, verdict).await;
     });
 }
 
@@ -131,6 +136,7 @@ async fn record_verdict(
     state: &AppState,
     job_id: &str,
     branch: &str,
+    head: Option<String>,
     verdict: Result<GateVerdict, NotMeasured>,
 ) {
     if let Err(NotMeasured::Running(reason) | NotMeasured::Failed(reason)) = &verdict {
@@ -140,6 +146,9 @@ async fn record_verdict(
         let lock = job_lock(job_id);
         let _guard = lock.lock().await;
         let measured = verdict.is_ok();
+        if measured {
+            regate::remember(state, job_id, branch, head).await;
+        }
         let applied =
             crate::tree_job::retry::apply_gate_answer(&state.pool, job_id, branch, verdict).await;
         if measured && applied.is_ok() {

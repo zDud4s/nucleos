@@ -27,8 +27,8 @@ class RouteIndexGate(unittest.TestCase):
     def test_self_test_cases_pass(self):
         r = run_gate("--self-test")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        # Stale-route and missing-entry cases must be among those that ran.
-        for case in ("ok   s5", "ok   s6", "ok   s8"):
+        # Stale-route, missing-entry and doc-purpose cases must be among those that ran.
+        for case in ("ok   s5", "ok   s6", "ok   s8", "ok   s9"):
             self.assertIn(case, r.stdout)
 
     def test_committed_index_is_fresh(self):
