@@ -1362,7 +1362,10 @@ mod tests {
 
     /// A tree job over a real repository, and the id of its root node, the caller of the tool.
     async fn tree() -> (AppState, Router, String, Repo) {
-        let state = state().await;
+        tree_over(state().await).await
+    }
+
+    async fn tree_over(state: AppState) -> (AppState, Router, String, Repo) {
         let app = app(&state);
         let repo = Repo::new();
         let (_, created) = post(
@@ -1384,6 +1387,50 @@ mod tests {
             .expect("the tree route creates its root node")
             .to_owned();
         (state, app, caller, repo)
+    }
+
+    #[tokio::test]
+    async fn parallelism_observed_is_the_most_branches_ever_live_at_once() {
+        // Runs that outlast the test: a finished run stops counting as live.
+        let (state, runner) = crate::execution::runs::testkit::test_state_with_runner(
+            Some(Duration::from_secs(600)),
+            Duration::from_secs(900),
+        )
+        .await;
+        runner.canned.lock().unwrap().as_mut().unwrap().session_id = None;
+        let (state, app, caller, _repo) = tree_over(state).await;
+        let start = async |name: &str| {
+            let paths = format!("{name}/**");
+            let body = code_body(&caller, name, &format!("Build {name}"), &[&paths]);
+            let (status, answer) = post(&app, &uri(), body).await;
+            assert_eq!(status, StatusCode::OK, "{answer:?}");
+            assert_ne!(answer["queued"], json!(true), "{answer:?}");
+            job_of(&state).await.manifest.extra["parallelism_observed"].clone()
+        };
+
+        assert_eq!(start("one").await, 1);
+        assert_eq!(start("two").await, 2);
+
+        let mut job = job_of(&state).await;
+        for name in ["one", "two"] {
+            job.manifest.branches.get_mut(name).unwrap().state = "merged".to_owned();
+        }
+        crate::tree_job::store::update(&state.pool, &job)
+            .await
+            .unwrap();
+        assert_eq!(start("three").await, 2);
+
+        let request = Request::builder()
+            .uri(format!("/trees/{TREE}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let status: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status["parallelism_observed"], 2);
     }
 
     async fn count(state: &AppState, table: &str) -> i64 {

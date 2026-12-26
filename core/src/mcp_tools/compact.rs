@@ -337,6 +337,7 @@ pub fn summarize_tree(status: Value, node_id: Option<&str>) -> Value {
         "state",
         "capacity",
         "parallelism_possible",
+        "parallelism_observed",
         "created_at",
         "updated_at",
     ] {
@@ -630,6 +631,14 @@ mod tests {
             "nodes": [{"branch": "stuck", "kind": "leaf", "depth": 1}],
             "open_decisions": [], "start_refusals": [],
         })
+    }
+
+    #[test]
+    fn tree_summary_keeps_the_planned_and_the_observed_parallelism() {
+        let status = json!({"parallelism_possible": 3, "parallelism_observed": 2});
+        let out = summarize_tree(status, None);
+        assert_eq!(out["parallelism_possible"], 3);
+        assert_eq!(out["parallelism_observed"], 2);
     }
 
     #[test]

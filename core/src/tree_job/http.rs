@@ -538,6 +538,7 @@ pub(super) async fn get_tree(
         "pending_starts": crate::tree_job::start_log::pending_starts_view(&job.manifest),
         "advice": crate::tree_job::plan_shape::status_advice(&job.manifest),
         "parallelism_possible": job.manifest.extra.get("parallelism_possible"),
+        "parallelism_observed": job.manifest.extra.get("parallelism_observed"),
         "open_decisions": open_decisions,
         "ladder": ladder,
     });

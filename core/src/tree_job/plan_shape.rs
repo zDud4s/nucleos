@@ -20,6 +20,8 @@ const DEFAULT_CHAIN_ADVICE_MIN_BRANCHES: usize = 4;
 const WARNED_KEY: &str = "chain_advice_len";
 /// The most parts the plan ever allowed to run at once.
 const PARALLELISM_KEY: &str = "parallelism_possible";
+/// The most branches of this tree that were ever live at once.
+const OBSERVED_KEY: &str = "parallelism_observed";
 
 struct Part {
     paths: Vec<String>,
@@ -207,6 +209,17 @@ fn note_start(
     (advice, changed)
 }
 
+/// Keep `live` if it is the most seen; whether the manifest changed.
+fn note_observed(manifest: &mut Manifest, live: usize) -> bool {
+    let live = live as u64;
+    let stored = manifest.extra.get(OBSERVED_KEY).and_then(Value::as_u64);
+    if live <= stored.unwrap_or(0) {
+        return false;
+    }
+    manifest.extra.insert(OBSERVED_KEY.to_owned(), json!(live));
+    true
+}
+
 /// Every warning that holds for the plan as it stands, for the tree status.
 fn current_advice(manifest: &Manifest, min: usize, max_live: usize) -> Vec<String> {
     let parts = parts(manifest);
@@ -232,8 +245,8 @@ pub(super) fn status_advice(manifest: &Manifest) -> Vec<String> {
     current_advice(manifest, chain_min(&manifest.project_root), max_live)
 }
 
-/// After an accepted start: store what it did to the plan's shape and put `advice`, if any, in its
-/// answer. A failure here is logged and never fails the start.
+/// After an accepted start: store what it did to the plan's shape and to the observed live maximum,
+/// and put `advice`, if any, in its answer. A failure here is logged and never fails the start.
 pub(super) async fn advise_start(
     state: &AppState,
     job_id: &str,
@@ -253,8 +266,14 @@ pub(super) async fn advise_start(
     };
     let (_, max_live) = tree_limits(&job.manifest.project_root);
     let min = chain_min(&job.manifest.project_root);
-    let (advice, changed) = note_start(&mut job.manifest, name, min, max_live, speak);
-    if changed && let Err(error) = store::update(&state.pool, &job).await {
+    let (advice, shaped) = note_start(&mut job.manifest, name, min, max_live, speak);
+    // The direct start and the driver's replay of a pending one both end up here, with the run of
+    // the new branch already bound to its node.
+    let live = super::slots::consuming_leaves(&state.pool, &job.manifest).await;
+    let peaked = note_observed(&mut job.manifest, live);
+    if (shaped || peaked)
+        && let Err(error) = store::update(&state.pool, &job).await
+    {
         tracing::warn!(job = job_id, %error, "could not store the shape of the plan");
     }
     if !advice.is_empty()

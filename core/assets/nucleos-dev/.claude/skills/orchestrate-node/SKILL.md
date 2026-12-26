@@ -36,7 +36,9 @@ read `dispatch.md` or the `orchestrate*` skills to act on them. Routing and the 
    refuses the child (depth or width limit): then the best possible leaf, flagged as over budget.
 4. **Open each child** with `node_open` (`parent_id` = your node, `kind` orchestrator or leaf,
    `title`, `goal`, `owned_paths`, `budget_tokens`). Siblings that run concurrently own
-   **disjoint** paths; overlapping parts run in sequence, become one child, or are split deeper by file.
+   **disjoint** paths; a file two parts need goes to one child, or is split deeper by file.
+   Independent parts share the parent's base and start together. Make one part the `base` of another
+   only when the other imports or calls what it creates, and name the symbol.
 5. **Dispatch by pointer.** The child's prompt carries its node id, goal, owned paths and
    pointers to the spec, plan and files it needs. Never paste file contents or sibling output.
    An orchestrator child gets `packets/node.md`; a leaf goes through the normal `dispatch.md`
@@ -97,8 +99,8 @@ prompt block is the single source; if they differ, the prompt wins.
   with a sibling: then stop, fill `## Contract request` with what is missing and the options, and
   close with `Outcome: contract_request`. Use only contract ids that exist in the file.
 - **Ownership is by file.** Globs, never line ranges (ranges are reading hints only). Live leaves
-  own disjoint files; a file two pieces need goes to one piece, or to two successive waves. A new
-  file belongs to the piece that declares it.
+  own disjoint files; a shared file goes to one piece. If the pieces truly need each other, make one
+  the `base` of the other and say which symbol. A new file belongs to the piece that declares it.
 - **Only leaves edit, and only in their own files.** An orchestrator that touches a file is reverted
   and its node fails.
 - **No commit, no merge, no stash, no push; cargo only as follows.** A leaf runs only `cargo fmt -p <crate>` and `python scripts/check_invariants.py` before closing, via `python scripts/heavy.py --agent leaf-<node id> ...`. It fails open only when the check cannot run (broker/spawn/timeout/infra error); when `check_invariants.py` runs and reports a MODULE_MAP.md row missing or misplaced, or a file past its size ceiling, fix it before `node_close` (missing rows: `python scripts/fix_module_map.py`; size overrun: split the file, never raise the baseline silently) and re-run until clean. Never `cargo check`, `test`, `build`, `clippy` or `--workspace`. The rest is the gate's. With `autonomy.leaf_self_check: true` it may add one `cargo check -p <crate> --tests`. When you touched Go files, run `gofmt -l <dir>` and fix what it lists with Edit (the gate runs gofmt on sidecars; `gofmt -w` is refused by the classifier). Orchestrators run no cargo at all. List the exact commands you would have run
@@ -116,7 +118,8 @@ prompt block is the single source; if they differ, the prompt wins.
 | "I'll just fix this small part myself" | You have no Edit and no Bash; a part that needs editing is a leaf for `wf-executor`, and doing it here burns the orchestrator budget with no review. |
 | "I'll paste the child's output into the next prompt" | Pass pointers, never content; pasted output grows every context in the branch. |
 | "The file is big, so split it across children" | A big file read whole is not a reason to split; read with exact line ranges, and split only when the reading still exceeds `leaf_budget`. |
-| "The two parts touch the same files but run fine in parallel" | Concurrent siblings need disjoint `owned_paths`; the daemon refuses the overlap and a forced one corrupts the tree. Sequence them, merge them, or split deeper by file. |
+| "The two parts touch the same files but run fine in parallel" | Concurrent siblings need disjoint `owned_paths`; the daemon refuses the overlap and a forced one corrupts the tree. Give the shared file to one piece or split deeper by file; use a `base` only for a real import or call, naming the symbol. |
+| "Chain them to be safe" | Independent parts share the parent's base and start together; a `base` costs a full gate, review and merge of the first part before the second starts. Use it only when a part imports or calls what the base creates, naming the symbol. |
 | "I'll record the decisions in the handoff at the end" | Write through `node_update` as you decide; a node that dies before the end leaves no decisions. |
 | "A tool refused my command, so I'll close blocked" | Retry with another permitted shape first (Edit/Write, one command per call); close `blocked` only for a sibling's files, a shared contract change, a missing credential or resource, or a gate red from files outside your paths. |
 | "I'll read the child's handoff to be safe" | Read it only if the child closed `blocked` or `failed`; reading every handoff rebuilds the child's context in yours. |
@@ -124,6 +127,6 @@ prompt block is the single source; if they differ, the prompt wins.
 | "I'll run the tests to check my branch" | Only the controller verifies; outside a tree, you only when `subtree_verify` is true; a second test run is unmeasured and slows the tree. |
 | "The contract is silent, so I'll pick the signature and note it" | Inside your own files, do exactly that: pick the smallest reading and record it in Decisions. If the choice changes an interface shared with a sibling, a silent pick splits siblings onto different interfaces: close `contract_request` with the options. |
 | "My child needs one file outside my paths, close enough" | The daemon refuses a child outside your `owned_paths`; widen nothing, send a `contract_request` or split deeper so the file belongs to one piece. |
-| "I own lines 40-90 of that file, my sibling the rest" | Ownership is by file in a tree; ranges are reading hints. Give the file to one piece or run the two in successive waves. |
+| "I own lines 40-90 of that file, my sibling the rest" | Ownership is by file in a tree; ranges are reading hints. Give the file to one piece; if the pieces truly need each other, make one the `base` of the other and say which symbol. |
 | "`subtree_verify` is true, so I'll verify my branch" | In a tree only the controller gates; `tree.py gate` is the record, and a second run is unmeasured. |
 | "I'll commit so my work isn't lost" | You never commit, merge or stash; the controller makes the WIP commit after `record`. A commit in a leaf's worktree is a foreign write. |
