@@ -8,7 +8,8 @@
 //! - the broker run from the worktree's OWN `scripts/` (the form
 //!   `write_guards::heavy_wrapper_inner` refuses, because the run could have rewritten the
 //!   script), admitted only when the copy is byte-identical to the main checkout's. The invariant
-//!   checker and the module map fixer are safe-listed for every mode, in `approved_scripts`;
+//!   checker, the module map fixer and the migration creator are safe-listed for every mode, in
+//!   `approved_scripts`;
 //! - the route index gate, checking or with `--write`, bare or broker-wrapped, under the same
 //!   comparison;
 //! - a redirect whose target is a file the Write chain would accept;
@@ -98,7 +99,7 @@ pub(super) fn own_heavy_inner(segment: &str, cwd: Option<&Path>) -> Option<Strin
         return None;
     }
     // The broker may not wrap another workspace script: only the invariant checker, the route
-    // index gate and the module map fixer, each judged itself.
+    // index gate, the module map fixer and the migration creator, each judged itself.
     let wrapped = shell_words(inner);
     if let [program, script, ..] = wrapped.as_slice()
         && is_python(program)
@@ -130,8 +131,9 @@ pub(super) fn runs_own_script(segment: &str, cwd: Option<&Path>) -> bool {
             || is_tree_script_absent_from_main_checkout(&script, cwd)
             || runs_a_rewritten_route_index_gate(segment, cwd)
             // The plain trusted form was admitted before this is asked, so any line left naming
-            // the fixer is refused.
-            || names_own_script(segment, cwd, "fix_module_map.py"))
+            // the fixer or the migration creator is refused.
+            || names_own_script(segment, cwd, "fix_module_map.py")
+            || names_own_script(segment, cwd, "new-migration.py"))
 }
 
 /// Whether any word of the line is the worktree's `scripts/<name>`, wherever it stands.

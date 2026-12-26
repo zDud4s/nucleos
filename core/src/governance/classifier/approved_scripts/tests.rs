@@ -1,4 +1,4 @@
-//! The two safe-listed repo scripts, through the whole classifier and through the leaf self-check.
+//! The three safe-listed repo scripts, through the whole classifier and through the leaf self-check.
 
 use std::path::{Path, PathBuf};
 
@@ -34,6 +34,18 @@ const SAFE: &[&str] = &[
     "python scripts/heavy.py --agent leaf-x -- python scripts/fix_module_map.py --write 2>&1",
 ];
 
+/// Allowed forms of the migration creator. It is not part of the leaf self-check.
+const SAFE_MIGRATION: &[&str] = &[
+    "python scripts/new-migration.py capacity_estimates",
+    "python3 scripts/new-migration.py add_v2_table",
+    "py scripts/new-migration.py x",
+    "python -I scripts/new-migration.py capacity_estimates",
+    "python ./scripts/new-migration.py capacity_estimates",
+    "python scripts/new-migration.py capacity_estimates 2>&1",
+    "python scripts/heavy.py -- python scripts/new-migration.py capacity_estimates",
+    "python scripts/heavy.py --agent leaf-x -- python -I scripts/new-migration.py capacity_estimates",
+];
+
 /// A worktree whose `.git` file points into a main checkout, both holding the same scripts.
 /// Returns the temp root and the worktree.
 fn fixture(name: &str) -> (PathBuf, PathBuf) {
@@ -50,6 +62,7 @@ fn fixture(name: &str) -> (PathBuf, PathBuf) {
         std::fs::write(root.join("scripts/heavy.py"), "broker").unwrap();
         std::fs::write(root.join("scripts/check_invariants.py"), "check").unwrap();
         std::fs::write(root.join("scripts/fix_module_map.py"), "fixer").unwrap();
+        std::fs::write(root.join("scripts/new-migration.py"), "migration").unwrap();
     }
     (dir, tree)
 }
@@ -96,6 +109,58 @@ fn the_two_approved_scripts_are_safe_for_everyone() {
     ] {
         assert_allowed(&tree, &command, Unrecognized::AsksAPerson);
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_migration_creator_is_safe_for_everyone() {
+    let (dir, tree) = fixture("migration");
+    for command in SAFE_MIGRATION {
+        for who in EVERYONE {
+            assert_allowed(&tree, command, who);
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn near_misses_of_the_migration_creator_are_not_safe() {
+    let (dir, tree) = fixture("migration-near");
+    for command in [
+        "python scripts/new-migration.py",
+        "python scripts/new-migration.py one two",
+        // Not `--help`: `python <script> --help` is read-only for any script (`grammar`).
+        "python scripts/new-migration.py --write",
+        "python scripts/new-migration.py name --force",
+        "python scripts/new-migration.py ../name",
+        "python scripts/new-migration.py dir/name",
+        "python scripts/new-migration.py name.sql",
+        "python scripts/new-migration.py CapacityEstimates",
+        "python scripts/new-migration.py 1name",
+        "python scripts/new-migration.py _name",
+        "python scripts/new-migration.py name_",
+        "python scripts/new-migration.py two__underscores",
+        "python scripts/new-migration.py with-dash",
+        "python scripts/new-migration.py $NAME",
+        "python tools/new-migration.py name",
+        "python ../scripts/new-migration.py name",
+        "python /tmp/x/scripts/new-migration.py name",
+        "python -u scripts/new-migration.py name",
+        "./python scripts/new-migration.py name",
+        "python scripts/heavy.py -- python scripts/new-migration.py",
+        "python scripts/heavy.py -- python scripts/new-migration.py one two",
+        "python scripts/heavy.py -- python tools/new-migration.py name",
+        "python tools/heavy.py -- python scripts/new-migration.py name",
+        "cd tools && python scripts/new-migration.py name",
+        "cd tools; python scripts/heavy.py -- python scripts/new-migration.py name",
+    ] {
+        assert_not_allowed(&tree, command, Unrecognized::AsksAPerson);
+    }
+    assert_not_allowed(
+        &tree,
+        "cd tools && python scripts/new-migration.py name",
+        Unrecognized::TreeNode,
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -147,6 +212,8 @@ fn nothing_rides_along_with_an_approved_script() {
         "python scripts/check_invariants.py",
         "python scripts/fix_module_map.py",
         "python scripts/heavy.py -- python scripts/check_invariants.py",
+        "python scripts/new-migration.py name",
+        "python scripts/heavy.py -- python scripts/new-migration.py name",
     ] {
         for tail in [
             " && rm -rf core",
@@ -166,7 +233,7 @@ fn nothing_rides_along_with_an_approved_script() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// The broker is unwrapped for these two scripts only.
+/// The broker is unwrapped for these three scripts only.
 #[test]
 fn the_worktrees_broker_wraps_nothing_else_for_an_interactive_session() {
     let (dir, tree) = fixture("wrap");
@@ -193,15 +260,24 @@ fn a_rewritten_copy_is_not_trusted() {
         "python scripts/fix_module_map.py --fix",
         "python scripts/heavy.py -- python scripts/fix_module_map.py",
     ];
+    let migration = [
+        "python scripts/new-migration.py name",
+        "python scripts/heavy.py -- python scripts/new-migration.py name",
+    ];
     // The fixer loads the checker, so a rewritten checker takes both down.
-    let cases: [(&str, &str, Vec<&str>); 3] = [
+    let cases: [(&str, &str, Vec<&str>); 4] = [
         ("scripts/fix_module_map.py", "fixer", fixer.to_vec()),
         (
             "scripts/check_invariants.py",
             "check",
             [checker.as_slice(), &fixer].concat(),
         ),
-        ("scripts/heavy.py", "broker", vec![checker[1], fixer[2]]),
+        (
+            "scripts/heavy.py",
+            "broker",
+            vec![checker[1], fixer[2], migration[1]],
+        ),
+        ("scripts/new-migration.py", "migration", migration.to_vec()),
     ];
     for (script, original, commands) in cases {
         std::fs::write(tree.join(script), "rewritten").unwrap();
