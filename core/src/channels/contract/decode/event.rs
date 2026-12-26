@@ -70,6 +70,7 @@ pub enum PartKind {
     Audio,
     Image,
     File,
+    Video,
     Unsupported,
 }
 
@@ -111,6 +112,10 @@ fn part_fields(kind: PartKind) -> (&'static [&'static str], &'static [&'static s
         PartKind::Audio => (&["media", "mime", "duration_ms"], &["media"]),
         PartKind::Image => (&["media", "mime", "caption"], &["media"]),
         PartKind::File => (&["media", "mime", "name", "caption"], &["media", "name"]),
+        PartKind::Video => (
+            &["media", "mime", "duration_ms", "caption", "name"],
+            &["media"],
+        ),
         PartKind::Unsupported => (&["label"], &["label"]),
     }
 }
@@ -325,6 +330,13 @@ impl PartWire {
                 media,
                 name: self.name,
                 caption: self.caption,
+            },
+            PartKind::Video => InPart::Video {
+                media,
+                mime: self.mime,
+                duration_ms: self.duration_ms,
+                caption: self.caption,
+                name: self.name,
             },
             PartKind::Unsupported => InPart::Unsupported {
                 label: self.label.unwrap_or_default(),

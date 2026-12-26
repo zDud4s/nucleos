@@ -112,6 +112,22 @@ func TestMediaUploadSendsRawBytesWithBareMIME(t *testing.T) {
 	}
 }
 
+func TestMediaUploadAcceptsVideoMIMEs(t *testing.T) {
+	var gotCT string
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		gotCT = r.Header.Get("Content-Type")
+		w.Write([]byte(`{"media_id":"m_30"}`))
+	})
+	for _, mime := range []string{"video/mp4", "video/webm", "video/quicktime"} {
+		if _, err := c.UploadMedia(context.Background(), mime, strings.NewReader("x")); err != nil {
+			t.Fatal(err)
+		}
+		if gotCT != mime {
+			t.Errorf("content type = %q, want %q", gotCT, mime)
+		}
+	}
+}
+
 func TestMediaUploadBadIDIsFatal(t *testing.T) {
 	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"media_id":"17"}`)) })
 	if _, err := c.UploadMedia(context.Background(), "image/png", strings.NewReader("x")); !errors.Is(err, ErrFatal) {

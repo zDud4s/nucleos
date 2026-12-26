@@ -205,13 +205,10 @@ func TestInboundGroupNoTopic(t *testing.T) {
 
 func TestInboundUnsupportedLabels(t *testing.T) {
 	cases := map[string]func(m *telegram.Message){
-		"sticker":    func(m *telegram.Message) { m.Sticker = &telegram.Sticker{} },
-		"video":      func(m *telegram.Message) { m.Video = &telegram.Video{} },
-		"video_note": func(m *telegram.Message) { m.VideoNote = &telegram.VideoNote{} },
-		"animation":  func(m *telegram.Message) { m.Animation = &telegram.Animation{} },
-		"contact":    func(m *telegram.Message) { m.Contact = &telegram.Contact{} },
-		"location":   func(m *telegram.Message) { m.Location = &telegram.Location{} },
-		"poll":       func(m *telegram.Message) { m.Poll = &telegram.Poll{} },
+		"sticker":  func(m *telegram.Message) { m.Sticker = &telegram.Sticker{} },
+		"contact":  func(m *telegram.Message) { m.Contact = &telegram.Contact{} },
+		"location": func(m *telegram.Message) { m.Location = &telegram.Location{} },
+		"poll":     func(m *telegram.Message) { m.Poll = &telegram.Poll{} },
 	}
 	for label, set := range cases {
 		u := privateText(1, 2, "")
@@ -226,6 +223,30 @@ func TestInboundUnsupportedLabels(t *testing.T) {
 		}
 		if err := got.Validate(); err != nil {
 			t.Fatalf("%s: Validate: %v", label, err)
+		}
+	}
+}
+
+// Video, video note and animation are media for AttachMedia, and their caption rides on the part.
+func TestInboundVideoNeedsMedia(t *testing.T) {
+	cases := map[string]func(m *telegram.Message){
+		"video":      func(m *telegram.Message) { m.Video = &telegram.Video{FileID: "v"} },
+		"video_note": func(m *telegram.Message) { m.VideoNote = &telegram.VideoNote{FileID: "v"} },
+		"animation": func(m *telegram.Message) {
+			m.Animation = &telegram.Animation{FileID: "v"}
+			m.Document = &telegram.Document{FileID: "v"}
+		},
+	}
+	for name, set := range cases {
+		u := privateText(1, 2, "")
+		set(u.Message)
+		u.Message.Caption = "look"
+		got, needsMedia, ok := Inbound(u)
+		if !ok || !needsMedia {
+			t.Fatalf("%s: ok=%v needsMedia=%v", name, ok, needsMedia)
+		}
+		if len(got.Message.Parts) != 0 {
+			t.Fatalf("%s: parts = %+v, want none", name, got.Message.Parts)
 		}
 	}
 }

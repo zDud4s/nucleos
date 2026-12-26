@@ -37,6 +37,7 @@ const (
 	PartAudio       PartType = "audio"
 	PartImage       PartType = "image"
 	PartFile        PartType = "file"
+	PartVideo       PartType = "video"
 	PartUnsupported PartType = "unsupported"
 )
 
@@ -48,7 +49,7 @@ func (t *PartType) UnmarshalJSON(b []byte) error {
 		return err
 	}
 	switch PartType(s) {
-	case PartText, PartAudio, PartImage, PartFile, PartUnsupported:
+	case PartText, PartAudio, PartImage, PartFile, PartVideo, PartUnsupported:
 		*t = PartType(s)
 		return nil
 	}
@@ -260,7 +261,7 @@ func (p *InPart) validate(at string) *Error {
 		}
 		return forbid(text, media, mime, dur, caption, name)
 	}
-	// audio, image and file reference a media upload.
+	// audio, image, file and video reference a media upload.
 	if err := forbid(text, label); err != nil {
 		return err
 	}
@@ -273,10 +274,17 @@ func (p *InPart) validate(at string) *Error {
 	if p.Mime != nil && !mimeRe.MatchString(*p.Mime) {
 		return errGrammar(at + "/mime")
 	}
-	if *p.Type != PartAudio {
+	if *p.Type != PartAudio && *p.Type != PartVideo {
 		if err := forbid(dur); err != nil {
 			return err
 		}
+	}
+	// A video's name is optional, unlike a file's.
+	if *p.Type == PartVideo {
+		if p.Name != nil {
+			return checkRef(*p.Name, at+"/name")
+		}
+		return nil
 	}
 	if *p.Type == PartFile {
 		if p.Name == nil {

@@ -161,6 +161,25 @@ var conformEvents = map[string]func(t *testing.T) contract.Event{
 		}
 		return ev
 	},
+	"events/message-video.json": func(t *testing.T) contract.Event {
+		msg := &telegram.Message{
+			MessageID: 13,
+			Chat:      telegram.Chat{ID: -100777, Type: "group"},
+			From:      &telegram.User{ID: 4242, FirstName: "Sam"},
+			Date:      time.Date(2026, 10, 19, 9, 32, 0, 0, time.UTC).Unix(),
+			Video:     &telegram.Video{FileID: "v", Duration: 4, FileName: "clip.mp4", MimeType: "video/mp4"},
+			Caption:   "look",
+		}
+		ev, needsMedia, ok := Inbound(telegram.Update{UpdateID: 88126, Message: msg})
+		if !ok || !needsMedia {
+			t.Fatalf("ok=%v needsMedia=%v", ok, needsMedia)
+		}
+		bot := &fakeBot{files: map[string][]byte{"v": {1}}}
+		if err := AttachMedia(context.Background(), &ev, msg, bot, &fakeUploader{next: 29}); err != nil {
+			t.Fatal(err)
+		}
+		return ev
+	},
 	"events/message-full.json": func(t *testing.T) contract.Event {
 		msg := &telegram.Message{
 			MessageID:       991,
@@ -203,6 +222,23 @@ func TestConformanceGroupImageMatchesFixture(t *testing.T) {
 	// The fixture gives the image a mime that message-full's image lacks; the adapter sends none.
 	parts := append([]contract.InPart(nil), want.Message.Parts...)
 	parts[0].Mime = nil
+	m := *want.Message
+	m.Parts = parts
+	want.Message = &m
+	if !reflect.DeepEqual(got, want) {
+		gj, _ := json.MarshalIndent(got, "", " ")
+		wj, _ := json.MarshalIndent(want, "", " ")
+		t.Fatalf("event differs:\n got %s\nwant %s", gj, wj)
+	}
+}
+
+func TestConformanceVideoMatchesFixture(t *testing.T) {
+	got := conformEvents["events/message-video.json"](t)
+	want := utcAt(t, eventFixture(t, "message-video"))
+	// The fixture's 4200 ms video is 4 whole seconds on the Telegram wire.
+	parts := append([]contract.InPart(nil), want.Message.Parts...)
+	ms := uint64(4000)
+	parts[0].DurationMS = &ms
 	m := *want.Message
 	m.Parts = parts
 	want.Message = &m

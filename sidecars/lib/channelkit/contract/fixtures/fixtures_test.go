@@ -35,14 +35,14 @@ func TestIndexLoads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Index(): %v", err)
 	}
-	if idx.ContractVersion != "1.2.0" {
-		t.Errorf("contract_version = %q, want 1.2.0", idx.ContractVersion)
+	if idx.ContractVersion != "1.3.0" {
+		t.Errorf("contract_version = %q, want 1.3.0", idx.ContractVersion)
 	}
-	if got := len(idx.Fixtures); got != 132 {
-		t.Errorf("fixtures = %d, want 132", got)
+	if got := len(idx.Fixtures); got != 134 {
+		t.Errorf("fixtures = %d, want 134", got)
 	}
-	if got := len(idx.Tags); got != 31 {
-		t.Errorf("tags = %d, want 31", got)
+	if got := len(idx.Tags); got != 32 {
+		t.Errorf("tags = %d, want 32", got)
 	}
 }
 

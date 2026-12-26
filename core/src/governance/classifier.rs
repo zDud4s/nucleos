@@ -3418,6 +3418,33 @@ mod tests {
         );
     }
 
+    /// `video.yaml` names the programs the daemon spawns when a video arrives.
+    #[test]
+    fn video_yaml_is_self_governing() {
+        let cwd = Some(Path::new(r"C:\work\repo"));
+        let absolute = json!({"file_path": "C:/Users/me/.nucleos/video.yaml"});
+        for tool in ["Edit", "Write"] {
+            for path in [".nucleos/video.yaml", "~/.nucleos/video.yaml"] {
+                assert_classification(
+                    classify(tool, &json!({"file_path": path}), cwd),
+                    "pending_approval",
+                    "self-governing-file",
+                );
+            }
+            // Spelled out in full it is outside the workspace, which is refused outright.
+            assert_eq!(
+                classify(tool, &absolute, cwd).decision.decision,
+                "deny",
+                "{tool}"
+            );
+            assert_classification(
+                classify(tool, &absolute, None),
+                "pending_approval",
+                "self-governing-file",
+            );
+        }
+    }
+
     /// `voice.yaml` holds `stt_command`, which the daemon spawns on a hotkey: a planted command runs
     /// outside any tool call the classifier sees, so the write itself must need approval.
     #[test]

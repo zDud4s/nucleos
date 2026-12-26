@@ -12,8 +12,9 @@ import (
 
 // Inbound translates a Telegram update into a contract event.
 //
-// needsMedia is true when the message carries media (voice, photo, document, audio) that the caller
-// must attach with AttachMedia before posting; the returned event then holds only the text parts.
+// needsMedia is true when the message carries media (voice, photo, document, audio, video, video note,
+// animation) that the caller must attach with AttachMedia before posting; the returned event then
+// holds only the text parts.
 // ok is false when the update must be dropped: no message, no usable sender (fail shut, like v1), or
 // neither text nor media nor an unsupported part to report.
 func Inbound(update telegram.Update) (ev contract.Event, needsMedia bool, ok bool) {
@@ -116,21 +117,31 @@ func messageTime(msg *telegram.Message) *string {
 }
 
 // messageText is the text of a message, or its caption when the caption has no part of its own to ride
-// on. The contract gives image and file a caption field, so on a photo or a document AttachMedia puts
-// the caption there and it is not repeated as text; a voice note, an audio file or a message the
-// contract only reports as unsupported has no such field, and its caption is its text.
+// on. The contract gives image, file and video a caption field, so on a photo, a document or a video
+// AttachMedia puts the caption there and it is not repeated as text; a voice note, an audio file or a
+// message the contract only reports as unsupported has no such field, and its caption is its text.
 func messageText(msg *telegram.Message) string {
 	if msg.Text != "" {
 		return msg.Text
 	}
-	if len(msg.Photo) > 0 || msg.Document != nil {
+	if captionRidesOnMedia(msg) {
 		return ""
 	}
 	return msg.Caption
 }
 
+// captionRidesOnMedia reports that the message has media whose part has a caption field.
+func captionRidesOnMedia(msg *telegram.Message) bool {
+	return len(msg.Photo) > 0 || msg.Document != nil || hasVideo(msg)
+}
+
+// hasVideo reports that the message carries something the contract's video part covers.
+func hasVideo(msg *telegram.Message) bool {
+	return msg.Video != nil || msg.VideoNote != nil || msg.Animation != nil
+}
+
 func hasMedia(msg *telegram.Message) bool {
-	return msg.Voice != nil || msg.Document != nil || len(msg.Photo) > 0 || msg.Audio != nil
+	return msg.Voice != nil || msg.Document != nil || len(msg.Photo) > 0 || msg.Audio != nil || hasVideo(msg)
 }
 
 // unsupportedLabel names the first thing in the message the contract has no part for, or "".
@@ -138,12 +149,6 @@ func unsupportedLabel(msg *telegram.Message) string {
 	switch {
 	case msg.Sticker != nil:
 		return "sticker"
-	case msg.Video != nil:
-		return "video"
-	case msg.VideoNote != nil:
-		return "video_note"
-	case msg.Animation != nil:
-		return "animation"
 	case msg.Contact != nil:
 		return "contact"
 	case msg.Location != nil:

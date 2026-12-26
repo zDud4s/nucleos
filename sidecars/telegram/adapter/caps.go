@@ -7,8 +7,8 @@ import "nucleoschannelkit/contract"
 const maxText = 4096
 
 // Capabilities is what the Telegram adapter declares in its hello. It must equal
-// the shared fixture hello/telegram-full.json by value, plus Topics, which that
-// fixture (written against an older minor) does not carry.
+// the shared fixture hello/telegram-full.json by value, plus Topics and inbound
+// video, which that fixture (written against an older minor) does not carry.
 func Capabilities() contract.Capabilities {
 	m := maxText
 	return contract.Capabilities{
@@ -19,7 +19,7 @@ func Capabilities() contract.Capabilities {
 		ReplyTo:  true,
 		Topics:   true,
 		MaxText:  &m,
-		MediaIn:  []contract.MediaKind{contract.MediaAudio, contract.MediaImage, contract.MediaFile},
+		MediaIn:  []contract.MediaKind{contract.MediaAudio, contract.MediaImage, contract.MediaFile, contract.MediaVideo},
 		MediaOut: []contract.MediaKind{contract.MediaImage, contract.MediaFile, contract.MediaAudio},
 	}
 }

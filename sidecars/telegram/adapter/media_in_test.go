@@ -450,7 +450,7 @@ func assertUnsupported(t *testing.T, ev contract.Event, label string) {
 	var found bool
 	for _, p := range ev.Message.Parts {
 		switch *p.Type {
-		case contract.PartAudio, contract.PartImage, contract.PartFile:
+		case contract.PartAudio, contract.PartImage, contract.PartFile, contract.PartVideo:
 			t.Fatalf("a failed media part leaked into the event: %+v", p)
 		case contract.PartUnsupported:
 			if *p.Label == label {
@@ -462,6 +462,111 @@ func assertUnsupported(t *testing.T, ev contract.Event, label string) {
 		t.Fatalf("no unsupported part labelled %q in %+v", label, ev.Message.Parts)
 	}
 	assertDecodes(t, ev)
+}
+
+func TestMediaInVideo(t *testing.T) {
+	msg := mediaMsg()
+	msg.Video = &telegram.Video{FileID: "v", Duration: 4, FileName: "clip.mov", MimeType: "video/quicktime", FileSize: 3}
+	msg.Caption = "look"
+	ev := baseEvent(t, msg)
+	up := &fakeUploader{}
+	if err := AttachMedia(context.Background(), &ev, msg, &fakeBot{files: map[string][]byte{"v": []byte("mov")}}, up); err != nil {
+		t.Fatal(err)
+	}
+	if len(ev.Message.Parts) != 1 {
+		t.Fatalf("parts = %+v", ev.Message.Parts)
+	}
+	p := ev.Message.Parts[0]
+	if *p.Type != contract.PartVideo || *p.Media != "m_1" || *p.Mime != "video/quicktime" ||
+		*p.DurationMS != 4000 || *p.Caption != "look" || *p.Name != "clip.mov" {
+		t.Fatalf("part = %+v", p)
+	}
+	if len(up.uploads) != 1 || up.uploads[0].mime != "video/quicktime" || string(up.uploads[0].data) != "mov" {
+		t.Fatalf("uploads = %+v", up.uploads)
+	}
+	assertDecodes(t, ev)
+}
+
+// A video note carries no mime, name or caption; unknown fields stay off the part.
+func TestMediaInVideoNote(t *testing.T) {
+	msg := mediaMsg()
+	msg.VideoNote = &telegram.VideoNote{FileID: "n"}
+	ev := baseEvent(t, msg)
+	up := &fakeUploader{}
+	if err := AttachMedia(context.Background(), &ev, msg, &fakeBot{files: map[string][]byte{"n": {1}}}, up); err != nil {
+		t.Fatal(err)
+	}
+	p := ev.Message.Parts[0]
+	if *p.Type != contract.PartVideo || *p.Mime != "video/mp4" || p.DurationMS != nil || p.Name != nil || p.Caption != nil {
+		t.Fatalf("part = %+v", p)
+	}
+	assertDecodes(t, ev)
+}
+
+// Telegram sets Document alongside Animation: one video part, one download, no file part.
+func TestMediaInAnimationWithDocumentIsOnePart(t *testing.T) {
+	msg := mediaMsg()
+	msg.Animation = &telegram.Animation{FileID: "g", Duration: 2, FileName: "g.mp4", MimeType: "video/mp4"}
+	msg.Document = &telegram.Document{FileID: "g", FileName: "g.mp4", MimeType: "video/mp4"}
+	msg.Caption = "gif"
+	ev := baseEvent(t, msg)
+	bot := &fakeBot{files: map[string][]byte{"g": {1}}}
+	up := &fakeUploader{}
+	if err := AttachMedia(context.Background(), &ev, msg, bot, up); err != nil {
+		t.Fatal(err)
+	}
+	if len(ev.Message.Parts) != 1 || *ev.Message.Parts[0].Type != contract.PartVideo || *ev.Message.Parts[0].Caption != "gif" {
+		t.Fatalf("parts = %+v", ev.Message.Parts)
+	}
+	if len(bot.downloaded) != 1 || len(up.uploads) != 1 {
+		t.Fatalf("downloaded=%v uploads=%d, want one of each", bot.downloaded, len(up.uploads))
+	}
+	assertDecodes(t, ev)
+}
+
+func TestMediaInOversizeVideoStaysUnsupported(t *testing.T) {
+	const big = maxBotFileBytes + 1
+	cases := map[string]func(m *telegram.Message){
+		"video":      func(m *telegram.Message) { m.Video = &telegram.Video{FileID: "v", FileSize: big} },
+		"video_note": func(m *telegram.Message) { m.VideoNote = &telegram.VideoNote{FileID: "v", FileSize: big} },
+		"animation": func(m *telegram.Message) {
+			m.Animation = &telegram.Animation{FileID: "v", FileSize: big}
+			m.Document = &telegram.Document{FileID: "v", FileSize: big}
+		},
+	}
+	for label, set := range cases {
+		msg := mediaMsg()
+		set(msg)
+		msg.Caption = "look"
+		ev := baseEvent(t, msg)
+		bot := &fakeBot{}
+		up := &fakeUploader{}
+		if err := AttachMedia(context.Background(), &ev, msg, bot, up); err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		if len(bot.downloaded) != 0 || len(up.uploads) != 0 {
+			t.Fatalf("%s: downloaded=%v uploads=%d, want neither", label, bot.downloaded, len(up.uploads))
+		}
+		assertUnsupported(t, ev, label)
+		if len(ev.Message.Parts) != 2 || countText(ev, "look") != 1 {
+			t.Fatalf("%s: parts = %+v, want the caption as text and one unsupported", label, ev.Message.Parts)
+		}
+	}
+}
+
+func TestMediaInVideoBodyAtTheDownloadCapIsRefused(t *testing.T) {
+	msg := mediaMsg()
+	msg.Video = &telegram.Video{FileID: "v"} // FileSize unknown (0)
+	ev := baseEvent(t, msg)
+	bot := &fakeBot{files: map[string][]byte{"v": bytes.Repeat([]byte{1}, maxDownloadBytes)}}
+	up := &fakeUploader{}
+	if err := AttachMedia(context.Background(), &ev, msg, bot, up); err != nil {
+		t.Fatal(err)
+	}
+	if len(up.uploads) != 0 {
+		t.Fatal("a possibly truncated body was uploaded")
+	}
+	assertUnsupported(t, ev, "video")
 }
 
 func TestFetchAndUploadFatalUploadDegradesToUnsupported(t *testing.T) {

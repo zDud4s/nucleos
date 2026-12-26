@@ -54,6 +54,9 @@ pub const BACKGROUND_FILE: &str = "background.yaml";
 pub const GIT_FILE: &str = "git.yaml";
 pub const MACHINE_FILE: &str = "machine.yaml";
 pub const CENTRAL_FILE: &str = "central.yaml";
+/// Read straight from the file (no settings document). It names programs the daemon spawns, so the
+/// classifier guards it by name.
+pub const VIDEO_FILE: &str = "video.yaml";
 
 /* -------------------------------------------------------------- the credentials -- */
 

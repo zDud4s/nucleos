@@ -100,7 +100,9 @@ async fn degrade_media(
                     media,
                     name: label.unwrap_or_default(),
                 },
-                MediaKind::Audio => OutPart::Audio { media },
+                // No `OutPart` carries video (there is no outbound video), so `kind` is
+                // never `Video` here.
+                MediaKind::Audio | MediaKind::Video => OutPart::Audio { media },
             });
             continue;
         }

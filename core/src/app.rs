@@ -37,10 +37,11 @@ pub use nucleos_core::work_nodes;
 
 /// The channel hub as the rest of the program sees it: everything `nucleos-core` keeps under
 /// `channels` (re-exported, so `crate::channels::registry` and friends keep resolving), plus the
-/// three modules that drive an assistant turn (`commands`, `ingest`, `media`) and so cannot sit
-/// below the assistant. Their files stay in `core/src/channels/`; only the crate they compile in
-/// changed. The local `channels` shadows the glob import of `nucleos_core::channels` above, which
-/// is the point. `routes` and `run_housekeeping` are here because they reach those three modules.
+/// modules that drive an assistant turn (`commands`, `ingest`, `media` and its `video`) and so
+/// cannot sit below the assistant. Their files stay in `core/src/channels/`; only the crate they
+/// compile in changed. The local `channels` shadows the glob import of `nucleos_core::channels`
+/// above, which is the point. `routes` and `run_housekeeping` are here because they reach those
+/// modules.
 pub mod channels {
     pub use nucleos_core::channels::*;
 
@@ -56,6 +57,7 @@ pub mod channels {
     mod port_tests_commands;
     #[cfg(test)]
     mod port_tests_flow;
+    pub mod video;
 
     use std::time::Duration;
 

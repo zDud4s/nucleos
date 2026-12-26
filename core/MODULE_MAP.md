@@ -279,6 +279,7 @@ the contract, not a snapshot.
 | `channels/topics/lifecycle_tests.rs` | Topic creation, refusal, timeout and deletion behaviour. |
 | `channels/topics/rename.rs` | Startup rename in place of topics whose stored name is not the canonical one: `rename_topic` enqueue, ok ack, failure warned once per cause. |
 | `channels/topics/rename_tests.rs` | Rename idempotence, kept thread, failure keeps the name and warns once. |
+| `channels/video.rs` | Inbound video for a turn: stamped frames and transcript via ffmpeg/ffprobe; `video.yaml`. |
 | `chats.rs` | The conversations opened in the app, which is the window's list. Owns `Brain`; `brain_of` returning `None` means nobody chose. `waiting` is computed at read time, never stored as a flag. |
 | `chats/auto_resume.rs` | A chat turn a restart interrupted resumes itself: the `chats.auto_resumes` count (migration 0281), `AUTO_RESUME_LIMIT`, and the queued resume `reconcile_orphaned_runs` asks for. SQL on `chats`/`chat_queue` only. |
 | `chats/codex_mcp_install.rs` | Writes the `[mcp_servers.nucleos]` table into `~/.codex/config.toml` (comment-preserving `toml_edit`, `.bak` once, atomic rename); env as names only. No SQL. |

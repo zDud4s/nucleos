@@ -655,7 +655,7 @@ mod tests {
             None,
         );
         assert_fails::<HelloShape>(
-            r#"{"kind":"telegram","version":"1.0.0","capabilities":{"max_text":4096,"media_in":["video"]}}"#,
+            r#"{"kind":"telegram","version":"1.0.0","capabilities":{"max_text":4096,"media_in":["hologram"]}}"#,
             ErrorCode::Decode,
             None,
         );
@@ -976,9 +976,19 @@ mod tests {
         .unwrap();
         assert_eq!(
             serde_json::to_value(ErrorResponse::contract_version(&hello)).unwrap(),
-            json!({"error": "contract_version", "contract_version": "1.2.0",
+            json!({"error": "contract_version", "contract_version": "1.3.0",
                 "detail": "adapter speaks 2.0.0"})
         );
+    }
+
+    // `MediaKind` is shared with `media_out`, so an adapter may declare video there. No outbound
+    // part carries video, so the declaration decodes and nothing is ever sent because of it.
+    #[test]
+    fn video_is_a_declarable_media_kind_in_both_directions() {
+        let hello = decode::<HelloShape>(
+            br#"{"kind":"telegram","version":"1.3.0","capabilities":{"max_text":4096,"media_in":["video"],"media_out":["video"]}}"#,
+        );
+        assert!(hello.is_ok());
     }
 
     #[test]

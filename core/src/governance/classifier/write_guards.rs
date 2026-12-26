@@ -133,12 +133,16 @@ pub(super) fn names_machine_settings(raw: &str) -> bool {
 pub(super) const IMPORTED_SUFFIX: &str = ".imported";
 
 /// PURE: whether an already-normalised, case-folded path is a machine document under `.nucleos/`
-/// or one project's state file. Derived from the settings registry.
+/// or one project's state file. Derived from the settings registry, plus `video.yaml`, which has no
+/// document there.
 fn names_settings_file(normalized: &str) -> bool {
-    crate::settings::documents().iter().any(|document| {
-        document.kind == crate::settings::Kind::Machine
-            && path_has_suffix(normalized, &format!(".nucleos/{}", document.origin_file))
-    }) || names_project_state(normalized)
+    let video = format!(".nucleos/{}", crate::machine_config::VIDEO_FILE);
+    path_has_suffix(normalized, &video)
+        || crate::settings::documents().iter().any(|document| {
+            document.kind == crate::settings::Kind::Machine
+                && path_has_suffix(normalized, &format!(".nucleos/{}", document.origin_file))
+        })
+        || names_project_state(normalized)
 }
 
 /// PURE: whether an already-normalised, case-folded path is one project's state file — under

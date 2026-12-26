@@ -19,6 +19,7 @@ const (
 	MediaAudio MediaKind = "audio"
 	MediaImage MediaKind = "image"
 	MediaFile  MediaKind = "file"
+	MediaVideo MediaKind = "video"
 )
 
 // UnmarshalJSON accepts only the known kinds; anything else is a decode error.
@@ -28,7 +29,7 @@ func (k *MediaKind) UnmarshalJSON(b []byte) error {
 		return err
 	}
 	switch MediaKind(s) {
-	case MediaAudio, MediaImage, MediaFile:
+	case MediaAudio, MediaImage, MediaFile, MediaVideo:
 		*k = MediaKind(s)
 		return nil
 	}

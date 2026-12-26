@@ -1,0 +1,6 @@
+{ "event_id": "upd-88127",
+  "at": "2026-10-19T10:33:00+01:00",
+  "conversation": {"ref": "-100777", "kind": "group"},
+  "sender": {"ref": "4242", "name": "Sam"},
+  "type": "message",
+  "message": { "ref": "14", "parts": [ {"type": "video", "mime": "video/mp4"} ] } }

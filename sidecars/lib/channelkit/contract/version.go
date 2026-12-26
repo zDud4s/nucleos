@@ -8,7 +8,8 @@ import "strconv"
 //
 // 1.1 added the lease generation (on each delivered action, echoed by each ack);
 // 1.2 has the renew request echo it too.
-const Version = "1.2.0"
+// 1.3 added the inbound video part and the video media kind.
+const Version = "1.3.0"
 
 // Compatible reports whether an adapter built against adapterVersion can talk
 // to a core implementing Version: same MAJOR, and the adapter's MINOR must not

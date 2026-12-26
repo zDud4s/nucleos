@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io/fs"
 	"reflect"
+	"slices"
 	"testing"
 
 	"nucleoschannelkit/contract"
@@ -25,13 +26,24 @@ func TestCapsMatchSharedFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := Capabilities()
-	// The shared fixture predates topics, which this adapter declares on top of it.
+	// The shared fixture predates topics and inbound video, which this adapter declares on top of it.
 	want.Capabilities.Topics = true
+	want.Capabilities.MediaIn = append(want.Capabilities.MediaIn, contract.MediaVideo)
 	if !reflect.DeepEqual(got, *want.Capabilities) {
 		t.Fatalf("capabilities differ from fixture:\n got %+v\nwant %+v", got, *want.Capabilities)
 	}
 	if got.MaxText == nil || *got.MaxText != 4096 {
 		t.Fatalf("max_text = %v, want 4096", got.MaxText)
+	}
+}
+
+func TestCapsVideoIsInboundOnly(t *testing.T) {
+	c := Capabilities()
+	if !slices.Contains(c.MediaIn, contract.MediaVideo) {
+		t.Fatalf("media_in = %v, want video", c.MediaIn)
+	}
+	if slices.Contains(c.MediaOut, contract.MediaVideo) {
+		t.Fatalf("media_out = %v, want no video", c.MediaOut)
 	}
 }
 
@@ -53,6 +65,7 @@ func TestCapsHello(t *testing.T) {
 	// version is asserted above and left out of this comparison.
 	want.Version = h.Version
 	want.Capabilities.Topics = true
+	want.Capabilities.MediaIn = append(want.Capabilities.MediaIn, contract.MediaVideo)
 	if !reflect.DeepEqual(h, want) {
 		t.Fatalf("hello differs from fixture")
 	}

@@ -44,12 +44,12 @@ type Uploader interface {
 }
 
 // AttachMedia downloads the attachments of msg from Telegram, uploads them to the core and appends the
-// resulting audio, image and file parts to ev, before any unsupported part.
+// resulting audio, image, file and video parts to ev, before any unsupported part.
 //
 // A part that cannot be carried (Telegram will not serve it, it is over the size cap, the core says it
-// is too large) becomes an unsupported part labelled voice, audio, photo or document, and the event
-// goes on. Any other upload error is transient and is returned with ev untouched, so the caller does not
-// advance the poll offset and the update is redelivered.
+// is too large) becomes an unsupported part labelled voice, audio, photo, document, video, video_note
+// or animation, and the event goes on. Any other upload error is transient and is returned with ev
+// untouched, so the caller does not advance the poll offset and the update is redelivered.
 func AttachMedia(ctx context.Context, ev *contract.Event, msg *telegram.Message, bot FileBot, up Uploader) error {
 	if ev == nil || ev.Message == nil || msg == nil {
 		return nil
@@ -92,7 +92,27 @@ func AttachMedia(ctx context.Context, ev *contract.Event, msg *telegram.Message,
 			return err
 		}
 	}
-	if d := msg.Document; d != nil {
+	addVideo := func(label, fileID string, size int, rawMime, name string, seconds int) error {
+		mime := cleanMime(rawMime, "video/mp4")
+		return add(label, fileID, size, mime, videoPart(mime, name, seconds, msg.Caption))
+	}
+	if v := msg.Video; v != nil {
+		if err := addVideo("video", v.FileID, v.FileSize, v.MimeType, v.FileName, v.Duration); err != nil {
+			return err
+		}
+	}
+	if v := msg.VideoNote; v != nil {
+		if err := addVideo("video_note", v.FileID, v.FileSize, "", "", v.Duration); err != nil {
+			return err
+		}
+	}
+	if a := msg.Animation; a != nil {
+		if err := addVideo("animation", a.FileID, a.FileSize, a.MimeType, a.FileName, a.Duration); err != nil {
+			return err
+		}
+	}
+	// Telegram sets Document alongside Animation for the same file; the video part already carries it.
+	if d := msg.Document; d != nil && msg.Animation == nil {
 		declared := cleanMime(d.MimeType, "")
 		upMime := declared
 		if upMime == "" {
@@ -131,15 +151,15 @@ func AttachMedia(ctx context.Context, ev *contract.Event, msg *telegram.Message,
 	return nil
 }
 
-// captionLost reports that the caption of a photo or document, which Inbound left off the text parts
-// because the media part was to carry it, has no home: every image and file failed to upload and
-// became unsupported. The caption is the user's instruction and goes in as a text part instead.
+// captionLost reports that a caption which Inbound left off the text parts because a media part was
+// to carry it has no home: every image, file and video failed to upload and became unsupported. The
+// caption is the user's instruction and goes in as a text part instead.
 func captionLost(msg *telegram.Message, added []contract.InPart) bool {
-	if msg.Caption == "" || msg.Text != "" || (len(msg.Photo) == 0 && msg.Document == nil) {
+	if msg.Caption == "" || msg.Text != "" || !captionRidesOnMedia(msg) {
 		return false
 	}
 	for _, p := range added {
-		if *p.Type == contract.PartImage || *p.Type == contract.PartFile {
+		if *p.Type == contract.PartImage || *p.Type == contract.PartFile || *p.Type == contract.PartVideo {
 			return false
 		}
 	}
@@ -201,6 +221,22 @@ func audioPart(mime string, seconds int) func(string) contract.InPart {
 	}
 }
 
+// videoPart builds a video part; duration and name are set only when Telegram gave them.
+func videoPart(mime, name string, seconds int, caption string) func(string) contract.InPart {
+	return func(mediaID string) contract.InPart {
+		typ := contract.PartVideo
+		part := contract.InPart{Type: &typ, Media: &mediaID, Mime: &mime}
+		if seconds > 0 {
+			ms := uint64(seconds) * 1000
+			part.DurationMS = &ms
+		}
+		if validName(name) {
+			part.Name = &name
+		}
+		return withCaption(part, caption)
+	}
+}
+
 func withCaption(p contract.InPart, caption string) contract.InPart {
 	if caption != "" {
 		p.Caption = &caption
@@ -232,8 +268,13 @@ func cleanMime(raw, def string) string {
 // documentName is the name Telegram gave the file, or "file"+index when it gave none the contract
 // would accept; the contract requires a name on every file part.
 func documentName(name string, index int) string {
-	if name == "" || len(name) > maxNameBytes || !utf8.ValidString(name) {
+	if !validName(name) {
 		return "file" + strconv.Itoa(index)
 	}
 	return name
+}
+
+// validName reports whether the contract would accept name on a part.
+func validName(name string) bool {
+	return name != "" && len(name) <= maxNameBytes && utf8.ValidString(name)
 }

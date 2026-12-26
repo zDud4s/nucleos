@@ -224,6 +224,8 @@ fn extension_of(mime: &str) -> &'static str {
         "audio/mpeg" => "mp3",
         "audio/mp4" => "m4a",
         "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/quicktime" => "mov",
         "application/pdf" => "pdf",
         "text/plain" => "txt",
         _ => "bin",
@@ -432,6 +434,17 @@ async fn transcribe(
 /// Turns the parts of an inbound message into what the turn takes. No transcriber, a missing
 /// media id or an unreadable file is a refused part, not an error.
 pub async fn to_turn_input(state: &AppState, channel: &'static str, parts: &[InPart]) -> TurnInput {
+    let tools = crate::channels::video::Tools::machine();
+    to_turn_input_with(state, channel, parts, &tools).await
+}
+
+/// [`to_turn_input`] with the video programs given, so that tests can fake them.
+pub(super) async fn to_turn_input_with(
+    state: &AppState,
+    channel: &'static str,
+    parts: &[InPart],
+    tools: &crate::channels::video::Tools<'_>,
+) -> TurnInput {
     use base64::Engine;
 
     let mut input = TurnInput::default();
@@ -488,6 +501,33 @@ pub async fn to_turn_input(state: &AppState, channel: &'static str, parts: &[InP
                 }
                 push_line(&mut input.text, &format!("file at {}", stored.relative));
             }
+            InPart::Video { media, caption, .. } => {
+                input.non_text = true;
+                let Ok(stored) = open(state, channel, media).await else {
+                    input.refused.push("video".to_string());
+                    continue;
+                };
+                if let Some(caption) = caption {
+                    push_line(&mut input.text, caption);
+                }
+                push_line(&mut input.text, &format!("video at {}", stored.relative));
+                let transcriber = state.voice.transcriber.as_deref();
+                let held = input.images.len();
+                match crate::channels::video::process(tools, &stored.path, held, transcriber).await
+                {
+                    Ok(seen) => {
+                        for line in &seen.lines {
+                            push_line(&mut input.text, line);
+                        }
+                        input.images.extend(seen.images);
+                        input.transcribed |= seen.transcribed;
+                    }
+                    Err(reason) => {
+                        push_line(&mut input.text, &format!("video not processed: {reason}"));
+                        input.refused.push("video".to_string());
+                    }
+                }
+            }
             InPart::Unsupported { label } => {
                 input.non_text = true;
                 input.refused.push(label.clone());
@@ -500,6 +540,13 @@ pub async fn to_turn_input(state: &AppState, channel: &'static str, parts: &[InP
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_mimes_name_their_files() {
+        assert_eq!(extension_of("video/mp4"), "mp4");
+        assert_eq!(extension_of("video/webm; codecs=vp9"), "webm");
+        assert_eq!(extension_of("video/quicktime"), "mov");
+    }
 
     mod turn_input {
         use std::sync::Arc;
