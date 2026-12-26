@@ -528,10 +528,11 @@ def test_prepare_opens_a_wave() -> None:
 
         packet = Path(state["units"]["a"]["packet"])
         text = packet.read_text(encoding="utf-8")
-        # Mutation M14: delete the `Co-Authored-By` line from WAVE_RULES.
-        check("the_unit_packet_forbids_the_trailer",
+        # Mutation M14: delete the commit-preferences line from WAVE_RULES.
+        check("the_unit_packet_points_at_the_user_commit_prefs",
               "## Wave unit rules" in text
-              and any("Co-Authored-By" in line and "never" in line for line in text.splitlines()),
+              and any("nucleos.commit.forbidAttribution" in line and "honour" in line
+                      for line in text.splitlines()),
               text[-900:])
         local = Path(state["units"]["a"]["files_dir"])
         info = json.loads((local / "wave-unit.json").read_text(encoding="utf-8"))

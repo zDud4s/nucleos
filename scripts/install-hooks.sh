@@ -165,13 +165,42 @@ HOOK_EOF
 
 cat > "$target/commit-msg" <<'HOOK_EOF'
 #!/bin/sh
-# Reject commit messages that carry a Co-Authored-By trailer, name a local path, contain Portuguese
-# prose, or have a subject that is not a conventional commit title. Covered by scripts/test-commit-msg.py.
-# This repo's convention is no co-authors on commits, from any agent or tool.
+# Structural rules, enforced for everyone: no local path, no secret, a subject that says what changed
+# (conventional title, language-independent). Personal preferences, off unless the user sets them:
+# `language=en` (refuse Portuguese letters) and `forbid_attribution` (refuse a Co-Authored-By trailer).
+# Resolution, first hit per pref: env NUCLEOS_COMMIT_LANGUAGE / NUCLEOS_COMMIT_FORBID_ATTRIBUTION;
+# `git config --global nucleos.commit.language` / `nucleos.commit.forbidAttribution`; the user file
+# `commit-prefs` (key=value lines) under %APPDATA%\nucleos\ or $XDG_CONFIG_HOME|~/.config/nucleos/.
+# Pure POSIX sh and git, so it works with the daemon down. scripts/commit_prefs.py prints the same
+# resolution. Covered by scripts/test-commit-msg.py.
 msg_file="$1"
 
-if grep -qiE '^co-authored-by:' "$msg_file"; then
-  echo "commit blocked: message contains a Co-Authored-By trailer (not used in this repo)." >&2
+prefs_file=""
+if [ -n "$APPDATA" ]; then
+  prefs_file="$APPDATA/nucleos/commit-prefs"
+elif [ -n "$XDG_CONFIG_HOME" ]; then
+  prefs_file="$XDG_CONFIG_HOME/nucleos/commit-prefs"
+elif [ -n "$HOME" ]; then
+  prefs_file="$HOME/.config/nucleos/commit-prefs"
+fi
+file_pref() {
+  [ -n "$prefs_file" ] && [ -f "$prefs_file" ] || return 0
+  sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$prefs_file" | tr -d '\r' | sed 's/[[:space:]]*$//' | tail -n 1
+}
+pref_language="${NUCLEOS_COMMIT_LANGUAGE:-}"
+[ -n "$pref_language" ] || pref_language="$(git config --global --get nucleos.commit.language 2>/dev/null)"
+[ -n "$pref_language" ] || pref_language="$(file_pref language)"
+pref_attr="${NUCLEOS_COMMIT_FORBID_ATTRIBUTION:-}"
+[ -n "$pref_attr" ] || pref_attr="$(git config --global --get nucleos.commit.forbidAttribution 2>/dev/null)"
+[ -n "$pref_attr" ] || pref_attr="$(file_pref forbid_attribution)"
+case "$(printf '%s' "$pref_attr" | tr 'A-Z' 'a-z')" in
+  true|1|yes|on) pref_attr=1 ;;
+  *) pref_attr="" ;;
+esac
+pref_language="$(printf '%s' "$pref_language" | tr 'A-Z' 'a-z')"
+
+if [ -n "$pref_attr" ] && grep -qiE '^co-authored-by:' "$msg_file"; then
+  echo "commit blocked: message contains a Co-Authored-By trailer (your nucleos.commit.forbidAttribution preference)." >&2
   echo "remove the trailer and retry the commit." >&2
   exit 1
 fi
@@ -190,17 +219,28 @@ fi
 # `commit -v` scissors line (the diff there is not part of the message), no trailing space or CR.
 body="$(LC_ALL=C sed '/^# -* >8 -*$/,$d' "$msg_file" | LC_ALL=C grep -av '^#' | LC_ALL=C sed 's/[[:space:]]*$//')"
 
-# English only: refuse Portuguese letters outside '>' quotation lines and backticks. LC_ALL=C plus an
+# A credential in the message is permanent in a public history. Shapes only, never a language.
+secret="$(printf '%s\n' "$body" | LC_ALL=C grep -aoE \
+  '-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}' | head -n 1)"
+if [ -n "$secret" ]; then
+  echo "commit blocked: message contains what looks like a secret; remove it." >&2
+  exit 1
+fi
+
+# Personal preference language=en only: refuse Portuguese letters outside '>' quotation lines and
+# backticks. LC_ALL=C plus an
 # alternation of whole letters is byte-exact whatever the locale; a bracket expression would match
 # single bytes and so hit em dashes and curly quotes too. The letters are spelled as UTF-8 octal:
 # a, o with tilde; c cedilla; a, e, i, o, u acute; a, e, o circumflex; a grave (lower, then upper).
+if [ "$pref_language" = "en" ]; then
 pt="$(printf '\303\243|\303\265|\303\247|\303\241|\303\251|\303\255|\303\263|\303\272|\303\242|\303\252|\303\264|\303\240')"
 pt="$pt|$(printf '\303\203|\303\225|\303\207|\303\201|\303\211|\303\215|\303\223|\303\232|\303\202|\303\212|\303\224|\303\200')"
 word="$(printf '%s\n' "$body" | LC_ALL=C grep -av '^>' | LC_ALL=C sed 's/`[^`]*`/ /g' \
   | LC_ALL=C grep -aoE "([A-Za-z]|$pt)*($pt)([A-Za-z]|$pt)*" | head -n 1)"
 if [ -n "$word" ]; then
-  echo "commit blocked: commit messages are English only (found '$word'); quote Portuguese with > or backticks" >&2
+  echo "commit blocked: commit messages are English only per your language preference (found '$word'); quote Portuguese with > or backticks" >&2
   exit 1
+fi
 fi
 
 # The subject has to say what changed: not just a branch name, not "merge X into <target>". Merging
@@ -213,6 +253,15 @@ subject="$(printf '%s\n' "$body" | LC_ALL=C grep -av '^$' | head -n 1)"
 if printf '%s\n' "$subject" | LC_ALL=C grep -aqE \
   "^[a-z0-9._-]+/[A-Za-z0-9._/-]+\$|^merge .+ into (master|$integration_re)\$|^Merge branch .* into (master|$integration_re)"; then
   echo "commit blocked: the subject has to say what changed, not only name a branch or a merge ($subject)." >&2
+  exit 1
+fi
+
+# An empty subject, or one with nothing to read (punctuation only, one repeated character), says
+# nothing in any language. No word list: the tests are on character classes only.
+subject_summary="${subject#*: }"
+if [ -z "$subject" ] || ! printf '%s\n' "$subject" | LC_ALL=C grep -aqE '[A-Za-z0-9]|[^ -~]' \
+  || printf '%s\n' "$subject_summary" | LC_ALL=C grep -aqE '^(.)\1*$'; then
+  echo "commit blocked: the subject is empty or a placeholder ($subject)." >&2
   exit 1
 fi
 

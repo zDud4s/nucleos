@@ -371,6 +371,12 @@ impl Settings {
         }
         // A write to `automations` or `autopilot` may leave an automation on that can never fire.
         crate::automations::preconditions::warn_on_change(&snapshot, scope, doc.name);
+        // The commit hook reads the user file, not the database: keep that file equal to the setting.
+        if doc.name == "commit_prefs" && *scope == Scope::Machine {
+            crate::config::commit_prefs::mirror_to_user_file(
+                &snapshot.get::<crate::config::commit_prefs::CommitPrefsConfig>(scope),
+            );
+        }
         self.swap(snapshot);
         Ok(next)
     }

@@ -307,6 +307,7 @@ the contract, not a snapshot.
 | `conductor/unresolved.rs` | Counts the sweep ticks a handoff continuation's launch key stays reserved without a run (`node_watchdog.unresolved_ticks`); at 3 it clears the reservation and writes a feed line. |
 | `config.rs` | Parent of `config/`. The typed configuration structs stored as `settings` documents (model pinning, per-project `AutopilotRules`, pillar configs under `config/`) and their validators; callers read values through `settings::get`. The YAML `parse_*` functions remain for the one-off import. |
 | `config/central.rs` | `CentralConfig` (`~/.nucleos/central.yaml`, machine document `central`): `clone_parent_dir`, the folder a project taken for the first time is cloned into. |
+| `config/commit_prefs.rs` | `CommitPrefs` (personal commit language and attribution preference, outside the repo) resolved from env, then global git config, then the user `commit-prefs` file; `CommitPrefsConfig` (machine document `commit_prefs`) mirrored into that file. |
 | `config/council.rs` | Council roster configuration and validation. |
 | `config/devtime.rs` | Developer-time configuration and validation. |
 | `config/machine.rs` | The daemon's machine-scoped name and Primary/Secondary role. `startup.rs` owns the pure startup decisions that consume this role. |

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The `commit_prefs` settings document: two personal preferences, kept outside the repository.",
+  "properties": {
+    "forbid_attribution": {
+      "default": false,
+      "description": "Refuse attribution trailers such as Co-Authored-By in commit messages. Off by default.",
+      "type": "boolean"
+    },
+    "language": {
+      "default": null,
+      "description": "Language commit messages are written in, such as en. Empty means no language is required.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "CommitPrefsConfig",
+  "type": "object"
+}

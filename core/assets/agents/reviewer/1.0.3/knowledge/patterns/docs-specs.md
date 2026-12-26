@@ -32,4 +32,5 @@ Review a spec, plan or doc (not code) for defects that would mislead implementat
 
 ## Repo-specific
 - Plans/specs/notes are local working material and never committed (see project rules); a step that commits them, or memory/decisions entries, is a violation.
-- Comments and commit messages in English; specs under <state_dir>/specs stay Portuguese.
+- Comments in English. Commit messages must be structural: a meaningful non-empty subject saying what changed, no placeholders, no local absolute paths, no secrets. Personal commit preferences (language, forbidding attribution trailers) are set per user, not in the repo: `git config --global nucleos.commit.language <code>`, `git config --global nucleos.commit.forbidAttribution true`, or the NucleOS user settings; agents read and honour them when set.
+- Specs under <state_dir>/specs stay Portuguese.

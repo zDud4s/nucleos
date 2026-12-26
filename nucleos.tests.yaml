@@ -171,6 +171,7 @@ tests:
         - scripts/install-hooks.sh
         - scripts/test-post-checkout.py
         - scripts/test-commit-msg.py
+        - scripts/commit_prefs.py
         - scripts/test-reference-transaction.py
         - scripts/migrate-ai-layout.py
         - scripts/test-migrate-ai-layout.py
@@ -256,6 +257,7 @@ tests:
         - scripts/install-hooks.sh
         - scripts/test-post-checkout.py
         - scripts/test-commit-msg.py
+        - scripts/commit_prefs.py
         - scripts/test-reference-transaction.py
         - scripts/migrate-ai-layout.py
         - scripts/test-migrate-ai-layout.py

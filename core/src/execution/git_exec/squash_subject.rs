@@ -1,22 +1,19 @@
-//! The subject of a landing commit: English, and saying what changed.
+//! The subject of a landing commit, saying what changed.
 //!
 //! Every subject is `type(scope): summary`; a subject it derives takes the scope of the area most of
 //! the landed paths are in (`scope_of`).
 //!
 //! A tree with no linked spec is named by its conductor-written title; otherwise the landed work
 //! subjects name the commit, then the tree's title or purpose, then a ticket-number or `update <scope>`
-//! fallback. A spec title is never used (specs are written in Portuguese). A candidate with Portuguese
-//! letters, one naming a branch, spec date or sha (`names_a_ref`), or one starting `merge ` is skipped.
+//! fallback. A spec title is never used. A candidate naming a branch, spec date or sha (`names_a_ref`),
+//! or one starting `merge ` is skipped. The only language rule is the person's own commit-language
+//! preference (`config::commit_prefs`): when it is English, a candidate with non-ASCII letters is
+//! skipped. With no preference nothing is skipped for its letters.
 
 use std::collections::{BTreeMap, HashSet};
 
 /// Longest subject, in characters.
 const SUBJECT_CAP: usize = 72;
-/// The accented vowels and c-cedilla, then a-tilde and o-tilde, lower case and upper case.
-const PORTUGUESE_LETTERS: &str = concat!(
-    "\u{e3}\u{f5}\u{e7}\u{e1}\u{e9}\u{ed}\u{f3}\u{fa}\u{e2}\u{ea}\u{f4}\u{e0}",
-    "\u{c3}\u{d5}\u{c7}\u{c1}\u{c9}\u{cd}\u{d3}\u{da}\u{c2}\u{ca}\u{d4}\u{c0}",
-);
 /// The commit types a subject may carry.
 const TYPES: [&str; 10] = [
     "feat", "fix", "docs", "chore", "refactor", "test", "perf", "build", "ci", "security",
@@ -61,7 +58,8 @@ pub(super) async fn landing_subject(
         Some(pool) => tree_of(pool, project_id, branch).await,
         None => None,
     };
-    let subject = choose(tree, branch, work, &scope);
+    let prefs = crate::config::commit_prefs::resolve();
+    let subject = choose_in(tree, branch, work, &scope, prefs.language.as_deref());
     // `git commit-tree` runs no hook, so nothing else would stop a subject the hook refuses.
     if is_valid_subject(&subject) {
         return subject;
@@ -317,26 +315,48 @@ fn first_line(text: Option<String>) -> Option<String> {
         .filter(|line| !line.is_empty())
 }
 
+/// [`choose_in`] with no language preference: nothing is skipped for its letters.
+#[cfg(test)]
 fn choose(tree: Option<Tree>, branch: &str, work: &[String], scope: &str) -> String {
+    choose_in(tree, branch, work, scope, None)
+}
+
+fn choose_in(
+    tree: Option<Tree>,
+    branch: &str,
+    work: &[String],
+    scope: &str,
+    language: Option<&str>,
+) -> String {
     let tree = tree.unwrap_or_default();
     // Without a tree `title` is `None`, so only a real spec-less tree is named here.
     let own_title = tree.title.as_deref().filter(|_| !tree.has_spec);
     // A feat/fix work subject beats a plain title: a ticket title is a sentence, often cut short.
-    from_work(work, true, scope)
-        .or_else(|| own_title.and_then(|title| english(title, "", scope)))
-        .or_else(|| from_work(work, false, scope))
+    from_work(work, true, scope, language)
+        .or_else(|| own_title.and_then(|title| candidate(title, "", scope, language)))
+        .or_else(|| from_work(work, false, scope, language))
         .or_else(|| {
             [&tree.title, &tree.purpose]
                 .into_iter()
                 .flatten()
-                .find_map(|text| english(text, "", scope))
+                .find_map(|text| candidate(text, "", scope, language))
         })
         .unwrap_or_else(|| fallback(branch, tree.title.as_deref(), scope))
 }
 
-/// `text` followed by `suffix`, within the cap; `None` when `text` has Portuguese letters.
-fn english(text: &str, suffix: &str, scope: &str) -> Option<String> {
-    if text.chars().any(|c| PORTUGUESE_LETTERS.contains(c)) || names_a_ref(text) {
+/// Whether `text` fits the person's commit language. Only English can be told apart without
+/// naming words: it is the one written in plain ASCII letters. No preference, or any other
+/// language, accepts every text.
+fn in_language(text: &str, language: Option<&str>) -> bool {
+    match language.map(str::to_ascii_lowercase).as_deref() {
+        Some("en" | "english") => text.chars().all(|c| !c.is_alphabetic() || c.is_ascii()),
+        _ => true,
+    }
+}
+
+/// `text` followed by `suffix`, within the cap; `None` when `text` is not in `language` or names a ref.
+fn candidate(text: &str, suffix: &str, scope: &str, language: Option<&str>) -> Option<String> {
+    if !in_language(text, language) || names_a_ref(text) {
         return None;
     }
     let room = SUBJECT_CAP.saturating_sub(suffix.chars().count());
@@ -560,8 +580,8 @@ fn type_rank(line: &str) -> usize {
 
 /// `text` as a whole subject followed by `suffix`; the suffix is dropped when the two together pass
 /// no check but the text alone does. `None` when nothing fits uncut.
-fn whole(text: &str, suffix: &str, scope: &str) -> Option<String> {
-    if text.chars().any(|c| PORTUGUESE_LETTERS.contains(c)) || names_a_ref(text) {
+fn whole(text: &str, suffix: &str, scope: &str, language: Option<&str>) -> Option<String> {
+    if !in_language(text, language) || names_a_ref(text) {
         return None;
     }
     let base = conventional(text, scope);
@@ -572,9 +592,14 @@ fn whole(text: &str, suffix: &str, scope: &str) -> Option<String> {
 }
 
 /// The typed work subject of the most significant type (`type_rank`), the earliest on a tie, else
-/// (unless `typed_only`) the newest other one, counting the rest once each. A candidate is tried whole first, then cut (`english`); one that passes no check
-/// gives way to the next older one.
-fn from_work(work: &[String], typed_only: bool, scope: &str) -> Option<String> {
+/// (unless `typed_only`) the newest other one, counting the rest once each. A candidate is tried
+/// whole first, then cut (`candidate`); one that passes no check gives way to the next one.
+fn from_work(
+    work: &[String],
+    typed_only: bool,
+    scope: &str,
+    language: Option<&str>,
+) -> Option<String> {
     let mut seen = HashSet::new();
     let lines: Vec<&str> = work
         .iter()
@@ -599,11 +624,12 @@ fn from_work(work: &[String], typed_only: bool, scope: &str) -> Option<String> {
         .collect();
     candidates
         .iter()
-        .find_map(|line| whole(line, &suffix, scope))
+        .find_map(|line| whole(line, &suffix, scope, language))
         .or_else(|| {
-            candidates
-                .iter()
-                .find_map(|line| english(line, &suffix, scope).or_else(|| english(line, "", scope)))
+            candidates.iter().find_map(|line| {
+                candidate(line, &suffix, scope, language)
+                    .or_else(|| candidate(line, "", scope, language))
+            })
         })
 }
 
@@ -858,23 +884,45 @@ mod tests {
     }
 
     #[test]
-    fn a_portuguese_candidate_falls_through() {
+    fn an_accented_candidate_is_kept_without_a_language_preference() {
+        // Not ending on `\u{e7}a`: the meaningful-summary check trims a last word to its ASCII letters
+        // (as the commit hook does), which would leave the function word `a`.
+        let accented = "add caf\u{e9} menu";
+        assert_eq!(
+            choose(None, "fix/x", &work(&[accented]), S),
+            "feat(core): add caf\u{e9} menu"
+        );
+        assert_eq!(
+            choose_in(None, "fix/x", &work(&[accented]), S, Some("pt")),
+            "feat(core): add caf\u{e9} menu"
+        );
+    }
+
+    #[test]
+    fn an_accented_candidate_falls_through_when_the_language_is_english() {
         let portuguese = || Tree {
             title: Some("Corre\u{e7}\u{e3}o do t\u{ed}tulo".to_owned()),
             purpose: Some("Name the landing".to_owned()),
             has_spec: false,
         };
         let accented = "\u{cd}ndice novo";
+        let en = Some("en");
         assert_eq!(
-            choose(Some(portuguese()), "fix/x", &work(&["add a retry path"]), S),
+            choose_in(
+                Some(portuguese()),
+                "fix/x",
+                &work(&["add a retry path"]),
+                S,
+                en
+            ),
             "feat(core): add a retry path"
         );
         assert_eq!(
-            choose(Some(portuguese()), "fix/x", &work(&[accented]), S),
+            choose_in(Some(portuguese()), "fix/x", &work(&[accented]), S, en),
             "chore(core): name the landing"
         );
         assert_eq!(
-            choose(None, "fix/x", &work(&[accented]), S),
+            choose_in(None, "fix/x", &work(&[accented]), S, en),
             "chore(core): update core"
         );
     }

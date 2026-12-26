@@ -31,6 +31,8 @@
 1 core/src/chats/seed.rs
 2 core/src/chats/transfer_code.rs
 1 core/src/chats/transfer_package.rs
+# The user's own config folder (`~/.config/nucleos`), shared with the commit hook: not a daemon resource.
+1 core/src/config/commit_prefs.rs
 3 core/src/engines/adapters/claude/fleet/fixture.rs
 1 core/src/engines/adapters/codex/fleet.rs
 1 core/src/engines_unit_config.rs

@@ -433,7 +433,7 @@ You are one worker of wave {wave_id}, unit `{unit_id}`. These rules come from th
 - Work only in this worktree: `{worktree}`.
 - Change only these files: {owned}. A change to any other file fails the unit as a lane violation.
 - Do not commit: the engine commits your work when you return.
-- If you commit anyway, never add a `Co-Authored-By` trailer: the repository's commit-msg hook refuses the commit.
+- If you commit anyway, honour the user's personal commit preferences when set: `git config nucleos.commit.language` and `git config nucleos.commit.forbidAttribution` (language, forbidding attribution trailers). They are set per user, not in the repo: `git config --global nucleos.commit.language <code>`, `git config --global nucleos.commit.forbidAttribution true`, or the NucleOS user settings.
 - Run no tests: mark each of this packet's Validation commands `deferred: batched`. The other units' new tests fail in this tree by construction, and the controller verifies once, after the wave lands.
 - Fill the `## Handoff` section of THIS file, `{packet}`. The engine runs the evidence gate on it when you return.
 """

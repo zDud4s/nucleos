@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 mod central;
+pub mod commit_prefs;
 mod council;
 mod devtime;
 mod machine;

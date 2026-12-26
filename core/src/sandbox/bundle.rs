@@ -47,10 +47,16 @@ pub struct CommitRules {
 }
 
 impl CommitRules {
-    /// The rules of this project when its config names none.
+    /// The rules of this project when its config names none, with the attribution trailers this
+    /// person's preferences refuse (none unless they forbid attribution).
     pub fn project_default() -> Self {
+        Self::with_prefs(&crate::config::commit_prefs::resolve())
+    }
+
+    /// The structural defaults plus the trailers `prefs` forbids.
+    pub fn with_prefs(prefs: &crate::config::commit_prefs::CommitPrefs) -> Self {
         Self {
-            forbidden_trailers: vec!["Co-Authored-By".to_owned()],
+            forbidden_trailers: prefs.forbidden_trailers(),
             forbidden_prefixes: vec!["ai".to_owned()],
             forbidden_names: vec![".claude".to_owned(), "AGENTS.md".to_owned()],
         }
@@ -761,8 +767,12 @@ mod tests {
             "feat: work\n\nCo-Authored-By: Someone <s@x.y>",
         );
         let before = fx.refs();
+        let forbid = crate::config::commit_prefs::CommitPrefs {
+            language: None,
+            forbid_attribution: true,
+        };
         let err = fx
-            .import(&unit, 1, &CommitRules::project_default())
+            .import(&unit, 1, &CommitRules::with_prefs(&forbid))
             .await
             .expect_err("refused");
         assert!(
@@ -771,6 +781,13 @@ mod tests {
         );
         assert!(err.to_string().contains("Co-Authored-By"), "{err}");
         assert_eq!(fx.refs(), before);
+    }
+
+    #[test]
+    fn attribution_is_allowed_unless_the_person_forbids_it() {
+        let allowed = CommitRules::with_prefs(&crate::config::commit_prefs::CommitPrefs::default());
+        assert!(allowed.forbidden_trailers.is_empty());
+        assert!(allowed.trailer_in("x\n\nCo-Authored-By: a").is_none());
     }
 
     #[tokio::test]

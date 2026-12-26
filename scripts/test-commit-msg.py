@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Cover the commit-msg hook `scripts/install-hooks.sh` writes: no co-author trailer, no local path,
-English only, and a subject that says what changed.
+"""Cover the commit-msg hook `scripts/install-hooks.sh` writes. Structural rules (no local path, no
+secret, a subject that says what changed) hold for everyone, whatever the preferences. The personal
+ones, language=en and forbid_attribution, refuse only when the pref is set (env, global git config or
+the user commit-prefs file) and accept when unset. Hermetic: HOME and every config dir point at a temp dir.
 
 The repo is public, so a message that cites a path on the owner's machine is a permanent leak.
 Run:  python scripts/test-commit-msg.py
 """
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -31,13 +34,6 @@ REFUSED = [
     "cache C:/nucleos-dev/scratch/x.txt",
     "under AppData",
     "fix(core): subject\n\nbody cites (C:/Projects/nucleos/core/x.rs)",
-    "Co-Authored-By: someone",
-    "fix(core): ok\n\nCo-Authored-By: someone",
-    # Portuguese prose, lowercase and uppercase
-    "fix(core): correção do parser",
-    "fix(core): parser edge case\n\nAgora não falha",
-    "fix(core): parser edge case\n\nÀS VEZES FALHA",
-    "fix(core): `ok` então `ok`",
     # subjects that do not say what changed
     "fix/some-branch",
     "tree/a-2026/commit_msg.v2",
@@ -72,6 +68,20 @@ REFUSED = [
     "fix(core): open (paren here",
     "fix(core): stop the",
     "fix(core): parser",
+    # empty or placeholder subjects, and secrets
+    "",
+    "fix(core): ...",
+    "fix(core): xxxx",
+    "fix(core): parser\n\ntoken ghp_" + "a" * 36,
+    "fix(core): parser\n\n-----BEGIN RSA PRIVATE KEY-----",
+]
+# Refused only when the matching pref is set.
+PREF_ATTR = ["Co-Authored-By: someone", "fix(core): ok\n\nCo-Authored-By: someone"]
+PREF_LANG = [
+    "fix(core): correção do parser",
+    "fix(core): parser edge case\n\nAgora não falha",
+    "fix(core): parser edge case\n\nÀS VEZES FALHA",
+    "fix(core): `ok` então `ok`",
 ]
 ACCEPTED = [
     "fix(core): parser edge case",
@@ -82,7 +92,7 @@ ACCEPTED = [
     "feat(spec-backlog): wire answered-in-spec rules 2 and 4 (+1 more)",
     "fix(core): make master green again (ticket 906)",
     "fix(core): subject line here\n\n# C:/Users/someone is a comment line git strips",
-    # non-ASCII that is not Portuguese: em dash, curly quotes, ellipsis, i diaeresis, n tilde
+    # non-ASCII, accepted when no language preference is set: em dash, curly quotes, ellipsis, accents
     "fix(core): parser \u2014 \u201ccurly\u201d \u2018single\u2019\u2026 na\u00efve \u00f1 \u00fc",
     "fix(core): match the `n\u00e3o` literal",
     "fix(core): parser edge case\n\n> n\u00e3o funciona",
@@ -91,12 +101,18 @@ ACCEPTED = [
     "fix(core): parser edge case\r\n\r\n> n\u00e3o\r",
     "chore(tree): merge master into fix/x",
     "fix(core): stop core/src/x.rs from panicking",
+    # not English, and no check for it by default
+    "fix(core): corrigir o parser",
 ]
 
 
-def run_hook(sh, hook, msg, cwd=None):
+ENV = {}
+
+
+def run_hook(sh, hook, msg, cwd=None, extra=None):
     return subprocess.run(
-        [sh, str(hook), str(msg)], capture_output=True, encoding="utf-8", errors="replace", cwd=cwd
+        [sh, str(hook), str(msg)], capture_output=True, encoding="utf-8", errors="replace", cwd=cwd,
+        env={**ENV, **(extra or {})}, timeout=60,
     )
 
 
@@ -116,6 +132,14 @@ with tempfile.TemporaryDirectory() as tmp:
     repo = Path(tmp) / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q", "-b", "feature/x", str(repo)], check=True)
+    home = Path(tmp) / "home"
+    home.mkdir()
+    appdata = Path(tmp) / "appdata"
+    xdg = Path(tmp) / "xdg"
+    ENV.update({k: v for k, v in os.environ.items() if not k.startswith(("NUCLEOS_COMMIT", "GIT_CONFIG"))})
+    ENV.update(HOME=str(home), USERPROFILE=str(home), XDG_CONFIG_HOME=str(xdg), APPDATA=str(appdata),
+               GIT_CONFIG_GLOBAL=str(Path(tmp) / "gitconfig"), GIT_CONFIG_NOSYSTEM="1")
+    prefs_dir = (appdata if sys.platform == "win32" else xdg) / "nucleos"
     hook = Path(tmp) / "commit-msg"
     hook.write_text(hook_text(), encoding="utf-8", newline="\n")
     sh = "C:/Program Files/Git/bin/sh.exe" if sys.platform == "win32" else "sh"
@@ -144,12 +168,59 @@ with tempfile.TemporaryDirectory() as tmp:
             if run_hook(sh, hook, msg, repo).returncode == 0:
                 failures.append(f"refused expected on {branch}: {text!r}")
     subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/feature/x"], cwd=repo, check=True)
+
+    n = [0]
+
+    def check_pref(label, messages, refused, extra=None):
+        for text in messages:
+            n[0] += 1
+            msg = Path(tmp) / f"pref{n[0]}"
+            msg.write_text(text + "\n", encoding="utf-8", newline="\n")
+            code = run_hook(sh, hook, msg, repo, extra).returncode
+            if (code != 0) != refused:
+                failures.append(f"{label}: {'refused' if refused else 'accepted'} expected: {text!r} (exit {code})")
+
+    def git(*args):
+        subprocess.run(["git", "config", "--global", *args], env=ENV, check=True, timeout=60)
+
+    # Unset: the personal prefs refuse nothing.
+    check_pref("unset attr", PREF_ATTR, False)
+    check_pref("unset lang", PREF_LANG, False)
+    # 1. env
+    both = {"NUCLEOS_COMMIT_LANGUAGE": "en", "NUCLEOS_COMMIT_FORBID_ATTRIBUTION": "true"}
+    check_pref("env attr", PREF_ATTR, True, both)
+    check_pref("env lang", PREF_LANG, True, both)
+    check_pref("env other language", PREF_LANG, False, {"NUCLEOS_COMMIT_LANGUAGE": "fr"})
+    check_pref("env attr false", PREF_ATTR, False, {"NUCLEOS_COMMIT_FORBID_ATTRIBUTION": "false"})
+    # 2. global git config; env still wins over it
+    git("nucleos.commit.language", "en")
+    git("nucleos.commit.forbidAttribution", "true")
+    check_pref("git attr", PREF_ATTR, True)
+    check_pref("git lang", PREF_LANG, True)
+    check_pref("env over git", PREF_LANG, False, {"NUCLEOS_COMMIT_LANGUAGE": "pt"})
+    # Structural rules hold with every pref set, too.
+    check_pref("structural with prefs", REFUSED, True)
+    git("--unset", "nucleos.commit.language")
+    git("--unset", "nucleos.commit.forbidAttribution")
+    # 3. user file; git config still wins over it
+    prefs_dir.mkdir(parents=True)
+    (prefs_dir / "commit-prefs").write_text("language=en\nforbid_attribution=true\n", encoding="utf-8", newline="\n")
+    check_pref("file attr", PREF_ATTR, True)
+    check_pref("file lang", PREF_LANG, True)
+    git("nucleos.commit.forbidAttribution", "false")
+    check_pref("git over file", PREF_ATTR, False)
+    git("--unset", "nucleos.commit.forbidAttribution")
     # The refusal names the whole offending word.
     msg = Path(tmp) / "msg-word"
     msg.write_text("fix(core): a correção\n", encoding="utf-8", newline="\n")
     stderr = run_hook(sh, hook, msg, repo).stderr
     if "(found 'correção')" not in stderr:
         failures.append(f"offending word not named: {stderr!r}")
+    # The helper resolves the same way (here from the file).
+    helper = subprocess.run([sys.executable, str(ROOT / "scripts" / "commit_prefs.py")], env=ENV,
+                            capture_output=True, text=True, timeout=60).stdout.split()
+    if helper != ["language=en", "forbid_attribution=true"]:
+        failures.append(f"commit_prefs.py output: {helper!r}")
 
 if failures:
     print("\n".join(failures))

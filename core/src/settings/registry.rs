@@ -1,5 +1,5 @@
 //! The document kinds the settings store knows: a trait that ties a Rust type to a name and a scope kind,
-//! and the table of the documents: the 24 fixed ones plus one `channels/<id>` row per channel manifest.
+//! and the table of the documents: the 25 fixed ones plus one `channels/<id>` row per channel manifest.
 
 use std::sync::LazyLock;
 
@@ -12,6 +12,7 @@ use super::scope::Kind;
 use crate::automations::Automations;
 use crate::browser::local_origins::BrowserProject;
 use crate::channels::registry::ChannelConfig;
+use crate::config::commit_prefs::CommitPrefsConfig;
 use crate::config::{
     AutopilotRules, BackgroundConfig, BrowserConfig, CalendarConfig, CentralConfig, CouncilConfig,
     DevtimeConfig, EmailConfig, GitConfig, GithubConfig, KeepAwakeConfig, MachineConfig,
@@ -178,6 +179,11 @@ static DOCUMENTS: LazyLock<Vec<DocType>> = LazyLock::new(|| {
         of::<KeepAwakeConfig>(files::KEEP_AWAKE_FILE, "when the daemon restarts"),
         of::<BackgroundConfig>(files::BACKGROUND_FILE, "when the daemon restarts"),
         of::<GitConfig>(files::GIT_FILE, "from the next merge"),
+        // New in the settings store: no legacy file ever held it (the name only satisfies the table).
+        of::<CommitPrefsConfig>(
+            "commit_prefs.yaml",
+            "at once — the daemon copies it to the user's commit-prefs file, which the commit hook reads",
+        ),
         // New in the settings store: no legacy file ever held it (the name only satisfies the table).
         of::<crate::area::settings::AreaConfig>(
             "area.yaml",
@@ -347,6 +353,14 @@ impl Document for GitConfig {
     const KIND: Kind = Kind::Machine;
 }
 
+impl Document for CommitPrefsConfig {
+    const NAME: &'static str = "commit_prefs";
+    const KIND: Kind = Kind::Machine;
+    fn finish(self) -> Result<Self, String> {
+        self.validated()
+    }
+}
+
 impl Document for DevtimeConfig {
     const NAME: &'static str = "devtime";
     const KIND: Kind = Kind::Machine;
@@ -416,16 +430,16 @@ mod tests {
     }
 
     #[test]
-    fn there_are_twenty_four_documents_with_unique_names() {
-        // 24 fixed documents plus one `channels/<id>` per manifest.
+    fn there_are_twenty_five_documents_with_unique_names() {
+        // 25 fixed documents plus one `channels/<id>` per manifest.
         let channels = crate::channels::registry::MANIFESTS.len();
         let docs = documents();
-        assert_eq!(docs.len(), 24 + channels);
+        assert_eq!(docs.len(), 25 + channels);
         let names: BTreeSet<_> = docs.iter().map(|doc| doc.name).collect();
-        assert_eq!(names.len(), 24 + channels);
+        assert_eq!(names.len(), 25 + channels);
         assert_eq!(
             docs.iter().filter(|doc| doc.kind == Kind::Machine).count(),
-            19 + channels
+            20 + channels
         );
         let project: Vec<_> = docs
             .iter()

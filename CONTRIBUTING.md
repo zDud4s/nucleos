@@ -76,7 +76,8 @@ confirmed is not a credential, and add a comment explaining why.
 
 ## Conventions
 
-**Language.** Code comments, commit messages and UI strings are in English.
+**Language.** Code comments and UI strings are in English. Commit message language is a personal
+preference, not a project rule (see "Personal commit preferences" below).
 
 **Comments explain why.** The code shows what it does. A comment is worth writing when it records
 a reason, a constraint, or a mistake that should not be repeated.
@@ -91,6 +92,28 @@ feat(core): run the email triage loop
 - Types: `feat`, `fix`, `test`, `refactor`, `perf`, `docs`, `style`, `chore`.
 - Scopes: `core`, `shell`, `sidecars`, or a narrower area such as `classifier` or `gates`.
 - Write the summary as a sentence about the behaviour, not about which file changed.
+
+**Personal commit preferences.** The commit-msg hook always enforces the structural rules: a
+meaningful conventional subject (no placeholder, no bare branch name), no local absolute path, no
+secret, at most 72 characters. None of them depends on the language. Two further checks are yours to
+switch on and are off by default:
+
+| Key | Values | Effect when set |
+|---|---|---|
+| `language` | `en` (other values: no check) | refuse Portuguese letters outside quotes and backticks |
+| `forbid_attribution` | `true`/`false` | refuse a `Co-Authored-By:` trailer |
+
+Each key is resolved separately, first hit wins: 1) env `NUCLEOS_COMMIT_LANGUAGE` /
+`NUCLEOS_COMMIT_FORBID_ATTRIBUTION`; 2) `git config --global nucleos.commit.language` /
+`nucleos.commit.forbidAttribution`; 3) the file `commit-prefs` with `key=value` lines under
+`$XDG_CONFIG_HOME/nucleos/` or `~/.config/nucleos/` (`%APPDATA%\nucleos\` on Windows). It works with
+the daemon down.
+
+```
+git config --global nucleos.commit.language en
+git config --global nucleos.commit.forbidAttribution true
+python scripts/commit_prefs.py     # print what the hook resolves
+```
 
 **Formatting** is enforced by the gates: `cargo fmt`, `gofmt`, and the shell's TypeScript checks.
 
