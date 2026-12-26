@@ -192,3 +192,15 @@ fn a_dropped_waiter_takes_no_slot() {
     assert!(granted(&mut next));
     assert_eq!(q.inflight(), 1);
 }
+
+#[test]
+fn a_granted_turn_abandoned_before_pickup_is_given_back() {
+    let mut q = Queue::new(1);
+    let mut run = q.enqueue(k("run"), GateClass::Owner, 0);
+    assert!(granted(&mut run));
+    let mut gone = q.enqueue(k("gone"), GateClass::Owner, 0);
+    q.release(0);
+    // `gone` holds the turn now but its task is dropped before it ever reads the grant.
+    q.abandon(&k("gone"), &None, &mut gone, 0);
+    assert_eq!(q.inflight(), 0);
+}

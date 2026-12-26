@@ -143,6 +143,22 @@ impl Queue {
         self.waiting.retain(|w| &w.key != key);
     }
 
+    /// Withdraws a waiter whose task went away. A turn granted to it and never picked up is given
+    /// back: nothing else would ever release it.
+    pub(super) fn abandon(
+        &mut self,
+        key: &(String, String),
+        project: &Option<String>,
+        rx: &mut oneshot::Receiver<()>,
+        now: u64,
+    ) {
+        if rx.try_recv().is_ok() {
+            self.release_of(project, now);
+        } else {
+            self.cancel(key);
+        }
+    }
+
     /// Whether a turn is free for `project` once the unused reserves of others are set aside.
     fn eligible(&self, project: &Option<String>) -> bool {
         let held_back = self
@@ -223,13 +239,18 @@ impl Drop for GatePermit {
     }
 }
 
-/// Removes a still-waiting entry if the waiting task is dropped.
-struct WaitGuard((String, String), bool);
+/// Withdraws the request if the waiting task is dropped before it takes its turn.
+struct WaitGuard {
+    key: (String, String),
+    project: Option<String>,
+    rx: oneshot::Receiver<()>,
+    armed: bool,
+}
 
 impl Drop for WaitGuard {
     fn drop(&mut self) {
-        if self.1 {
-            with(|q| q.cancel(&self.0));
+        if self.armed {
+            with(|q| q.abandon(&self.key, &self.project, &mut self.rx, now_secs()));
         }
     }
 }
@@ -251,17 +272,23 @@ pub(super) async fn acquire(claim: Claim) -> GatePermit {
         project,
         since,
     } = claim;
-    let mut rx = with(|q| q.enqueue_as(key.clone(), class, project.clone(), since, now_secs()));
-    let mut guard = WaitGuard(key, true);
-    if rx.try_recv().is_err() {
-        let (job, branch) = &guard.0;
+    let rx = with(|q| q.enqueue_as(key.clone(), class, project.clone(), since, now_secs()));
+    let mut guard = WaitGuard {
+        key,
+        project: project.clone(),
+        rx,
+        armed: true,
+    };
+    if guard.rx.try_recv().is_err() {
+        let (job, branch) = &guard.key;
         tracing::info!(%job, %branch, "gate waiting for a turn");
         // The sender is only dropped by `cancel`, which this guard alone calls.
-        let _ = rx.await;
+        let _ = (&mut guard.rx).await;
         let waited_secs = now_secs().saturating_sub(since);
+        let (job, branch) = &guard.key;
         tracing::info!(%job, %branch, waited_secs, "gate got its turn");
     }
-    guard.1 = false;
+    guard.armed = false;
     GatePermit(project)
 }
 
