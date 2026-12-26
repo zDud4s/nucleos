@@ -171,6 +171,8 @@ const VIA_PARENT: &[(&str, &str, &str)] = &[
     // A task claim's event log, owned through its task.
     ("task_claim_events", "task_id", "task_claims"),
     ("task_claim_reports", "task_id", "task_claims"),
+    // The trees a ticket is bound to (migration 20261226120000). The CASCADE would take them too.
+    ("task_claim_trees", "task_id", "task_claims"),
     // The append-only facts journal of a tree job (migration 0356): owned by the project through its
     // tree job only, like the claim logs above.
     ("tree_journal", "tree_job_id", "tree_jobs"),

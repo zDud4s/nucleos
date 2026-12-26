@@ -325,15 +325,9 @@ async fn an_explicit_release_unbinds_the_tree() {
     let ticket = claimed_ticket(&state, HolderKind::Run, &earlier.to_string()).await;
     let holder = holder_of(HolderKind::Run, &earlier.to_string());
     assert!(
-        store::release_by_holder(
-            &state.pool,
-            ticket,
-            &holder,
-            "not mine",
-            chrono::Utc::now()
-        )
-        .await
-        .unwrap()
+        store::release_by_holder(&state.pool, ticket, &holder, "not mine", chrono::Utc::now())
+            .await
+            .unwrap()
     );
     approve_skill(&state, ticket).await;
     let later = relaunch(&state, earlier).await;
@@ -342,7 +336,7 @@ async fn an_explicit_release_unbinds_the_tree() {
 }
 
 #[tokio::test]
-async fn the_migration_backfills_creators_and_holders_only() {
+async fn the_seed_backfill_binds_creators_and_holders_only() {
     let state = test_state().await;
 
     let late = skill_run(&state).await;
@@ -398,12 +392,11 @@ async fn the_migration_backfills_creators_and_holders_only() {
         .execute(&state.pool)
         .await
         .unwrap();
-    let migration = include_str!("../../../../migrations/20261226120000_task_claim_trees.sql");
-    let seed = migration.find("INSERT OR IGNORE").expect("the backfill");
-    sqlx::raw_sql(&migration[seed..])
-        .execute(&state.pool)
+    while crate::task_claims::tree_binding::fill_seed_batch(&state.pool)
         .await
-        .unwrap();
+        .unwrap()
+        > 0
+    {}
 
     let bound: Vec<i64> =
         sqlx::query_scalar("SELECT task_id FROM task_claim_trees ORDER BY task_id")
@@ -411,4 +404,19 @@ async fn the_migration_backfills_creators_and_holders_only() {
             .await
             .unwrap();
     assert_eq!(bound, vec![held, created]);
+}
+
+#[tokio::test]
+async fn a_second_run_of_the_seed_backfill_binds_nothing() {
+    let state = test_state().await;
+    let holder = skill_run(&state).await;
+    claimed_ticket(&state, HolderKind::Run, &holder.to_string()).await;
+    sqlx::query("DELETE FROM task_claim_trees")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let fill = || crate::task_claims::tree_binding::fill_seed_batch(&state.pool);
+
+    assert_eq!(fill().await.unwrap(), 1);
+    assert_eq!(fill().await.unwrap(), 0);
 }
