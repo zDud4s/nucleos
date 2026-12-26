@@ -4,7 +4,7 @@
 //! other case, and every lookup error, is refused with the condition that failed.
 
 use super::*;
-use crate::task_claims::{HolderKind, Status, approved_paths, store};
+use crate::task_claims::{HolderKind, Status, approved_paths, store, tree_binding};
 
 mod merge_audit;
 
@@ -298,8 +298,8 @@ pub(super) async fn bound_ticket(
 }
 
 /// The live tickets among `listed` that are bound to the run or its tree: held by the run, by its
-/// job or by a tree it belongs to, or named in that tree's goal. A ticket still being probed never
-/// counts.
+/// job or by a tree it belongs to, named in that tree's goal, or recorded against that tree by a
+/// claim or report of one of its runs (`tree_binding`). A ticket still being probed never counts.
 async fn bound_tickets(
     pool: &sqlx::SqlitePool,
     run_id: i64,
@@ -329,58 +329,25 @@ async fn bound_tickets(
         }
     }
 
+    let recorded = tree_binding::tickets_of(pool, &own_trees).await?;
     let live = store::list_live(pool, project_id, chrono::Utc::now()).await?;
     let mut bound = Vec::new();
     for row in live {
         if !listed.contains(&row.id) || row.status == Status::Probing {
             continue;
         }
-        let direct = named.contains(&row.id)
+        let is_bound = named.contains(&row.id)
+            || recorded.contains(&row.id)
             || row.holder().is_some_and(|holder| {
                 holders
                     .iter()
                     .any(|(kind, id)| *kind == holder.kind && *id == holder.id)
             });
-        if direct || held_by_run_of_own_tree(pool, &row, &own_trees).await? {
+        if is_bound {
             bound.push(row.id);
         }
     }
     Ok(bound)
-}
-
-/// Whether the ticket is held by an earlier run of a tree this run belongs to. A node's claim is
-/// held as `(Run, run id)`; relaunching the node gives it a new run id, so the claim must follow the
-/// tree. Only `HolderKind::Run` holders qualify: a session holder never binds.
-async fn held_by_run_of_own_tree(
-    pool: &sqlx::SqlitePool,
-    row: &crate::task_claims::TaskRow,
-    own_trees: &std::collections::BTreeSet<String>,
-) -> Result<bool, LookupError> {
-    if own_trees.is_empty() {
-        return Ok(false);
-    }
-    let Some(holder) = row.holder() else {
-        return Ok(false);
-    };
-    if holder.kind != HolderKind::Run {
-        return Ok(false);
-    }
-    let Ok(holder_run) = holder.id.parse::<i64>() else {
-        return Ok(false);
-    };
-    let trees: Vec<Option<String>> = sqlx::query_scalar(
-        "SELECT n.tree_job_id FROM work_nodes n
-          WHERE n.run_id = ?1
-             OR n.id IN (SELECT node_id FROM work_node_runs WHERE run_id = ?2)",
-    )
-    .bind(holder_run.to_string())
-    .bind(holder_run)
-    .fetch_all(pool)
-    .await?;
-    Ok(trees
-        .into_iter()
-        .flatten()
-        .any(|tree| own_trees.contains(&tree)))
 }
 
 /// The tree the run is a node of, and, for a conflict resolver, the tree of the branch whose merge

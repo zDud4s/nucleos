@@ -6,7 +6,7 @@ use super::store::{
     begin, close_in_tx, encode_list, insert_open, is_declared_machine, machine_refusal,
     merge_detail, record_event_on, row_by_id, similar_to, union, unresolved_by_key,
 };
-use super::{Closer, Holder, HolderKind, NewTask, ReportOutcome, Reporter, Status};
+use super::{Closer, Holder, HolderKind, NewTask, ReportOutcome, Reporter, Status, tree_binding};
 use crate::execution::wave::stamp;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -167,6 +167,9 @@ pub async fn report(
     let task = row_by_id(&mut tx, task_id)
         .await?
         .ok_or(sqlx::Error::RowNotFound)?;
+    if created && let Some(holder) = who {
+        tree_binding::hold(&mut tx, task_id, holder.kind, &holder.id, now).await?;
+    }
     let paths: Vec<String> = task
         .guard_paths
         .iter()

@@ -617,7 +617,7 @@ pub(super) async fn release_task(
     now: Now,
 ) -> Result<Value, Fail> {
     let note = required_note(note)?;
-    if store::release(pool, id, holder, note, now)
+    if store::release_by_holder(pool, id, holder, note, now)
         .await
         .map_err(internal)?
     {

@@ -694,6 +694,7 @@ async fn take(
             similar,
         });
     }
+    super::tree_binding::hold(conn, row.id, holder.kind, &holder.id, now).await?;
     match &previous {
         None => record_event_on(conn, row.id, "claimed", Some(holder), "", now).await?,
         Some(prev) => {
@@ -897,13 +898,35 @@ async fn reopen(
     record_event_on(conn, row.id, event, row.holder().as_ref(), note, now).await
 }
 
-/// The owner gives the task back. `false` when `holder` does not hold it (a lapsed owner nobody
-/// displaced still does).
+/// The task goes back to `open` on its holder's behalf; its tree stays bound. `false` when `holder`
+/// does not hold it (a lapsed owner nobody displaced still does).
 pub async fn release(
     pool: &SqlitePool,
     task_id: i64,
     holder: &Holder,
     note: &str,
+    now: DateTime<Utc>,
+) -> sqlx::Result<bool> {
+    give_back(pool, task_id, holder, note, false, now).await
+}
+
+/// The holder itself gives the task up (`task_release`): as [`release`], and its tree is unbound.
+pub async fn release_by_holder(
+    pool: &SqlitePool,
+    task_id: i64,
+    holder: &Holder,
+    note: &str,
+    now: DateTime<Utc>,
+) -> sqlx::Result<bool> {
+    give_back(pool, task_id, holder, note, true, now).await
+}
+
+async fn give_back(
+    pool: &SqlitePool,
+    task_id: i64,
+    holder: &Holder,
+    note: &str,
+    unbind: bool,
     now: DateTime<Utc>,
 ) -> sqlx::Result<bool> {
     let mut tx = begin(pool).await?;
@@ -918,6 +941,9 @@ pub async fn release(
         return Ok(false);
     }
     reopen(&mut tx, &row, "released", note, now).await?;
+    if unbind {
+        super::tree_binding::unbind(&mut tx, task_id, holder.kind, &holder.id).await?;
+    }
     tx.commit().await?;
     Ok(true)
 }
