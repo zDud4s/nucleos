@@ -172,6 +172,36 @@ def test_a_daemon_holding_the_copy_is_named_by_pid():
         assert f"pid {daemon.pid}" in done.stderr, done.stderr
 
 
+def test_a_run_without_daemon_args_starts_through_the_task():
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp).resolve()
+        target = fake_target(base)
+        run_dir = base / "run"
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+
+        def quoted(value):
+            return "'" + str(value).replace("'", "''") + "'"
+
+        # Functions shadow the cmdlets of the same name, so the real task is never read or started.
+        command = (
+            "function Get-ScheduledTask { [pscustomobject]@{ Actions = @([pscustomobject]@{ "
+            f"Execute = {quoted(run_dir / 'nucleos-core.exe')}; Arguments = '--supervise' }}) }} }}; "
+            "function Start-ScheduledTask { Write-Output 'stub task started' }; "
+            f"& {quoted(SCRIPT)} -TargetDir {quoted(target)} -RunDir {quoted(run_dir)} "
+            f"-NoBuild -Port {port}; exit $LASTEXITCODE"
+        )
+        done = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert done.returncode == 0, (done.returncode, done.stdout, done.stderr)
+        assert "stub task started" in done.stdout, (done.stdout, done.stderr)
+
+
 def test_a_relative_or_nested_run_dir_is_refused_before_anything_is_made():
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
@@ -225,4 +255,5 @@ test_a_daemon_holding_the_copy_is_named_by_pid()
 test_a_relative_or_nested_run_dir_is_refused_before_anything_is_made()
 test_a_missing_build_output_is_named()
 test_a_busy_port_is_refused_before_staging()
+test_a_run_without_daemon_args_starts_through_the_task()
 print("run daemon from copy: ok")

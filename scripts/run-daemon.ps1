@@ -326,7 +326,9 @@ function Get-DaemonStartMode([bool]$TaskExists, [string]$TaskArguments, [string]
     return 'task'
 }
 
-$forceDirect = [bool]($Foreground -or @($DaemonArgs).Count -gt 0)   # the task cannot carry extra args
+# Count only non-null args: Windows PowerShell 5.1 leaves an unbound remaining-arguments parameter
+# $null, and @($null).Count is 1, which would force every plain run off the task.
+$forceDirect = [bool]($Foreground -or @($DaemonArgs | Where-Object { $_ }).Count -gt 0)   # the task cannot carry extra args
 $taskInfo = $null
 if (-not $forceDirect) {
     try {
