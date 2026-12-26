@@ -2246,6 +2246,81 @@ mod tests {
         assert_eq!(overlap(&manifest, None), None);
     }
 
+    fn child_overlap(manifest: &Manifest, parent: &str) -> Option<String> {
+        overlap_outside_base_chain(manifest, &strings(&[CODE_PATH]), None, Some(parent))
+    }
+
+    fn waiting_holder(name: &str, base: &str) -> Branch {
+        branch(name, "queued", CORE, &[CODE_PATH], Some(base))
+    }
+
+    #[test]
+    fn overlap_exempts_a_queued_holder_waiting_for_the_parent() {
+        let manifest = manifest_of(
+            "tree-1",
+            vec![holder("parent", None), waiting_holder("later", "parent")],
+            &[],
+        );
+
+        assert_eq!(child_overlap(&manifest, "parent"), None);
+    }
+
+    #[test]
+    fn overlap_exempts_a_queued_holder_waiting_for_the_parent_through_its_base() {
+        let manifest = manifest_of(
+            "tree-1",
+            vec![
+                holder("parent", None),
+                branch("mid", "queued", CORE, &[OTHER_CODE_PATH], Some("parent")),
+                waiting_holder("later", "mid"),
+            ],
+            &[],
+        );
+
+        assert_eq!(child_overlap(&manifest, "parent"), None);
+    }
+
+    #[test]
+    fn overlap_with_a_started_holder_based_on_the_parent_names_it() {
+        let manifest = manifest_of(
+            "tree-1",
+            vec![holder("parent", None), holder("later", Some("parent"))],
+            &[],
+        );
+
+        assert_eq!(child_overlap(&manifest, "parent"), Some("later".to_owned()));
+    }
+
+    #[test]
+    fn overlap_with_a_queued_holder_on_an_unrelated_base_names_it() {
+        let manifest = manifest_of(
+            "tree-1",
+            vec![
+                holder("parent", None),
+                branch("other", "building", CORE, &[OTHER_CODE_PATH], None),
+                waiting_holder("later", "other"),
+            ],
+            &[],
+        );
+
+        assert_eq!(child_overlap(&manifest, "parent"), Some("later".to_owned()));
+    }
+
+    #[test]
+    fn overlap_with_a_queued_holder_behind_a_merged_base_names_it() {
+        let manifest = manifest_of(
+            "tree-1",
+            vec![
+                holder("parent", None),
+                branch("mid", "merged", CORE, &[OTHER_CODE_PATH], Some("parent")),
+                waiting_holder("later", "mid"),
+            ],
+            &[],
+        );
+
+        assert_eq!(child_overlap(&manifest, "parent"), Some("later".to_owned()));
+    }
+
     // ----- POST /trees -----
 
     #[tokio::test]

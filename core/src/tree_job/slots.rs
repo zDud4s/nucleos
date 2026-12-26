@@ -190,8 +190,10 @@ pub fn with_finishers(
 /// The first branch, by name, outside the new branch's base chain that still holds paths
 /// overlapping `paths`. The chain is the base, its base, and so on (through pending starts too), and
 /// is cut where a name repeats or names neither. The `parent` and its ancestors are exempt the same
-/// way: a child works inside its parent's paths. It is filtered out before the search, since
-/// `overlapping_branch` answers only the first overlap by name and that one may belong to the chain.
+/// way: a child works inside its parent's paths. So is a branch still to start that waits, through
+/// its own base chain, for the parent or one of its ancestors to land ([`waits_for_landing_of`]).
+/// They are filtered out before the search, since `overlapping_branch` answers only the first
+/// overlap by name and that one may be exempt.
 pub fn overlap_outside_base_chain(
     manifest: &Manifest,
     paths: &[String],
@@ -223,9 +225,37 @@ pub fn overlap_outside_base_chain(
         next = base;
     }
     let mut rest = manifest.clone();
-    rest.branches
-        .retain(|name, _| !chain.contains(name.as_str()) && !exempt.contains(name.as_str()));
+    rest.branches.retain(|name, branch| {
+        !chain.contains(name.as_str())
+            && !exempt.contains(name.as_str())
+            && !waits_for_landing_of(manifest, branch, &exempt)
+    });
     overlapping_branch(&rest, paths)
+}
+
+/// PURE: whether `branch` has not started and cannot start before one of `holders` lands: its base
+/// chain reaches one of them through unmerged links only. Its claim must not hold back work inside
+/// such a holder, which would then never land.
+fn waits_for_landing_of(manifest: &Manifest, branch: &Branch, holders: &BTreeSet<&str>) -> bool {
+    if branch.state != "queued" || branch.worktree.is_some() {
+        return false;
+    }
+    let mut seen = BTreeSet::new();
+    let mut next = branch.base.as_deref();
+    while let Some(name) = next {
+        if !seen.insert(name) || !super::pending_start::base_still_unmerged(manifest, name) {
+            break;
+        }
+        if holders.contains(name) {
+            return true;
+        }
+        next = match manifest.branches.get(name) {
+            Some(link) => link.base.as_deref(),
+            None => super::pending_start::pending_record(manifest, name)
+                .and_then(|record| record["base"].as_str()),
+        };
+    }
+    false
 }
 
 /// The refusal for a new start `name` whose `paths` overlap those of another start still waiting
