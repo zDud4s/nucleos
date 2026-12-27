@@ -4870,3 +4870,22 @@ button.agent-card:hover {
     min-height: 44px;
   }
 }
+
+/* Phone: the list is a screen of its own under the tabs row, never a strip that leaves a sliver of
+   the conversation showing beside it. It shuts when a conversation is picked (`Chats.tsx`). */
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
+  .chats-layout {
+    grid-template-columns: minmax(0, 1fr);
+    position: relative;
+  }
+
+  .chats-layout > .chats-rail {
+    position: absolute;
+    inset-block: 3.25rem 0;
+    inset-inline: 0;
+    width: auto;
+    z-index: var(--z-overlay);
+    border-left: 0;
+    background: var(--bg);
+  }
+}

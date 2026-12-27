@@ -44,6 +44,26 @@
     display: none;
   }
 
+  /* The switcher takes only what it draws, so the page title gets the room. Outside a project the
+     mark alone says it; the button keeps its spoken name. */
+  .topbar .nav-switch {
+    flex: 0 1 auto;
+  }
+
+  .topbar .nav-switch-text:has(> .nav-switch-wordmark) {
+    display: none;
+  }
+
+  /* In a sheet the desktop popover is the sheet's own content: placed by `top: 100%` it rendered
+     off screen and left the sheet empty. */
+  .ui-sheet .nav-switch-menu {
+    position: static;
+    width: 100%;
+    max-height: none;
+    border: 0;
+    box-shadow: none;
+  }
+
   .tabbar {
     position: fixed;
     inset: auto 0 0 0;

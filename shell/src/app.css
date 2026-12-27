@@ -2582,8 +2582,10 @@
     padding-bottom: calc(var(--tabbar) + env(safe-area-inset-bottom, 0px) + var(--space-3));
   }
 
-  /* R6.2: the page gives up its 24px gutter. Side safe-area keeps a notch in landscape clear. */
-  .app-page {
+  /* R6.2: the page gives up its 24px gutter. Side safe-area keeps a notch in landscape clear.
+     `main >` outranks the bare `.app-page` in `b2.css`, which loads later, and still loses to the
+     pages that zero their own padding with `:has()`. */
+  main > .app-page {
     padding-inline: max(var(--space-3), env(safe-area-inset-left, 0px))
       max(var(--space-3), env(safe-area-inset-right, 0px));
   }

@@ -79,6 +79,31 @@ describe("phone layout fixes", () => {
 
   const PHONE = "@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse)";
 
+  it("keeps the phone gutter over the stylesheet that loads after it", () => {
+    expect(read("../app.css")).toMatch(/\n {2}main > \.app-page \{\s*padding-inline: max\(var\(--space-3\), env\(safe-area-inset-left/);
+  });
+
+  it("draws the project switcher inside its sheet", () => {
+    expect(read("../app/phone/phone.css")).toMatch(/\.ui-sheet \.nav-switch-menu \{\s*position: static;\s*width: 100%;/);
+  });
+
+  it("gives the top bar's title the room the wordmark took", () => {
+    const css = read("../app/phone/phone.css");
+    expect(css).toMatch(/\.topbar \.nav-switch \{\s*flex: 0 1 auto;/);
+    expect(css).toMatch(/\.topbar \.nav-switch-text:has\(> \.nav-switch-wordmark\) \{\s*display: none;/);
+  });
+
+  it("opens the chats list over the whole width", () => {
+    expect(read("chats.css")).toMatch(/\.chats-layout > \.chats-rail \{[^}]*inset-inline: 0;\s*width: auto;/);
+  });
+
+  it("stacks the waiting detail under the list", () => {
+    const css = read("waiting/waiting-list.css");
+    const phone = css.slice(css.indexOf(PHONE));
+    expect(phone).toMatch(/\.wp-root \{ height: auto; \}/);
+    expect(phone).toMatch(/\.wp-inbox \{[^}]*flex-direction: column;/);
+  });
+
   it("keeps Send and Stop on screen by wrapping the composer row", () => {
     const css = read("chats.css");
     expect(css).toMatch(/\.chats-composer-actions \{\s*flex-wrap: wrap;\s*\}\s*\.chats-composer-actions > \.chats-composer-gap/);

@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { act } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import {
@@ -62,6 +62,7 @@ vi.mock("../chats/held", async (original) => {
   };
 });
 
+import { PHONE_QUERY } from "../lib/useIsPhone";
 import { Chats } from "./Chats";
 import { createAppQueryClient } from "../app/queryClient";
 import { PaletteProvider } from "../ui";
@@ -8376,5 +8377,29 @@ describe("Chats - the model route's mark, effort and stored model (review 7)", (
     await aMoment();
 
     expect(screen.queryByRole("button", { name: /change the effort/i })).toBeNull();
+  });
+});
+
+describe("Chats - the list on a phone", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("shuts the list once a conversation is picked from it", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === PHONE_QUERY,
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    vi.stubGlobal("innerWidth", 393);
+    daemon.apiFetch.mockImplementation(
+      chatsFetch([chatSummary({ chat_id: "c-1", title: "Pick me" })], { "c-1": [] }),
+    );
+
+    await renderChats("/chats");
+    fireEvent.click(await screen.findByRole("button", { name: /^Show conversations/ }));
+    const list = await screen.findByRole("list", { name: "Conversations" });
+    fireEvent.click(within(list).getByRole("link", { name: /Pick me/ }));
+
+    await waitFor(() => expect(screen.queryByRole("list", { name: "Conversations" })).toBeNull());
   });
 });

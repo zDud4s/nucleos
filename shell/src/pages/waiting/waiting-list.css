@@ -81,4 +81,11 @@
   .wp-head-tools .ui-switch { flex-wrap: wrap; max-width: 100%; }
   /* The negative margin hides the top row's rule under the track's own border. */
   .wp-head-tools .ui-switch-seg { flex: 1 0 auto; margin-top: -1px; border-top: 1px solid var(--border); }
+  /* One column, the detail under the list. The page scrolls as a whole; the list is capped so the
+     item it opens stays in sight. */
+  .wp-root { height: auto; }
+  .wp-inbox { flex: none; display: flex; flex-direction: column; }
+  .wp-list { max-height: 40dvh; border-right: 0; border-bottom: 1px solid var(--border); padding-inline: 0; }
+  .wp-pane-body { overflow: visible; scrollbar-gutter: auto; padding: 16px 0; }
+  .wp-root .wp-rcard .wp-detail { padding-inline: 12px; }
 }

@@ -52,6 +52,7 @@ import {
 } from "lucide-react";
 import { apiFetch, isApiRefusal } from "../data/client";
 import { registerPrefetcher } from "../lib/prefetch";
+import { useIsPhone } from "../lib/useIsPhone";
 import { useOptimisticMutation } from "../lib/optimistic";
 import { usePageKeys } from "../project/pageKeys";
 import { newIdempotencyKey } from "../lib/idempotency";
@@ -234,6 +235,11 @@ export function Chats() {
   const [railOpen, setRailOpen] = useState(
     () => typeof window === "undefined" || window.innerWidth >= 960,
   );
+  // On a phone the list covers the whole conversation, so picking from it has to shut it.
+  const phone = useIsPhone();
+  const shutRailOnPhone = () => {
+    if (phone) setRailOpen(false);
+  };
   /**
    * The editor conversation being considered, if any.
    *
@@ -254,7 +260,10 @@ export function Chats() {
    *
    * It does not navigate: rows stay real `<Link>`s so middle-click and copy-link keep working.
    */
-  const openingAChat = () => setPickingUp(null);
+  const openingAChat = () => {
+    setPickingUp(null);
+    shutRailOnPhone();
+  };
   /**
    * A turn picked out of a search, waiting for its conversation to be on screen.
    *
@@ -328,7 +337,7 @@ export function Chats() {
   });
   // #3/#4: "New chat" in the palette, and the key it prints bound on the page.
   const newChat = () => {
-    setPickingUp(null);
+    openingAChat();
     void navigate({ to: "/chats" });
   };
   const openSessions = () => void navigate({ to: "/operation", search: { layer: "agents" } });
@@ -481,10 +490,13 @@ export function Chats() {
               selected={chatId}
               selectedLive={selectedLive}
               pickingUp={pickingUp}
-              onPickUp={setPickingUp}
+              onPickUp={(sessionId) => {
+                setPickingUp(sessionId);
+                shutRailOnPhone();
+              }}
               onOpenChat={openingAChat}
               onNew={() => {
-                setPickingUp(null);
+                openingAChat();
                 void navigate({ to: "/chats" });
               }}
               openTabs={tabs.tabs}
