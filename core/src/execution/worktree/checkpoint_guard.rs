@@ -66,6 +66,57 @@ pub(super) async fn refuse_implausible_deletions(worktree_path: &Path) -> io::Re
     unstage_and_refuse(worktree_path, reason).await
 }
 
+/// `Ok(())` when no unmerged path still holds a conflict marker in the working tree, or an error
+/// naming those that do, with the index untouched. A conflict resolved in the files but never
+/// `git add`ed passes: the checkpoint's `add -A` is what concludes such a merge. A failure to list
+/// the unmerged paths or to read one of them is refused too.
+pub(super) async fn refuse_unresolved_merge(worktree_path: &Path) -> io::Result<()> {
+    // One record per stage, `<mode> <sha> <stage>\t<path>`, a path's stages adjacent.
+    let mut files: Vec<String> = git_paths(worktree_path, &["ls-files", "--unmerged", "-z"])
+        .await?
+        .iter()
+        .filter_map(|record| record.split_once('\t').map(|(_, path)| path.to_owned()))
+        .collect();
+    files.dedup();
+    let mut marked = Vec::new();
+    for path in files {
+        let on_disk = worktree_path.join(&path);
+        // A path deleted by the resolution, a link or a submodule has no lines to look at.
+        if is_fixture(&path) || !on_disk.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+            continue;
+        }
+        let content = std::fs::read(&on_disk).map_err(|error| {
+            io::Error::other(format!(
+                "refusing to checkpoint: unmerged path {path} could not be read: {error}"
+            ))
+        })?;
+        if String::from_utf8_lossy(&content)
+            .lines()
+            .any(is_conflict_marker)
+        {
+            marked.push(path);
+        }
+    }
+    if marked.is_empty() {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "refusing to checkpoint: conflict markers remain in unmerged {}; resolve the conflict in \
+         those files",
+        marked.join(", ")
+    )))
+}
+
+/// Whether `line` of a file opens or closes a conflict block.
+fn is_conflict_marker(line: &str) -> bool {
+    line.starts_with("<<<<<<< ") || line.starts_with(">>>>>>> ")
+}
+
+/// Files under a `fixtures` directory hold marker text on purpose.
+fn is_fixture(path: &str) -> bool {
+    path.split('/').any(|part| part == "fixtures")
+}
+
 /// `Ok(())` when no line this checkpoint stages is a conflict marker (`<<<<<<< ` or `>>>>>>> ` at
 /// column 0), or an error naming the files after the index was reset. A conflict left unresolved
 /// would otherwise be committed with its markers and gated as if it were work. Files under a
@@ -113,9 +164,9 @@ fn files_with_conflict_markers(diff: &str) -> Vec<String> {
     for line in diff.lines() {
         if let Some(header) = line.strip_prefix("diff --git ") {
             current = header.rsplit_once(" b/").map(|(_, path)| path);
-        } else if line.starts_with("+<<<<<<< ") || line.starts_with("+>>>>>>> ") {
+        } else if line.strip_prefix('+').is_some_and(is_conflict_marker) {
             let Some(path) = current else { continue };
-            if path.split('/').any(|part| part == "fixtures") {
+            if is_fixture(path) {
                 continue;
             }
             if !files.iter().any(|seen| seen == path) {
@@ -390,6 +441,53 @@ mod tests {
                 .contains("<<<<<<< "),
             "the markers stay in the file"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_checkpoint_of_a_conflicting_merge_leaves_the_unmerged_entries() {
+        let repo = repo_with_open_conflicted_merge();
+        let dir = repo.path();
+        let unmerged = git_out(dir, &["ls-files", "-u"]);
+        assert!(!unmerged.is_empty(), "the fixture must have unmerged entries");
+
+        let error = checkpoint(dir)
+            .await
+            .expect_err("markers in an unmerged path must not be checkpointed");
+
+        assert!(error.to_string().contains("conflict markers"), "{error}");
+        assert_eq!(git_out(dir, &["ls-files", "-u"]), unmerged);
+    }
+
+    /// Whoever resolves a conflict need not `git add` it: the checkpoint concludes the merge.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_checkpoint_of_a_merge_resolved_but_not_added_commits_both_parents() {
+        let repo = repo_with_open_conflicted_merge();
+        let dir = repo.path();
+        std::fs::write(dir.join("src/f0.txt"), "both\n").expect("write the resolution");
+        assert!(!git_out(dir, &["ls-files", "-u"]).is_empty());
+
+        checkpoint(dir)
+            .await
+            .expect("a merge resolved in the files is checkpointed");
+
+        assert!(!dir.join(".git/MERGE_HEAD").exists());
+        git_out(dir, &["rev-parse", "--verify", "HEAD^2"]);
+        assert_eq!(git_out(dir, &["show", "HEAD:src/f0.txt"]), "both");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_checkpoint_of_a_resolved_merge_commits_both_parents() {
+        let repo = repo_with_open_conflicted_merge();
+        let dir = repo.path();
+        std::fs::write(dir.join("src/f0.txt"), "both\n").expect("write the resolution");
+        git_out(dir, &["add", "src/f0.txt"]);
+
+        checkpoint(dir)
+            .await
+            .expect("a resolved merge is checkpointed");
+
+        assert!(!dir.join(".git/MERGE_HEAD").exists());
+        git_out(dir, &["rev-parse", "--verify", "HEAD^2"]);
     }
 
     #[tokio::test(flavor = "current_thread")]

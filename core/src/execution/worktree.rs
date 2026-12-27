@@ -1080,6 +1080,11 @@ pub async fn checkpoint_with_message(worktree_path: &Path, message: &str) -> io:
         ));
     }
 
+    // Before anything touches the index: `add -A` would collapse unmerged entries into stage 0, and
+    // the marker guard's reset would then leave HEAD's side there with MERGE_HEAD still set, so a
+    // later commit would silently drop the other side.
+    checkpoint_guard::refuse_unresolved_merge(worktree_path).await?;
+
     let status = git()
         .arg("-C")
         .arg(worktree_path)
