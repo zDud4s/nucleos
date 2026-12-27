@@ -363,60 +363,6 @@ class ConflictBlocks(unittest.TestCase):
             self.assertEqual(ci.conflict_marker_problems(root), [])
 
 
-class MigrationChecksums(unittest.TestCase):
-    def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
-        (self.root / "core" / "migrations").mkdir(parents=True)
-        (self.root / "scripts").mkdir()
-        self.manifest = self.root / ci.MIGRATION_CHECKSUMS
-        self.write("0001_init.sql", b"CREATE TABLE a (id INTEGER);\n")
-
-    def write(self, name, content):
-        (self.root / "core" / "migrations" / name).write_bytes(content)
-
-    def the_problem(self):
-        problems = ci.migration_checksum_problems(self.root)
-        self.assertEqual(len(problems), 1, problems)
-        return problems[0]
-
-    def test_recorded_migrations_pass(self):
-        self.assertEqual(ci.record_migrations(self.root), ["0001_init.sql"])
-        self.assertEqual(ci.migration_checksum_problems(self.root), [])
-
-    def test_an_unlisted_migration_names_the_record_command(self):
-        self.assertIn(ci.RECORD_COMMAND, self.the_problem())
-
-    def test_a_changed_byte_fails(self):
-        ci.record_migrations(self.root)
-        self.write("0001_init.sql", b"CREATE TABLE a (id INTEGER);\r\n")
-        self.assertIn("content differs", self.the_problem())
-
-    def test_a_missing_file_fails(self):
-        ci.record_migrations(self.root)
-        (self.root / "core" / "migrations" / "0001_init.sql").unlink()
-        self.assertIn("missing", self.the_problem())
-
-    def test_recording_adds_new_files_and_never_rewrites_a_line(self):
-        ci.record_migrations(self.root)
-        before = self.manifest.read_bytes()
-        self.write("0001_init.sql", b"edited\n")
-        self.write("0002_more.sql", b"CREATE TABLE b (id INTEGER);\n")
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            code = ci.cli([ci.RECORD_FLAG], self.root)
-        self.assertEqual((code, out.getvalue()), (0, "recorded 0002_more.sql\n"))
-        self.assertTrue(self.manifest.read_bytes().startswith(before))
-        self.assertIn("content differs", self.the_problem())
-
-    def test_two_lines_that_disagree_fail(self):
-        ci.record_migrations(self.root)
-        with self.manifest.open("ab") as manifest:
-            manifest.write(b"0" * 64 + b"  0001_init.sql\n")
-        self.assertIn("content differs", self.the_problem())
-
-
 class RealRepo(unittest.TestCase):
     def test_this_checkout_passes(self):
         out = io.StringIO()

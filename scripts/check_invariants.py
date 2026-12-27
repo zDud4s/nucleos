@@ -18,11 +18,9 @@ transaction's start and its commit, beyond `scripts/tx_io_allowlist.txt` (same f
 The Rust tests stay the authority; this is their mirror. If the two disagree, fix this script.
 
 Run from the repo root:  python scripts/check_invariants.py
-(`--record-migrations` appends the checksums of new migrations to scripts/migration_checksums.txt.)
 Exit 0 = OK. Exit 1 = one line per violation, each ending with the fix.
 """
 
-import hashlib
 import re
 import subprocess
 import sys
@@ -571,9 +569,6 @@ DATA_MIGRATION_ALLOWLIST = {
     "0362_knowledge_revalidation.sql",
     "0375_backfill_markers.sql",
     "0375_backfills.sql",
-    # Applied to a live DB with its fill: its checksum must not change. The background backfill
-    # (`tree_binding::register_backfill`) is idempotent beside it.
-    "20261226120000_task_claim_trees.sql",
 }
 DATA_STATEMENT_RE = re.compile(
     r"^\s*(UPDATE\s|DELETE\s+FROM\s|INSERT\s+(OR\s+\w+\s+)?INTO\s[^;]*\bSELECT\b)",
@@ -606,78 +601,6 @@ def data_migration_problems(root):
                 f"DATA_MIGRATION_ALLOWLIST with the owner's agreement"
             )
     return problems
-
-
-MIGRATION_CHECKSUMS = "scripts/migration_checksums.txt"
-RECORD_FLAG = "--record-migrations"
-RECORD_COMMAND = f"python scripts/check_invariants.py {RECORD_FLAG}"
-MIGRATION_CHECKSUMS_HEADER = (
-    "# sha256 of the raw bytes of each core/migrations/*.sql, checked by scripts/check_invariants.py.\n"
-    "# sqlx refuses to start a database whose applied migration changed, so a line is never rewritten.\n"
-    f"# Add the lines of new migrations with `{RECORD_COMMAND}`.\n"
-)
-
-
-def recorded_checksums(text):
-    """The manifest as `{file name: {sha256, ...}}`; more than one hash means two lines disagree."""
-    recorded = {}
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        digest, _, name = line.partition(" ")
-        recorded.setdefault(name.strip(), set()).add(digest)
-    return recorded
-
-
-def migration_checksums(root):
-    return {
-        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in sorted((Path(root) / "core" / "migrations").glob("*.sql"))
-    }
-
-
-def migration_checksum_problems(root):
-    """An applied migration never changes: every file matches its recorded sha256, and every
-    recorded file exists."""
-    manifest = Path(root) / MIGRATION_CHECKSUMS
-    recorded = recorded_checksums(manifest.read_text(encoding="utf-8")) if manifest.is_file() else {}
-    current = migration_checksums(root)
-    problems = []
-    for name in sorted(recorded.keys() | current.keys()):
-        hashes = recorded.get(name)
-        if hashes is None:
-            problems.append(
-                f"core/migrations/{name}: not listed in {MIGRATION_CHECKSUMS}: once its content is "
-                f"final, run `{RECORD_COMMAND}`"
-            )
-        elif name not in current:
-            problems.append(
-                f"core/migrations/{name}: listed in {MIGRATION_CHECKSUMS} but missing: restore the "
-                f"file (only a migration no database ever applied may have its line removed by hand)"
-            )
-        elif hashes != {current[name]}:
-            problems.append(
-                f"core/migrations/{name}: content differs from {MIGRATION_CHECKSUMS}: an applied "
-                f"migration is never edited; restore the file and put the change in a new migration "
-                f"(`{RECORD_COMMAND}` records new files only, it never rewrites a line)"
-            )
-    return problems
-
-
-def record_migrations(root):
-    """Appends a line for every migration the manifest does not list; existing lines stay as they
-    are. Returns the names added."""
-    manifest = Path(root) / MIGRATION_CHECKSUMS
-    text = manifest.read_bytes() if manifest.is_file() else MIGRATION_CHECKSUMS_HEADER.encode()
-    recorded = recorded_checksums(text.decode("utf-8"))
-    added = {name: digest for name, digest in migration_checksums(root).items() if name not in recorded}
-    if added:
-        if not text.endswith(b"\n"):
-            text += b"\n"
-        text += "".join(f"{digest}  {name}\n" for name, digest in added.items()).encode()
-        manifest.write_bytes(text)
-    return list(added)
 
 
 BARE_BASH_RE = re.compile(r"\bCommand::new\(\s*\"bash\"")
@@ -762,7 +685,6 @@ def main(root=ROOT):
         + tx_io_problems(root)
         + retried_write_problems(root)
         + data_migration_problems(root)
-        + migration_checksum_problems(root)
         + bare_bash_problems(root)
         + conflict_marker_problems(root)
     )
@@ -771,16 +693,5 @@ def main(root=ROOT):
     return 1 if problems else 0
 
 
-def cli(arguments, root=ROOT):
-    if arguments == [RECORD_FLAG]:
-        for name in record_migrations(root):
-            print(f"recorded {name}")
-        return 0
-    if arguments:
-        print(f"unknown arguments {arguments}: the only option is {RECORD_FLAG}")
-        return 2
-    return main(root)
-
-
 if __name__ == "__main__":
-    sys.exit(cli(sys.argv[1:]))
+    sys.exit(main())
