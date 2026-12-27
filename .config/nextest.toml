@@ -1,4 +1,27 @@
 # cargo-nextest settings for the workspace (`scripts/gates.sh core` runs the suite with nextest).
+#
+# TEST TIERS (owner decision 2026-12-26). Tests are tiered by cost, because a slow test in a dev gate
+# is paid once per concurrent tree.
+#   FAST  every test but the slow ones. The tier of dev and tree-branch gates and of pushes.
+#   ALL   fast + slow (end-to-end, multi-tick tree/job tests, heavy git or DB fixtures, perf and
+#         timing tests). The integration layer runs it: a sha is promotable to master only when
+#         postgate-green, so the slow tier still guards master.
+# `scripts/gates.sh` picks the tier, in this order:
+#   1. a postgate-* or integration-* worktree runs ALL, whatever the environment says;
+#   2. NUCLEOS_GATE_TIER=fast|all;
+#   3. a tree/* branch runs FAST;
+#   4. anything else (CI, master, a manual run, an unknown value) runs ALL.
+# The fast tier is `-Pfast` (`[profile.fast]` below) on the nextest command line, so the broker's
+# result cache keys the two tiers apart. Without cargo-nextest the libtest fallback runs everything.
+#
+# THE SLOW SET is the `default-filter` of `[profile.fast]` below, and nowhere else. It holds every
+# test whose measured median is over the budget in .config/test-tiers.toml, plus whole multi-tick
+# modules and a few multi-tick driver tests just under it. A gate only reports fast tests that run
+# over the budget; moving a test between tiers is a reviewed edit of this list. A renamed or removed
+# test fails scripts/tests/test_test_tiers.py, which also keeps the median table and the filter equal.
+# Go, vitest and Python tests are not tiered: there are no per-test measurements for them.
+nextest-version = "0.9.84"
+
 [profile.default]
 # One retry for a failing test: red-then-green reruns with no source change were load flakes
 # (`judge::*` deadline tests, 31 h in 24 days). The retry is never silent: nextest prints
@@ -15,6 +38,346 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 failure-output = "immediate-final"
 # `slow` also keeps the final status of every test slower than the 60 s period, so slow tests show.
 final-status-level = "slow"
+
+# The fast tier. It inherits everything in `[profile.default]`, overrides included.
+#
+# Whole slow modules (multi-tick by category), medians in seconds:
+#   tree_job::nesting_e2e: three_level_descent 53, oversized_piece 48, failed_child 38, max_depth 35,
+#     small_task 27, sibling_leaves 9.
+#   tree_job::agnostic_tree_tests: mixed 42, claude_only 41, each_engine 40, nothing_launches 1.
+#
+# Median seconds of each slow test listed by name (`core: test`, 2026-12-26):
+#    22.3  devtime::tests::ingesting_tree_node_runs_costs_at_most_a_fifth_more
+#    17.4  map::seam::tests::no_screen_in_this_repository_asks_for_a_route_the_daemon_does_not_serve
+#    18.5  map::states::transition_ratchet::only_the_store_writes_a_tree_job_state_or_manifest
+#    30.2  process_tree::tests::releasing_an_exited_child_leaves_what_it_left_behind
+#    15.2  storage::tests::a_second_write_transaction_from_the_same_task_fails_instead_of_hanging
+#    21.8  storage::tests::migration_0247_seeds_the_history_cut_at_the_newest_run
+#    15.2  storage::tests::open_prewarms_every_connection_of_the_shared_pool
+#    16.8  storage::tests::open_sets_the_shared_pool_limits
+#    16.5  storage::tests::pools_use_synchronous_normal
+#    16.1  storage::tests::the_split_layout_has_one_dedicated_write_connection_and_migrates_on_it
+#    17.8  storage::tests::vacuum_into_needs_a_connection_without_query_only
+#    15.1  accounts::store::tests::exhaustions_upsert_load_the_live_ones_and_prune_the_rest
+#    15.3  accounts::store::tests::insert_rename_state_and_label_uniqueness
+#    16.0  accounts::store::tests::remove_unpins_chats_and_refuses_defaults
+#    16.1  area::exam::tests::aa::aa_pairs_respect_the_reuse_cap_and_stop_when_the_bank_is_exhausted
+#    26.6  area::exam::tests::e2e::a_tied_exam_ends_inconclusive_with_a_tie_notice_and_the_cap_intact
+#    22.2  area::exam::tests::launch_config::result_rows_carry_the_launch_audit_and_the_pair_shares_one_engine
+#    30.5  area::exam::tests::pairs::a_tie_rate_above_half_notifies_without_extending_the_cap
+#    29.5  area::exam::tests::pairs::no_task_passes_the_reuse_cap
+#    19.3  area::exam::tests::pairs::order_follows_the_seed_and_is_mixed
+#    34.7  area::exam::tests::pairs::the_sixtieth_tied_pair_expires_as_inconclusive_with_one_tie_notice
+#    21.7  central::sender::tests::a_node_offline_for_days_delivers_everything_once_in_order
+#    21.3  channels::switch_tests::migration_0236_adds_no_row_when_telegram_was_never_used
+#    22.5  channels::switch_tests::migration_0236_copies_kill_switch
+#    36.6  decision_events::tests::prune_deletes_old_events_beyond_the_floor_but_not_a_lagging_cursor
+#    36.5  decision_events::tests::prune_keeps_the_last_created_of_a_live_decision
+#    15.7  embed::tests::nearest_looks_only_at_live_rows_of_the_same_project_and_model
+#    15.5  embed::tests::rewriting_a_rows_text_drops_its_vector_and_keeps_others
+#    18.4  execution::git_exec::squash::tests::a_branch_cut_from_a_squash_landed_sibling
+#    16.2  execution::git_exec::tests::a_gitattributes_lfs_filter_in_an_imported_commit_runs_no_driver
+#    16.9  execution::git_exec::tests::a_revert_publish_passes_the_closed_master_hook
+#    21.9  execution::job::tests::a_conflict_over_a_file_nobody_declared_is_resolved_and_the_queue_finishes
+#    22.6  execution::job::tests::a_job_refused_its_item_for_disk_waits_for_the_disk_and_resumes_when_there_is_room
+#    22.0  execution::job::tests::a_teams_job_walks_its_whole_queue_and_lands_the_work_on_the_branch
+#    36.2  execution::job::tests::the_parallel_walk_pays_for_its_conflict_and_still_writes_in_fewer_rounds
+#    31.6  execution::job::tests::the_same_queue_at_two_ceilings_and_the_parallel_one_is_not_slower
+#    45.2  execution::job::tests::two_unhappy_events_do_not_make_the_parallel_walk_the_slower_one
+#    15.1  execution::runner::auth_watch::tests::a_mid_session_limit_marks_the_account_and_persists_it
+#    30.3  execution::runner::claude::stdio_grace_tests::a_real_child_leaving_a_sleeper_on_its_stdout_does_not_stall_the_read
+#    33.0  execution::worktree::tests::release_keeps_the_row_registered_when_removal_fails
+#    23.4  mcp_tools::tests::a_chat_declares_machine_wide_and_waits
+#    25.2  mcp_tools::tests::a_run_cannot_read_back_what_it_just_declared
+#    24.0  mcp_tools::tests::a_run_with_a_project_declares_in_that_projects_scope_and_never_machine_wide
+#    24.1  mcp_tools::tests::a_run_with_no_project_declares_machine_wide_and_waits
+#    23.5  mcp_tools::tests::recall_does_not_answer_with_the_working_layer
+#   112.2  resources::reclaim::rules::tests::reclaim_never_returns_held_unmerged
+#    19.0  resources::service::tests::reconcile_runs_hourly_not_every_tick
+#    16.1  sandbox_cli::tests::gc_edits_the_database_and_an_unknown_unit_list_releases_nothing
+#    18.0  settings_cli::tests::a_held_instance_lock_refuses_the_command_and_touches_nothing
+#    17.0  settings_cli::tests::a_live_daemon_makes_both_commands_refuse_and_touch_nothing
+#    17.5  settings_cli::tests::a_reset_deletes_the_document_and_leaves_a_history_row
+#    17.7  settings_cli::tests::a_rollback_writes_the_old_body_as_a_new_version
+#    18.7  settings_cli::tests::resetting_a_document_that_is_not_stored_says_the_defaults_already_apply
+#    16.1  settings_cli::tests::the_live_daemon_refusal_says_how_to_stop_it_without_schtasks_end
+#    19.3  settings_cli::tests::the_store_refusing_a_target_is_an_error_exit
+#    17.7  tree_job::driver::tests::a_failed_land_parks_after_the_cap
+#    16.6  tree_job::driver::tests::a_final_verify_that_stays_red_asks_only_after_the_ladder_with_the_failing_tests
+#    22.2  tree_job::driver::tests::a_red_gate_park_stores_the_gate_red_payload_parsed_at_landing
+#    22.6  tree_job::driver::tests::a_red_gate_relaunches_up_to_the_ladder_cap_then_rescues_once_and_then_parks
+#    16.5  tree_job::driver::tests::a_tick_on_a_restarted_daemon_resumes_from_the_stored_request_ids
+#    23.0  tree_job::driver::tests::an_answer_after_the_fix_cap_gives_a_fresh_fix_allowance
+#    20.8  tree_job::driver::tests::an_answered_fix_cap_park_gates_the_relaunched_nodes_work
+#    27.6  tree_job::driver::tests::the_last_failed_resolution_of_the_ladder_parks_once
+#    14.8  tree_job::driver::tests::a_merged_childs_files_reach_its_parents_worktree
+#    13.5  tree_job::driver::tests::a_dependent_branch_waits_for_its_base_to_merge
+#    21.0  tree_job::land_conflict::tests::an_answered_land_park_gives_the_next_landing_a_fresh_grace
+#    17.5  verify::postgate_worker::side_gate_tests::a_green_beside_the_red_is_published_and_the_bisect_still_names_the_culprit
+#    17.4  verify::postgate_worker::side_gate_tests::a_tip_gate_that_goes_red_leaves_the_investigation_alone
+#    15.7  verify::postgate_worker::tests::a_confirmed_red_bisects_to_the_culprit_and_tells_the_owner
+#    16.5  verify::postgate_worker::tests::a_confirmed_red_opens_the_master_red_incident_with_its_context
+#    18.6  verify::postgate_worker::tests::a_failed_revert_is_reported_and_no_branch_is_made
+#    19.1  verify::postgate_worker::tests::a_failed_revert_whose_release_never_happened_is_not_started_again
+#    16.3  verify::postgate_worker::tests::a_gate_that_ran_past_the_idle_hold_cap_reports_unattributed_and_schedules_a_rerun
+#    17.3  verify::postgate_worker::tests::a_green_on_a_descendant_closes_the_incident_and_tells_the_owning_session
+#    17.7  verify::postgate_worker::tests::a_green_that_is_not_a_descendant_of_the_red_leaves_the_incident_open
+#    20.0  verify::postgate_worker::tests::a_live_session_owner_stops_the_revert_and_the_feed_says_who_has_it
+#    22.7  verify::postgate_worker::tests::a_pending_revert_is_dropped_when_the_switch_is_turned_off
+#    22.4  verify::postgate_worker::tests::a_pending_revert_is_held_when_the_rules_cannot_be_read
+#    19.2  verify::postgate_worker::tests::a_pending_revert_is_held_when_the_stored_rules_cannot_be_read
+#    22.9  verify::postgate_worker::tests::a_pending_revert_waits_while_the_kill_switch_is_engaged
+#    24.4  verify::postgate_worker::tests::a_red_that_does_not_reproduce_at_the_culprit_is_recorded_and_not_reverted
+#    24.7  verify::postgate_worker::tests::a_revert_already_queued_for_the_culprit_is_adopted_not_resubmitted
+#    24.7  verify::postgate_worker::tests::a_revert_dropped_by_the_switch_going_off_resumes_when_the_switch_is_back_on
+#    25.2  verify::postgate_worker::tests::a_revert_that_failed_for_real_frees_the_incident_and_is_not_tried_again
+#    26.3  verify::postgate_worker::tests::a_succeeded_revert_opens_a_fix_branch_whose_first_commit_reverts_the_revert
+#    23.4  verify::postgate_worker::tests::a_takeover_never_reverts_a_stale_red
+#    16.4  verify::postgate_worker::tests::an_incident_that_vanished_before_the_claim_is_opened_again_once
+#    20.8  verify::postgate_worker::tests::an_inconclusive_probe_or_a_tainted_gate_downgrades_a_culprit_to_unattributed
+#    18.1  verify::postgate_worker::tests::the_failing_step_is_re_run_at_the_culprit_before_the_revert_is_queued
+#    18.4  verify::postgate_worker::tests::when_the_session_lease_lapses_the_next_pass_claims_and_reverts
+#    15.5  verify::postgate_worker::tests::with_revert_on_red_off_the_incident_stays_open_through_any_number_of_passes
+#    16.4  verify::postgate_worker::tests::with_revert_on_red_the_gate_claims_the_incident_and_then_reverts
+#    17.5  verify::postgate_worker::tests::with_the_revert_switch_on_a_culprit_queues_one_revert_and_the_feed_says_so
+#    21.9  verify::store::tests::a_diagnosed_red_that_mentions_a_pool_timeout_is_still_replayed
+#    32.6  verify::store::tests::an_environment_setup_red_and_its_not_rerun_copy_are_never_replayed
+#    15.1  verify::tests::a_chat_turn_verifies_the_worktree_of_its_chats_project
+#    15.8  verify::tests::a_dirty_worktree_records_no_tree
+#    19.9  verify::tests::a_failed_scope_covers_nothing
+#    23.6  verify::tests::a_failed_unit_is_never_cached
+#    19.6  verify::tests::a_failing_gate_command_is_annotated_when_the_target_gate_command_is_red
+#    19.9  verify::tests::a_failure_in_a_group_red_on_the_target_is_annotated_and_stays_failed
+#    16.1  verify::tests::a_failure_in_a_group_the_target_is_not_red_in_is_not_annotated
+#    17.5  verify::tests::a_job_gate_scope_runs_only_the_groups_the_job_diff_selects
+#    21.1  verify::tests::a_land_evidence_read_never_starts_a_probe
+#    20.0  verify::tests::a_malformed_base_is_a_bad_request
+#    22.2  verify::tests::a_moved_fingerprint_is_returned_but_not_cached
+#    19.5  verify::tests::a_named_task_is_stored_on_the_units_the_request_queued
+#    19.9  verify::tests::a_narrowed_green_is_not_replayed_for_the_whole_group
+#    16.1  verify::tests::a_non_postgate_full_unit_keeps_gate_command
+#    15.6  verify::tests::a_passed_scope_over_a_listed_base_covers_its_tree
+#    19.3  verify::tests::a_probe_that_cannot_run_is_the_tasks_failure_and_is_not_repeated
+#    19.7  verify::tests::a_probing_row_with_an_expired_lease_is_taken_over_and_proven_again
+#    15.6  verify::tests::a_repeated_green_request_is_served_from_the_cache
+#    15.6  verify::tests::a_run_caller_is_held_to_its_own_worktree
+#    15.5  verify::tests::a_run_reads_the_gate_ticket_of_its_own_tree_only
+#    15.1  verify::tests::a_scope_that_ran_nothing_covers_nothing
+#    31.5  verify::tests::a_stale_incident_whose_reproof_cannot_run_still_serves_units_with_ids_once_the_flight_lapses
+#    23.2  verify::tests::a_suspect_group_that_passes_on_master_is_the_tasks_failure_and_one_pass_serves_the_next_ticket
+#    20.0  verify::tests::a_suspect_group_without_an_incident_is_proven_on_master_and_the_incident_opens
+#    19.2  verify::tests::a_tree_branch_gate_runs_the_filter_its_one_path_hits_and_vouches_for_no_tree
+#    15.3  verify::tests::a_tree_gate_red_whose_tests_the_master_incident_holds_is_inherited
+#    16.0  verify::tests::a_tree_gate_red_without_a_master_incident_stays_the_branch_s
+#    15.6  verify::tests::a_tree_nodes_run_reads_its_own_trees_gate_ticket_and_no_other
+#    17.4  verify::tests::a_waited_daemon_scope_records_its_tree_before_returning
+#    18.3  verify::tests::a_whole_group_green_does_not_serve_a_request_with_another_fingerprint
+#    18.2  verify::tests::a_whole_group_green_does_not_serve_a_select_that_is_not_the_command_plus_a_filter
+#    18.6  verify::tests::a_whole_group_green_serves_a_narrowed_request
+#    18.8  verify::tests::a_worktree_that_moves_during_the_run_records_no_tree
+#    19.8  verify::tests::a_worktree_whose_map_differs_from_the_root_records_no_tree
+#    19.9  verify::tests::an_ignored_map_that_differs_at_submit_records_no_tree_even_if_restored
+#    20.1  verify::tests::an_incident_checked_at_an_old_sha_is_reproved_and_closes_when_green
+#    19.4  verify::tests::an_incident_still_red_at_head_gets_its_checked_sha_updated_and_the_unit_is_inherited
+#    16.1  verify::tests::cached_ticket_gets_no_watcher
+#    17.6  verify::tests::cover_request_prefers_the_covered_tip_over_the_older_green
+#    16.8  verify::tests::cover_request_refuses_a_shape_that_is_not_a_test_scope_without_base_or_files
+#    16.0  verify::tests::cover_request_refuses_a_worktree_that_is_not_clean
+#    16.4  verify::tests::cover_request_refuses_a_worktree_whose_map_is_not_the_roots
+#    18.7  verify::tests::cover_request_refuses_when_the_daemon_has_no_base_to_offer
+#    19.1  verify::tests::cover_request_takes_the_last_green_as_its_base
+#    17.6  verify::tests::daemon_callers_are_never_classified
+#    21.2  verify::tests::gate_scope_with_files_unions_with_the_base_diff
+#    19.1  verify::tests::merge_gate_cover_ignores_a_dirty_or_other_tree_or_unlisted_base
+#    17.6  verify::tests::merge_gate_finds_cover_for_a_measured_integration_tree
+#    15.4  verify::tests::only_a_job_s_scope_test_may_be_narrowed
+#    23.1  verify::tests::only_a_test_scope_request_records_a_tree
+#    16.0  verify::tests::owner_without_a_worktree_is_a_bad_request
+#    18.9  verify::tests::red_tests_contained_in_the_incident_make_the_ticket_inherited_and_not_green
+#    18.9  verify::tests::refresh_closes_an_incident_that_is_green_at_head
+#    18.5  verify::tests::refresh_reports_still_red_and_in_flight
+#    16.2  verify::tests::refresh_without_a_live_incident_or_with_a_fresh_one_runs_nothing
+#    18.7  verify::tests::scope_diffs_against_the_explicit_base
+#    17.8  verify::tests::scope_on_a_project_without_a_map_runs_the_gate_command
+#    19.7  verify::tests::the_base_falls_back_to_the_merge_base_with_the_integration_branch
+#    19.2  verify::tests::the_base_falls_back_to_the_worktree_row
+#    33.9  verify::tests::the_fingerprint_follows_the_composed_command
+#    19.9  verify::tests::the_same_group_failing_other_tests_stays_failed_and_unlisted
+#    19.6  verify::tests::the_status_answer_marks_a_tree_gate_ticket_and_no_other
+#    24.1  verify::tests::two_concurrent_reads_start_one_reprobe
+#    25.2  verify::tests::two_tickets_with_suspect_groups_share_one_probe
+#    18.2  verify::tests::wait_ticket_returns_a_running_ticket_at_the_deadline
+#    23.5  verify::tests::watcher_delivers_once_when_ticket_done
+#    25.9  verify::tests::without_a_postgate_row_a_failed_unit_serializes_with_no_annotation
+[profile.fast]
+default-filter = '''
+not (
+  test(/^tree_job::nesting_e2e::/)
+| test(/^tree_job::agnostic_tree_tests::/)
+| test(=devtime::tests::ingesting_tree_node_runs_costs_at_most_a_fifth_more)
+| test(=map::seam::tests::no_screen_in_this_repository_asks_for_a_route_the_daemon_does_not_serve)
+| test(=map::states::transition_ratchet::only_the_store_writes_a_tree_job_state_or_manifest)
+| test(=process_tree::tests::releasing_an_exited_child_leaves_what_it_left_behind)
+| test(=storage::tests::a_second_write_transaction_from_the_same_task_fails_instead_of_hanging)
+| test(=storage::tests::migration_0247_seeds_the_history_cut_at_the_newest_run)
+| test(=storage::tests::open_prewarms_every_connection_of_the_shared_pool)
+| test(=storage::tests::open_sets_the_shared_pool_limits)
+| test(=storage::tests::pools_use_synchronous_normal)
+| test(=storage::tests::the_split_layout_has_one_dedicated_write_connection_and_migrates_on_it)
+| test(=storage::tests::vacuum_into_needs_a_connection_without_query_only)
+| test(=accounts::store::tests::exhaustions_upsert_load_the_live_ones_and_prune_the_rest)
+| test(=accounts::store::tests::insert_rename_state_and_label_uniqueness)
+| test(=accounts::store::tests::remove_unpins_chats_and_refuses_defaults)
+| test(=area::exam::tests::aa::aa_pairs_respect_the_reuse_cap_and_stop_when_the_bank_is_exhausted)
+| test(=area::exam::tests::e2e::a_tied_exam_ends_inconclusive_with_a_tie_notice_and_the_cap_intact)
+| test(=area::exam::tests::launch_config::result_rows_carry_the_launch_audit_and_the_pair_shares_one_engine)
+| test(=area::exam::tests::pairs::a_tie_rate_above_half_notifies_without_extending_the_cap)
+| test(=area::exam::tests::pairs::no_task_passes_the_reuse_cap)
+| test(=area::exam::tests::pairs::order_follows_the_seed_and_is_mixed)
+| test(=area::exam::tests::pairs::the_sixtieth_tied_pair_expires_as_inconclusive_with_one_tie_notice)
+| test(=central::sender::tests::a_node_offline_for_days_delivers_everything_once_in_order)
+| test(=channels::switch_tests::migration_0236_adds_no_row_when_telegram_was_never_used)
+| test(=channels::switch_tests::migration_0236_copies_kill_switch)
+| test(=decision_events::tests::prune_deletes_old_events_beyond_the_floor_but_not_a_lagging_cursor)
+| test(=decision_events::tests::prune_keeps_the_last_created_of_a_live_decision)
+| test(=embed::tests::nearest_looks_only_at_live_rows_of_the_same_project_and_model)
+| test(=embed::tests::rewriting_a_rows_text_drops_its_vector_and_keeps_others)
+| test(=execution::git_exec::squash::tests::a_branch_cut_from_a_squash_landed_sibling)
+| test(=execution::git_exec::tests::a_gitattributes_lfs_filter_in_an_imported_commit_runs_no_driver)
+| test(=execution::git_exec::tests::a_revert_publish_passes_the_closed_master_hook)
+| test(=execution::job::tests::a_conflict_over_a_file_nobody_declared_is_resolved_and_the_queue_finishes)
+| test(=execution::job::tests::a_job_refused_its_item_for_disk_waits_for_the_disk_and_resumes_when_there_is_room)
+| test(=execution::job::tests::a_teams_job_walks_its_whole_queue_and_lands_the_work_on_the_branch)
+| test(=execution::job::tests::the_parallel_walk_pays_for_its_conflict_and_still_writes_in_fewer_rounds)
+| test(=execution::job::tests::the_same_queue_at_two_ceilings_and_the_parallel_one_is_not_slower)
+| test(=execution::job::tests::two_unhappy_events_do_not_make_the_parallel_walk_the_slower_one)
+| test(=execution::runner::auth_watch::tests::a_mid_session_limit_marks_the_account_and_persists_it)
+| test(=execution::runner::claude::stdio_grace_tests::a_real_child_leaving_a_sleeper_on_its_stdout_does_not_stall_the_read)
+| test(=execution::worktree::tests::release_keeps_the_row_registered_when_removal_fails)
+| test(=mcp_tools::tests::a_chat_declares_machine_wide_and_waits)
+| test(=mcp_tools::tests::a_run_cannot_read_back_what_it_just_declared)
+| test(=mcp_tools::tests::a_run_with_a_project_declares_in_that_projects_scope_and_never_machine_wide)
+| test(=mcp_tools::tests::a_run_with_no_project_declares_machine_wide_and_waits)
+| test(=mcp_tools::tests::recall_does_not_answer_with_the_working_layer)
+| test(=resources::reclaim::rules::tests::reclaim_never_returns_held_unmerged)
+| test(=resources::service::tests::reconcile_runs_hourly_not_every_tick)
+| test(=sandbox_cli::tests::gc_edits_the_database_and_an_unknown_unit_list_releases_nothing)
+| test(=settings_cli::tests::a_held_instance_lock_refuses_the_command_and_touches_nothing)
+| test(=settings_cli::tests::a_live_daemon_makes_both_commands_refuse_and_touch_nothing)
+| test(=settings_cli::tests::a_reset_deletes_the_document_and_leaves_a_history_row)
+| test(=settings_cli::tests::a_rollback_writes_the_old_body_as_a_new_version)
+| test(=settings_cli::tests::resetting_a_document_that_is_not_stored_says_the_defaults_already_apply)
+| test(=settings_cli::tests::the_live_daemon_refusal_says_how_to_stop_it_without_schtasks_end)
+| test(=settings_cli::tests::the_store_refusing_a_target_is_an_error_exit)
+| test(=tree_job::driver::tests::a_failed_land_parks_after_the_cap)
+| test(=tree_job::driver::tests::a_final_verify_that_stays_red_asks_only_after_the_ladder_with_the_failing_tests)
+| test(=tree_job::driver::tests::a_red_gate_park_stores_the_gate_red_payload_parsed_at_landing)
+| test(=tree_job::driver::tests::a_red_gate_relaunches_up_to_the_ladder_cap_then_rescues_once_and_then_parks)
+| test(=tree_job::driver::tests::a_tick_on_a_restarted_daemon_resumes_from_the_stored_request_ids)
+| test(=tree_job::driver::tests::an_answer_after_the_fix_cap_gives_a_fresh_fix_allowance)
+| test(=tree_job::driver::tests::an_answered_fix_cap_park_gates_the_relaunched_nodes_work)
+| test(=tree_job::driver::tests::the_last_failed_resolution_of_the_ladder_parks_once)
+| test(=tree_job::driver::tests::a_merged_childs_files_reach_its_parents_worktree)
+| test(=tree_job::driver::tests::a_dependent_branch_waits_for_its_base_to_merge)
+| test(=tree_job::land_conflict::tests::an_answered_land_park_gives_the_next_landing_a_fresh_grace)
+| test(=verify::postgate_worker::side_gate_tests::a_green_beside_the_red_is_published_and_the_bisect_still_names_the_culprit)
+| test(=verify::postgate_worker::side_gate_tests::a_tip_gate_that_goes_red_leaves_the_investigation_alone)
+| test(=verify::postgate_worker::tests::a_confirmed_red_bisects_to_the_culprit_and_tells_the_owner)
+| test(=verify::postgate_worker::tests::a_confirmed_red_opens_the_master_red_incident_with_its_context)
+| test(=verify::postgate_worker::tests::a_failed_revert_is_reported_and_no_branch_is_made)
+| test(=verify::postgate_worker::tests::a_failed_revert_whose_release_never_happened_is_not_started_again)
+| test(=verify::postgate_worker::tests::a_gate_that_ran_past_the_idle_hold_cap_reports_unattributed_and_schedules_a_rerun)
+| test(=verify::postgate_worker::tests::a_green_on_a_descendant_closes_the_incident_and_tells_the_owning_session)
+| test(=verify::postgate_worker::tests::a_green_that_is_not_a_descendant_of_the_red_leaves_the_incident_open)
+| test(=verify::postgate_worker::tests::a_live_session_owner_stops_the_revert_and_the_feed_says_who_has_it)
+| test(=verify::postgate_worker::tests::a_pending_revert_is_dropped_when_the_switch_is_turned_off)
+| test(=verify::postgate_worker::tests::a_pending_revert_is_held_when_the_rules_cannot_be_read)
+| test(=verify::postgate_worker::tests::a_pending_revert_is_held_when_the_stored_rules_cannot_be_read)
+| test(=verify::postgate_worker::tests::a_pending_revert_waits_while_the_kill_switch_is_engaged)
+| test(=verify::postgate_worker::tests::a_red_that_does_not_reproduce_at_the_culprit_is_recorded_and_not_reverted)
+| test(=verify::postgate_worker::tests::a_revert_already_queued_for_the_culprit_is_adopted_not_resubmitted)
+| test(=verify::postgate_worker::tests::a_revert_dropped_by_the_switch_going_off_resumes_when_the_switch_is_back_on)
+| test(=verify::postgate_worker::tests::a_revert_that_failed_for_real_frees_the_incident_and_is_not_tried_again)
+| test(=verify::postgate_worker::tests::a_succeeded_revert_opens_a_fix_branch_whose_first_commit_reverts_the_revert)
+| test(=verify::postgate_worker::tests::a_takeover_never_reverts_a_stale_red)
+| test(=verify::postgate_worker::tests::an_incident_that_vanished_before_the_claim_is_opened_again_once)
+| test(=verify::postgate_worker::tests::an_inconclusive_probe_or_a_tainted_gate_downgrades_a_culprit_to_unattributed)
+| test(=verify::postgate_worker::tests::the_failing_step_is_re_run_at_the_culprit_before_the_revert_is_queued)
+| test(=verify::postgate_worker::tests::when_the_session_lease_lapses_the_next_pass_claims_and_reverts)
+| test(=verify::postgate_worker::tests::with_revert_on_red_off_the_incident_stays_open_through_any_number_of_passes)
+| test(=verify::postgate_worker::tests::with_revert_on_red_the_gate_claims_the_incident_and_then_reverts)
+| test(=verify::postgate_worker::tests::with_the_revert_switch_on_a_culprit_queues_one_revert_and_the_feed_says_so)
+| test(=verify::store::tests::a_diagnosed_red_that_mentions_a_pool_timeout_is_still_replayed)
+| test(=verify::store::tests::an_environment_setup_red_and_its_not_rerun_copy_are_never_replayed)
+| test(=verify::tests::a_chat_turn_verifies_the_worktree_of_its_chats_project)
+| test(=verify::tests::a_dirty_worktree_records_no_tree)
+| test(=verify::tests::a_failed_scope_covers_nothing)
+| test(=verify::tests::a_failed_unit_is_never_cached)
+| test(=verify::tests::a_failing_gate_command_is_annotated_when_the_target_gate_command_is_red)
+| test(=verify::tests::a_failure_in_a_group_red_on_the_target_is_annotated_and_stays_failed)
+| test(=verify::tests::a_failure_in_a_group_the_target_is_not_red_in_is_not_annotated)
+| test(=verify::tests::a_job_gate_scope_runs_only_the_groups_the_job_diff_selects)
+| test(=verify::tests::a_land_evidence_read_never_starts_a_probe)
+| test(=verify::tests::a_malformed_base_is_a_bad_request)
+| test(=verify::tests::a_moved_fingerprint_is_returned_but_not_cached)
+| test(=verify::tests::a_named_task_is_stored_on_the_units_the_request_queued)
+| test(=verify::tests::a_narrowed_green_is_not_replayed_for_the_whole_group)
+| test(=verify::tests::a_non_postgate_full_unit_keeps_gate_command)
+| test(=verify::tests::a_passed_scope_over_a_listed_base_covers_its_tree)
+| test(=verify::tests::a_probe_that_cannot_run_is_the_tasks_failure_and_is_not_repeated)
+| test(=verify::tests::a_probing_row_with_an_expired_lease_is_taken_over_and_proven_again)
+| test(=verify::tests::a_repeated_green_request_is_served_from_the_cache)
+| test(=verify::tests::a_run_caller_is_held_to_its_own_worktree)
+| test(=verify::tests::a_run_reads_the_gate_ticket_of_its_own_tree_only)
+| test(=verify::tests::a_scope_that_ran_nothing_covers_nothing)
+| test(=verify::tests::a_stale_incident_whose_reproof_cannot_run_still_serves_units_with_ids_once_the_flight_lapses)
+| test(=verify::tests::a_suspect_group_that_passes_on_master_is_the_tasks_failure_and_one_pass_serves_the_next_ticket)
+| test(=verify::tests::a_suspect_group_without_an_incident_is_proven_on_master_and_the_incident_opens)
+| test(=verify::tests::a_tree_branch_gate_runs_the_filter_its_one_path_hits_and_vouches_for_no_tree)
+| test(=verify::tests::a_tree_gate_red_whose_tests_the_master_incident_holds_is_inherited)
+| test(=verify::tests::a_tree_gate_red_without_a_master_incident_stays_the_branch_s)
+| test(=verify::tests::a_tree_nodes_run_reads_its_own_trees_gate_ticket_and_no_other)
+| test(=verify::tests::a_waited_daemon_scope_records_its_tree_before_returning)
+| test(=verify::tests::a_whole_group_green_does_not_serve_a_request_with_another_fingerprint)
+| test(=verify::tests::a_whole_group_green_does_not_serve_a_select_that_is_not_the_command_plus_a_filter)
+| test(=verify::tests::a_whole_group_green_serves_a_narrowed_request)
+| test(=verify::tests::a_worktree_that_moves_during_the_run_records_no_tree)
+| test(=verify::tests::a_worktree_whose_map_differs_from_the_root_records_no_tree)
+| test(=verify::tests::an_ignored_map_that_differs_at_submit_records_no_tree_even_if_restored)
+| test(=verify::tests::an_incident_checked_at_an_old_sha_is_reproved_and_closes_when_green)
+| test(=verify::tests::an_incident_still_red_at_head_gets_its_checked_sha_updated_and_the_unit_is_inherited)
+| test(=verify::tests::cached_ticket_gets_no_watcher)
+| test(=verify::tests::cover_request_prefers_the_covered_tip_over_the_older_green)
+| test(=verify::tests::cover_request_refuses_a_shape_that_is_not_a_test_scope_without_base_or_files)
+| test(=verify::tests::cover_request_refuses_a_worktree_that_is_not_clean)
+| test(=verify::tests::cover_request_refuses_a_worktree_whose_map_is_not_the_roots)
+| test(=verify::tests::cover_request_refuses_when_the_daemon_has_no_base_to_offer)
+| test(=verify::tests::cover_request_takes_the_last_green_as_its_base)
+| test(=verify::tests::daemon_callers_are_never_classified)
+| test(=verify::tests::gate_scope_with_files_unions_with_the_base_diff)
+| test(=verify::tests::merge_gate_cover_ignores_a_dirty_or_other_tree_or_unlisted_base)
+| test(=verify::tests::merge_gate_finds_cover_for_a_measured_integration_tree)
+| test(=verify::tests::only_a_job_s_scope_test_may_be_narrowed)
+| test(=verify::tests::only_a_test_scope_request_records_a_tree)
+| test(=verify::tests::owner_without_a_worktree_is_a_bad_request)
+| test(=verify::tests::red_tests_contained_in_the_incident_make_the_ticket_inherited_and_not_green)
+| test(=verify::tests::refresh_closes_an_incident_that_is_green_at_head)
+| test(=verify::tests::refresh_reports_still_red_and_in_flight)
+| test(=verify::tests::refresh_without_a_live_incident_or_with_a_fresh_one_runs_nothing)
+| test(=verify::tests::scope_diffs_against_the_explicit_base)
+| test(=verify::tests::scope_on_a_project_without_a_map_runs_the_gate_command)
+| test(=verify::tests::the_base_falls_back_to_the_merge_base_with_the_integration_branch)
+| test(=verify::tests::the_base_falls_back_to_the_worktree_row)
+| test(=verify::tests::the_fingerprint_follows_the_composed_command)
+| test(=verify::tests::the_same_group_failing_other_tests_stays_failed_and_unlisted)
+| test(=verify::tests::the_status_answer_marks_a_tree_gate_ticket_and_no_other)
+| test(=verify::tests::two_concurrent_reads_start_one_reprobe)
+| test(=verify::tests::two_tickets_with_suspect_groups_share_one_probe)
+| test(=verify::tests::wait_ticket_returns_a_running_ticket_at_the_deadline)
+| test(=verify::tests::watcher_delivers_once_when_ticket_done)
+| test(=verify::tests::without_a_postgate_row_a_failed_unit_serializes_with_no_annotation)
+)
+'''
 
 # The wake-signal and wake-guard tests share the process-wide wake channel, so they run one at a time.
 [test-groups.wake]

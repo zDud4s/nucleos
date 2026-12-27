@@ -1,0 +1,11 @@
+# The per-test time budget of the dev gates' FAST tier. Tiers, and how a gate picks one, are
+# described at the top of .config/nextest.toml; this file holds only the number, so no script
+# hard-codes it. (It is not in nextest.toml because nextest warns about keys it does not know.)
+#
+# Why 15 s: measured on the `core: test` medians of the 3,000 slowest tests (10,946 thread-seconds,
+# scratch/gate-durations.json, 2026-12-26). p95 was 13.9 s. Above 15 s are 129 tests holding 25.9%
+# of that thread-time. A 10 s budget would drop 279 tests; 20 s would drop only 43 (12.5%).
+#
+# A gate reports, report-only, the fast-tier tests that ran longer than this. It never changes a
+# gate status and never moves a test: moving one is a reviewed edit of the list in nextest.toml.
+budget_secs = 15

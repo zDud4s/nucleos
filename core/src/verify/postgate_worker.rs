@@ -3484,14 +3484,42 @@ gate_after_land: true
         )
         .await
         .unwrap();
+        // The green run the unit is reused from: a proof with no run row to read proves nothing.
+        let run = crate::verify::runs::enqueue(
+            &f.pool,
+            &crate::verify::runs::Request {
+                project_id: Some("alpha".to_owned()),
+                worktree: worktree.clone(),
+                scope: "scope".to_owned(),
+                origin: crate::verify::runs::ORIGIN_VERIFY.to_owned(),
+                origin_id: None,
+                requested_by: "scope".to_owned(),
+                group_name: Some("g".to_owned()),
+                kind: Some("test".to_owned()),
+                argv: vec!["git".to_owned(), "--version".to_owned()],
+                fingerprint: Some("f".to_owned()),
+                priority: crate::verify::runs::PRIORITY_INTERACTIVE,
+                weight: 1,
+                timeout_ms: 0,
+            },
+            0,
+        )
+        .await
+        .unwrap()
+        .id;
+        sqlx::query("UPDATE verify_runs SET status = 'passed' WHERE id = ?")
+            .bind(run)
+            .execute(&f.pool)
+            .await
+            .unwrap();
         let unit = PlannedUnit {
             group: Some("g".to_owned()),
             argv: vec!["git".to_owned(), "--version".to_owned()],
             why: "paths: x".to_owned(),
             fingerprint: Some("f".to_owned()),
             cacheable: true,
-            run_id: Some(1),
-            cached_from: Some(1),
+            run_id: Some(run),
+            cached_from: Some(run),
             skipped: None,
         };
         verify_store::set_plan(&f.pool, id, &[unit]).await.unwrap();

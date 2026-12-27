@@ -307,7 +307,13 @@ run() {
     ( cd "$dir" && NUCLEOS_HEAVY_FULL=1 && export NUCLEOS_HEAVY_FULL && "$@" ) 2>&1 | tee "$capture" "$live"
     status="${PIPESTATUS[0]}"
   fi
+  # Exit 4 is nextest's "no tests to run". In the fast tier a filter may match only slow tests.
+  if [ "$label" = "core: test" ] && [ "$status" -eq 4 ] && filter_only_slow; then
+    status=0
+    printf 'note %s: the filter matches only slow-tier tests, which the integration layer runs; nothing to run here\n' "$label"
+  fi
   slow_tests "$label" "$capture"
+  tier_report "$label" "$capture"
   save_log "$label" "$capture" "$status"
   if [ "$status" -eq 0 ]; then
     printf 'ok   %s\n' "$label"
@@ -363,6 +369,8 @@ run() {
 #                               worktrees (see scripts/heavy.py `with_target_dir`). Ignored on a
 #                               tree branch: the pool slot is used instead (gate_use_target_pool).
 #   NUCLEOS_GATES_USE_TARGET_POOL `0`/`false` keeps NUCLEOS_TARGET_DIR on tree branches too (G4).
+#   NUCLEOS_GATE_TIER           `fast` or `all`: which core tests the nextest steps run
+#                               (gate_pick_tier; an integration checkout runs all regardless).
 #   NUCLEOS_GATE_JOBS          cargo `-j` (build parallelism).
 #   NUCLEOS_GATE_TEST_THREADS   `--test-threads` for nextest / the libtest binaries.
 #   NUCLEOS_GATE_NO_FAIL_FAST   `1` (the daemon, on tree branch gates and fix-loop re-gates) reports
@@ -406,6 +414,60 @@ gate_use_target_pool() {
   [ -n "$b" ] || b="$(git symbolic-ref --short -q HEAD 2>/dev/null || true)"
   case "$b" in tree/*) return 0 ;; esac
   return 1
+}
+
+# gate_integration_tree <toplevel>: one of the daemon's integration-layer checkouts, the post-merge
+# gate tree (.nucleos/worktrees/postgate-<project>) or the merge queue's (.nucleos/worktrees/integration-*).
+gate_integration_tree() {
+  case "$1" in
+    */.nucleos/worktrees/postgate-*|*/.nucleos/worktrees/integration-*|*/.nucleos-trees/*/postgate-*|*/.nucleos-trees/*/integration-*) return 0 ;;
+  esac
+  return 1
+}
+
+# gate_pick_tier <toplevel>: prints the test tier of this gate, `fast` or `all` (.config/nextest.toml).
+# An integration checkout runs all, whatever the environment says; then NUCLEOS_GATE_TIER, where an
+# unknown value means all; then a tree branch runs fast; everything else runs all.
+gate_pick_tier() {
+  if gate_integration_tree "$1"; then echo all; return 0; fi
+  case "${NUCLEOS_GATE_TIER:-}" in
+    fast|all) echo "$NUCLEOS_GATE_TIER"; return 0 ;;
+    "") ;;
+    *) echo all; return 0 ;;
+  esac
+  local b="${NUCLEOS_GATE_BRANCH:-}"
+  [ -n "$b" ] || b="$(git symbolic-ref --short -q HEAD 2>/dev/null || true)"
+  case "$b" in
+    tree/*) echo fast ;;
+    *) echo all ;;
+  esac
+}
+
+# filter_only_slow: true when a fast-tier `--filter` run had nothing to run only because every test
+# the filter matches is in the slow tier. A filter that matches no test at all stays false, so it
+# stays red. Any failure to list is false too. NUCLEOS_HEAVY_FULL=1: the lists must be real output,
+# never a replayed exit code.
+filter_only_slow() {
+  [ "${gate_tier:-}" = fast ] && [ -n "${gate_filter:-}" ] || return 1
+  local td=() i fast whole line='^nucleos-[^ ]+ [^ ]+$'
+  # `list` takes the target dir of the run but not its `-j`.
+  for ((i = 0; i < ${#gate_args[@]}; i++)); do
+    [ "${gate_args[i]}" = --target-dir ] && td=(--target-dir "${gate_args[i+1]}")
+  done
+  fast="$(NUCLEOS_HEAVY_FULL=1; export NUCLEOS_HEAVY_FULL; heavy_run cargo nextest list ${td[@]+"${td[@]}"} ${gate_pkgs[@]+"${gate_pkgs[@]}"} -Pfast -E "$gate_filter" --message-format oneline 2>/dev/null)" || return 1
+  if printf '%s\n' "$fast" | tr -d '\r' | grep -qE "$line"; then return 1; fi
+  whole="$(NUCLEOS_HEAVY_FULL=1; export NUCLEOS_HEAVY_FULL; heavy_run cargo nextest list ${td[@]+"${td[@]}"} ${gate_pkgs[@]+"${gate_pkgs[@]}"} -Pfast --ignore-default-filter -E "$gate_filter" --message-format oneline 2>/dev/null)" || return 1
+  printf '%s\n' "$whole" | tr -d '\r' | grep -qE "$line"
+}
+
+# tier_report <label> <capture>: in the fast tier, name the tests that ran over the per-test budget
+# (.config/test-tiers.toml). Report only: it never changes a status, and moving a test to the slow
+# tier is a reviewed edit of .config/nextest.toml.
+tier_report() {
+  [ "$1" = "core: test" ] && [ "${gate_tier:-}" = fast ] && [ -s "$2" ] || return 0
+  local py
+  if [ "${OS:-}" = Windows_NT ]; then py="${NUCLEOS_HEAVY_PYTHON:-python}"; else py="${NUCLEOS_HEAVY_PYTHON:-python3}"; fi
+  "$py" "$(dirname "${BASH_SOURCE[0]}")/test_tiers.py" over-budget "$2" 2>/dev/null || true
 }
 
 gate_build_args() {
@@ -487,15 +549,20 @@ gate_core_tests() {
         *) gate_ff="--max-fail=${NUCLEOS_GATE_MAX_FAIL:-50}" ;;
       esac
     fi
-    [ "$inline" = 1 ] || run "core: invariants" . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} -p nucleos-daemon "$gate_ff" -E 'test(/^test_wiring::/)' ${gate_tt[@]+"${gate_tt[@]}"}
+    # The fast tier is a nextest profile, spelled `-Pfast`: it is in the argv, so the broker's result
+    # cache keys the tiers apart, and heavy.py does not take it for a cargo `--profile`.
+    gate_prof=()
+    [ "${gate_tier:-}" = fast ] && gate_prof=(-Pfast)
+    [ "$inline" = 1 ] || run "core: invariants" . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} ${gate_prof[@]+"${gate_prof[@]}"} -p nucleos-daemon "$gate_ff" -E 'test(/^test_wiring::/)' ${gate_tt[@]+"${gate_tt[@]}"}
     # A filter that matches no test in the selected crates leaves nextest with "no tests to run" and a
     # non-zero exit, on purpose: a filtered gate must not pass by running nothing.
     gate_expr=()
-    [ -n "$gate_filter" ] && gate_expr=(-E "$gate_filter")
-    run "core: test"   . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} ${gate_pkgs[@]+"${gate_pkgs[@]}"} "$gate_ff" ${gate_expr[@]+"${gate_expr[@]}"} ${gate_tt[@]+"${gate_tt[@]}"}
+    [ -n "${gate_filter:-}" ] && gate_expr=(-E "$gate_filter")
+    run "core: test"   . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} ${gate_prof[@]+"${gate_prof[@]}"} ${gate_pkgs[@]+"${gate_pkgs[@]}"} "$gate_ff" ${gate_expr[@]+"${gate_expr[@]}"} ${gate_tt[@]+"${gate_tt[@]}"}
   else
     # libtest has no filter expressions: the selected crates run whole, a superset of the filter.
-    [ -n "$gate_filter" ] && echo "core: no cargo-nextest, so the filter is ignored and the selected crates run whole"
+    [ -n "${gate_filter:-}" ] && echo "core: no cargo-nextest, so the filter is ignored and the selected crates run whole"
+    [ "${gate_tier:-}" = fast ] && echo "core: no cargo-nextest, so the test tier is ignored and every test runs"
     # Unset, no flag: cargo's own fail-fast. The flag goes before `gate_tt`, which opens `--`.
     gate_ff_lt=()
     [ "${NUCLEOS_GATE_NO_FAIL_FAST:-}" = 1 ] && gate_ff_lt=(--no-fail-fast)
@@ -1048,6 +1115,8 @@ fi
 # wins either way. Failures are still recorded in every tree.
 if [ -z "${NUCLEOS_HEAVY_FULL+x}" ]; then
   gate_top="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+  # Spelled out, not `gate_integration_tree`: scripts/heavy_tests/test_heavy_failfirst.py runs this
+  # block on its own. Keep the two lists of paths equal.
   case "$gate_top" in
     */.nucleos/worktrees/postgate-*|*/.nucleos/worktrees/integration-*|*/.nucleos-trees/*/postgate-*|*/.nucleos-trees/*/integration-*) export NUCLEOS_HEAVY_FULL=1 ;;
   esac
@@ -1107,6 +1176,19 @@ fi
 case "$repo_root" in
   *\ *) echo "warning: repo path contains a space ($repo_root) — the worktree tests will fail on it" >&2 ;;
 esac
+
+# The test tier, decided after the exec above so the held session decides it from the same inputs.
+# The variable is then dropped: the decision is this gate's, and a test or a gate started by one
+# must not inherit it.
+gate_tier="$(gate_pick_tier "$(git rev-parse --show-toplevel 2>/dev/null || pwd)")"
+unset NUCLEOS_GATE_TIER
+if [ "$target" = core ] || [ "$target" = all ]; then
+  if [ "$gate_tier" = fast ]; then
+    echo "gate tier: fast (slow tests are left to the integration layer, .config/nextest.toml)"
+  else
+    echo "gate tier: all (fast and slow tests)"
+  fi
+fi
 
 gofmt_gate() {
   # Runs in whatever directory `run` cd'd into. `gofmt -l` lists unformatted files and still
@@ -1420,6 +1502,7 @@ if [ "$target" = hooks ] || [ "$target" = all ]; then
     run "gates: warm seed" . "$py" scripts/test-gate-seed.py
     run "gates: build slot" . "$py" scripts/test-build-slot.py
     run "gates: sandbox group" . "$py" scripts/tests/test_gates_sandbox_group.py
+    run "gates: test tiers" . "$py" scripts/tests/test_test_tiers.py
     run "daemon: from copy" . "$py" scripts/test-run-daemon.py
     # Hermetic like its neighbours: the network is behind one seam the test swaps out, so this
     # runs green on a machine with no route to OpenRouter at all.

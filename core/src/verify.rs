@@ -20,6 +20,7 @@ pub mod fingerprint;
 pub mod flake;
 pub mod flaky;
 pub mod gate_crates;
+pub mod gate_tier;
 pub mod guard;
 pub mod ide_box;
 pub mod inherit;
@@ -405,6 +406,8 @@ async fn submit_with(
         config::AutopilotRules::default()
     });
 
+    let tier = gate_tier::for_caller(caller, &rules);
+
     let map = {
         let root = root.clone();
         tokio::task::spawn_blocking(move || tests_map::load(&root))
@@ -647,7 +650,7 @@ async fn submit_with(
             unit_fingerprint(&unit, group, map_version, gate_cmd.as_deref(), &content)
         });
         match fingerprint {
-            Ok(fingerprint) => unit.fingerprint = Some(fingerprint),
+            Ok(fingerprint) => unit.fingerprint = Some(gate_tier::keyed(tier, fingerprint)),
             Err(error) => {
                 // Without a fingerprint the unit still runs; it just cannot be reused or joined.
                 tracing::warn!(%error, request = id, "verify: no fingerprint for a unit");
@@ -875,7 +878,14 @@ pub async fn cover_for_tree(
         return false;
     };
     matches!(
-        covering_request(pool, project_id, &tree, bases).await,
+        evidence::covering_request_at(
+            pool,
+            project_id,
+            &tree,
+            bases,
+            gate_tier::of_project(project_id),
+        )
+        .await,
         Ok(Some(_))
     )
 }
@@ -1054,7 +1064,7 @@ async fn settle(
     // The run saw the worktree as it was while it ran; if the content moved under it, the green
     // belongs to neither fingerprint, so it is returned but never reused.
     match verify_fingerprint::group_fingerprint(&root, map_version, &candidate.group).await {
-        Ok(now) if now == candidate.fingerprint => {
+        Ok(now) if gate_tier::same_content(&candidate.fingerprint, &now) => {
             let key = CacheKey {
                 project_id: &project_id,
                 group: &candidate.group_name,

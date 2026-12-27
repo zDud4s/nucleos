@@ -371,6 +371,18 @@ tests:
       # About 13 min, 47+ under load, and nothing outside the paths above can change its result:
       # an unrelated branch (or a full-sweep path like a workflow) must not plan it.
       sweep: false
+    test-tiers:
+      paths:
+        - scripts/test_tiers.py
+        - scripts/tests/test_test_tiers.py
+      reads:
+        - scripts/test_tiers.py
+        - scripts/tests/test_test_tiers.py
+        - .config/
+        - scripts/gates.sh
+        - scripts/push_gates.py
+        - core/
+      command: python scripts/tests/test_test_tiers.py
   gate_entrypoints: [scripts/gates.sh, scripts/gate-diff.sh]
   tools:
     cargo: { allow: [fmt, metadata, tree, add, remove, update, search] }

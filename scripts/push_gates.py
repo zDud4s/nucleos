@@ -9,7 +9,9 @@ Nothing here re-decides what CI decides:
   * each job runs `bash scripts/gates.sh <target>`, which already goes through the heavy.py broker
     and its result cache;
   * a red is retried once when it is a load flake by the rule gates.sh already uses: its own
-    classifier functions are extracted from gates.sh and run on the captured output, not re-written.
+    classifier functions are extracted from gates.sh and run on the captured output, not re-written;
+  * these are dev gates, so jobs run the fast test tier (NUCLEOS_GATE_TIER=fast, see
+    .config/nextest.toml) and each remembered verdict records the tier it was earned on.
 
 CLI (JSON on stdout; one-line progress events as JSON lines on stderr):
   push_gates.py plan   --sha S [--worktree DIR] [--base origin/master]
@@ -180,8 +182,23 @@ def tail(text: str) -> str:
     return s[-TAIL_BYTES:]
 
 
+_INTEGRATION_TREE = re.compile(r"/\.nucleos(/worktrees|-trees/.*)/(postgate|integration)-")
+
+
+def job_tier(worktree: Path) -> str:
+    """The test tier a job run from here gets: push gates are dev gates, so `fast`, except in an
+    integration checkout, where gates.sh runs `all` whatever the environment says."""
+    return "all" if _INTEGRATION_TREE.search(worktree.as_posix()) else "fast"
+
+
+def reusable(prev: dict, tier: str) -> bool:
+    """A remembered green answers a run of `tier`. A fast green never answers a full run; a record
+    without a tier predates the tiers, when every run was full."""
+    return prev.get("verdict") == "pass" and prev.get("tier", "all") in ("all", tier)
+
+
 def default_job_runner(target: str, worktree: Path, crates: str | None, log_path: Path) -> int:
-    env = dict(os.environ)
+    env = dict(os.environ, NUCLEOS_GATE_TIER="fast")
     if target == "core" and crates:
         env["NUCLEOS_GATE_CRATES"] = crates
     with open(log_path, "wb") as log:
@@ -211,6 +228,7 @@ def run_job(job: dict, worktree: Path, crates, log_dir: Path, job_runner=default
     text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
     return {
         "job": job["job"], "target": job["target"], "verdict": verdict, "exit": code,
+        "tier": job_tier(worktree),
         "attempts": attempts, "retried_flake": flake,
         "seconds": round(time.time() - started, 1), "log": str(log_path),
         "log_tail": "" if verdict == "pass" else tail(text),
@@ -251,13 +269,14 @@ def verify(sha: str, worktree: Path, state_dir: Path, base: str, force=False,
     event(event="plan", sha=sha, jobs=[j["job"] for j in p["jobs"]])
     for job in p["jobs"]:
         prev = per_sha.get(job["job"])
-        if prev and prev.get("verdict") == "pass" and not force:
+        if prev and reusable(prev, job_tier(worktree)) and not force:
             event(event="job", job=job["job"], verdict="pass", cached=True)
             results.append(dict(prev, cached=True))
             continue
         event(event="start", job=job["job"], target=job["target"])
         res = runner(job, worktree, p["crates"], state_dir / "logs" / sha[:12], **runner_kw)
         res["finished_at"] = int(time.time())
+        res.setdefault("tier", job_tier(worktree))
         per_sha[job["job"]] = res
         save_store(state_dir, store)  # after each job: an interrupted run keeps what it learned
         event(event="job", job=job["job"], verdict=res["verdict"], seconds=res["seconds"],

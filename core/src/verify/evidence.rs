@@ -2,6 +2,7 @@
 
 use sqlx::SqlitePool;
 
+use super::gate_tier::{self, Tier};
 use super::{
     Ticket, read_ticket_with, verify_postgate, verify_postgate_worker, verify_runs, verify_store,
 };
@@ -21,11 +22,24 @@ pub struct Evidence {
 /// means at least one unit passed or was reused from the cache and none failed or errored, so
 /// `nothing_ran`, `failed`, `errored` and an unfinished ticket cover nothing. A base outside
 /// `bases` covers nothing either: the diff it measured is not the one the caller can trust.
+/// Only a request that ran the whole gate covers here: a `fast` one never stands in for the
+/// post-merge gate.
 pub async fn covering_request(
     pool: &SqlitePool,
     project_id: &str,
     tree: &str,
     bases: &[&str],
+) -> sqlx::Result<Option<Evidence>> {
+    covering_request_at(pool, project_id, tree, bases, Tier::All).await
+}
+
+/// `covering_request` for a caller whose own gate would run at tier `needed`.
+pub(super) async fn covering_request_at(
+    pool: &SqlitePool,
+    project_id: &str,
+    tree: &str,
+    bases: &[&str],
+    needed: Tier,
 ) -> sqlx::Result<Option<Evidence>> {
     for (id, base) in verify_store::requests_measuring(pool, project_id, tree).await? {
         if !bases.contains(&base.as_str()) {
@@ -34,7 +48,11 @@ pub async fn covering_request(
         let Some((ticket, _)) = read_ticket_with(pool, None, id, false).await? else {
             continue;
         };
-        if ticket.done && ticket.verdict.as_deref() == Some("passed") {
+        let runs: Vec<i64> = ticket.units.iter().filter_map(|unit| unit.run_id).collect();
+        if ticket.done
+            && ticket.verdict.as_deref() == Some("passed")
+            && gate_tier::satisfies(pool, &runs, needed).await?
+        {
             return Ok(Some(Evidence { ticket: id, base }));
         }
     }

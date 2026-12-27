@@ -138,6 +138,27 @@ class Verify(unittest.TestCase):
             self.assertEqual(ran, ["core", "hooks"])
 
 
+class Tier(unittest.TestCase):
+    def test_integration_checkouts_run_all(self):
+        self.assertEqual(pg.job_tier(Path("/x/.nucleos/worktrees/postgate-1")), "all")
+        self.assertEqual(pg.job_tier(Path("/x/.nucleos-trees/p/integration-1")), "all")
+        self.assertEqual(pg.job_tier(Path("/x/.nucleos/worktrees/push-1")), "fast")
+
+    def test_a_fast_green_never_answers_a_full_run(self):
+        self.assertTrue(pg.reusable({"verdict": "pass", "tier": "fast"}, "fast"))
+        self.assertFalse(pg.reusable({"verdict": "pass", "tier": "fast"}, "all"))
+        self.assertTrue(pg.reusable({"verdict": "pass", "tier": "all"}, "fast"))
+        self.assertTrue(pg.reusable({"verdict": "pass"}, "all"))
+        self.assertFalse(pg.reusable({"verdict": "fail", "tier": "all"}, "fast"))
+
+    def test_run_job_records_the_tier(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, jr, cl = fake_runner_factory([0], None)
+            res = pg.run_job({"job": "core", "target": "core"}, REPO / "x", None, Path(d),
+                             job_runner=jr, classifier=cl)
+            self.assertEqual(res["tier"], pg.job_tier(REPO / "x"))
+
+
 class Cli(unittest.TestCase):
     def test_mismatched_sha_is_json_error(self):
         r = subprocess.run([sys.executable, str(REPO / "scripts/push_gates.py"), "plan", "--sha",
