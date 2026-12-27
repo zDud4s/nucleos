@@ -63,6 +63,10 @@ the head it gets ONE reserved slot above the ceiling (NUCLEOS_HEAVY_DYNAMIC_MAX_
 more) and ignores the suite cap and the disk-busy rule; the RAM, idle-core and settle checks still
 apply, so a VIP never starves the machine. `status` marks its entries `VIP`.
 
+Gate reserve: with NUCLEOS_HEAVY_PROJECT and NUCLEOS_HEAVY_RESERVE=N (the daemon sets both on the
+brokered units of a project that reserves gate units), a project holding fewer than N jobs has its
+first N - held waiters ordered ahead of everything but the VIP lane. Admission limits still apply.
+
 Auto capacity limits (spec 2026-11-28-limites-auto-capacidade-design; logic in heavy_cost.py
 `auto_*`, shared with the Rust daemon through core/tests/vectors/capacity_auto.json). suite_cap,
 max_jobs, TARGET_SLOTS and CAP_MAX each have a mode, `fixed` (default, behaviour unchanged) or
@@ -1133,8 +1137,44 @@ def _effective_prios(state: Path, items: list[tuple[Path, dict]], alive=None
     return own
 
 
+def _reserve_count(value) -> int:
+    """A gate reserve as a positive integer; 0 (no reserve) for anything else."""
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _gate_reserve() -> dict:
+    """The request record fields of a project that reserves gate units (set by the daemon on a
+    brokered unit: NUCLEOS_HEAVY_PROJECT and NUCLEOS_HEAVY_RESERVE); empty without one."""
+    project = os.environ.get("NUCLEOS_HEAVY_PROJECT", "").strip()
+    n = _reserve_count(os.environ.get("NUCLEOS_HEAVY_RESERVE"))
+    return {"project": project, "reserve": n} if project and n else {}
+
+
+def _apply_reserve(order: list, keyed: dict, state: Path, alive=None) -> list:
+    """Gate reserve: while a project holds fewer jobs than its reserve, its first waiters in
+    `order` (as many as are missing) go ahead of every waiter but the VIP lane. The others keep
+    their place. Only the order changes: each still has to fit to be admitted."""
+    if not any(_reserve_count(r.get("reserve")) for _, r in order):
+        return order
+    taken = collections.Counter(
+        str(r.get("project") or "") for _, r in _entries(state / "held", reap=False, alive=alive))
+    band: dict[int, int] = {}
+    for it in order:
+        project = str(it[1].get("project") or "")
+        reserved = bool(project) and taken[project] < _reserve_count(it[1].get("reserve"))
+        if reserved:
+            taken[project] += 1
+        band[id(it)] = 0 if keyed[id(it)][0] <= VIP_PRIO else 1 if reserved else 2
+    return sorted(order, key=lambda it: band[id(it)])  # stable: order kept inside a band
+
+
 def _queue_order(items: list[tuple[Path, dict]], state: Path | None = None, alive=None
                  ) -> list[tuple[Path, dict]]:
+    """Admission order of the queue entries. With `state`, priority inheritance and the gate
+    reserve (`_apply_reserve`) are read from it."""
     eff = _effective_prios(state, items, alive) if state is not None else {}
     try:  # not `_env_float`: it reads "0" as unset, and 0 must turn aging off
         step = float(os.environ.get("NUCLEOS_HEAVY_QUEUE_AGE_S", ""))
@@ -1168,7 +1208,8 @@ def _queue_order(items: list[tuple[Path, dict]], state: Path | None = None, aliv
         return (prio, 1, 0 if final(it[1]) else 1, age, arrival)
 
     keyed = {id(it): base(it) for it in items}
-    return sorted(items, key=lambda it: (key(it), it[0].name))
+    order = sorted(items, key=lambda it: (key(it), it[0].name))
+    return order if state is None else _apply_reserve(order, keyed, state, alive)
 
 
 TREE_STARVE_S = 1200.0  # a waiter this old is served in arrival order, whatever its tree or class
@@ -6108,6 +6149,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             "agent": agent, "worktree": os.getcwd(), "argv": argv, "branch": branch or None,
             "tree": _branch_tree_id(branch) or os.environ.get("NUCLEOS_TREE_ID") or None,
         }
+        rec.update(_gate_reserve())
         # Claude Code exports its session id to every command it runs; heavy_watch turns it
         # into the session's title. Absent for a terminal, the daemon's own gates, CI.
         session = os.environ.get("CLAUDE_CODE_SESSION_ID")
@@ -7104,8 +7146,10 @@ def cmd_status() -> int:
         # head may never have evaluated one.
         why = ",".join(str(w) for w in rec.get("wait_why") or []) or (
             "behind_head" if pos > 1 else "capacity")
+        reserve = _reserve_count(rec.get("reserve"))
+        gate = f" project={rec.get('project')} reserve={reserve}" if reserve else ""
         print(_line(rec, f"{_prio_label(_int_prio(rec.get('prio')))} pos={pos} why={why} "
-                         f"age={_age(f)}"))
+                         f"age={_age(f)}{gate}"))
     held = _entries(d / "held", reap=False)
     print(f"held: {len(held)}  weight: {sum(int(r.get('weight') or 1) for _, r in held)}")
     for f, rec in held:

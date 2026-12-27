@@ -36,6 +36,7 @@ use crate::warm;
 
 mod gate_anomaly;
 mod gate_reserve;
+mod heavy_reserve;
 mod orphan_reaper;
 mod stall;
 mod warm_sweep;
@@ -830,6 +831,8 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
             "-1".to_owned(),
         ));
     }
+    let project = claimed.project_id.as_deref();
+    env.extend(heavy_reserve::env(&executor.pool, project, broker_wait.is_some()).await);
     let (argv, via_broker) = unit_argv_for(
         &executor.config.broker_prefix,
         &claimed.argv,
