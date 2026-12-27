@@ -442,10 +442,10 @@ gate_threads() {
   # gate_threads <nextest|libtest>
   gate_tt=()
   local n="${NUCLEOS_GATE_TEST_THREADS:-}"
-  # Unset: this suite's share of the machine (cpus // broker suite cap, floor 2), so the suites
-  # the broker admits together do not each start one test process per CPU. Empty on any failure.
+  # Unset: sized from the measured cores per busy test slot and the broker suite cap (floor 2),
+  # see gate_threads.py; its stderr line says how. Empty on any failure.
   if [ -z "$n" ] && [ "$1" = nextest ]; then
-    n="$(python "$(dirname "${BASH_SOURCE[0]}")/gate_threads.py" 2>/dev/null || true)"
+    n="$(python "$(dirname "${BASH_SOURCE[0]}")/gate_threads.py" || true)"
     case "$n" in ''|*[!0-9]*) n="" ;; esac
   fi
   [ -z "$n" ] && return 0
