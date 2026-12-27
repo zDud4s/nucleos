@@ -137,7 +137,7 @@
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: var(--space-2);
 }
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   .ui-skeleton-grid.sy-space-cards {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -262,7 +262,7 @@
 .sy-kpi dd.sy-stat-danger { color: var(--tone-danger-fg); }
 
 /* Under 40rem the one row of tiles wraps to two. */
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   .sy-kpis.sy-kpis-compact {
     grid-auto-flow: row;
     grid-template-columns: repeat(auto-fit, minmax(6.5rem, 1fr));
@@ -758,7 +758,7 @@
   padding-bottom: var(--space-2);
 }
 
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   .sy-space-cards {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -1449,7 +1449,7 @@ p.sy-notify-pop {
   }
 }
 
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   .sy-notify-families,
   .sy-notify-kinds.sy-notify-loose {
     grid-template-columns: minmax(0, 1fr);
@@ -1654,7 +1654,11 @@ p.sy-notify-pop {
 /* Spec R7.7, phone half: every fixed-column row becomes a two-line card (`1fr auto`, meta
    underneath), nested scroll regions give way to the page, the device table drops its fixed
    widths and the row actions reach the touch minimum. Desktop is untouched. */
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
+  .sy-table-scroll {
+    overflow-x: auto;
+  }
+
   .ui-rows-row.sy-backup-row,
   .ui-rows-row.sy-token-row,
   .ui-rows-row.sy-sidecar-row {

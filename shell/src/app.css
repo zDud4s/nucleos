@@ -2555,7 +2555,7 @@
    1200px and up renders exactly as before. The sibling `app/phone/phone.css` styles `.topbar`,
    `.tabbar` and `.ui-sheet`; this block owns the frame they sit in. */
 
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   html,
   body {
     overscroll-behavior: none;
@@ -2611,6 +2611,27 @@
     font-size: var(--text-xl);
   }
 
+  /* Chats and Voice fill the screen: the top bar (and the tower banner) take their height first and
+     the page gets what is left, instead of 100% of main on top of them. */
+  .app-shell > main.app-main:has(> .app-page > .ui-page-transition > .chats-app),
+  .app-shell > main.app-main:has(> .app-page > .ui-page-transition > .voice-room) {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .app-shell > main.app-main:has(> .app-page > .ui-page-transition > .chats-app) > .app-page,
+  .app-shell > main.app-main:has(> .app-page > .ui-page-transition > .voice-room) > .app-page {
+    flex: 1 1 0;
+    width: 100%;
+    height: auto;
+    min-height: 0;
+    padding-right: env(safe-area-inset-right, 0px);
+  }
+
+  .app-shell > main.app-main:has(> .app-page > .ui-page-transition > .voice-room) > .app-page {
+    padding-left: env(safe-area-inset-left, 0px);
+  }
+
   /* R6.9: code never makes the page slide sideways. */
   pre {
     max-width: 100%;
@@ -2618,7 +2639,24 @@
   }
 }
 
+/* A phone held sideways is shorter than the voice room's floor, so there main scrolls. */
+@media (max-height: 30rem) and (pointer: coarse) {
+  .app-shell > main.app-main:has(> .app-page > .ui-page-transition > .voice-room) {
+    overflow-y: auto;
+  }
+
+  .app-shell > main.app-main:has(> .app-page > .ui-page-transition > .voice-room) > .app-page {
+    flex: 1 0 30rem;
+  }
+}
+
 @media (pointer: coarse) {
+  /* A finger-sized box for every button; the glyphs and the desktop sizes stay as they are. */
+  .ui-button {
+    min-height: var(--hit-min);
+    min-width: var(--hit-min);
+  }
+
   /* R5.5: no double-tap wait on controls. */
   button,
   a,

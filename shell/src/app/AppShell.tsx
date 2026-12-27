@@ -205,9 +205,11 @@ function Frame() {
           The owner's call: moving the notch must not move anything else. With the notch floating
           the strip is empty — and on a maximised window it is still where the floating notch sits.
         */}
-        <Main className={phone ? "app-main" : "app-main app-main-notched"}>
-          {phone ? <TopBar projects={projectEntries} /> : null}
-          <SandboxBanner />
+        <Main
+          className={phone ? "app-main" : "app-main app-main-notched"}
+          bar={phone ? <TopBar projects={projectEntries} /> : null}
+        >
+                    <SandboxBanner />
           {/*
             The notch, contained. Against the right edge of the window rather than inside the page,
             because it is about the machine and not about whatever page is open — and because that
@@ -247,15 +249,29 @@ function KeyboardInset() {
  * The page column. On the remote it also carries the tower flag, and marks the page stale while the
  * link is down (`app.css` dims it); the desktop app renders a plain `main` and asks nothing.
  */
-function Main({ className, children }: { className: string; children: ReactNode }) {
-  if (!isRemote()) return <main className={className}>{children}</main>;
-  return <RemoteMain className={className}>{children}</RemoteMain>;
+function Main({ className, bar, children }: MainProps) {
+  if (!isRemote())
+    return (
+      <main className={className}>
+        {bar}
+        {children}
+      </main>
+    );
+  return (
+    <RemoteMain className={className} bar={bar}>
+      {children}
+    </RemoteMain>
+  );
 }
 
-function RemoteMain({ className, children }: { className: string; children: ReactNode }) {
+/** `bar` is the phone's top bar: the tower banner comes after it, so the two stack. */
+type MainProps = { className: string; bar: ReactNode; children: ReactNode };
+
+function RemoteMain({ className, bar, children }: MainProps) {
   const { state } = useTowerLink();
   return (
     <main className={className} data-stale={state === "down" ? "true" : undefined}>
+      {bar}
       <TowerBanner />
       {children}
     </main>

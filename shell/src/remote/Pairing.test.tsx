@@ -122,6 +122,43 @@ describe("the pairing gate", () => {
   });
 });
 
+describe("an unreachable tower", () => {
+  it.each([
+    ["a network error", () => Promise.reject(new TypeError("offline"))],
+    ["a 503", () => Promise.resolve(json(503, {}))],
+  ])("keeps the session on %s, says it is reconnecting and retries by itself", async (_name, failure) => {
+    vi.useFakeTimers();
+    let up = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => (up ? Promise.resolve(json(200, SESSION)) : failure())),
+    );
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const mountMain = vi.fn();
+    let stop = () => {};
+    await act(async () => {
+      stop = startRemoteApp(root, new QueryClient(), mountMain);
+    });
+    expect(screen.getByRole("button", { name: "Tentar de novo" })).toBeTruthy();
+    expect(screen.queryByLabelText("Pairing code")).toBeNull();
+
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1000)));
+    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(2);
+    // The wait doubles.
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1000)));
+    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(2);
+
+    up = true;
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1000)));
+    expect(mountMain).toHaveBeenCalledTimes(1);
+    expect(screen.queryByLabelText("Pairing code")).toBeNull();
+    stop();
+    vi.useRealTimers();
+  });
+});
+
 describe("installing", () => {
   const unpaired = { "/auth/session": () => json(401, { error: "session_invalid" }) };
 

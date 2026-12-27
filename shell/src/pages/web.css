@@ -51,7 +51,7 @@
 }
 
 /* Phone (spec R7.19, tier 4: the page must not scroll sideways). */
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   .web-list,
   .web-detail {
     max-width: 100%;

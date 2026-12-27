@@ -458,7 +458,7 @@
   resize: none;
 }
 
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   .agents-pair {
     grid-template-columns: minmax(0, 1fr);
   }

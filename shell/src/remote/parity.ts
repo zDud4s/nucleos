@@ -18,6 +18,7 @@ export interface ParityEntry {
 
 export const PARITY: ParityEntry[] = [
   // Files that branch on isRemote().
+  { where: "app/ConnectionGate.tsx", status: "adapted", why: "remotely a lost probe never unmounts the shell once it is up (the tower banner reports the outage), and the unreachable screen needs several failures in a row" },
   { where: "app/BrowserBridge.tsx", status: "exception", why: "owner tabs use host native webviews and are not started remotely; replacing them with a tower Chrome screencast is the owner's decision, with measurements coming from the task 5.5 script" },
   { where: "app/AppShell.tsx", status: "adapted", why: "remotely the shell mounts the tower link banner at the top of the content and marks it data-stale while the link is down; the desktop shell has no tower link" },
   { where: "app/Dictation.tsx", status: "adapted", why: "remotely the browser captures with lib/capture.ts, posts to /voice/capture and types the text into the field focused when recording started, or copies it to the clipboard (shown if the copy is refused); no host command is called (task 5.2)" },

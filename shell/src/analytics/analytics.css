@@ -1007,7 +1007,7 @@
 
 /* Phone (spec R7.15): a vertical swipe on a chart scrolls the page instead of being taken by the
    pointer-move tooltip, a tap still fixes it; the ranked rows never push the page wide. */
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   .ui-area-svg,
   .ui-area svg {
     touch-action: pan-y;
@@ -1017,5 +1017,15 @@
   .an-top-link {
     grid-template-columns: minmax(0, 1fr) auto auto;
     overflow-wrap: anywhere;
+  }
+
+  /* Four section names do not fit: the switch scrolls so the last one can be reached. */
+  .an-head > .ui-switch {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  .an-head > .ui-switch > .ui-switch-seg {
+    flex: none;
   }
 }

@@ -454,7 +454,7 @@
 }
 
 /* Narrow window: the name and the type take the first line, the actions sit under them. */
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   .mail-detail-attachment {
     grid-template-columns: auto auto minmax(0, 1fr);
   }
@@ -517,7 +517,7 @@
 
 /* ================================================================== phone == */
 
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   /* The message is read wrapped, never slid sideways. */
   .mail-detail-body {
     max-width: 100%;

@@ -2189,7 +2189,13 @@
 
 /* ================================================================== phone == */
 
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
+  /* The matrix cells hold absolutely positioned `.sr-only` text; without a positioned cell it escapes
+     the table's scroller and widens the document. */
+  .teams-matrix-cell {
+    position: relative;
+  }
+
   /* A live task: team + state on one line, the request under them, then when and spend. */
   .teams-flt {
     grid-template-columns: minmax(0, 1fr) auto;

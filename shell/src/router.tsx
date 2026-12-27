@@ -4,6 +4,7 @@ import { canViewTransition } from "./lib/viewTransition";
 import { Suspense, lazy, type ComponentType, type ReactNode } from "react";
 import {
   Outlet,
+  createBrowserHistory,
   createMemoryHistory,
   createRootRoute,
   createRoute,
@@ -70,7 +71,8 @@ const System = lazyPage("/system", () => import("./pages/System").then((m) => ({
 const Teams = lazyPage("/teams", () => import("./pages/Teams").then((m) => ({ default: m.Teams })));
 
 /**
- * Memory history, in the real app as well as in the tests.
+ * Memory history in the desktop app and the tests; the remote build asks for the browser's (see
+ * `createAppRouter`), where the URL is visible and Back belongs to the phone.
  *
  * This is a desktop window with no address bar and no back button of its own,
  * served from a `tauri://` origin whose path is the bundle rather than the
@@ -314,7 +316,19 @@ function Root() {
   return pathname === QUICK_CAPTURE_PATH ? <Outlet /> : <AppShell />;
 }
 
-export function createAppRouter(initialPath = "/") {
+/**
+ * Browser history opens where the URL says. Only a bare `/` (the installed app's launch) reopens
+ * the remembered place, so a deep link wins over it.
+ */
+function browserHistory(initialPath: string) {
+  const here = window.location.pathname;
+  const start = startPath(initialPath);
+  if (here === QUICK_CAPTURE_PATH) window.history.replaceState(window.history.state, "", "/");
+  else if (here === "/" && start !== "/") window.history.replaceState(window.history.state, "", start);
+  return createBrowserHistory();
+}
+
+export function createAppRouter(initialPath = "/", options: { browserHistory?: boolean } = {}) {
   /**
    * Built inside the factory rather than at module scope, and that matters:
    * `createRouter` initialises the route objects in place, so two routers
@@ -410,7 +424,9 @@ export function createAppRouter(initialPath = "/") {
 
   return createRouter({
     routeTree: rootRoute.addChildren([...routes, ...details, learned, trees, fleet, quickCapture]),
-    history: createMemoryHistory({ initialEntries: [startPath(initialPath)] }),
+    history: options.browserHistory
+      ? browserHistory(initialPath)
+      : createMemoryHistory({ initialEntries: [startPath(initialPath)] }),
     /**
      * Nothing here has a loader, so there is nothing to keep warm and nothing
      * to wait for. Turning preloading off keeps a hover over the rail from

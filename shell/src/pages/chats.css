@@ -4832,12 +4832,30 @@ button.agent-card:hover {
 
 /* Phone: the quota notch is not drawn, so the composer needs no right-hand gutter for Send, and it
    rides above the on-screen keyboard (`--kb`, written on :root by the keyboard-inset hook). */
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   .chats-composer,
   .chats-detail-inner > .chats-composer-box {
     padding-inline-end: 0;
     max-width: var(--composer);
     padding-bottom: var(--kb, 0px);
+  }
+
+  /* The 60rem rule keeps one line, which a phone does not have: Send and Stop left the screen. The
+     chips wrap, and the send buttons stay at the end of whichever line they land on. */
+  .chats-composer-actions {
+    flex-wrap: wrap;
+  }
+
+  .chats-composer-actions > .chats-composer-gap {
+    display: none;
+  }
+
+  .chats-composer-actions > .chats-send {
+    margin-inline-start: auto;
+  }
+
+  .chats-composer-actions > .chats-send ~ .chats-send {
+    margin-inline-start: 0;
   }
 }
 

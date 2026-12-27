@@ -556,7 +556,7 @@
 
 /* Phone (spec R7.18): the header is one column (title, search, making), the table scrolls inside its
    wrap and the context menu never leaves the screen. `useNarrow` already folds the tree under 46rem. */
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   .ui-page-header:has(> .ui-page-actions > .fi-toolbar),
   .ui-page-header:has(> .ui-page-actions > .fi-toolbar):has(~ .fi-body-narrow) {
     grid-template-columns: minmax(0, 1fr);

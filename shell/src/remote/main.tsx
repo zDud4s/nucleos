@@ -10,6 +10,7 @@ import "./remote.css";
 import { createAppQueryClient } from "../app/queryClient";
 import { setTransport } from "../data/transport";
 import { adoptStyleNonce } from "../lib/style-nonce";
+import { setWebHistory } from "../lib/web-history";
 import { installDropGuard } from "./drop-guard";
 import { remoteTransport } from "./transport";
 import { startRemoteApp } from "./RemoteApp";
@@ -20,6 +21,8 @@ import { registerServiceWorker } from "./sw-register";
 // Same order and reasons as `src/main.tsx`; the transport is set before anything can fetch.
 setTransport(remoteTransport);
 adoptStyleNonce();
+// The URL is the route and Android Back walks it (the desktop shell keeps its location in memory).
+setWebHistory(true);
 // A file dropped outside a drop zone must not navigate the tab away from the app, on any page.
 installDropGuard();
 

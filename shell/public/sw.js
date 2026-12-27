@@ -26,7 +26,8 @@ function route(url, request) {
   if (NETWORK_ONLY.includes(path)) return "passthrough";
   if (path.startsWith("/models/") || path.startsWith("/docs/")) return "passthrough";
   if (request.mode === "navigate") return "navigate";
-  if (path.startsWith("/assets/") || path.startsWith("/icons/")) return "cache-first";
+  // `offline.css` is precached so the offline page keeps its styling.
+  if (path === "/offline.css" || path.startsWith("/assets/") || path.startsWith("/icons/")) return "cache-first";
   return "passthrough";
 }
 
@@ -52,7 +53,8 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("message", (event) => {
   const type = event.data && event.data.type;
   if (type === "SKIP_WAITING") self.skipWaiting();
-  else if (type === "GET_BUILD" && event.source) event.source.postMessage({ type: "BUILD", build: BUILD });
+  // The page listens on the port it sends along and expects the bare id.
+  else if (type === "GET_BUILD" && event.ports[0]) event.ports[0].postMessage(BUILD);
 });
 
 self.addEventListener("fetch", (event) => {

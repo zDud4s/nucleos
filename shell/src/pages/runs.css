@@ -1453,7 +1453,7 @@
 /* ------------------------------------------------------------- phone (R7.3) --
    Under 40rem only; the desktop page is as above. The bar is the search and the shared
    "Filtro" button (`ui/FilterSheet`): the status segments and the other filters are in the sheet. */
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   /* The state track follows its badge instead of reserving 8rem of a 360px row. */
   .runs-index {
     --runs-state: auto;

@@ -26,7 +26,7 @@
    while the page under it is dimmed (`.app-main[data-stale="true"]`, in app.css). */
 .tower-banner {
   position: sticky;
-  top: 0;
+  top: env(safe-area-inset-top, 0px);
   z-index: var(--z-overlay, 20);
   display: flex;
   align-items: center;
@@ -45,9 +45,18 @@
   min-height: var(--hit-min, 2rem);
 }
 
-/* On a phone it hangs under the sticky top bar instead of at the very top. */
-@media (max-width: 40rem) {
-  .tower-banner {
+/* On a phone it follows the sticky top bar in the page column and hangs under it. The pairing screen
+   has no bar, so it stays at the top there. */
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
+  .app-main .tower-banner {
     top: calc(var(--topbar) + env(safe-area-inset-top, 0px));
+  }
+}
+
+@media (pointer: coarse) {
+  .remote-pairing-form input {
+    box-sizing: border-box;
+    min-height: var(--hit-min);
+    font-size: max(1rem, 16px);
   }
 }

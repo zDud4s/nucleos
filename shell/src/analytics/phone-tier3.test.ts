@@ -1,7 +1,7 @@
 // @vitest-environment node
 //
 // Phone rules of the tier 3 / 4 pages (spec R7.15-R7.19): each page has its phone change inside a
-// `max-width: 40rem` block, and the desktop rules stay outside it. The CSS is read as text.
+// phone media block, and the desktop rules stay outside it. The CSS is read as text.
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,7 +13,7 @@ const SRC = join(dirname(fileURLToPath(import.meta.url)), "..");
 function phoneBlocks(rel: string): string[] {
   const css = readFileSync(join(SRC, rel), "utf8");
   const out: string[] = [];
-  const re = /@media\s*\(max-width:\s*40rem\)\s*\{/g;
+  const re = /@media\s*\(max-width:\s*40rem\)(?:,\s*\(max-height:\s*30rem\)\s*and\s*\(pointer:\s*coarse\))?\s*\{/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(css)) !== null) {
     let depth = 1;

@@ -1008,9 +1008,16 @@ span.calendar-skeleton-event {
   min-height: var(--hit-min, 2.75rem);
 }
 
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
+  /* `.ui-page-actions` never shrinks, so without this the toolbar keeps its one-line width. */
+  .ui-page-actions:has(> .calendar-nav) {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
   .calendar-nav {
     flex-wrap: wrap;
+    min-width: 0;
     max-width: 100%;
   }
 

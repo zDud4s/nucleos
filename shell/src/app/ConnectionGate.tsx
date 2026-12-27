@@ -1,5 +1,5 @@
-import type { ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useEffect, useState, type ReactNode } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiText, isApiRefusal, isApiUnavailable } from "../data/client";
 import { getTransport } from "../data/transport";
 import { DAEMON_NAME } from "../copy";
@@ -7,6 +7,8 @@ import { keys } from "../data/keys";
 import { POLL, backgroundCadence } from "../data/poll";
 import { useHealth } from "../data/system";
 import { LogoMark } from "../ui";
+import { checkTowerLink } from "../remote/connection";
+import { isRemote } from "../remote/host";
 
 /**
  * The handshake, as a reading.
@@ -33,6 +35,9 @@ function unreachable(error: unknown): boolean {
   return isApiUnavailable(error) && error.kind === "transport";
 }
 
+/** How many failed probes in a row the remote build needs before it takes the screen. */
+export const REMOTE_FAILURES = 3;
+
 export interface ConnectionGateProps {
   children: ReactNode;
 }
@@ -53,6 +58,10 @@ export interface ConnectionGateProps {
  * Collapsing the two into one screen is the failure this component exists to prevent. Anything else
  * the daemon does (a 500 on `/status`, a missing route) renders the shell: many pages do not need
  * `/status`, and a takeover for one bad route would take the whole window away.
+ *
+ * The remote build reaches the daemon over a phone's network, where one lost probe is ordinary:
+ * once the shell is up it stays up and `TowerBanner` reports the outage, and before that it takes
+ * {@link REMOTE_FAILURES} failures in a row to say unreachable.
  */
 export function ConnectionGate({ children }: ConnectionGateProps) {
   const health = useHealth();
@@ -70,7 +79,35 @@ export function ConnectionGate({ children }: ConnectionGateProps) {
     enabled: health.data === true,
   });
 
-  const reading = read(health.data, status.error);
+  const measured = read(health.data, status.error);
+
+  const remote = isRemote();
+  const queryClient = useQueryClient();
+  const [connected, setConnected] = useState(false);
+  const [failures, setFailures] = useState(0);
+  const failing = measured === "unreachable";
+  // One stamp per failed answer, whichever of the two probes gave it.
+  const stamp = health.data === false ? health.dataUpdatedAt : status.errorUpdatedAt;
+
+  useEffect(() => {
+    if (measured === "through") setConnected(true);
+  }, [measured]);
+
+  useEffect(() => {
+    if (!failing) setFailures(0);
+    else setFailures((count) => count + 1);
+  }, [failing, stamp]);
+
+  // The banner only knows what its own probe found, so ask it to look.
+  useEffect(() => {
+    if (remote && connected && failing) void checkTowerLink(queryClient);
+  }, [remote, connected, failing, queryClient]);
+
+  let reading = measured;
+  if (remote && failing) {
+    if (connected) reading = "through";
+    else if (failures < REMOTE_FAILURES) reading = "connecting";
+  }
 
   if (reading === "connecting") {
     return (

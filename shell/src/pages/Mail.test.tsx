@@ -1,3 +1,4 @@
+import { PHONE_QUERY } from "../lib/useIsPhone";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -121,7 +122,7 @@ describe("Mail — panel order", () => {
 
   it("on a phone the filter lives behind a 'Filtro' sheet button", async () => {
     vi.stubGlobal("matchMedia", (query: string) => ({
-      matches: query === "(max-width: 40rem)",
+      matches: query === PHONE_QUERY,
       media: query,
       addEventListener: () => {},
       removeEventListener: () => {},

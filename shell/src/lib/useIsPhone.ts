@@ -1,7 +1,11 @@
 import { useSyncExternalStore } from "react";
 
-/** The phone layout's media query: the one definition every page variant shares. */
-export const PHONE_QUERY = "(max-width: 40rem)";
+/**
+ * The phone layout's media query: the one definition every page variant shares. A narrow window, or
+ * a touch screen too short for the desktop frame (a phone held sideways). The phone `@media` blocks
+ * in the stylesheets repeat it verbatim.
+ */
+export const PHONE_QUERY = "(max-width: 40rem), (max-height: 30rem) and (pointer: coarse)";
 
 function hasMatchMedia(): boolean {
   return typeof window !== "undefined" && typeof window.matchMedia === "function";
@@ -18,7 +22,7 @@ function snapshot(): boolean {
   return hasMatchMedia() ? window.matchMedia(PHONE_QUERY).matches : false;
 }
 
-/** True on a phone-width viewport. False where `matchMedia` is missing (jsdom, happy-dom). */
+/** True on a phone viewport. False where `matchMedia` is missing (jsdom, happy-dom). */
 export function useIsPhone(): boolean {
   return useSyncExternalStore(subscribe, snapshot, () => false);
 }

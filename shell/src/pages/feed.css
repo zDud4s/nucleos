@@ -82,6 +82,12 @@
   cursor: pointer;
 }
 
+@media (pointer: coarse) {
+  .feed-verdict-count {
+    min-height: var(--hit-min);
+  }
+}
+
 .feed-verdict-count:hover {
   text-decoration-color: currentColor;
 }
@@ -1618,7 +1624,7 @@
 /* ------------------------------------------------------------- phone (R7.5) --
    Only under 40rem (or on touch), so the desktop feed is unchanged. The filters live in the shared
    Filtro sheet (`ui/FilterSheet`); the search is the one control left in the toolbar. */
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   .feed-tools {
     gap: var(--space-2);
   }

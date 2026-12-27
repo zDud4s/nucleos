@@ -328,3 +328,26 @@ describe("the app router", () => {
     });
   });
 });
+
+describe("browser history (the remote build)", () => {
+  afterEach(() => window.history.replaceState(null, "", "/"));
+
+  it("opens on the URL's deep link rather than the remembered place, and pushes entries", async () => {
+    window.history.replaceState(null, "", "/mail");
+    const router = createAppRouter("/runs", { browserHistory: true });
+    expect(router.history.location.pathname).toBe("/mail");
+
+    router.history.push("/files");
+    router.history.flush();
+    expect(window.location.pathname).toBe("/files");
+    expect(router.history.canGoBack()).toBe(true);
+    router.history.destroy();
+  });
+
+  it("reopens the remembered place from a bare launch", () => {
+    window.history.replaceState(null, "", "/");
+    const router = createAppRouter("/runs", { browserHistory: true });
+    expect(window.location.pathname).toBe("/runs");
+    router.history.destroy();
+  });
+});

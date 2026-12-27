@@ -9,8 +9,8 @@ function Probe() {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("useIsPhone", () => {
-  it("uses the 40rem query", () => {
-    expect(PHONE_QUERY).toBe("(max-width: 40rem)");
+  it("matches a narrow window or a short touch screen", () => {
+    expect(PHONE_QUERY).toBe("(max-width: 40rem), (max-height: 30rem) and (pointer: coarse)");
   });
 
   it("is false when matchMedia is missing", () => {

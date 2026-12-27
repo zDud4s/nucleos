@@ -5353,7 +5353,7 @@ table,
   }
 }
 
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   /* R5.8: small and medium dialogs rise from the bottom edge as a sheet. */
   .ui-modal-sm,
   .ui-modal-md {

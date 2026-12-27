@@ -138,7 +138,7 @@
   }
 }
 
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   /* The label column leaves ~170px to the value at 360px: narrower label, wrapping value. */
   .agent-detail-facts {
     grid-template-columns: 5.5rem minmax(0, 1fr);

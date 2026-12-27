@@ -1,3 +1,4 @@
+import { PHONE_QUERY } from "../lib/useIsPhone";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { Brain, validateBrainSearch } from "./Brain";
@@ -226,7 +227,7 @@ describe("Brain", () => {
 
   it("on a phone the Graph segment is gone and a 'Ver grafo' button opens it", async () => {
     vi.stubGlobal("matchMedia", (query: string) => ({
-      matches: query === "(max-width: 40rem)",
+      matches: query === PHONE_QUERY,
       media: query,
       addEventListener: () => {},
       removeEventListener: () => {},

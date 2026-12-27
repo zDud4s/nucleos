@@ -1,8 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, screen } from "@testing-library/react";
 import { ConnectionGate } from "./ConnectionGate";
 import { ApiRefusal, ApiUnavailable } from "../data/client";
 import { renderWithQuery } from "../test/harness";
+import { desktopTransport, setTransport } from "../data/transport";
+import { remoteTransport } from "../remote/transport";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
@@ -123,5 +125,43 @@ describe("ConnectionGate", () => {
     expect(screen.getByLabelText(/reaching the background service/)).toBeDefined();
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.queryByText("the shell")).toBeNull();
+  });
+});
+
+describe("ConnectionGate in the remote build", () => {
+  beforeEach(() => {
+    setTransport(remoteTransport);
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    setTransport(desktopTransport);
+  });
+
+  const wait = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+
+  it("needs several failures in a row before it takes the screen", async () => {
+    daemon.probeHealth.mockResolvedValue(false);
+    renderWithQuery(<ConnectionGate>{shell()}</ConnectionGate>);
+
+    await wait(100);
+    expect(screen.queryByRole("alert")).toBeNull();
+    await wait(3000);
+    expect(screen.queryByRole("alert")).toBeNull();
+    await wait(3100);
+    expect(screen.getByRole("alert").textContent).toMatch(/unreachable/i);
+  });
+
+  it("stays mounted through an outage once connected", async () => {
+    daemon.probeHealth.mockResolvedValue(true);
+    daemon.apiText.mockResolvedValue("daemon running");
+    renderWithQuery(<ConnectionGate>{shell()}</ConnectionGate>);
+    await wait(100);
+    expect(screen.getByText("the shell")).toBeDefined();
+
+    daemon.probeHealth.mockResolvedValue(false);
+    await wait(15_000);
+    expect(screen.getByText("the shell")).toBeDefined();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

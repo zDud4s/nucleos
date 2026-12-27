@@ -1145,7 +1145,7 @@
 /* Spec R7.6, phone half: the decorative stage gives its height back, fixed-column rows become
    two-line cards, and the controls reach the touch minimum. Desktop is untouched: all of it sits
    under the phone query. */
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   .ap-fan-stage {
     --ap-fan-card-w: 148px;
     --ap-fan-card-h: 176px;

@@ -8,7 +8,10 @@ import { MotionConfig } from "motion/react";
 import { transition } from "../lib/motion";
 import { lastPlace, rememberPlace } from "./last-place";
 import { installPacing } from "./pacing";
+import { webHistoryEnabled } from "../lib/web-history";
 import { createAppRouter, QUICK_CAPTURE_PATH } from "../router";
+
+let teardown: (() => void) | null = null;
 
 /**
  * The main window: the router, every page, and the pacing that slows the polls of a window
@@ -19,7 +22,9 @@ import { createAppRouter, QUICK_CAPTURE_PATH } from "../router";
  * and evaluated in a window that draws a quota ring and nothing else.
  */
 export function mountMainWindow(root: Root, queryClient: QueryClient): void {
-  installPacing(queryClient);
+  // The remote build mounts again after a re-pair: release what the previous mount installed.
+  teardown?.();
+  const stopPacing = installPacing(queryClient);
   bindPrefetchClient(queryClient);
 
   /**
@@ -30,7 +35,12 @@ export function mountMainWindow(root: Root, queryClient: QueryClient): void {
    * once, out here beside the router it belongs to, because the router lives for the life of the
    * window and an effect inside a component would attach and detach with a re-render.
    */
-  const router = createAppRouter(lastPlace());
+  const router = createAppRouter(lastPlace(), { browserHistory: webHistoryEnabled() });
+  teardown = () => {
+    stopPacing();
+    // Browser history patches `window.history` and listens for `popstate`.
+    router.history.destroy();
+  };
   router.subscribe("onResolved", ({ toLocation }) => {
     // The quick-capture window shares this storage and must never write the main window's place.
     if (toLocation.pathname === QUICK_CAPTURE_PATH) return;

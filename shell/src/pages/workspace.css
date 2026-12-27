@@ -885,7 +885,7 @@ button.ws-li:hover,
 }
 
 /* Phone: the reading row is one column. */
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   .ws-metrics {
     grid-template-columns: minmax(0, 1fr);
   }

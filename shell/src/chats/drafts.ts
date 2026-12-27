@@ -33,6 +33,11 @@ export function saveDraft(chatId: string, draft: Draft): void {
   drafts.set(chatId, draft);
 }
 
+/** Whether any conversation holds something typed or attached and not sent. */
+export function hasUnsentDraft(): boolean {
+  return [...drafts.values()].some((draft) => draft.text.trim() !== "" || draft.images.length > 0);
+}
+
 /** Forget the draft for `chatId` (it was sent). */
 export function clearDraft(chatId: string): void {
   drafts.delete(chatId);

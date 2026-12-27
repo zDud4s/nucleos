@@ -703,7 +703,7 @@
 
 /* Phone (spec R7.17): facts stack, the meter takes the line, the dock keeps clear of the home bar and
    caps its height so the orb stays visible, and the capture buttons are at least 56px tall. */
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   .voice-config-fact {
     grid-template-columns: minmax(0, 1fr);
   }

@@ -474,7 +474,7 @@
 }
 
 /* Phone: the text scrolls sideways inside the page instead of widening it. */
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   .ws-gh {
     overflow-x: auto;
     max-width: 100%;

@@ -35,7 +35,8 @@ function indexAsIndex(outDir) {
 /**
  * Stamps the service worker and publishes the build id (spec R1, plugin Vite).
  *
- * - `BUILD_ID`: short sha256 of the sorted hashed file names plus `offline.html`.
+ * - `BUILD_ID`: short sha256 of the sorted hashed file names plus `offline.html`, `offline.css` and
+ *   the icons.
  * - `__PRECACHE__`: a closed list, the offline page, `/icons/*`, and the files of the ENTRY chunk
  *   (its static imports, their CSS and fonts). Lazy chunks, `models/`, `docs/` and the SVGs are not
  *   in it; lazy chunks are cached at run time by the worker (cache-first, immutable).
@@ -78,11 +79,10 @@ function serviceWorkerStamp(outDir) {
         .filter((f) => f.endsWith(".png"))
         .sort()
         .map((f) => `/icons/${f}`);
-      const build = createHash("sha256")
-        .update(hashedNames.join("\n"))
-        .update(offline)
-        .digest("hex")
-        .slice(0, 10);
+      const hash = createHash("sha256").update(hashedNames.join("\n")).update(offline);
+      // These keep their names across builds, so only their bytes can change the id.
+      for (const file of ["/offline.css", ...icons]) hash.update(fs.readFileSync(path.join(publicDir, file)));
+      const build = hash.digest("hex").slice(0, 10);
       const precache = ["/offline.html", "/offline.css", ...icons, ...entryFiles.map((f) => `/${f}`)];
       const source = fs.readFileSync(swPath, "utf8");
       fs.writeFileSync(

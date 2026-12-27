@@ -1398,7 +1398,7 @@
 
 /* Phone (spec R7.16): the question gets its own line over state and age; the SVG room is hidden and
    the roll plus the dossier summary stay. */
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   .council-row-link {
     grid-template-columns: minmax(0, 1fr) auto;
   }

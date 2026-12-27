@@ -10,7 +10,11 @@ vi.mock("./sw-register", () => ({
   useUpdateReady: () => ready,
 }));
 
-import { UpdateButton, composerHasDraft } from "./UpdateBar";
+let phone = false;
+vi.mock("../lib/useIsPhone", () => ({ useIsPhone: () => phone }));
+
+import { clearDraft, saveDraft } from "../chats/drafts";
+import { UpdateBar, UpdateButton, composerHasDraft, hasDraftAnywhere } from "./UpdateBar";
 
 beforeEach(() => {
   ready = true;
@@ -70,5 +74,27 @@ describe("composerHasDraft", () => {
     document.body.innerHTML = "<textarea>notes</textarea>";
     (document.querySelector("textarea") as HTMLTextAreaElement).value = "notes";
     expect(composerHasDraft()).toBe(false);
+  });
+});
+
+describe("UpdateBar", () => {
+  it("floats on a wide screen and not on a phone", () => {
+    phone = false;
+    render(<UpdateBar />);
+    expect(screen.getByRole("button", { name: "Atualizar" })).toBeTruthy();
+    cleanup();
+    phone = true;
+    render(<UpdateBar />);
+    expect(screen.queryByRole("button", { name: "Atualizar" })).toBeNull();
+  });
+});
+
+describe("hasDraftAnywhere", () => {
+  it("counts a draft kept for a conversation that is not on screen", () => {
+    expect(hasDraftAnywhere()).toBe(false);
+    saveDraft("c1", { text: "meio escrito", images: [] });
+    expect(hasDraftAnywhere()).toBe(true);
+    clearDraft("c1");
+    expect(hasDraftAnywhere()).toBe(false);
   });
 });

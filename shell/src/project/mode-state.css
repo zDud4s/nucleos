@@ -437,7 +437,7 @@
 }
 
 /* Phone: one reading per row; code blocks scroll sideways inside the page. */
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   .ws-state .ws-metrics {
     grid-template-columns: minmax(0, 1fr);
   }

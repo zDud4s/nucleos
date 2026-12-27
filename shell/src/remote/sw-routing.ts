@@ -36,8 +36,8 @@ export function route(url: URL, request: RouteRequest, origin: string = url.orig
   if (path.startsWith("/models/") || path.startsWith("/docs/")) return "passthrough";
   // 5. Navigations: network first. index.html is never stored (a nonce per request).
   if (request.mode === "navigate") return "navigate";
-  // 6. Immutable files.
-  if (path.startsWith("/assets/") || path.startsWith("/icons/")) return "cache-first";
+  // 6. Immutable files, and the offline page's stylesheet (part of the build id, so a change ships).
+  if (path === "/offline.css" || path.startsWith("/assets/") || path.startsWith("/icons/")) return "cache-first";
   // 7. Everything else.
   return "passthrough";
 }

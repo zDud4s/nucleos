@@ -304,13 +304,18 @@
 }
 
 /* R7.14: one column on a phone, actions on their own line, long text wraps. */
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   .contacts-question {
     grid-template-columns: minmax(0, 1fr);
   }
 
   .contacts-question-actions {
     flex-wrap: wrap;
+  }
+
+  /* The conflict icon is out of the flow at the end of the head: keep the age clear of it. */
+  .contacts-question-head:has(> .contacts-conflict) {
+    padding-inline-end: var(--space-6);
   }
 
   .contacts-sides {

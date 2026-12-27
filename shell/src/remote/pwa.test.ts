@@ -87,6 +87,7 @@ describe("service worker routing", () => {
     ["navigation", "/", { mode: "navigate" }, true],
     ["hashed asset", "/assets/a-1.js", {}, true],
     ["icon", "/icons/icon-192.png", {}, true],
+    ["offline stylesheet", "/offline.css", {}, true],
     ["anything else", "/something.txt", {}, false],
   ];
 
@@ -175,8 +176,8 @@ describe("service worker lifecycle", () => {
     const sent: unknown[] = [];
     worker.listeners.message({ data: { type: "SKIP_WAITING" } });
     expect(worker.skipped()).toBe(1);
-    worker.listeners.message({ data: { type: "GET_BUILD" }, source: { postMessage: (m: unknown) => sent.push(m) } });
-    expect(sent).toEqual([{ type: "BUILD", build: "testbuild" }]);
+    worker.listeners.message({ data: { type: "GET_BUILD" }, ports: [{ postMessage: (m: unknown) => sent.push(m) }] });
+    expect(sent).toEqual(["testbuild"]);
   });
 
   it("never calls skipWaiting or claim by itself in the source", () => {

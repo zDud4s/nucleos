@@ -457,7 +457,7 @@
 .brain-legend-swatch[data-kind="theme"] { background: var(--brain-node-theme); }
 .brain-legend-swatch[data-kind="folder"] { background: var(--brain-node-folder); }
 
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   /* A narrow window: the drawer takes the lower half instead of the right edge. */
   .brain-drawer {
     top: auto;

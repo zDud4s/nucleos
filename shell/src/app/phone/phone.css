@@ -2,7 +2,7 @@
  * The phone shell: top bar, tab bar, the More sheet and the bottom-sheet form of every Sheet.
  * Only rules inside @media blocks, so the desktop rendering is untouched by this file.
  */
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   .topbar {
     position: sticky;
     top: 0;
@@ -12,7 +12,8 @@
     gap: 0.5rem;
     box-sizing: border-box;
     min-height: calc(var(--topbar, 2.75rem) + env(safe-area-inset-top));
-    padding: env(safe-area-inset-top) 0.5rem 0;
+    padding: env(safe-area-inset-top) max(0.5rem, env(safe-area-inset-right)) 0
+      max(0.5rem, env(safe-area-inset-left));
     background: var(--surface, Canvas);
     border-bottom: 1px solid var(--line, rgb(128 128 128 / 0.25));
   }
@@ -51,7 +52,7 @@
     grid-template-columns: repeat(5, minmax(0, 1fr));
     box-sizing: border-box;
     height: calc(var(--tabbar, 3.5rem) + env(safe-area-inset-bottom));
-    padding-bottom: env(safe-area-inset-bottom);
+    padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
     background: var(--surface, Canvas);
     border-top: 1px solid var(--line, rgb(128 128 128 / 0.25));
   }
@@ -235,16 +236,21 @@
     width: 100%;
     min-height: 2.75rem;
   }
+
+  /* The child above is the control's wrapper; the button inside it is what is tapped. */
+  .more-stop button {
+    min-height: 2.75rem;
+  }
 }
 
-@media (max-width: 40rem) and (max-height: 30rem) {
+@media (max-width: 40rem) and (max-height: 30rem), (max-height: 30rem) and (pointer: coarse) {
   .tab-label {
     display: none;
   }
 }
 
 /* The shared "Filtro" sheet: the controls, then Limpar / Fechar at full width. */
-@media (max-width: 40rem) {
+@media (max-width: 40rem), (max-height: 30rem) and (pointer: coarse) {
   .ui-filter-sheet {
     display: grid;
     gap: 0.75rem;

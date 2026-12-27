@@ -530,31 +530,33 @@ function RouterReportPanel() {
     >
       <KpiTiles items={totals} />
       {pairs.length > 0 && (
-        <Table label="Runs by model and advice">
-          <thead>
-            <tr>
-              <Th>Ran on</Th>
-              <Th>Advised</Th>
-              <Th num>Runs</Th>
-              <Th num>Passed</Th>
-              <Th num>Failed</Th>
-            </tr>
-          </thead>
-          <tbody>
-            {pairs.map((pair, index) => {
-              const sameRunner = pair.runner === pair.advised_runner;
-              return (
-                <tr key={index}>
-                  <Td>{pairLabel(pair.runner, pair.model, pair.effort, sameRunner)}</Td>
-                  <Td>{pairLabel(pair.advised_runner, pair.advised_model, pair.advised_effort, sameRunner)}</Td>
-                  <Td num>{pair.runs}</Td>
-                  <Td num>{pair.passed}</Td>
-                  <Td num>{pair.failed}</Td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </Table>
+        <div className="sy-table-scroll">
+          <Table label="Runs by model and advice">
+            <thead>
+              <tr>
+                <Th>Ran on</Th>
+                <Th>Advised</Th>
+                <Th num>Runs</Th>
+                <Th num>Passed</Th>
+                <Th num>Failed</Th>
+              </tr>
+            </thead>
+            <tbody>
+              {pairs.map((pair, index) => {
+                const sameRunner = pair.runner === pair.advised_runner;
+                return (
+                  <tr key={index}>
+                    <Td>{pairLabel(pair.runner, pair.model, pair.effort, sameRunner)}</Td>
+                    <Td>{pairLabel(pair.advised_runner, pair.advised_model, pair.advised_effort, sameRunner)}</Td>
+                    <Td num>{pair.runs}</Td>
+                    <Td num>{pair.passed}</Td>
+                    <Td num>{pair.failed}</Td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </Table>
+        </div>
       )}
     </Panel>
   );

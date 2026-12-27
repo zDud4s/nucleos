@@ -52,7 +52,7 @@ async function readJson(response: Response): Promise<SessionWire> {
 export async function fetchSession(): Promise<SessionResult> {
   try {
     const response = await fetch("/auth/session", { credentials: "same-origin", headers: HEADERS });
-    if (response.status === 401) return { kind: "none" };
+    if (response.status === 401 || response.status === 403) return { kind: "none" };
     if (!response.ok) return { kind: "network" };
     return { kind: "ok", session: toSession(await readJson(response)) };
   } catch {
