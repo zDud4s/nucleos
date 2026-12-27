@@ -448,7 +448,10 @@ mod tests {
         let repo = repo_with_open_conflicted_merge();
         let dir = repo.path();
         let unmerged = git_out(dir, &["ls-files", "-u"]);
-        assert!(!unmerged.is_empty(), "the fixture must have unmerged entries");
+        assert!(
+            !unmerged.is_empty(),
+            "the fixture must have unmerged entries"
+        );
 
         let error = checkpoint(dir)
             .await
