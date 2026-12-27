@@ -440,6 +440,8 @@ mod tests {
             runner: Some("codex".to_string()),
             tools: None,
             installed: None,
+            version: None,
+            code_name: None,
         }
     }
 

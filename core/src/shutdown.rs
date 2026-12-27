@@ -464,6 +464,7 @@ pub fn starts_work(method: &Method, path: &str) -> bool {
             | ["presets", _, "run"]
             | ["projects", _, "commands", _, "run"]
             | ["assistant", "chats", _, "relay" | "say-now" | "forward"]
+            | ["assistant", "chats", _, "queue", _, "say-now"]
     )
 }
 
@@ -773,6 +774,7 @@ mod tests {
             "/projects/p1/commands/c1/run",
             "/assistant/chats/c1/relay",
             "/assistant/chats/c1/say-now",
+            "/assistant/chats/c1/queue/1/say-now",
             "/assistant/chats/c1/forward",
         ];
         for path in gated {

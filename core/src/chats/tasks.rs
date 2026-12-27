@@ -31,6 +31,9 @@ pub struct ChatTask {
     pub total_tokens: Option<i64>,
     pub cost_usd: Option<f64>,
     pub summary: Option<String>,
+    /// The directory the launching turn ran in, fixed at launch; `None` when its stream named none,
+    /// and on rows older than the column.
+    pub cwd: Option<String>,
 }
 
 /// What one call of a turn says about a task it launched.
@@ -170,6 +173,17 @@ fn task_update(line: &str) -> Option<TaskUpdate> {
     })
 }
 
+/// PURE: the directory the turn's CLI process was in, as its `system`/`init` line names it. No
+/// `task_*` line names a task's directory, and the conversation's own may have moved since.
+fn launch_directory(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .filter(|line| line.contains("\"init\""))
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+        .filter(|value| value["type"] == "system" && value["subtype"] == "init")
+        .find_map(|value| value["cwd"].as_str().map(str::to_owned))
+}
+
 /// Records every task a turn launched, then every task event in its stream. Best effort: a
 /// failed write is logged and never fails the turn.
 pub async fn record_turn(pool: &SqlitePool, chat_id: &str, run_id: i64, stdout: &str) {
@@ -185,6 +199,7 @@ async fn record_turn_inner(
     stdout: &str,
     live: bool,
 ) {
+    let cwd = launch_directory(stdout);
     let now = chrono::Utc::now().to_rfc3339();
     let calls = crate::execution::runner::live_from_stream(stdout).did;
     for launch in calls.iter().filter_map(|call| launched(call, live)) {
@@ -192,8 +207,8 @@ async fn record_turn_inner(
         let written = sqlx::query(
             "INSERT INTO chat_tasks (chat_id, launched_by_run_id, tool_use_id, task_id, kind,
                                      subagent_type, model, status, started_at, finished_at,
-                                     total_tokens, summary)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                     total_tokens, summary, cwd)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (chat_id, tool_use_id) DO UPDATE SET
                  task_id = COALESCE(excluded.task_id, chat_tasks.task_id),
                  status = excluded.status,
@@ -214,6 +229,8 @@ async fn record_turn_inner(
         .bind(&launch.finished_at)
         .bind(launch.total_tokens)
         .bind(&launch.summary)
+        // Written by the insert alone: a later pass never moves where the task was launched.
+        .bind(&cwd)
         .execute(pool)
         .await;
         if let Err(error) = written {
@@ -340,7 +357,7 @@ pub async fn for_chat(pool: &SqlitePool, chat_id: &str) -> sqlx::Result<Vec<Chat
     sqlx::query_as::<_, ChatTask>(
         "SELECT * FROM (
              SELECT id, chat_id, launched_by_run_id, tool_use_id, task_id, kind, subagent_type,
-                    model, status, started_at, finished_at, total_tokens, cost_usd, summary
+                    model, status, started_at, finished_at, total_tokens, cost_usd, summary, cwd
                FROM chat_tasks WHERE chat_id = ? ORDER BY id DESC LIMIT ?
          ) ORDER BY id",
     )
@@ -385,6 +402,46 @@ mod tests {
 
     const BG_UPDATED: &str = r#"{"type":"system","subtype":"task_updated","task_id":"b1","patch":{"status":"completed","end_time":1791021626000}}"#;
     const BG_NOTIFIED: &str = r#"{"type":"system","subtype":"task_notification","task_id":"b1","tool_use_id":"toolu_bg","status":"completed","summary":"(exit code 0)","usage":{"total_tokens":321}}"#;
+
+    #[tokio::test]
+    async fn a_task_keeps_the_directory_its_launching_turn_ran_in() {
+        let pool = test_pool().await;
+        let init = |cwd: &str| format!(r#"{{"type":"system","subtype":"init","cwd":"{cwd}"}}"#);
+        let mut applied = 0usize;
+        let launched = format!("{}\n{LAUNCHES}\n{BG_UPDATED}\n", init("C:/work/first"));
+
+        apply_live(&pool, "chat-1", 7, &launched, &mut applied).await;
+        // A later pass naming another directory does not move the task.
+        let moved = format!("{}\n{LAUNCHES}", init("C:/work/second"));
+        record_turn(&pool, "chat-1", 7, &moved).await;
+
+        for call in ["toolu_task", "toolu_bg", "toolu_agent"] {
+            assert_eq!(
+                row(&pool, call).await.cwd.as_deref(),
+                Some("C:/work/first"),
+                "{call}"
+            );
+        }
+    }
+
+    /// A row with no directory, as every row older than the column is, serves `cwd: null`.
+    #[tokio::test]
+    async fn a_task_with_no_directory_serves_a_null_cwd() {
+        let pool = test_pool().await;
+        sqlx::query(
+            "INSERT INTO chat_tasks (chat_id, launched_by_run_id, tool_use_id, kind, status,
+                                     started_at)
+             VALUES ('chat-1', 7, 'toolu_old', 'subagent', 'completed',
+                     '2026-10-06T10:00:00+00:00')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let served = serde_json::to_value(row(&pool, "toolu_old").await).unwrap();
+
+        assert_eq!(served.get("cwd"), Some(&serde_json::Value::Null));
+    }
 
     /// A notification that arrives while the turn is still streaming closes its row at once, and
     /// the same stream applied again at the turn's end changes nothing.

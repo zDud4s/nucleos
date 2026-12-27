@@ -12,6 +12,7 @@ mod mcp;
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/assistant/chats", get(list_chats).post(create_chat))
+        .route("/assistant/chats/archived-count", get(get_archived_count))
         .route(
             "/assistant/chats/{chat_id}",
             get(get_assistant_chat)
@@ -53,6 +54,11 @@ pub(super) fn routes() -> Router<AppState> {
         .route(
             "/assistant/chats/{chat_id}/queue/{queued_id}",
             delete(delete_queued),
+        )
+        // Sends that one now instead of in its turn: see `assistant::say_queued_now`.
+        .route(
+            "/assistant/chats/{chat_id}/queue/{queued_id}/say-now",
+            post(post_queued_say_now),
         )
         .route("/assistant/chats/{chat_id}/seen", post(post_chat_seen))
         .route(
@@ -559,6 +565,47 @@ pub(super) async fn delete_queued(
     }
 }
 
+/// Says one waiting message now: into the running turn, or as a turn of its own.
+///
+/// No body: the words are the queue row's. Answers as `say-now` does; 404 when this chat has no such
+/// row. Uncancellable, since the row is off the queue before the send is done with it.
+pub(super) async fn post_queued_say_now(
+    State(state): State<AppState>,
+    Path((chat_id, queued_id)): Path<(String, i64)>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let pool = state.pool.clone();
+    let chat = chat_id.clone();
+    let said =
+        uncancellable(
+            async move { crate::assistant::say_queued_now(&state, &chat, queued_id).await },
+        )
+        .await
+        .map_err(|status| refusal(status, "internal"))?;
+
+    use crate::assistant::{SaidNow, Sent};
+    match said {
+        Ok(Some(SaidNow::Injected)) => Ok(Json(serde_json::json!({ "said_now": true }))),
+        Ok(Some(SaidNow::Sent(Sent::Turn(id)))) => Ok(Json(serde_json::json!({ "turn_id": id }))),
+        Ok(Some(SaidNow::Sent(Sent::Queued))) => Ok(Json(serde_json::json!({ "queued": true }))),
+        Ok(None) => Err(refusal(StatusCode::NOT_FOUND, "not_found")),
+        Err(error) if error == crate::chats::transfer::CHAT_FROZEN => {
+            Err(refusal(StatusCode::CONFLICT, "chat_frozen"))
+        }
+        Err(error) if error == crate::assistant::RELAY_DROPPED => {
+            Err(refusal(StatusCode::CONFLICT, "relay_dropped"))
+        }
+        Err(error) => {
+            if let crate::chats::transfer::Gate::Moved(_) =
+                crate::chats::transfer::gate(&pool, &chat_id).await
+            {
+                return Err(refusal(StatusCode::CONFLICT, "chat_moved"));
+            }
+            tracing::warn!(%error, chat_id, "saying a waiting message now failed");
+            Err(refusal(StatusCode::INTERNAL_SERVER_ERROR, "internal"))
+        }
+    }
+}
+
 /// Names under this conversation's own working directory, for completing an `@'`.
 ///
 /// The root comes from the chat's row and never from the caller: a route taking a directory would
@@ -864,6 +911,15 @@ pub(super) async fn list_chats(
                         row.model.as_deref(),
                     )
                     .measures_fill();
+                    row.doing = row
+                        .running_turn_id
+                        .and_then(|id| crate::chats::list::doing_of(&state.run_tails, id));
+                    row.asking = crate::hooks::oldest_ask_for(&row.chat_id).map(|ask| {
+                        crate::chats::list::AskPeek {
+                            tool: ask.tool,
+                            detail: ask.detail,
+                        }
+                    });
                     row
                 })
                 .collect(),
@@ -873,6 +929,19 @@ pub(super) async fn list_chats(
         tracing::warn!(%error, "listing chats failed");
         StatusCode::INTERNAL_SERVER_ERROR
     })
+}
+
+/// How many conversations are archived, without sending them.
+async fn get_archived_count(
+    State(state): State<AppState>,
+) -> Result<Json<crate::chats::list::ArchivedCount>, StatusCode> {
+    crate::chats::list::archived_count(&state.pool)
+        .await
+        .map(Json)
+        .map_err(|error| {
+            tracing::warn!(%error, "counting archived chats failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 /// Starts this conversation's next turn on a fresh window, with a replay of what was recently said.
@@ -1105,6 +1174,202 @@ mod untrusted_notice_tests {
         assert_eq!(
             after["untrusted_first_call"],
             serde_json::json!({ "tool": "get_email" })
+        );
+    }
+}
+
+#[cfg(test)]
+mod list_row_tests {
+    use crate::http::build_router;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    async fn get(state: &crate::state::AppState, uri: &str) -> serde_json::Value {
+        let response = build_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .header("Authorization", "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK, "{uri}");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn row<'a>(rows: &'a serde_json::Value, chat_id: &str) -> &'a serde_json::Value {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["chat_id"] == chat_id)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_list_carries_the_running_tool_and_the_oldest_question() {
+        let state = crate::http::tests::test_state().await;
+        let busy = crate::chats::create(&state.pool, crate::chats::Brain::Cloud, None)
+            .await
+            .unwrap();
+        let idle = crate::chats::create(&state.pool, crate::chats::Brain::Cloud, None)
+            .await
+            .unwrap();
+        let run_id = sqlx::query(
+            "INSERT INTO runs (prompt, status, mode, chat_id, cost_usd, created_at)
+             VALUES ('p', 'running', 'assistant', ?, 0.5, ?)",
+        )
+        .bind(&busy)
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(&state.pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let tool = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Edit","input":{}}]}}"#;
+        state.run_tails.lock().unwrap().insert(
+            run_id,
+            std::sync::Arc::new(std::sync::Mutex::new(format!("{tool}\n"))),
+        );
+        // The registry is process-wide and holds one question per run: run ids no other test uses.
+        crate::hooks::ask_about(&busy, 9_400_002, "Write", None);
+        crate::hooks::ask_about(&busy, 9_400_001, "Bash", Some("ls".to_owned()));
+
+        let rows = get(&state, "/assistant/chats").await;
+        let listed = row(&rows, &busy);
+        assert_eq!(listed["doing"], "Edit");
+        assert_eq!(
+            listed["asking"],
+            serde_json::json!({ "tool": "Bash", "detail": "ls" })
+        );
+        assert_eq!(listed["pending_asks"], 2);
+        assert_eq!(listed["spent_usd"], 0.5);
+        let listed = row(&rows, &idle);
+        assert_eq!(listed["doing"], serde_json::Value::Null);
+        assert_eq!(listed["asking"], serde_json::Value::Null);
+
+        crate::hooks::forget_asks_for_chat(&busy);
+    }
+
+    #[tokio::test]
+    async fn the_archived_count_has_its_own_route() {
+        let state = crate::http::tests::test_state().await;
+        let chat = crate::chats::create(&state.pool, crate::chats::Brain::Cloud, None)
+            .await
+            .unwrap();
+        let count = |n: i64| serde_json::json!({ "count": n });
+        assert_eq!(
+            get(&state, "/assistant/chats/archived-count").await,
+            count(0)
+        );
+
+        crate::chats::archive(&state.pool, &chat).await.unwrap();
+        assert_eq!(
+            get(&state, "/assistant/chats/archived-count").await,
+            count(1)
+        );
+    }
+
+    async fn post(
+        state: &crate::state::AppState,
+        uri: &str,
+        body: serde_json::Value,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        let response = build_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("Authorization", "Bearer test-token")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn a_chat_created_in_a_project_gets_its_registered_root() {
+        let state = crate::http::tests::test_state().await;
+        sqlx::query(
+            "INSERT INTO autopilot_state (project_id, mode, project_root)
+             VALUES ('roster-a', 'off', '/work/roster-a')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+        // A path in the body is not a field: the root is the roster's.
+        let (status, made) = post(
+            &state,
+            "/assistant/chats",
+            serde_json::json!({ "project_id": "roster-a", "cwd": "/elsewhere" }),
+        )
+        .await;
+
+        assert_eq!(status, axum::http::StatusCode::OK, "{made}");
+        let cwd: Option<String> = sqlx::query_scalar("SELECT cwd FROM chats WHERE chat_id = ?")
+            .bind(made["chat_id"].as_str().unwrap())
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(cwd.as_deref(), Some("/work/roster-a"));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_project_is_404_and_leaves_no_chat() {
+        let state = crate::http::tests::test_state().await;
+        // The schema seeds a chat of its own, so the count is compared rather than expected empty.
+        let count =
+            || sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM chats").fetch_one(&state.pool);
+        let before = count().await.unwrap();
+
+        let (status, _) = post(
+            &state,
+            "/assistant/chats",
+            serde_json::json!({ "project_id": "nobody" }),
+        )
+        .await;
+
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(count().await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn saying_a_queued_message_of_another_chat_is_404_and_keeps_it() {
+        let state = crate::http::tests::test_state().await;
+        let chat = crate::chats::create(&state.pool, crate::chats::Brain::Cloud, None)
+            .await
+            .unwrap();
+        crate::chats::enqueue(&state.pool, &chat, "waiting", "shell", "[]")
+            .await
+            .unwrap();
+        let id = crate::chats::queued(&state.pool, &chat).await.unwrap()[0].id;
+
+        for uri in [
+            format!("/assistant/chats/other/queue/{id}/say-now"),
+            format!("/assistant/chats/{chat}/queue/{}/say-now", id + 1),
+        ] {
+            let (status, _) = post(&state, &uri, serde_json::json!({})).await;
+            assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{uri}");
+        }
+        assert_eq!(
+            crate::chats::queued(&state.pool, &chat)
+                .await
+                .unwrap()
+                .len(),
+            1
         );
     }
 }

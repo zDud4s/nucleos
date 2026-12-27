@@ -1024,6 +1024,8 @@ mod tests {
                 runner: Some("claude".to_string()),
                 tools: None,
                 installed: None,
+                version: None,
+                code_name: None,
             },
             AssistantChoice {
                 id: "opus".to_string(),
@@ -1036,6 +1038,8 @@ mod tests {
                 runner: Some("claude".to_string()),
                 tools: None,
                 installed: None,
+                version: None,
+                code_name: None,
             },
             AssistantChoice {
                 id: "gpt-5.6-terra".to_string(),
@@ -1048,6 +1052,8 @@ mod tests {
                 runner: Some("codex".to_string()),
                 tools: None,
                 installed: None,
+                version: None,
+                code_name: None,
             },
             AssistantChoice {
                 id: "gpt-5.5".to_string(),
@@ -1060,6 +1066,8 @@ mod tests {
                 runner: Some("codex".to_string()),
                 tools: None,
                 installed: None,
+                version: None,
+                code_name: None,
             },
         ]
     }
@@ -1338,6 +1346,8 @@ mod tests {
                 runner: Some("claude".to_string()),
                 tools: None,
                 installed: None,
+                version: None,
+                code_name: None,
             },
             AssistantChoice {
                 id: "gpt-5.6-terra".to_string(),
@@ -1347,6 +1357,8 @@ mod tests {
                 runner: Some("codex".to_string()),
                 tools: None,
                 installed: None,
+                version: None,
+                code_name: None,
             },
         ];
 
@@ -1566,6 +1578,8 @@ hosted_assistant_model: \"  anthropic/claude-sonnet-4.5  \"
             runner: None,
             tools: None,
             installed: None,
+            version: None,
+            code_name: None,
         };
         let hosted_ids = |config: &ModelsConfig| -> Vec<String> {
             config
@@ -1651,6 +1665,8 @@ hosted_assistant_model: \"  anthropic/claude-sonnet-4.5  \"
             tools: None,
             // Absent in the file: whether a model is pulled is not a fact a config file can assert.
             installed: None,
+            version: None,
+            code_name: None,
         };
         let config = ModelsConfig {
             local_assistant_model: Some("qwen3.5:4b".to_string()),
@@ -3667,6 +3683,8 @@ resolve_effort: \"  \"
             runner: None,
             tools: None,
             installed: None,
+            version: None,
+            code_name: None,
         }
     }
 
@@ -3906,6 +3924,8 @@ resolve_effort: \"  \"
             runner: None,
             tools: None,
             installed: None,
+            version: None,
+            code_name: None,
         };
         let config = ModelsConfig {
             local_assistant_model: Some("qwen3.5:4b".to_string()),

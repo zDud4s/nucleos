@@ -62,6 +62,8 @@ mod tests {
             runner: None,
             tools: None,
             installed: None,
+            version: None,
+            code_name: None,
         }
     }
 

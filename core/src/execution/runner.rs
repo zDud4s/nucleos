@@ -1975,6 +1975,33 @@ mod tests {
         assert_eq!(first, second);
     }
 
+    /// A cancelled chat turn says when it ended, so its total duration can be shown.
+    #[tokio::test]
+    async fn a_cancelled_turn_has_a_completion_stamp() {
+        let state = crate::channels::testkit::state().await;
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO runs (cwd, prompt, status, mode, chat_id, created_at)
+             VALUES ('/tmp', 'ask', 'running', 'assistant', 'chat-1', '2026-01-01T00:00:00+00:00')
+             RETURNING id",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        crate::execution::runs::spawn_registered(&state, id, std::future::pending::<()>());
+
+        assert!(crate::execution::runs::finalize_termination(&state, id, "cancelled").await);
+
+        let (status, completed_at): (String, Option<String>) =
+            sqlx::query_as("SELECT status, completed_at FROM runs WHERE id = ?")
+                .bind(id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "cancelled");
+        let completed_at = completed_at.expect("a cancelled turn has completed_at");
+        assert!(chrono::DateTime::parse_from_rfc3339(&completed_at).is_ok());
+    }
+
     /// `tools_used` rows recorded before the agent-map fields still read back.
     #[test]
     fn an_old_tools_used_row_still_deserialises() {

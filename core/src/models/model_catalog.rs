@@ -195,6 +195,61 @@ pub fn family_of(id: &str) -> (&'static str, String) {
     }
 }
 
+/// The OpenAI line names a `gpt-<version>-<name>` id can carry. A closed list, so a size or variant
+/// suffix (`mini`, `nano`, `codex`, `pro`) is never read as a line.
+const CODE_NAMES: &[&str] = &["sol", "astra", "terra", "luna"];
+
+/// The tokens of an id without any route or vendor prefix (`agy/`, `gemini-api/`, `openai/`).
+fn product_tokens(id: &str) -> Vec<String> {
+    let id = id.rsplit('/').next().unwrap_or(id);
+    normalise(id)
+        .split('-')
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The model's version as a person says it (`5.5`, `6.1`), or `None` for an id that carries none.
+///
+/// An o-series number (`o4`) is the name itself rather than a version of it, so it is `None`.
+pub fn version_label(id: &str) -> Option<String> {
+    let tokens = product_tokens(id);
+    match tokens.first().map(String::as_str) {
+        Some("claude") => {
+            // A date is eight digits and not a version; `normalise` only strips a trailing one.
+            let parts: Vec<&str> = tokens[1..]
+                .iter()
+                .map(String::as_str)
+                .filter(|t| is_numeric_token(t) && t.len() < 8)
+                .collect();
+            (!parts.is_empty()).then(|| parts.join("."))
+        }
+        Some("gpt" | "gemini") => {
+            let version: String = tokens
+                .get(1)?
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            (!version.is_empty()).then_some(version)
+        }
+        _ => None,
+    }
+}
+
+/// The title-cased OpenAI line name of an id (`Sol`, `Astra`), or `None` when it names none.
+pub fn code_name_of(id: &str) -> Option<String> {
+    let tokens = product_tokens(id);
+    if tokens.first().is_none_or(|t| t != "gpt")
+        || !tokens.get(1).is_some_and(|t| starts_with_digit(t))
+    {
+        return None;
+    }
+    tokens
+        .get(2)
+        .filter(|t| CODE_NAMES.contains(&t.as_str()))
+        .map(|t| title(t))
+}
+
 /// The agent CLI that answers an id, or `None` when the id says nothing about it.
 pub fn runner_by_id(id: &str) -> Option<&'static str> {
     let s = id.trim().to_lowercase();
@@ -1034,6 +1089,8 @@ pub fn as_choice(d: &Discovered) -> AssistantChoice {
         runner: Some(d.runner.to_string()),
         tools: None,
         installed: None,
+        version: version_label(&d.id),
+        code_name: code_name_of(&d.id),
     }
 }
 
@@ -1052,6 +1109,8 @@ mod tests {
             runner: Some(runner.to_string()),
             tools: None,
             installed: None,
+            version: None,
+            code_name: None,
         }
     }
 
@@ -1277,6 +1336,83 @@ mod tests {
     }
 
     #[test]
+    fn version_and_code_name_are_derived_from_the_id() {
+        let table = [
+            ("claude-opus-5-5", Some("5.5"), None),
+            ("claude-opus-4-6", Some("4.6"), None),
+            ("claude-3-5-sonnet-20241022", Some("3.5"), None),
+            ("agy/claude-opus-4-6-thinking", Some("4.6"), None),
+            ("gpt-6.1-sol", Some("6.1"), Some("Sol")),
+            ("gpt-6-astra", Some("6"), Some("Astra")),
+            ("gpt-5.6-terra", Some("5.6"), Some("Terra")),
+            ("openai/gpt-6-luna", Some("6"), Some("Luna")),
+            ("gpt-5.5", Some("5.5"), None),
+            ("gpt-5.4-mini", Some("5.4"), None),
+            ("gemini-api/gemini-3.8-flash", Some("3.8"), None),
+            ("opus", None, None),
+            ("o4-mini", None, None),
+            ("qwen3:8b", None, None),
+            ("agy/gpt-oss-120b-medium", None, None),
+        ];
+        for (id, version, code_name) in table {
+            assert_eq!(version_label(id).as_deref(), version, "version of {id}");
+            assert_eq!(code_name_of(id).as_deref(), code_name, "code name of {id}");
+        }
+    }
+
+    #[test]
+    fn a_discovered_choice_carries_its_version_and_code_name() {
+        let d = fallback()
+            .into_iter()
+            .find(|d| d.id == "gpt-6.1-sol")
+            .unwrap();
+        let c = as_choice(&d);
+        assert_eq!(c.version.as_deref(), Some("6.1"));
+        assert_eq!(c.code_name.as_deref(), Some("Sol"));
+    }
+
+    #[test]
+    fn a_hand_written_file_without_the_new_fields_opens_and_is_enriched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.yaml");
+        std::fs::write(
+            &path,
+            concat!(
+                "claude_model: claude-opus-5-5\n",
+                "codex_model: gpt-6-astra\n",
+                "local_assistant_model: qwen3.5:4b\n",
+                "assistant_choices:\n",
+                "  - { id: \"claude-opus-5-5\", label: \"Opus\", brain: cloud, runner: claude }\n",
+                "  - { id: \"gpt-6-astra\", label: \"Astra\", brain: cloud, runner: codex }\n",
+                "  - { id: \"opus\", label: \"Opus\", brain: cloud, runner: claude }\n",
+                "  - { id: \"qwen3.5:4b\", label: \"Qwen\", brain: local }\n",
+            ),
+        )
+        .unwrap();
+
+        let config = crate::config::load_models_config(&path).unwrap();
+        assert!(
+            config
+                .assistant_choices
+                .iter()
+                .all(|c| c.version.is_none() && c.code_name.is_none())
+        );
+
+        let menu = config.catalogue_for_chat(&[]);
+        let named = |id: &str| {
+            let row = menu
+                .iter()
+                .find(|c| c.id == id)
+                .unwrap_or_else(|| panic!("{id} is not on the menu: {menu:?}"));
+            (row.version.as_deref(), row.code_name.as_deref())
+        };
+        assert_eq!(named("claude-opus-5-5"), (Some("5.5"), None));
+        assert_eq!(named("gpt-6-astra"), (Some("6"), Some("Astra")));
+        assert_eq!(named("opus"), (None, None));
+        assert_eq!(named("qwen3.5:4b"), (None, None));
+    }
+
+    #[test]
     fn display_names_are_product_names_never_ids() {
         let table = [
             ("claude-sonnet-5-5", "Sonnet 5.5"),
@@ -1443,6 +1579,8 @@ mod tests {
                 runner: None,
                 tools: None,
                 installed: Some(true),
+                version: None,
+                code_name: None,
             },
         ];
         let mut created = HashMap::new();

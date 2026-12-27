@@ -2469,6 +2469,7 @@ mod tests {
     const REMOTE_ADMIN_WORKING_ROUTES: &[(&str, &str)] = &[
         ("GET", "/assistant/chats"),
         ("POST", "/assistant/chats"),
+        ("GET", "/assistant/chats/archived-count"),
         ("GET", "/assistant/chats/{chat_id}"),
         ("POST", "/assistant/chats/{chat_id}/relay"),
         // Lists across paired machines: the shell reads and edits a remote machine's chat lists,

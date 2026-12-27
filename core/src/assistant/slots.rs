@@ -383,6 +383,33 @@ pub async fn said_during(pool: &SqlitePool, chat_id: &str) -> sqlx::Result<Vec<S
     .await
 }
 
+/// The running turn words may be said into: a process is listening, and the chat still holds the
+/// permission mode that turn was launched under.
+pub(super) async fn steerable_run(
+    state: &crate::state::AppState,
+    chat_id: &str,
+) -> Result<Option<i64>, String> {
+    let running: Option<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT id, permission_mode FROM runs
+         WHERE chat_id = ? AND mode = 'assistant' AND status = 'running'
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(chat_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    let mode = crate::chats::permission_mode_of(&state.pool, chat_id).await;
+
+    Ok(match (running, mode) {
+        (Some((run_id, snapshot)), Ok(mode))
+            if is_steerable(chat_id) && Some(mode.as_str()) == snapshot.as_deref() =>
+        {
+            Some(run_id)
+        }
+        _ => None,
+    })
+}
+
 /// Says `text` into the turn that is running, or sends it the ordinary way when there is none to say
 /// it into.
 ///
@@ -405,21 +432,7 @@ pub async fn say_now_from(
     text: &str,
     origin: Origin,
 ) -> Result<SaidNow, String> {
-    let running: Option<(i64, Option<String>)> = sqlx::query_as(
-        "SELECT id, permission_mode FROM runs
-         WHERE chat_id = ? AND mode = 'assistant' AND status = 'running'
-         ORDER BY id DESC LIMIT 1",
-    )
-    .bind(chat_id)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(|error| error.to_string())?;
-    let mode = crate::chats::permission_mode_of(&state.pool, chat_id).await;
-
-    if let (Some((run_id, snapshot)), Ok(mode)) = (running, mode)
-        && is_steerable(chat_id)
-        && Some(mode.as_str()) == snapshot.as_deref()
-    {
+    if let Some(run_id) = steerable_run(state, chat_id).await? {
         let row = sqlx::query(
             "INSERT INTO chat_said_now (chat_id, run_id, text, origin, created_at)
              VALUES (?, ?, ?, ?, ?)",

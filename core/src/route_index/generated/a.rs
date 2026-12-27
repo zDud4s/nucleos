@@ -354,6 +354,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "create_chat",
     },
     RouteEntry {
+        method: "GET",
+        path: "/assistant/chats/archived-count",
+        purpose: "How many conversations are archived, without sending them.",
+        body: Body::None,
+        handler: "get_archived_count",
+    },
+    RouteEntry {
         method: "POST",
         path: "/assistant/chats/import",
         purpose: "Unpacks a package on this machine and starts the interrupted turn.",
@@ -506,6 +513,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Takes a message back off a conversation's queue before it is sent.",
         body: Body::None,
         handler: "delete_queued",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/assistant/chats/{chat_id}/queue/{queued_id}/say-now",
+        purpose: "Says one waiting message now: into the running turn, or as a turn of its own.",
+        body: Body::None,
+        handler: "post_queued_say_now",
     },
     RouteEntry {
         method: "POST",

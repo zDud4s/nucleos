@@ -306,6 +306,8 @@ mod tests {
                     runner: Some("claude".to_string()),
                     tools: None,
                     installed: None,
+                    version: None,
+                    code_name: None,
                 },
                 crate::config::AssistantChoice {
                     id: "opus".to_string(),
@@ -318,6 +320,8 @@ mod tests {
                     runner: Some("claude".to_string()),
                     tools: None,
                     installed: None,
+                    version: None,
+                    code_name: None,
                 },
                 crate::config::AssistantChoice {
                     id: "gpt-5.6-terra".to_string(),
@@ -330,6 +334,8 @@ mod tests {
                     runner: Some("codex".to_string()),
                     tools: None,
                     installed: None,
+                    version: None,
+                    code_name: None,
                 },
                 crate::config::AssistantChoice {
                     id: "gpt-5.5".to_string(),
@@ -342,6 +348,8 @@ mod tests {
                     runner: Some("codex".to_string()),
                     tools: None,
                     installed: None,
+                    version: None,
+                    code_name: None,
                 },
             ],
             ..crate::config::ModelsConfig::default()

@@ -271,6 +271,17 @@ pub struct AssistantChoice {
     /// nothing else, because whether it is pulled is not a fact a config file can assert.
     #[serde(default)]
     pub installed: Option<bool>,
+    /// The model's version as a person says it (`5.5`, `6.1`), or `None` for an id that carries
+    /// none (an alias such as `opus`, a local model).
+    ///
+    /// Derived from the id by `model_catalog::version_label`; a value written in the file is kept.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// The name of the line within a family (`Sol`, `Astra`), or `None` when the id names none.
+    ///
+    /// Derived from the id by `model_catalog::code_name_of`; a value written in the file is kept.
+    #[serde(default)]
+    pub code_name: Option<String>,
 }
 
 /// `low | medium | high | xhigh | max`, exactly as `claude --help` documents them at CLI 2.1.198.
@@ -449,6 +460,8 @@ pub(super) fn default_assistant_choices() -> Vec<AssistantChoice> {
             // fills this in, and an untouched install has never called it.
             tools: None,
             installed: None,
+            version: None,
+            code_name: None,
         })
         .collect()
 }
@@ -591,6 +604,8 @@ impl ModelsConfig {
                     // `marked_with` either.
                     tools: None,
                     installed: None,
+                    version: None,
+                    code_name: None,
                 },
             );
         }
@@ -659,6 +674,8 @@ impl ModelsConfig {
                     // discovery actually found — never guessed at build time.
                     tools: None,
                     installed: pulled,
+                    version: None,
+                    code_name: None,
                 });
             }
         } else {
@@ -727,6 +744,8 @@ impl ModelsConfig {
                     // model is `marked_with`'s job, not a guess made at build time.
                     tools: None,
                     installed: None,
+                    version: None,
+                    code_name: None,
                 });
             }
         }
@@ -748,8 +767,20 @@ impl ModelsConfig {
                         runner: Some(crate::engines::GEMINI_API.to_string()),
                         tools: None,
                         installed: None,
+                        version: None,
+                        code_name: None,
                     });
                 }
+            }
+        }
+        // Last, so every row above is covered, hand-written ones included. A value the file wrote is
+        // kept, and a local row is left alone: its id is a tag of the local engine, not a product id.
+        for choice in choices.iter_mut().filter(|choice| choice.brain != "local") {
+            if choice.version.is_none() {
+                choice.version = crate::models::model_catalog::version_label(&choice.id);
+            }
+            if choice.code_name.is_none() {
+                choice.code_name = crate::models::model_catalog::code_name_of(&choice.id);
             }
         }
         choices

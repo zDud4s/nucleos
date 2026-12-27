@@ -344,18 +344,7 @@ async fn drain_inner(state: &crate::state::AppState, chat_id: &str, respect_hold
         None => {
             // A queue row that will not parse is sent without its pictures rather than not at all:
             // the words are what somebody awaits.
-            let images: Vec<crate::execution::runner::Attachment> = carried
-                .as_deref()
-                .and_then(|stored| serde_json::from_str::<Vec<serde_json::Value>>(stored).ok())
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|image| {
-                    Some(crate::execution::runner::Attachment {
-                        media_type: image.get("media_type")?.as_str()?.to_string(),
-                        data: image.get("data")?.as_str()?.to_string(),
-                    })
-                })
-                .collect();
+            let images = stored_images(carried.as_deref());
             Box::pin(send_message_inner(
                 state,
                 chat_id,
@@ -431,6 +420,156 @@ async fn put_back_refused(
     if let Err(error) = crate::channels::replies::announce_queue_paused(state, chat_id).await {
         tracing::warn!(%error, chat_id, "could not announce the paused queue");
     }
+}
+
+/// The pictures a queue row carries. A row that will not parse yields none, so the words still go.
+fn stored_images(stored: Option<&str>) -> Vec<crate::execution::runner::Attachment> {
+    stored
+        .and_then(|stored| serde_json::from_str::<Vec<serde_json::Value>>(stored).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|image| {
+            Some(crate::execution::runner::Attachment {
+                media_type: image.get("media_type")?.as_str()?.to_string(),
+                data: image.get("data")?.as_str()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// What [`say_queued_now`] answers for a relayed message the drain's brakes would not send.
+pub const RELAY_DROPPED: &str = "the relayed message may no longer be sent and was dropped";
+
+/// Says ONE waiting message now, ahead of its turn in the queue: into the running turn when it can
+/// be spoken to, as an ordinary turn otherwise. `Ok(None)` when the chat has no such row.
+///
+/// The row is deleted in the statement that reads it, so a drain cannot send it too; on the
+/// steering path the record of what was said is written in the same transaction.
+///
+/// It goes through `send_message_inner` and not `send_or_queue_inner`, which would put it behind the
+/// rows already waiting. Like any send by a person it releases the hold. A message that cannot be
+/// sent goes back under its old id, so it keeps its place.
+pub async fn say_queued_now(
+    state: &crate::state::AppState,
+    chat_id: &str,
+    queued_id: i64,
+) -> Result<Option<SaidNow>, String> {
+    let failed = |error: sqlx::Error| error.to_string();
+    // Asked before the row is touched: a moving chat's queue travels with its package.
+    let gate = crate::chats::transfer::gate(&state.pool, chat_id).await;
+    if let crate::chats::transfer::Gate::Moved(to) = &gate {
+        return Err(crate::chats::transfer::moved_sentence(to));
+    }
+    if gate == crate::chats::transfer::Gate::Frozen {
+        return Err(crate::chats::transfer::CHAT_FROZEN.to_string());
+    }
+    let running = steerable_run(state, chat_id).await?;
+
+    let mut tx = crate::storage::begin_write(&state.pool)
+        .await
+        .map_err(failed)?;
+    let Some(taken) = crate::chats::take_queued_by_id(&mut tx, chat_id, queued_id)
+        .await
+        .map_err(failed)?
+    else {
+        return Ok(None);
+    };
+    let origin = Origin::from_wire(taken.origin.as_deref());
+    let images = stored_images(taken.images.as_deref());
+    // A relayed message is never steered in: it would be a turn's words with no relay recorded,
+    // which the chain brakes would read as a person's.
+    let into = running.filter(|_| taken.relay_id.is_none());
+    let said = match into {
+        Some(run_id) => Some(
+            sqlx::query(
+                "INSERT INTO chat_said_now (chat_id, run_id, text, origin, created_at)
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(chat_id)
+            .bind(run_id)
+            .bind(&taken.text)
+            .bind(origin.as_wire())
+            .bind(chrono::Utc::now().to_rfc3339())
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?
+            .last_insert_rowid(),
+        ),
+        None => None,
+    };
+    tx.commit().await.map_err(failed)?;
+
+    if let Some(said) = said {
+        let delivered = steer(
+            chat_id,
+            crate::execution::runner::LaterTurn {
+                text: taken
+                    .model_text
+                    .clone()
+                    .unwrap_or_else(|| taken.text.clone()),
+                images: images.clone(),
+                interrupt: false,
+                stop_task: None,
+            },
+        );
+        if delivered {
+            return Ok(Some(SaidNow::Injected));
+        }
+        // The turn ended between the check and the write: forget the record and send it instead.
+        let _ = sqlx::query("DELETE FROM chat_said_now WHERE id = ?")
+            .bind(said)
+            .execute(&state.pool)
+            .await;
+    }
+
+    let was_held = queue_is_held(chat_id);
+    release_queue(chat_id);
+    crate::channels::replies::clear_queue_pause(state, chat_id).await;
+    let sent = match taken.relay_id {
+        Some(relay_id) => {
+            // The same second look the drain takes; a dropped one is already logged and noticed.
+            if !super::linked::queued_relay_still_goes(state, chat_id, relay_id).await {
+                return Err(RELAY_DROPPED.to_string());
+            }
+            Box::pin(send_relayed_message(
+                state,
+                chat_id,
+                &taken.text,
+                origin,
+                relay_id,
+            ))
+            .await
+        }
+        None => {
+            Box::pin(send_message_inner(
+                state,
+                chat_id,
+                &taken.text,
+                taken.model_text.as_deref(),
+                &images,
+                origin,
+                None,
+                false,
+            ))
+            .await
+        }
+    };
+    let refusal = match sent {
+        Ok(id) => return Ok(Some(SaidNow::Sent(Sent::Turn(id)))),
+        Err(refusal) => refusal,
+    };
+    crate::chats::requeue(&state.pool, chat_id, &taken)
+        .await
+        .map_err(failed)?;
+    // A turn that cannot be spoken to holds the slot: the message waits for it, as a send would.
+    if refusal == TURN_IN_PROGRESS {
+        spawn_drain_if_free(state, chat_id);
+        return Ok(Some(SaidNow::Sent(Sent::Queued)));
+    }
+    if was_held {
+        hold_queue(chat_id);
+    }
+    Err(refusal)
 }
 
 /// Drains, once, every queue a previous daemon left waiting. Held queues are left alone.
@@ -1895,6 +2034,97 @@ mod tests {
             vec!["held words".to_string()]
         );
         release_queue(&held);
+    }
+
+    /// Queues `texts` in `chat` and answers their ids, oldest first.
+    async fn queue_of(state: &AppState, chat: &str, texts: &[&str]) -> Vec<i64> {
+        for text in texts {
+            crate::chats::enqueue(&state.pool, chat, text, "shell", "[]")
+                .await
+                .unwrap();
+        }
+        let waiting = crate::chats::queued(&state.pool, chat).await.unwrap();
+        waiting.into_iter().map(|message| message.id).collect()
+    }
+
+    #[tokio::test]
+    async fn saying_a_queued_message_into_a_running_turn_takes_only_that_one() {
+        let state = test_state().await;
+        let chat = a_chat("say-queued-steer");
+        let ids = queue_of(&state, &chat, &["one", "two", "three"]).await;
+        let mode = crate::chats::permission_mode_of(&state.pool, &chat)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO runs (prompt, status, mode, chat_id, permission_mode, created_at)
+             VALUES ('slow', 'running', 'assistant', ?, ?, ?)",
+        )
+        .bind(&chat)
+        .bind(mode.as_str())
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let (tx, mut rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::execution::runner::LaterTurn>();
+        let _guard = SteerGuard::open(&chat, &tx);
+
+        let said = say_queued_now(&state, &chat, ids[1]).await;
+
+        assert!(matches!(said, Ok(Some(SaidNow::Injected))), "{said:?}");
+        assert_eq!(rx.try_recv().expect("the line was written").text, "two");
+        assert_eq!(waiting_texts(&state.pool, &chat).await, ["one", "three"]);
+        let recorded: Vec<String> =
+            sqlx::query_scalar("SELECT text FROM chat_said_now WHERE chat_id = ?")
+                .bind(&chat)
+                .fetch_all(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(recorded, ["two"]);
+    }
+
+    #[tokio::test]
+    async fn saying_a_message_of_a_held_queue_sends_it_and_lets_the_rest_drain() {
+        let state = test_state().await;
+        let chat = a_chat("say-queued-held");
+        let ids = queue_of(&state, &chat, &["one", "two", "three"]).await;
+        hold_queue(&chat);
+
+        let said = say_queued_now(&state, &chat, ids[1]).await;
+
+        assert!(
+            matches!(said, Ok(Some(SaidNow::Sent(Sent::Turn(_))))),
+            "{said:?}"
+        );
+        assert!(!queue_is_held(&chat));
+        let asked = prompts_of(&state.pool, &chat, 3).await;
+        assert_eq!(asked.len(), 3, "{asked:?}");
+        for (prompt, word) in asked.iter().zip(["two", "one", "three"]) {
+            assert!(prompt.contains(word), "{asked:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_queued_message_that_cannot_be_sent_goes_back_under_its_id() {
+        let state = test_state().await;
+        // A chat that says `local` on a daemon with no local model is refused before any row.
+        let chat = crate::chats::create(&state.pool, crate::chats::Brain::Local, None)
+            .await
+            .unwrap();
+        let ids = queue_of(&state, &chat, &["one", "two"]).await;
+        hold_queue(&chat);
+
+        let said = say_queued_now(&state, &chat, ids[1]).await;
+
+        assert!(said.is_err(), "{said:?}");
+        assert!(queue_is_held(&chat), "a failed send leaves the hold");
+        let waiting = crate::chats::queued(&state.pool, &chat).await.unwrap();
+        let back: Vec<(i64, String)> = waiting.into_iter().map(|m| (m.id, m.text)).collect();
+        assert_eq!(
+            back,
+            [(ids[0], "one".to_string()), (ids[1], "two".to_string())]
+        );
+        release_queue(&chat);
     }
 
     /// A queued automatic resume is not sent into a chat whose newest turn was stopped, or whose

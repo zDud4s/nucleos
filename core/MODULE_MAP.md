@@ -286,6 +286,7 @@ the contract, not a snapshot.
 | `chats/compactions.rs` | The SQL of `/compact` handoffs (`chat_compactions`): insert pending, settle idempotently from the turn end or the route, read the active one and clear. |
 | `chats/groups.rs` | User-defined groups for the Chats column (migration 0157): CRUD and assignment; deleting a group ungroups its chats. Never touches turns. |
 | `chats/links.rs` | Which conversation a browser agent answers to (`chat_links`): one active link per child, history kept, cycles refused. Chat ids carry no foreign keys. |
+| `chats/list.rs` | What a chat list row says beyond its columns: the running turn's tool (read incrementally from the run's tail), the pending-question preview and the archived count. Never reads a tail for a chat that is not working. |
 | `chats/mcp_import.rs` | Imports stdio MCP servers from Claude and Codex config files into the registry, never overwriting or enabling one. Errors never quote file contents, which hold secrets. |
 | `chats/mcp_servers.rs` | The NucleOS MCP server registry and per-chat toggles. `env` values are secrets and are never serialised. Servers reach a turn only under unrestricted tool policy. |
 | `chats/notices.rs` | Department messages shown in a conversation without it answering (`chat_notices`). A notice is not a relay or a `runs` row, and it never reaches the model. |

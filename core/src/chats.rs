@@ -3,6 +3,7 @@ pub mod codex_mcp_install;
 pub mod compactions;
 pub mod groups;
 pub mod links;
+pub mod list;
 pub mod mcp_import;
 pub mod mcp_servers;
 pub mod notices;
@@ -270,6 +271,19 @@ pub struct ChatSummary {
     /// the switch works.
     #[sqlx(skip)]
     pub cannot_auto_compact: bool,
+    /// What the turns of this conversation cost, as each recorded it (the CLI's figure covers its
+    /// subagents). `0.0` when none recorded a cost.
+    pub spent_usd: f64,
+    /// The running turn, if any: the only one whose tail the list route reads.
+    #[serde(skip)]
+    pub running_turn_id: Option<i64>,
+    /// The tool the running turn is inside. Filled by the list route; `None` when not working or
+    /// while the model is writing.
+    #[sqlx(skip)]
+    pub doing: Option<String>,
+    /// The oldest pending question. Filled by the list route.
+    #[sqlx(skip)]
+    pub asking: Option<list::AskPeek>,
 }
 
 /// What a conversation is doing, as one word. Precedence is `activity_of`'s.
@@ -391,6 +405,21 @@ pub async fn create_on(
     picked_up: Option<&crate::sessions::IdeSession>,
     mode: PermissionMode,
 ) -> sqlx::Result<String> {
+    create_in(pool, brain, picked_up, mode, None).await
+}
+
+/// [`create_on`] for a conversation that opens in a project's directory: `cwd` is written by the
+/// same INSERT, so the row never exists without it.
+///
+/// The caller resolves `cwd` from the daemon's own roster; a path a client named never gets here.
+/// A picked-up session brings its own directory, which wins: the pair must not be split.
+pub async fn create_in(
+    pool: &SqlitePool,
+    brain: Brain,
+    picked_up: Option<&crate::sessions::IdeSession>,
+    mode: PermissionMode,
+    cwd: Option<&str>,
+) -> sqlx::Result<String> {
     let chat_id = crate::auth::generate_uuid_v4();
     sqlx::query(
         "INSERT INTO chats (chat_id, title, brain, created_at, cwd, ide_session_id, permission_mode)
@@ -399,7 +428,7 @@ pub async fn create_on(
     .bind(&chat_id)
     .bind(brain.as_str())
     .bind(chrono::Utc::now().to_rfc3339())
-    .bind(picked_up.map(|session| session.cwd.as_str()))
+    .bind(picked_up.map(|session| session.cwd.as_str()).or(cwd))
     .bind(picked_up.map(|session| session.session_id.as_str()))
     .bind(mode.as_str())
     .execute(pool)
@@ -1135,6 +1164,28 @@ pub async fn take_queued(pool: &SqlitePool, chat_id: &str) -> sqlx::Result<Optio
     .await
 }
 
+/// [`take_queued`] for one row the person picked: takes it off this conversation's queue, or `None`
+/// when it is not there.
+///
+/// The `chat_id` is part of the statement, as in [`drop_queued`], so one conversation's row cannot be
+/// taken through another's address. Takes a connection so the caller can take it in the same
+/// transaction that records where it went.
+pub async fn take_queued_by_id(
+    connection: &mut sqlx::SqliteConnection,
+    chat_id: &str,
+    id: i64,
+) -> sqlx::Result<Option<Queued>> {
+    sqlx::query_as(
+        "DELETE FROM chat_queue
+          WHERE id = ? AND chat_id = ?
+      RETURNING id, text, origin, images, relay_id, model_text, created_at",
+    )
+    .bind(id)
+    .bind(chat_id)
+    .fetch_optional(connection)
+    .await
+}
+
 /// A message `take_queued` took off the queue: the whole row, so it can be put back exactly.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Queued {
@@ -1270,7 +1321,12 @@ macro_rules! list_select {
                                               WHERE json_extract(j.value, '$.name') = 'AskUserQuestion')
                             FROM runs r
                            WHERE r.chat_id = c.chat_id AND r.mode = 'assistant'
-                           ORDER BY r.id DESC LIMIT 1), 0) AS asked_question
+                           ORDER BY r.id DESC LIMIT 1), 0) AS asked_question,
+                (SELECT COALESCE(SUM(r.cost_usd), 0.0) FROM runs r
+                  WHERE r.chat_id = c.chat_id AND r.mode = 'assistant') AS spent_usd,
+                (SELECT MAX(r.id) FROM runs r
+                  WHERE r.chat_id = c.chat_id AND r.mode = 'assistant'
+                    AND r.status = 'running') AS running_turn_id
            FROM chats c
 "
     };

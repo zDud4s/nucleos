@@ -61,6 +61,7 @@ pub(super) fn task_event(
         // An answer already paired with it only acknowledged the launch.
         if !call.background {
             call.finished_at = None;
+            call.duration_ms = None;
         }
         call.background = true;
         call.status.get_or_insert_with(|| "running".to_string());
@@ -79,6 +80,15 @@ pub(super) fn task_event(
     let Some(status) = word.and_then(|w| w.as_str()).and_then(task_status) else {
         return;
     };
+    // Only an ended task's `usage` is the whole run; a `task_progress` one is part way.
+    if status != "running"
+        && let Some(millis) = value
+            .pointer("/usage/duration_ms")
+            .and_then(serde_json::Value::as_i64)
+            .and_then(positive_millis)
+    {
+        call.duration_ms = Some(millis);
+    }
     if !call.background {
         return;
     }

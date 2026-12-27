@@ -95,6 +95,13 @@ pub struct ToolCall {
     /// launch's answer). What `chat_tasks` matches an end event on when it names no tool call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    /// How long the call took, in milliseconds, or `None` when the stream does not say reliably.
+    ///
+    /// Only what the stream itself records: the CLI's own measurement (the answer, or a background
+    /// task's end), else the gap between two of its timestamps. Never this daemon's clock, so
+    /// `started_at` to `finished_at` is not a substitute. Never zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
 }
 
 impl ToolCall {
@@ -255,6 +262,9 @@ pub struct LiveStream {
     // The `tool_use` id of each call in `did`, by the same index: the pairing key for answers and
     // task events, kept beside `ToolCall::id` so a call sent without an id still holds its place.
     called: Vec<Option<String>>,
+    // The stream's own timestamp on each call's `tool_use` line, by the same index; `None` when
+    // the line had none. `ToolCall::started_at` cannot say which clock it was read from.
+    stamped: Vec<Option<String>>,
     // Background task ids to the index of the call that launched them, learned from the task
     // events and from the launch's own answer.
     tasks: std::collections::HashMap<String, usize>,
@@ -272,6 +282,7 @@ impl LiveStream {
             doing,
             did,
             called,
+            stamped,
             tasks,
         } = self;
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
@@ -394,6 +405,7 @@ impl LiveStream {
                         ..ToolCall::default()
                     });
                     called.push(id);
+                    stamped.push(stamp.map(str::to_string));
                     if own {
                         *doing = Some(name.to_string());
                     }
@@ -443,6 +455,18 @@ impl LiveStream {
                         ));
                     }
                     let reported = value.get("tool_use_result");
+                    // A launch's acknowledgement times the launch, not the work.
+                    let launched = reported.is_some_and(|r| {
+                        r.get("backgroundTaskId").is_some()
+                            || r.get("isAsync").and_then(serde_json::Value::as_bool) == Some(true)
+                    });
+                    if !call.background && !launched {
+                        let measured = reported_duration(&call.name, reported)
+                            .or_else(|| stamp_gap(stamped[index].as_deref(), stamp));
+                        // A task's end may already have said, and an answer that says nothing
+                        // must not unsay it.
+                        call.duration_ms = measured.or(call.duration_ms);
+                    }
                     if matches!(call.name.as_str(), "Task" | "Agent")
                         && let Some(total) = reported
                             .and_then(|r| r.get("totalTokens"))
@@ -506,6 +530,34 @@ pub(super) fn larger(known: Option<i64>, claimed: Option<&serde_json::Value>) ->
         Some(seen) => Some(known.map_or(seen, |known| known.max(seen))),
         None => known,
     }
+}
+
+/// The CLI's own measurement of a call, out of its `tool_use_result`.
+///
+/// Read per tool, and never from an MCP tool: that object is the tool's own payload, where a
+/// `durationMs` may mean the length of a video.
+fn reported_duration(name: &str, reported: Option<&serde_json::Value>) -> Option<i64> {
+    if name.starts_with("mcp__") {
+        return None;
+    }
+    let reported = reported?;
+    let millis = match name {
+        "Task" | "Agent" => reported.get("totalDurationMs")?.as_f64()?,
+        "WebSearch" => reported.get("durationSeconds")?.as_f64()? * 1000.0,
+        _ => reported.get("durationMs")?.as_f64()?,
+    };
+    positive_millis(millis.round() as i64)
+}
+
+/// The time between two of the stream's timestamps, when both are there and in order.
+fn stamp_gap(from: Option<&str>, to: Option<&str>) -> Option<i64> {
+    let read = |stamp: Option<&str>| chrono::DateTime::parse_from_rfc3339(stamp?).ok();
+    positive_millis((read(to)? - read(from)?).num_milliseconds())
+}
+
+/// Zero and below are not durations: they are shown as unknown rather than as instant.
+pub(super) fn positive_millis(millis: i64) -> Option<i64> {
+    (millis > 0).then_some(millis)
 }
 
 /// When this daemon first saw each keyed event, for lines that carry no clock of their own.
@@ -584,5 +636,135 @@ mod tests {
         let end = stream.snapshot();
         assert!(!end.text.is_empty(), "the recorded stream says something");
         assert_eq!(end, live_from_stream(&lines.join("\n")));
+    }
+
+    fn call_line(name: &str, stamp: Option<&str>) -> String {
+        let mut line = serde_json::json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "toolu_d", "name": name, "input": {}}
+        ]}});
+        if let Some(stamp) = stamp {
+            line["timestamp"] = stamp.into();
+        }
+        line.to_string()
+    }
+
+    fn answer_line(stamp: Option<&str>, reported: serde_json::Value) -> String {
+        let mut line = serde_json::json!({"type": "user", "tool_use_result": reported,
+        "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "toolu_d", "content": "done"}
+        ]}});
+        if let Some(stamp) = stamp {
+            line["timestamp"] = stamp.into();
+        }
+        line.to_string()
+    }
+
+    fn duration_of(lines: &[String]) -> Option<i64> {
+        live_from_stream(&lines.join("\n")).did[0].duration_ms
+    }
+
+    const FROM: Option<&str> = Some("2026-10-17T10:00:00Z");
+    const TO: Option<&str> = Some("2026-10-17T10:00:02.500Z");
+
+    #[test]
+    fn a_step_duration_is_serialised_when_known_and_omitted_when_not() {
+        let known = ToolCall {
+            duration_ms: Some(1200),
+            ..ToolCall::default()
+        };
+        assert_eq!(serde_json::to_value(&known).unwrap()["duration_ms"], 1200);
+        assert_eq!(known.without_result().duration_ms, Some(1200));
+
+        let unknown = serde_json::to_value(ToolCall::default()).unwrap();
+        assert!(unknown.get("duration_ms").is_none());
+    }
+
+    #[test]
+    fn a_stored_tools_used_row_without_a_step_duration_still_reads() {
+        let row = r#"[{"name":"Read","detail":"a.rs","started_at":"2026-10-17T10:00:00Z"}]"#;
+        let calls: Vec<ToolCall> = serde_json::from_str(row).unwrap();
+        assert_eq!(calls[0].duration_ms, None);
+    }
+
+    #[test]
+    fn a_step_duration_prefers_the_clis_own_measurement() {
+        for (name, reported, expected) in [
+            ("WebFetch", serde_json::json!({"durationMs": 310}), 310),
+            ("Agent", serde_json::json!({"totalDurationMs": 4100}), 4100),
+            (
+                "WebSearch",
+                serde_json::json!({"durationSeconds": 1.25}),
+                1250,
+            ),
+        ] {
+            let lines = [call_line(name, FROM), answer_line(TO, reported)];
+            assert_eq!(duration_of(&lines), Some(expected), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_step_duration_falls_back_to_two_stream_timestamps() {
+        let lines = [
+            call_line("Read", FROM),
+            answer_line(TO, serde_json::Value::Null),
+        ];
+        assert_eq!(duration_of(&lines), Some(2500));
+    }
+
+    #[test]
+    fn a_step_duration_is_never_made_up_from_the_daemons_clock_or_zero() {
+        let null = serde_json::Value::Null;
+        for (from, to) in [
+            (None, TO),
+            (FROM, None),
+            (None, None),
+            (FROM, FROM),
+            (TO, FROM),
+        ] {
+            let lines = [call_line("Read", from), answer_line(to, null.clone())];
+            assert_eq!(duration_of(&lines), None, "{from:?} to {to:?}");
+        }
+        let zero = serde_json::json!({"durationMs": 0});
+        let lines = [call_line("Glob", None), answer_line(TO, zero)];
+        assert_eq!(duration_of(&lines), None);
+        let payload = serde_json::json!({"durationMs": 90000});
+        let lines = [
+            call_line("mcp__media__probe", None),
+            answer_line(TO, payload),
+        ];
+        assert_eq!(duration_of(&lines), None);
+    }
+
+    #[test]
+    fn a_background_step_is_timed_by_its_tasks_end_and_not_by_the_launch() {
+        let launch = [
+            call_line("Agent", FROM),
+            r#"{"type":"system","subtype":"task_started","task_id":"t1","tool_use_id":"toolu_d","is_backgrounded":true}"#.to_string(),
+            answer_line(TO, serde_json::json!({"isAsync": true, "totalDurationMs": 10})),
+            r#"{"type":"system","subtype":"task_progress","task_id":"t1","usage":{"duration_ms":700}}"#.to_string(),
+        ];
+        assert_eq!(duration_of(&launch), None);
+
+        let mut ended = launch.to_vec();
+        ended.push(
+            r#"{"type":"system","subtype":"task_notification","task_id":"t1","status":"completed","usage":{"duration_ms":9000}}"#
+                .to_string(),
+        );
+        assert_eq!(duration_of(&ended), Some(9000));
+    }
+
+    /// A stored stream is read again on every request, so reading it twice must say the same.
+    #[test]
+    fn a_recompute_of_a_stored_stream_gives_the_same_step_durations() {
+        let stored = recorded().join("\n");
+        let durations = || {
+            live_from_stream(&stored)
+                .did
+                .iter()
+                .map(|call| call.duration_ms)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(durations(), vec![Some(1000)]);
+        assert_eq!(durations(), durations());
     }
 }

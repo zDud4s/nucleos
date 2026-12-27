@@ -413,6 +413,14 @@ pub fn asks_for(chat_id: &str) -> Vec<Ask> {
         .collect()
 }
 
+/// The question a conversation has been waiting on longest: the smallest `run_id` (runs are
+/// numbered in order), the id only breaking a tie, since ids are random.
+pub fn oldest_ask_for(chat_id: &str) -> Option<Ask> {
+    asks_for(chat_id)
+        .into_iter()
+        .min_by(|a, b| (a.run_id, &a.id).cmp(&(b.run_id, &b.id)))
+}
+
 /// The standing questions of one conversation that can be decided again: id, run, tool and call.
 ///
 /// Only those still unanswered (`answer` not yet taken) and only those that kept their call, so a
@@ -525,6 +533,20 @@ impl Drop for TakeDown {
 #[cfg(test)]
 mod persistence_tests {
     use super::*;
+
+    #[test]
+    fn the_oldest_question_is_the_smallest_run_not_the_first_asked() {
+        // Its own chat and run ids: the registry is process-wide.
+        let chat = "chat-oldest-ask";
+        assert!(super::oldest_ask_for(chat).is_none());
+        super::ask_about(chat, 9_500_002, "Write", None);
+        super::ask_about(chat, 9_500_001, "Bash", None);
+
+        let oldest = super::oldest_ask_for(chat).unwrap();
+        assert_eq!((oldest.run_id, oldest.tool.as_str()), (9_500_001, "Bash"));
+        assert_eq!(super::asks_for(chat).len(), 2);
+        super::forget_asks_for_chat(chat);
+    }
 
     async fn status_of(pool: &sqlx::SqlitePool, id: &str) -> (String, Option<bool>) {
         sqlx::query_as("SELECT status, allowed FROM chat_asks WHERE id = ?")

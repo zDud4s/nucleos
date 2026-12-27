@@ -55,6 +55,11 @@ pub(super) struct CreateChatRequest {
     /// accepted here — a caller that could name its own working directory could name one where the
     /// classifier hook is wired and collect the tools that come with it.
     pub(super) continue_session: Option<String>,
+    /// The roster project the conversation opens in; its registered root becomes the `cwd`.
+    ///
+    /// The ID and nothing else, for the reason above. Not accepted together with
+    /// `continue_session`, which brings its own directory.
+    pub(super) project_id: Option<String>,
     /// Which model answers, as a choice id from `GET /assistant/models`.
     ///
     /// A plain `Option` and not the PATCH's `Option<Option<_>>`: there is no conversation to
@@ -136,12 +141,27 @@ pub(super) async fn create_chat(
         }
     };
 
-    let chat_id = crate::chats::create_on(
+    let cwd = match body.project_id.as_deref() {
+        None => None,
+        Some(_) if continued.is_some() => return Err(StatusCode::BAD_REQUEST.into()),
+        Some(project_id) => Some(
+            crate::governance::autopilot::root_of(&state.pool, project_id)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%error, "reading a project's root failed");
+                    StatusCode::INTERNAL_SERVER_ERROR
+                })?
+                .ok_or(StatusCode::NOT_FOUND)?,
+        ),
+    };
+
+    let chat_id = crate::chats::create_in(
         &state.pool,
         brain,
         continued.as_ref(),
         body.permission_mode
             .unwrap_or(crate::chats::PermissionMode::Auto),
+        cwd.as_deref(),
     )
     .await
     .map_err(|error| {

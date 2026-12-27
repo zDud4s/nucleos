@@ -2007,6 +2007,8 @@ mod agy_chat_tests {
                 runner: Some("agy".to_string()),
                 tools: None,
                 installed: None,
+                version: None,
+                code_name: None,
             }],
             ..ModelsConfig::default()
         };
