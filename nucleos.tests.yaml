@@ -66,6 +66,14 @@ tests:
         - scripts/gate-diff.sh
         - nucleos.tests.yaml
       command: python scripts/test-gate-impact.py
+    migration-checksums:
+      paths:
+        - scripts/migration_checksums.txt
+      reads:
+        - core/
+        - scripts/
+      command: python scripts/check_invariants.py
+      sweep: false
     new-migration:
       paths:
         - scripts/new-migration.py
