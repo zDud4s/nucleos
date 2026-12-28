@@ -1563,6 +1563,13 @@ if [ "$target" = security ]; then
       # a -wal of a different page size, and NucleOS opens only databases it created itself.
       # Remove once sqlx releases a version allowing libsqlite3-sys >=0.39; review by 2026-12-09.
       RUSTSEC-2026-0459
+      # RUSTSEC-2026-0724: zbus 5.18.0, a message with an unknown header field can cut a program off
+      # from D-Bus (medium, 5.5); fixed in zbus >=6.9.0. Not fixable with stable releases: the shell
+      # lock gets zbus 5 from tauri-plugin-notification and tauri-plugin-opener (latest stable and
+      # alpha both pin ^5), and the core lock from keyring 4.x (only keyring 5.0.0-alpha moves to
+      # zbus 6). zbus is built only on Linux/BSD targets, never on Windows. Accepted by the owner
+      # 2026-12-28; remove once tauri plugins and keyring ship stable zbus 6; review by 2027-01-31.
+      RUSTSEC-2026-0724
     )
     audit_args=()
     for id in ${audit_ignore[@]+"${audit_ignore[@]}"}; do audit_args+=(--ignore "$id"); done
