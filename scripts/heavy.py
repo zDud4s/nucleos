@@ -1881,7 +1881,9 @@ def _earlier_bypass_fits(hc, order: list, name: str, held_ents: list, pr, dk, si
                 reserved_mb=hc.held_reserved_mb(held_ents),
                 head_pred_mem_mb=r.get("pred_mem_mb"), head_pred_cores=r.get("pred_cores"),
                 suspended=hc.any_suspended(held_ents))
-            if ok:
+            # The same reservation test it faces itself: never defer to a job that it refuses.
+            if ok and not _head_reserved(hc, order, r, held_ents, pr, ceiling, static_fit,
+                                         disk=dk):
                 return True
     except Exception:
         pass
@@ -1946,13 +1948,16 @@ def _head_waited_s(order: list, now: float | None = None) -> float:
 
 
 def _head_reserved(hc, order: list, rec: dict, held_ents: list, pr: dict | None, ceiling: int,
-                   static_fit: bool, now: float | None = None) -> bool:
+                   static_fit: bool, now: float | None = None,
+                   disk: dict | None = None) -> bool:
     """Whether the head's reservation refuses `rec`, a waiter about to go ahead of it. A head
     that waited NUCLEOS_HEAVY_HEAD_RESERVE_S or longer must still fit in full (its predicted RAM
     and cores, a job slot) once `rec` is admitted: without this, smaller jobs kept eating the
     room a big head was waiting for (it waited 30-45 min with RAM free, 2026-11-30). The suite cap
     and the disk are lifted for the head (that is why a bypass exists), the settle window is not
-    asked (the bypasser's own admission would trip it). Refused on any error: the strict order."""
+    asked (the bypasser's own admission would trip it). A head refused by the suite cap alone
+    reserves nothing: it cannot start before a suite slot frees, and the room it would hold
+    starved every other job (2026-12-28). Refused on any error: the strict order."""
     try:
         limit = head_reserve_s()
         if limit <= 0 or _head_waited_s(order, now) < limit:
@@ -1963,12 +1968,22 @@ def _head_reserved(hc, order: list, rec: dict, held_ents: list, pr: dict | None,
         byp_cores = rec.get("pred_cores")
         byp_mem = float(byp_mem) if isinstance(byp_mem, (int, float)) else 0.0
         byp_cores = float(byp_cores) if isinstance(byp_cores, (int, float)) else 0.0
+        # Refused by the suite count alone: refused as things stand for `suite_cap`, and fits
+        # once the cap is lifted (dynamic_fit returns at the cap before it looks at the room).
+        common = dict(head_cls=head.get("cls"), head_pred_mem_mb=head.get("pred_mem_mb"),
+                      head_pred_cores=head.get("pred_cores"))
+        held_now = dict(held_pred_cores=hc.held_pred_cores(held_ents),
+                        reserved_mb=hc.held_reserved_mb(held_ents))
+        _, adm = hc.dynamic_fit(len(recs), pr, float("inf"), ceiling, static_fit, disk=disk,
+                                suites_held=hc.held_suites(held_ents), **held_now, **common)
+        if adm.get("why") == ["suite_cap"] and hc.dynamic_fit(
+                len(recs), pr, float("inf"), ceiling, static_fit, suites_held=0,
+                **held_now, **common)[0]:
+            return False
         ok, adm = hc.dynamic_fit(
             len(recs) + 1, pr, float("inf"), ceiling, static_fit, disk=None,
             held_pred_cores=hc.held_pred_cores(held_ents) + byp_cores,
-            head_cls=head.get("cls"), suites_held=0,
-            reserved_mb=hc.held_reserved_mb(held_ents) + byp_mem,
-            head_pred_mem_mb=head.get("pred_mem_mb"), head_pred_cores=head.get("pred_cores"))
+            suites_held=0, reserved_mb=hc.held_reserved_mb(held_ents) + byp_mem, **common)
         if not ok:
             return True
         # dynamic_fit asks the head for MIN_IDLE cores only; the reservation wants all of them.
@@ -2224,7 +2239,8 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                                     bp, blocked = None, True
                                     why_now = ["behind_earlier_bypass"]
                                 elif _head_reserved(hc, order, rec, held_ents, pr,
-                                                    hc.dynamic_max_jobs(pr), static_fit):
+                                                    hc.dynamic_max_jobs(pr), static_fit,
+                                                    disk=dk):
                                     # The head waited long enough to hold a reservation and
                                     # this waiter would eat into it: recorded as a denial.
                                     resv = bp
@@ -2250,6 +2266,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                                 if bp is not None and isinstance(adm, dict):
                                     adm["bypass_of"] = bp  # the head this admission went ahead of
                                 if (not fit and position == 1 and isinstance(adm, dict)
+                                        and adm.get("rule") != "suite_cap"
                                         and 0 < head_reserve_s() <= _head_waited_s(order)):
                                     # This head holds a reservation: say so in its denial.
                                     adm["head_reserve_s"] = round(_head_waited_s(order))

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Tests for the heavy broker's head-of-queue reservation: a queue head that waited
 NUCLEOS_HEAVY_HEAD_RESERVE_S (default 600, 0 = off) refuses any waiter whose admission ahead of it
-would leave less than the head's predicted RAM and cores; a younger head refuses nothing.
+would leave less than the head's predicted RAM and cores; a younger head refuses nothing, and
+neither does a head held only by the full-suite cap (it cannot start until a suite slot frees).
 
     python -m pytest -q scripts/heavy_tests/test_heavy_head_reserve.py
 """
@@ -48,6 +49,7 @@ class HeadReserve(unittest.TestCase):
                 os.environ.pop(k)
         os.environ["NUCLEOS_HEAVY_SETTLE_S"] = "0"
         os.environ["NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS"] = "12"
+        os.environ["NUCLEOS_HEAVY_SUITE_CAP"] = "8"  # above the 4 held: the cap holds nobody
         self.heavy = load_heavy()
         self.hc = self.heavy._cost_mod()
         self.held = [(Path(f"h{i}"), {"pid": 1, "weight": 1, "cls": SUITE, "admitted_at": 1.0})
@@ -72,6 +74,28 @@ class HeadReserve(unittest.TestCase):
     def test_bypasser_that_leaves_room_passes(self) -> None:
         order = self.order(700, pred_cores=8, pred_mem_mb=30000)
         self.assertFalse(self.refused(order, pred_cores=2, pred_mem_mb=100))
+
+    def test_head_held_only_by_the_suite_cap_reserves_nothing(self) -> None:
+        os.environ["NUCLEOS_HEAVY_SUITE_CAP"] = "4"
+        order = self.order(700, pred_cores=8, pred_mem_mb=30000)
+        self.assertFalse(self.refused(order, pred_cores=30, pred_mem_mb=10000))
+
+    def test_head_short_of_ram_still_reserves(self) -> None:
+        order = self.order(700, pred_cores=2, pred_mem_mb=38000)
+        self.assertTrue(self.refused(order, pred_cores=1, pred_mem_mb=100))
+        os.environ["NUCLEOS_HEAVY_SUITE_CAP"] = "4"  # at the cap AND short of RAM
+        self.assertTrue(self.refused(order, pred_cores=1, pred_mem_mb=100))
+
+    def earlier_fits(self, order, earlier: dict) -> bool:
+        queue = order + [(Path("2-2-78"), {"pid": 78, "cls": SMALL, **earlier}),
+                         (Path("2-3-79"), {"pid": 79, "cls": SMALL})]
+        return self.heavy._earlier_bypass_fits(
+            self.hc, queue, "2-3-79", self.held, probe(), None, float("inf"), True)
+
+    def test_nobody_defers_to_an_earlier_job_the_reservation_refuses(self) -> None:
+        order = self.order(700, pred_cores=8, pred_mem_mb=1000)
+        self.assertFalse(self.earlier_fits(order, {"pred_cores": 30, "pred_mem_mb": 100}))
+        self.assertTrue(self.earlier_fits(order, {"pred_cores": 2, "pred_mem_mb": 100}))
 
     def test_young_head_refuses_nothing(self) -> None:
         order = self.order(60, pred_cores=8, pred_mem_mb=30000)
@@ -131,22 +155,24 @@ class HeadReserveAdmission(unittest.TestCase):
         ok, _ = self.heavy.acquire_token(self.state, rec, 1.5)
         return ok, rec
 
-    def test_bypasser_eating_the_head_cores_is_denied_with_head_reserve(self) -> None:
-        ok, _ = self.waiter(pred_cores=30, pred_mem_mb=100)
-        self.assertFalse(ok)
-        rows = [json.loads(x) for x in
-                (self.state / "denials.jsonl").read_text(encoding="utf-8").splitlines()]
-        self.assertTrue(any(r["adm"]["why"] == ["head_reserve"] for r in rows), rows)
+    def big_head(self) -> None:
+        """A head that fits now, but not next to a bypasser that takes 10 GB of the 40 GB free."""
+        f = self.state / "queue" / f"1-1000-{self.holder.pid}"
+        f.write_text(json.dumps({**json.loads(f.read_text(encoding="utf-8")),
+                                 "pred_mem_mb": 30000}), encoding="utf-8")
 
-    def test_bypasser_leaving_room_is_admitted(self) -> None:
-        ok, rec = self.waiter(pred_cores=2, pred_mem_mb=100)
+    def test_suite_cap_head_reserves_no_ram_from_a_small_job(self) -> None:
+        self.big_head()
+        ok, rec = self.waiter(pred_cores=30, pred_mem_mb=10000)
         self.assertTrue(ok)
         self.assertEqual(rec["adm"]["bypass_of"], self.holder.pid)
 
-    def test_disabled_admits_the_greedy_bypasser(self) -> None:
-        os.environ["NUCLEOS_HEAVY_HEAD_RESERVE_S"] = "0"
-        ok, _ = self.waiter(pred_cores=30, pred_mem_mb=100)
-        self.assertTrue(ok)
+    def test_a_later_suite_never_overtakes_the_head_suite(self) -> None:
+        ok, _ = self.waiter(cls=SUITE, pred_cores=2, pred_mem_mb=100)
+        self.assertFalse(ok)
+        next((self.state / "held").iterdir()).unlink()  # a suite slot frees: the head's turn
+        ok, _ = self.waiter(cls=SUITE, pred_cores=2, pred_mem_mb=100)
+        self.assertFalse(ok)
 
 
 if __name__ == "__main__":
