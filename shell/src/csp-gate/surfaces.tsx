@@ -141,13 +141,15 @@ function WorkflowSurface({ done }: { done: () => void }) {
 
   return (
     <div className="p-6">
-      <WorkflowCanvas
-        nodes={GRAPH_NODES}
-        edges={GRAPH_EDGES}
-        running={running}
-        selected={selected}
-        onSelect={setSelected}
-      />
+      <div className="h-[420px]">
+        <WorkflowCanvas
+          nodes={GRAPH_NODES}
+          edges={GRAPH_EDGES}
+          running={running}
+          selected={selected}
+          onSelect={setSelected}
+        />
+      </div>
     </div>
   );
 }
