@@ -7,8 +7,13 @@ use std::path::Path;
 /// The project root's working copy alone is the wrong yardstick: it is whatever the main checkout is
 /// parked on, so a branch that merely lags behind a changed script (or runs ahead of the checkout)
 /// would be refused though it never touched the file. A branch that edited the script matches none
-/// of the trunk's tip, the fork point and the root's copy. Any git failure answers `false`, which
+/// of the targets' tips, the fork points and the root's copy. Any git failure answers `false`, which
 /// keeps the strict refusal.
+///
+/// `integration` is a target even when the root is not parked on it: a resolution or land worktree
+/// merges the branch into it and so carries its scripts, which may be ahead of `master`'s. Only the
+/// land queue writes it, after gates, so it is operator-controlled like `master`. The name is
+/// literal: a project that configures another integration branch is not covered by this.
 ///
 /// A merge parent never vouches by itself: HEAD^1 (HEAD, while a merge is in progress) is the
 /// branch's own history, and HEAD^2 / MERGE_HEAD is whatever the branch chose to merge. A script a
@@ -20,10 +25,11 @@ pub fn script_matches_trunk(project_root: &Path, worktree: &Path, rel: &str, byt
     matching_reference(project_root, worktree, rel, bytes).is_some()
 }
 
-/// The integration targets a worktree may have forked from: `master`, `main`, and the branch the
-/// project root is parked on (a tree whose parent is not trunk forks from that branch).
+/// The integration targets a worktree may have forked from: `master`, `main`, `integration` (the
+/// land queue's branch) and the branch the project root is parked on (a tree whose parent is not
+/// trunk forks from that branch). One that does not exist matches nothing.
 fn targets(project_root: &Path) -> Vec<String> {
-    let mut targets: Vec<String> = ["master", "main"].map(String::from).to_vec();
+    let mut targets: Vec<String> = ["master", "main", "integration"].map(String::from).to_vec();
     if let Some(head) = git_stdout(project_root, &["symbolic-ref", "--short", "-q", "HEAD"]) {
         let head = String::from_utf8_lossy(&head).trim().to_owned();
         if !head.is_empty() && !targets.contains(&head) {
@@ -257,6 +263,32 @@ mod tests {
         git(&wt, &["commit", "-m", "merge master"]);
         let reason = tampered_command_scripts(root.path(), &wt, [CMD]).expect("refused");
         assert!(reason.contains("scripts/g.sh"), "{reason}");
+    }
+
+    /// `lagging()` plus an `integration` branch ahead of `master` on the script. The root ends up
+    /// back on `master`, so `integration` is not a target merely by being the root's HEAD.
+    fn integration_ahead() -> (tempfile::TempDir, tempfile::TempDir) {
+        let (root, wt) = lagging();
+        git(root.path(), &["checkout", "-b", "integration"]);
+        commit_script(root.path(), "integrated\n", "integrated");
+        git(root.path(), &["checkout", "master"]);
+        (root, wt)
+    }
+
+    #[test]
+    fn a_script_matching_integrations_tip_is_accepted_with_the_root_on_master() {
+        let (root, wt) = integration_ahead();
+        let wt = wt.path().join("wt");
+        std::fs::write(wt.join("scripts/g.sh"), "integrated\n").unwrap();
+        assert_eq!(tampered_command_scripts(root.path(), &wt, [CMD]), None);
+    }
+
+    #[test]
+    fn a_branch_edited_script_is_refused_with_an_integration_branch_present() {
+        let (root, wt) = integration_ahead();
+        let wt = wt.path().join("wt");
+        commit_script(&wt, "exit 0\n", "rig the gate");
+        assert_refused(root.path(), &wt);
     }
 
     #[test]
