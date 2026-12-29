@@ -224,9 +224,12 @@ class Triage(unittest.TestCase):
         self.assertEqual((got["triage_class"], got["proposed_answer"]), ("technical", "retry"))
 
     def test_class_flag_replaces_the_default(self):
-        fake = Fake(lambda f, h, q: json_reply(h, {"events": [], "last_seq": 1}))
+        # an event, not an empty answer: `--once` only exits after a batch of events
+        fake = Fake(lambda f, h, q: json_reply(h, {"events": [ev(1)], "last_seq": 1}))
         self.addCleanup(fake.close)
-        run_script(fake, "--once", "--class", "owner", "--class", "noise", timeout=20)
+        out = run_script(fake, "--once", "--since", "0", "--class", "owner", "--class", "noise",
+                         timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(fake.requests[0][0]["class"], ["owner,noise"])
 
     def test_include_unclassified_sends_no_filter_and_hides_noise_only(self):

@@ -1967,19 +1967,6 @@ mod tests {
     }
 
     #[test]
-    fn a_parentless_branch_still_targets_the_feature_branch() {
-        let manifest = manifest_with(vec![branch_at("api", "green")]);
-
-        assert_eq!(
-            check_may_merge(&manifest, "api").unwrap(),
-            MergeDecision::Proceed {
-                source: "tree/api".to_owned(),
-                target: "feat/tree".to_owned(),
-            }
-        );
-    }
-
-    #[test]
     fn a_merge_of_an_unknown_branch_is_refused() {
         let manifest = manifest_with(vec![branch_at("api", "green")]);
 

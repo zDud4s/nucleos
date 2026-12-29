@@ -214,3 +214,7 @@ pub fn route(
     }
     decision(destination, intent, confidence)
 }
+
+#[cfg(test)]
+#[path = "../../tests/voice_router.rs"]
+mod voice_router_tests;

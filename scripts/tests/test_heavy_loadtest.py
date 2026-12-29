@@ -89,7 +89,8 @@ class Sampling(unittest.TestCase):
         self.assertEqual(r["rss_mb_max_each"], 10.0)
         self.assertEqual(r["rss_mb_total_max"], 20.0)
         self.assertAlmostEqual(r["cpu_s"], 0.48, places=2)
-        self.assertLess(r["cpu_pct_of_machine"], 0.1)
+        # 0.48 CPU-seconds over 120 s on 4 CPUs
+        self.assertAlmostEqual(r["cpu_pct_of_machine"], 0.1, places=4)
 
     def test_gone_process_is_skipped(self):
         t = [0.0]

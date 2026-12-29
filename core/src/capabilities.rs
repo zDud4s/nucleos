@@ -1642,64 +1642,38 @@ mod tests {
     // ---------------------------------------------------------------------------------------
 
     #[test]
-    fn triage_requires_the_shared_floor() {
-        assert_eq!(
-            triage::CAPABILITY_REQUIREMENT.context_tokens,
-            crate::models::local_ctx::MIN_LOCAL_NUM_CTX,
-            "triage's requirement must be the shared local floor"
-        );
-    }
-
-    #[test]
-    fn voice_requires_the_shared_floor() {
-        assert_eq!(
-            voice::CAPABILITY_REQUIREMENT.context_tokens,
-            crate::models::local_ctx::MIN_LOCAL_NUM_CTX,
-            "voice's requirement must be the shared local floor"
-        );
-    }
-
-    #[test]
-    fn the_local_conversation_requires_the_shared_floor() {
-        assert_eq!(
-            local_agent::CAPABILITY_REQUIREMENT.context_tokens,
-            crate::models::local_ctx::MIN_LOCAL_NUM_CTX,
-            "the local assistant's requirement must be the shared local floor"
-        );
-    }
-
-    #[test]
     fn none_of_the_three_roles_requires_more_than_the_window_today() {
         // The guard: if a future change adds a requirement to any of the three roles beyond the
         // window they already enforce, THIS test must fail and make that change say so out loud,
         // instead of the model picker silently starting to disable local models it did not used to.
-        assert_eq!(
-            triage::CAPABILITY_REQUIREMENT,
-            Requirement {
-                context_tokens: crate::models::local_ctx::MIN_LOCAL_NUM_CTX,
-                tools: false,
-                vision: false,
-                structured_output: false,
-            }
-        );
-        assert_eq!(
-            voice::CAPABILITY_REQUIREMENT,
-            Requirement {
-                context_tokens: crate::models::local_ctx::MIN_LOCAL_NUM_CTX,
-                tools: false,
-                vision: false,
-                structured_output: false,
-            }
-        );
-        assert_eq!(
-            local_agent::CAPABILITY_REQUIREMENT,
-            Requirement {
-                context_tokens: crate::models::local_ctx::MIN_LOCAL_NUM_CTX,
-                tools: false,
-                vision: false,
-                structured_output: false,
-            }
-        );
+        let floor = crate::models::local_ctx::MIN_LOCAL_NUM_CTX;
+
+        for (role, requirement) in [
+            ("triage", triage::CAPABILITY_REQUIREMENT),
+            ("voice", voice::CAPABILITY_REQUIREMENT),
+            ("local assistant", local_agent::CAPABILITY_REQUIREMENT),
+        ] {
+            // A model with nothing but a window of `window` tokens.
+            let missing = |window: usize| {
+                let body = format!(r#"{{"model_info":{{"qwen2.context_length":{window}}}}}"#);
+                let declared = Declared {
+                    context: runner::interpret_context_probe(&body, requirement.context_tokens),
+                    tools: false,
+                    vision: false,
+                    structured_output: false,
+                };
+                missing_capabilities(&requirement, &declared)
+            };
+
+            assert_eq!(missing(floor), Vec::new(), "{role}");
+            assert!(
+                matches!(
+                    missing(floor - 1).as_slice(),
+                    [MissingCapability::ContextWindow(_)]
+                ),
+                "{role} requires the shared local floor"
+            );
+        }
     }
 
     // ---------------------------------------------------------------------------------------

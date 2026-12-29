@@ -273,6 +273,24 @@ async fn aged_event(pool: &SqlitePool, id: &str, event: &str, days: i64) -> i64 
     .last_insert_rowid()
 }
 
+/// `count` day-old `answered` events `n0..`, the same rows `aged_event` writes, in one statement:
+/// one autocommit per row costs tens of seconds at `KEEP_MIN` rows.
+async fn aged_events(pool: &SqlitePool, count: i64) {
+    let at = store::stamp(Utc::now() - chrono::Duration::days(1));
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ?)
+         INSERT INTO decision_events
+           (event, decision_id, kind, owner_bound, question_head, reopened, created_at)
+         SELECT ?, 'n' || i, 'ordinary', 0, 'q', 0, ? FROM n",
+    )
+    .bind(count)
+    .bind(ANSWERED)
+    .bind(at)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn prune_respects_age_and_the_newest_floor() {
     let pool = pool().await;
@@ -287,9 +305,7 @@ async fn prune_respects_age_and_the_newest_floor() {
 async fn prune_deletes_old_events_beyond_the_floor_but_not_a_lagging_cursor() {
     let pool = pool().await;
     let first = aged_event(&pool, "old", ANSWERED, 90).await;
-    for n in 0..store::KEEP_MIN {
-        aged_event(&pool, &format!("n{n}"), ANSWERED, 1).await;
-    }
+    aged_events(&pool, store::KEEP_MIN).await;
     // A subscriber still behind the old event holds it.
     store::advance(&pool, "slow", first - 1).await.unwrap();
     assert_eq!(store::prune(&pool, Utc::now()).await.unwrap(), 0);
@@ -307,9 +323,7 @@ async fn prune_keeps_the_last_created_of_a_live_decision() {
     let pool = pool().await;
     put(&pool, "live", "Plain question", "open", None).await;
     let seq = aged_event(&pool, "live", CREATED, 90).await;
-    for n in 0..store::KEEP_MIN {
-        aged_event(&pool, &format!("n{n}"), ANSWERED, 1).await;
-    }
+    aged_events(&pool, store::KEEP_MIN).await;
     store::prune(&pool, Utc::now()).await.unwrap();
     let kept = all(&pool).await.iter().any(|e| e.seq == seq);
     assert!(

@@ -90,8 +90,13 @@ mod tests {
 
     #[test]
     fn nothing_to_watch_starts_nothing() {
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let _guard = NotifyWatch.start(&[], tx);
+        // No watcher was built to hold the sender, so it is gone while the guard still lives.
+        assert_eq!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        );
     }
 
     fn reported(result: notify::Result<notify::Event>) -> Vec<PathBuf> {

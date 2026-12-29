@@ -47,14 +47,16 @@ The limit is 20%, measured before and after tree runs are ingested.
 The Rust test `ingesting_tree_node_runs_costs_at_most_a_fifth_more` in `core/src/devtime.rs` guards
 the limit. It times one ingestion cycle over 12 synthetic sessions, first as plain sessions with no
 tree runs, then as sessions bound to tree nodes, and fails when the best bound time exceeds the best
-plain time by more than 20% plus 100 ms. Two limits of that guard: on cycles shorter than 500 ms the
+plain time by more than 20% plus 100 ms. It is `#[ignore]`d, because wall-clock ratios fail on a
+loaded machine: the suite does not run it, so run it by hand (command below, on a quiet machine)
+after changing the ingestion cycle. Two limits of that guard: on cycles shorter than 500 ms the
 100 ms slack allows more than 20%, and it times the ingestion cycle, not the whole tick.
 
 To get the timings behind it, point `DEVTIME_TICK_SAMPLES` at an existing directory, run the test and
 compare the two files it writes there (eight samples each, no slack):
 
 ```bash
-DEVTIME_TICK_SAMPLES=<dir> cargo test -p nucleos-app ingesting_tree_node_runs_costs_at_most_a_fifth_more
+DEVTIME_TICK_SAMPLES=<dir> cargo test -p nucleos-app ingesting_tree_node_runs_costs_at_most_a_fifth_more -- --ignored
 python scripts/devtime_tick_bench.py --samples-without <dir>/without.txt --samples-with <dir>/with.txt
 ```
 

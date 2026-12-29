@@ -619,7 +619,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use sqlx::SqlitePool;
-    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
     use super::{
         Embedder, OllamaEmbedder, Thresholds, backfill, cosine, decode, encode, nearest_in,
@@ -627,17 +626,7 @@ mod tests {
     };
 
     async fn test_pool() -> SqlitePool {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(":memory:")
-                    .create_if_missing(true),
-            )
-            .await
-            .unwrap();
-        sqlx::migrate!().run(&pool).await.unwrap();
-        pool
+        crate::testdb::fresh_pool().await
     }
 
     async fn seed(pool: &SqlitePool, scope_id: &str, status: &str, title: &str) -> i64 {

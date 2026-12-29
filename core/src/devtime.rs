@@ -2360,7 +2360,12 @@ mod tests {
     /// machine cannot fail it.
     /// With `DEVTIME_TICK_SAMPLES=<dir>` set it runs all eight rounds and writes every tick, in ms,
     /// to `<dir>/without.txt` and `<dir>/with.txt` for `scripts/devtime_tick_bench.py`.
+    ///
+    /// Ignored in the suite: it compares wall-clock times, so under a loaded machine it fails with
+    /// nothing wrong (and takes up to two minutes). Run it by hand on a quiet machine with
+    /// `cargo test -p nucleos-app ingesting_tree_node_runs_costs_at_most_a_fifth_more -- --ignored`.
     #[tokio::test]
+    #[ignore = "wall-clock ratio; run by hand: cargo test -p nucleos-app ingesting_tree_node_runs_costs_at_most_a_fifth_more -- --ignored"]
     async fn ingesting_tree_node_runs_costs_at_most_a_fifth_more() {
         async fn tick(bound: bool) -> std::time::Duration {
             let h = harness(&[]).await;

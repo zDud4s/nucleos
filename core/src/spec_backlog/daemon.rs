@@ -1246,11 +1246,43 @@ mod tests {
         assert_eq!(pass_budget(2, 8, 0), (2, false));
     }
 
-    #[test]
-    fn boot_resumes_each_project_with_in_progress_specs_once() {
-        // The durable restart entry point is the contract under test. It must find every
-        // project with an in-progress spec, claim it once, and schedule one finish per project.
-        let _resume_finishes = resume_finishes;
+    #[tokio::test]
+    async fn boot_resumes_each_project_with_in_progress_specs_once() {
+        let state = sweep_state().await;
+        for (project, name) in [
+            ("proj-boot-a", "first"),
+            ("proj-boot-a", "second"),
+            ("proj-boot-b", "only"),
+        ] {
+            let path = format!("<state_dir>/specs/2026-01-01-{name}.md");
+            let spec = store::upsert_by_path(&state.pool, Some(project), &path, name, "sha-1")
+                .await
+                .unwrap();
+            store::set_status(&state.pool, &spec.id, SpecStatus::InProgress, None)
+                .await
+                .unwrap();
+        }
+        // proj-boot-b already has an intent from before the restart.
+        let older = hours_ago(2);
+        store::write_finish_intent_at(&state.pool, "proj-boot-b", &older)
+            .await
+            .unwrap();
+
+        resume_finishes(&state).await;
+        let first_boot = intents(&state).await;
+        resume_finishes(&state).await;
+
+        assert_eq!(
+            intent_projects(&state).await,
+            vec!["proj-boot-a".to_owned(), "proj-boot-b".to_owned()],
+            "one intent per project, however many specs it has"
+        );
+        assert_eq!(first_boot[1].1, older, "a standing intent keeps its age");
+        assert_eq!(
+            intents(&state).await,
+            first_boot,
+            "a second boot changes no intent"
+        );
     }
 
     #[tokio::test]

@@ -1,9 +1,9 @@
 //! Fixtures for the pure voice router: ambiguity asks, `correct` inherits or degrades, a missing id
 //! asks aloud, and the confidence threshold is a parameter.
 
-use nucleos_core::config::VoiceConfig;
-use nucleos_core::voice_supervisor::live_state::*;
-use nucleos_core::voice_supervisor::router::*;
+use crate::config::VoiceConfig;
+use crate::voice_supervisor::live_state::*;
+use crate::voice_supervisor::router::*;
 
 fn row(id: &str, label: &str) -> WorkingRow {
     WorkingRow {
@@ -23,7 +23,11 @@ fn state(previous: Option<PreviousTurn>) -> LiveState {
     )
 }
 
-fn out(intent: Intent, targets: Vec<TargetRef>, confidence: f32) -> Result<ModelOutput, RouterUnavailable> {
+fn out(
+    intent: Intent,
+    targets: Vec<TargetRef>,
+    confidence: f32,
+) -> Result<ModelOutput, RouterUnavailable> {
     Ok(ModelOutput {
         intent,
         targets,
@@ -37,7 +41,12 @@ fn policy() -> RoutePolicy {
 
 #[test]
 fn a_clear_steer_goes_to_the_run_without_the_large_model() {
-    let d = route(&state(None), "use postgres", out(Intent::Steer, vec![TargetRef::Row(1)], 0.97), &policy());
+    let d = route(
+        &state(None),
+        "use postgres",
+        out(Intent::Steer, vec![TargetRef::Row(1)], 0.97),
+        &policy(),
+    );
     assert_eq!(d.destination, Destination::Run("12".into()));
     let call = d.steer_call().expect("steer call");
     assert_eq!(call.path(), "/runs/12/message");
@@ -48,21 +57,40 @@ fn a_clear_steer_goes_to_the_run_without_the_large_model() {
 #[test]
 fn more_than_one_candidate_asks() {
     let targets = vec![TargetRef::Row(1), TargetRef::Id("20".into())];
-    let d = route(&state(None), "tell it to stop", out(Intent::Steer, targets, 0.99), &policy());
+    let d = route(
+        &state(None),
+        "tell it to stop",
+        out(Intent::Steer, targets, 0.99),
+        &policy(),
+    );
     assert!(d.question().is_some());
     assert!(d.steer_call().is_none());
 }
 
 #[test]
 fn a_steer_with_no_candidate_asks() {
-    let d = route(&state(None), "make it faster", out(Intent::Steer, vec![], 0.99), &policy());
+    let d = route(
+        &state(None),
+        "make it faster",
+        out(Intent::Steer, vec![], 0.99),
+        &policy(),
+    );
     assert!(d.question().is_some());
 }
 
 #[test]
 fn a_nonexistent_id_is_a_question_and_no_call() {
-    for target in [TargetRef::Id("21".into()), TargetRef::Row(3), TargetRef::Row(0)] {
-        let d = route(&state(None), "stop run 21", out(Intent::Steer, vec![target], 0.99), &policy());
+    for target in [
+        TargetRef::Id("21".into()),
+        TargetRef::Row(3),
+        TargetRef::Row(0),
+    ] {
+        let d = route(
+            &state(None),
+            "stop run 21",
+            out(Intent::Steer, vec![target], 0.99),
+            &policy(),
+        );
         assert!(d.question().is_some());
         assert!(d.steer_call().is_none());
     }
@@ -74,14 +102,24 @@ fn correct_inherits_the_previous_turn() {
         destination: Destination::Run("20".into()),
         intent: Intent::Steer,
     };
-    let d = route(&state(Some(prev)), "no, I meant the other", out(Intent::Correct, vec![], 0.95), &policy());
+    let d = route(
+        &state(Some(prev)),
+        "no, I meant the other",
+        out(Intent::Correct, vec![], 0.95),
+        &policy(),
+    );
     assert_eq!(d.intent, Intent::Correct);
     assert_eq!(d.destination, Destination::Run("20".into()));
 }
 
 #[test]
 fn correct_with_no_previous_turn_degrades_to_ask() {
-    let d = route(&state(None), "no, the other", out(Intent::Correct, vec![], 0.95), &policy());
+    let d = route(
+        &state(None),
+        "no, the other",
+        out(Intent::Correct, vec![], 0.95),
+        &policy(),
+    );
     assert_eq!(d.intent, Intent::Ask);
     assert_eq!(d.destination, Destination::Supervisor);
 }
@@ -92,7 +130,12 @@ fn correct_after_a_question_degrades_to_ask() {
         destination: Destination::Question("which?".into()),
         intent: Intent::Ask,
     };
-    let d = route(&state(Some(prev)), "the first", out(Intent::Correct, vec![], 0.95), &policy());
+    let d = route(
+        &state(Some(prev)),
+        "the first",
+        out(Intent::Correct, vec![], 0.95),
+        &policy(),
+    );
     assert_eq!(d.intent, Intent::Ask);
 }
 
@@ -101,7 +144,11 @@ fn the_threshold_is_a_parameter() {
     let model = || out(Intent::Create, vec![], 0.6);
     let strict = RoutePolicy { threshold: 0.9 };
     let loose = RoutePolicy { threshold: 0.5 };
-    assert!(route(&state(None), "open a run", model(), &strict).question().is_some());
+    assert!(
+        route(&state(None), "open a run", model(), &strict)
+            .question()
+            .is_some()
+    );
     let d = route(&state(None), "open a run", model(), &loose);
     assert_eq!(d.destination, Destination::Supervisor);
     assert_eq!(d.intent, Intent::Create);
@@ -119,7 +166,12 @@ fn the_default_threshold_comes_from_config_and_is_high() {
 
 #[test]
 fn nan_confidence_asks() {
-    let d = route(&state(None), "hmm", out(Intent::Ask, vec![], f32::NAN), &policy());
+    let d = route(
+        &state(None),
+        "hmm",
+        out(Intent::Ask, vec![], f32::NAN),
+        &policy(),
+    );
     assert!(d.question().is_some());
 }
 
@@ -134,7 +186,11 @@ fn ollama_down_degrades_to_the_focused_chat() {
 #[test]
 fn live_state_respects_its_limits() {
     let working = (0..15).map(|i| row(&i.to_string(), "x")).collect();
-    let recent = (0..9).map(|i| RecentTurn { sentence: i.to_string() }).collect();
+    let recent = (0..9)
+        .map(|i| RecentTurn {
+            sentence: i.to_string(),
+        })
+        .collect();
     let focus = Focus {
         ids: vec!["1".into(), "2".into(), "3".into()],
         previous: None,

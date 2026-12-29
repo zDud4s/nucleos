@@ -2130,8 +2130,9 @@ mod tests {
     }
 
     /// A run can ask what people approved, but cannot turn its own proposal into an answer.
-    #[sqlx::test(migrations = "./migrations")]
-    async fn a_run_cannot_read_back_what_it_just_declared(pool: SqlitePool) {
+    #[tokio::test]
+    async fn a_run_cannot_read_back_what_it_just_declared() {
+        let pool = crate::testdb::fresh_shared_pool().await;
         let run_id: i64 = sqlx::query_scalar(
             "INSERT INTO runs (project_id, prompt, status, mode, created_at)
              VALUES ('nucleos', 'learn the rule', 'completed', 'real',
@@ -2175,8 +2176,9 @@ mod tests {
     }
 
     /// Working memory reaches a node only through its briefing, never through recall.
-    #[sqlx::test(migrations = "./migrations")]
-    async fn recall_does_not_answer_with_the_working_layer(pool: SqlitePool) {
+    #[tokio::test]
+    async fn recall_does_not_answer_with_the_working_layer() {
+        let pool = crate::testdb::fresh_shared_pool().await;
         let job_id: i64 = sqlx::query_scalar(
             "INSERT INTO jobs
                (project_id, project_root, status, max_items, gate_retries, created_at)
@@ -2285,10 +2287,9 @@ mod tests {
     /// `RUN_ID_HEADER`; asking the model is offering it a way to get it wrong, and this same house already
     /// refuses that for any id the daemon already holds: the only defence left would be the model not
     /// trying, which is a hope rather than a fence.
-    #[sqlx::test(migrations = "./migrations")]
-    async fn a_run_with_a_project_declares_in_that_projects_scope_and_never_machine_wide(
-        pool: SqlitePool,
-    ) {
+    #[tokio::test]
+    async fn a_run_with_a_project_declares_in_that_projects_scope_and_never_machine_wide() {
+        let pool = crate::testdb::fresh_shared_pool().await;
         let run_id: i64 = sqlx::query_scalar(
             "INSERT INTO runs (project_id, prompt, status, mode, created_at)
              VALUES ('nucleos', 'learn the rule', 'completed', 'real',
@@ -2314,8 +2315,9 @@ mod tests {
     }
 
     /// 109 of 384 runs have no `project_id` (59 assistant, 38 real, 7 council, 3 shadow, 2 email_triage).
-    #[sqlx::test(migrations = "./migrations")]
-    async fn a_run_with_no_project_declares_machine_wide_and_waits(pool: SqlitePool) {
+    #[tokio::test]
+    async fn a_run_with_no_project_declares_machine_wide_and_waits() {
+        let pool = crate::testdb::fresh_shared_pool().await;
         let run_id: i64 = sqlx::query_scalar(
             "INSERT INTO runs (prompt, status, mode, created_at)
              VALUES ('learn the rule', 'completed', 'real', '2026-09-21T00:00:00Z')
@@ -2347,8 +2349,9 @@ mod tests {
 
     /// A chat is neither of the two cases above, which is why this is its own test: an earlier draft named
     /// the chat as the important door and then wrote the rules only for runs with and without a `run_id`.
-    #[sqlx::test(migrations = "./migrations")]
-    async fn a_chat_declares_machine_wide_and_waits(pool: SqlitePool) {
+    #[tokio::test]
+    async fn a_chat_declares_machine_wide_and_waits() {
+        let pool = crate::testdb::fresh_shared_pool().await;
         sqlx::query(
             "INSERT INTO chats (chat_id, brain, created_at)
              VALUES ('scope-chat', 'cloud', '2026-09-21T00:00:00Z')",

@@ -504,17 +504,7 @@ mod tests {
     }
 
     async fn db() -> SqlitePool {
-        let db = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                sqlx::sqlite::SqliteConnectOptions::new()
-                    .filename(":memory:")
-                    .create_if_missing(true),
-            )
-            .await
-            .unwrap();
-        crate::storage::MIGRATOR.run(&db).await.unwrap();
-        db
+        crate::testdb::fresh_pool().await
     }
 
     #[test]

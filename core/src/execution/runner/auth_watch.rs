@@ -538,16 +538,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_mid_session_limit_marks_the_account_and_persists_it() {
-        let db = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                sqlx::sqlite::SqliteConnectOptions::new()
-                    .filename(":memory:")
-                    .create_if_missing(true),
-            )
-            .await
-            .unwrap();
-        crate::storage::MIGRATOR.run(&db).await.unwrap();
+        let db = crate::testdb::fresh_pool().await;
         let id = crate::accounts::AccountId("claude:authwatch".into());
         let reset = chrono::Utc::now() + chrono::Duration::hours(2);
         mark_account_limited(&db, crate::engines::CLAUDE, id.as_str(), Some(reset)).await;

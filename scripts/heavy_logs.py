@@ -92,7 +92,41 @@ def rotate_if_needed(path: Path, cap: int | None = None, keep: int = KEEP) -> bo
             pass
 
 
+def _append_whole_nt(path: Path, data: bytes) -> bool:
+    """Windows has no atomic O_APPEND (the CRT seeks, then writes, so two writers overwrite each
+    other). A handle with FILE_APPEND_DATA only is positioned at the end by the kernel on every
+    write. False on any failure, and the caller falls back to os.write."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+            wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+        k32.CreateFileW.restype = ctypes.c_void_p
+        k32.WriteFile.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+        k32.WriteFile.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = wintypes.BOOL
+        # FILE_APPEND_DATA, share read|write|delete, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL
+        h = k32.CreateFileW(str(path), 0x4, 0x7, None, 4, 0x80, None)
+        if h is None or h == ctypes.c_void_p(-1).value:
+            return False
+        try:
+            written = wintypes.DWORD(0)
+            return bool(k32.WriteFile(h, data, len(data), ctypes.byref(written), None))
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return False
+
+
 def _plain_append(path: Path, data: bytes) -> None:
+    if os.name == "nt" and _append_whole_nt(path, data):
+        return
     fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0),
                  0o666)
     try:
@@ -104,7 +138,7 @@ def _plain_append(path: Path, data: bytes) -> None:
 def append_rotating(path: Path, data: bytes, writer=None, cap: int | None = None,
                     keep: int = KEEP) -> None:
     """Rotate if oversize, then append `data` (whole lines) in one write. `writer(path, data)`
-    may return False to fall back to a plain O_APPEND write. Raises only the write's own error."""
+    may return False to fall back to the default append. Raises only the write's own error."""
     path = Path(path)
     rotate_if_needed(path, cap, keep)
     if writer is not None and writer(path, data):

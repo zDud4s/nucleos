@@ -1531,11 +1531,28 @@ if [ "$target" = hooks ] || [ "$target" = all ]; then
     run "repo: begin guard" . "$py" scripts/test_begin_invariants.py
     run "repo: db health" . "$py" -m unittest discover -s scripts/db_health_tests -p 'test_*.py'
     run "db: measure" . "$py" scripts/tests/test_db_measure.py
+    run "hooks: ask_daemon wait cap" . "$py" core/hooks/test_ask_daemon_nowaitmax.py
+    run "hooks: claims context" . "$py" core/hooks/tests/test_claims_context.py
+    run "hooks: push permission" . "$py" core/hooks/tests/test_push_permission.py
+    run "hooks: node gate routes" . "$py" -m pytest -q -p no:cacheprovider core/hooks/tests/test_node_gate_routes.py
+    run "git: commit-msg" . "$py" scripts/test-commit-msg.py
+    run "git: precommit hook" . "$py" scripts/tests/test_precommit_hook.py
+    run "repo: module map check" . "$py" scripts/tests/test_module_map_check.py
+    run "repo: decision watch" . "$py" scripts/tests/test_decision_watch.py
+    run "gates: wiring inline" . "$py" scripts/tests/test_gates_wiring_inline.py
+    run "gates: comment-only diff" . "$py" scripts/test_comment_only_diff.py
+    # A test file nothing runs asserts nothing: this fails on a tracked one that no gate reaches.
+    run "repo: tests wired tests" . "$py" scripts/test-tests-wired.py
+    run "repo: tests wired" . "$py" scripts/check_tests_wired.py
     # The scripts of the bundled `nucleos-dev` workflow, which the daemon packages and every
     # project's controller runs from its library copy. Their tests used to run only from a
     # catalog outside the tree, which a fresh clone does not have.
     for bundle_test in core/assets/nucleos-dev/scripts/test_*.py; do
-      run "workflow: $(basename "$bundle_test" .py)" . "$py" "$bundle_test"
+      case "${bundle_test##*/}" in
+        # Bare test functions with no runner of their own: run as scripts they assert nothing.
+        test_tree_plan.py|test_tree_packet.py) run "workflow: $(basename "$bundle_test" .py)" . "$py" -m pytest -q -p no:cacheprovider "$bundle_test" ;;
+        *) run "workflow: $(basename "$bundle_test" .py)" . "$py" "$bundle_test" ;;
+      esac
     done
     # The route index freshness gate: self-test plus the real http.rs vs. index comparison.
     run "workflow: route index" . "$py" scripts/test-route-index-gate.py
@@ -1631,6 +1648,8 @@ if [ "$target" = broker ]; then
     # test-gate-seed.py (hooks: "gates: warm seed"), outside the discovery above, so a change to
     # heavy_cache.py alone still runs them here.
     NUCLEOS_HEAVY_LOCAL=1 NUCLEOS_DEV_ANOMALIES=0 run "broker: red verdict" . "$py" scripts/test-gate-seed.py RedVerdictTests
+    NUCLEOS_HEAVY_LOCAL=1 NUCLEOS_DEV_ANOMALIES=0 run "broker: heavy logs" . "$py" scripts/tests/test_heavy_logs.py
+    NUCLEOS_HEAVY_LOCAL=1 NUCLEOS_DEV_ANOMALIES=0 run "broker: heavy loadtest" . "$py" scripts/tests/test_heavy_loadtest.py
   fi
 fi
 

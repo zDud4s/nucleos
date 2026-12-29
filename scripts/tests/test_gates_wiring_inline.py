@@ -72,8 +72,13 @@ class WiringInline(unittest.TestCase):
         self.assertTrue(got[1][1].startswith("cargo test"))
 
     def test_no_fail_fast_still_applies(self):
-        got = steps("nextest", NUCLEOS_GATE_NO_FAIL_FAST="1")
-        self.assertIn("--no-fail-fast", got[0][1])
+        for env, flag in (
+            ({}, "--max-fail=1"),
+            ({"NUCLEOS_GATE_NO_FAIL_FAST": "1"}, "--max-fail=50"),
+            ({"NUCLEOS_GATE_NO_FAIL_FAST": "1", "NUCLEOS_GATE_MAX_FAIL": "all"}, "--no-fail-fast"),
+        ):
+            with self.subTest(env=env):
+                self.assertIn(flag, steps("nextest", **env)[0][1].split())
 
 
 if __name__ == "__main__":

@@ -75,8 +75,12 @@ REFUSED = [
     "fix(core): parser\n\ntoken ghp_" + "a" * 36,
     "fix(core): parser\n\n-----BEGIN RSA PRIVATE KEY-----",
 ]
-# Refused only when the matching pref is set.
-PREF_ATTR = ["Co-Authored-By: someone", "fix(core): ok\n\nCo-Authored-By: someone"]
+# Refused only when the matching pref is set. Each passes the structural rules, so the pref is
+# the only thing that can refuse it.
+PREF_ATTR = [
+    "fix(core): parser edge case\n\nCo-Authored-By: someone",
+    "fix(core): parser edge case\n\nco-authored-by: someone",
+]
 PREF_LANG = [
     "fix(core): correção do parser",
     "fix(core): parser edge case\n\nAgora não falha",

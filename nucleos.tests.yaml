@@ -210,6 +210,7 @@ tests:
       - scripts/install-hooks.sh
       - scripts/test-post-checkout.py
       - scripts/test-commit-msg.py
+      - scripts/commit_prefs.py
       - scripts/test-reference-transaction.py
       - scripts/migrate-ai-layout.py
       - scripts/test-migrate-ai-layout.py
@@ -247,7 +248,6 @@ tests:
       - scripts/tests/test_precommit_hook.py
       - scripts/decision_watch.py
       - scripts/tests/test_decision_watch.py
-      - scripts/commit_prefs.py
       reads:
       - core/
       - sidecars/
@@ -290,6 +290,7 @@ tests:
       - scripts/install-hooks.sh
       - scripts/test-post-checkout.py
       - scripts/test-commit-msg.py
+      - scripts/commit_prefs.py
       - scripts/test-reference-transaction.py
       - scripts/migrate-ai-layout.py
       - scripts/test-migrate-ai-layout.py
@@ -327,7 +328,6 @@ tests:
       - scripts/tests/test_precommit_hook.py
       - scripts/decision_watch.py
       - scripts/tests/test_decision_watch.py
-      - scripts/commit_prefs.py
       command: bash scripts/gates.sh hooks
     broker:
       paths:
@@ -388,6 +388,15 @@ tests:
       - scripts/gates.sh
       command: bash scripts/gates.sh broker
       sweep: false
+    tests-wired:
+      paths:
+      - scripts/check_tests_wired.py
+      - scripts/test-tests-wired.py
+      reads:
+      - scripts/
+      - core/
+      - nucleos.tests.yaml
+      command: bash scripts/gates.sh hooks
     migration-checksums:
       paths:
       - scripts/migration_checksums.txt

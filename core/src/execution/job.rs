@@ -1212,26 +1212,46 @@ mod tests {
     /// `EVERY_ITEM_STATE` covers the enum.
     #[test]
     fn every_item_state_covers_the_enum() {
-        for state in EVERY_ITEM_STATE {
-            let _: () = match state {
-                ItemState::Pending
-                | ItemState::Running
-                | ItemState::Implemented
-                | ItemState::Passed
-                | ItemState::Failed
-                | ItemState::Cancelled
-                | ItemState::GateFailed
-                | ItemState::GateRetriable
-                | ItemState::GateErrored
-                | ItemState::Skipped
-                | ItemState::Merging
-                | ItemState::Conflicted
-                | ItemState::Reverted
-                | ItemState::RevertFailed
-                | ItemState::Orphaned
-                | ItemState::Superseded => (),
-            };
+        // One list builds both the wildcard-free match and the variants to look for, so a new
+        // variant does not compile until it is named here, and then fails below unless the array
+        // has it too.
+        macro_rules! variants {
+            ($($variant:ident),+ $(,)?) => {{
+                let _: fn(ItemState) = |state| match state {
+                    $(ItemState::$variant => ()),+
+                };
+                [$(ItemState::$variant),+]
+            }};
         }
+        let variants = variants![
+            Pending,
+            Running,
+            Implemented,
+            Passed,
+            Failed,
+            Cancelled,
+            GateFailed,
+            GateRetriable,
+            GateErrored,
+            Skipped,
+            Merging,
+            Conflicted,
+            Reverted,
+            RevertFailed,
+            Orphaned,
+            Superseded,
+        ];
+        for variant in variants {
+            assert!(
+                EVERY_ITEM_STATE.contains(&variant),
+                "{variant:?} is missing from EVERY_ITEM_STATE"
+            );
+        }
+        assert_eq!(
+            EVERY_ITEM_STATE.len(),
+            variants.len(),
+            "EVERY_ITEM_STATE repeats a variant"
+        );
     }
 
     /// `LIVE_ITEM_STATUSES` is exactly the set of stored statuses that mean an item may still run.

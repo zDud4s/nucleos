@@ -1182,7 +1182,6 @@ mod tests {
     use crate::verify::runs::{PRIORITY_AUTONOMOUS, PRIORITY_FIX_REGATE, PRIORITY_INTERACTIVE};
     use axum::Json;
     use axum::extract::{Extension, State};
-    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
     /// Long enough for a `git --version` unit, or a master proof (a fresh probe worktree plus its
     /// units), on a loaded machine; short enough to bound a test. Only a failing test waits it out.
@@ -1191,17 +1190,7 @@ mod tests {
     const WAIT_CAP: Duration = Duration::from_secs(300);
 
     async fn test_pool() -> SqlitePool {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(":memory:")
-                    .create_if_missing(true),
-            )
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        pool
+        crate::testdb::fresh_pool().await
     }
 
     /// Runs git in `dir`, asserts it succeeded, and returns its trimmed stdout.

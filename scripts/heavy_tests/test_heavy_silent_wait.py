@@ -196,17 +196,23 @@ class TwoLineTests(Base):
     def test_a_real_waiter_prints_one_queued_and_one_admitted_line(self) -> None:
         held = self.plant_holder()
         env = clean_env(str(self.state), NUCLEOS_HEAVY_CAPACITY="1", NUCLEOS_HEAVY_POLL_S="0.1")
-        p = subprocess.Popen(
-            [sys.executable, str(HEAVY), "--kind", "node", "--", sys.executable, "-c", "pass"],
-            env=env, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        log = Path(self.tmp) / "waiter.err"  # a file, so the test can read it while the waiter runs
+        with log.open("w", encoding="utf-8") as sink:
+            p = subprocess.Popen(
+                [sys.executable, str(HEAVY), "--kind", "node", "--", sys.executable, "-c", "pass"],
+                env=env, cwd=str(ROOT), stdout=subprocess.DEVNULL, stderr=sink, text=True)
+        self.addCleanup(p.wait)
         self.addCleanup(p.kill)
-        queue = self.state / "queue"
-        deadline = time.time() + 30
-        while not (queue.is_dir() and any(queue.iterdir())) and time.time() < deadline:
+        # The queue entry is written before the line, so only the line proves the waiter has waited:
+        # releasing on the entry alone lets a loaded machine admit it without ever saying "queued".
+        deadline = time.time() + 60
+        while ("heavy: queued" not in log.read_text(encoding="utf-8", errors="replace")
+               and p.poll() is None and time.time() < deadline):
             time.sleep(0.05)
-        time.sleep(1.0)
+        time.sleep(1.0)  # several more polls: a repeated line would show up
         held.unlink()
-        _, err = p.communicate(timeout=60)
+        p.wait(timeout=60)
+        err = log.read_text(encoding="utf-8", errors="replace")
         self.assertEqual(p.returncode, 0, err)
         self.assertEqual(err.count("heavy: queued"), 1, err)
         self.assertEqual(err.count("heavy: admitted"), 1, err)

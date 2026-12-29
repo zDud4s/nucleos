@@ -831,12 +831,26 @@ mod tests {
     }
 
     #[test]
-    fn the_profile_is_the_same_whatever_engine_the_domains_came_from() {
-        // The scope carries domains, not an engine: the same scope gives the same profile.
-        assert_eq!(
-            profile_for(&scope(RunMode::Real)),
-            profile_for(&scope(RunMode::Real))
-        );
+    fn the_profile_differs_only_in_egress_whatever_engine_the_domains_came_from() {
+        // The scope carries domains, not an engine: each engine's domains pass through as they
+        // are, and nothing else of the profile moves with them.
+        let baseline = profile_for(&scope(RunMode::Real));
+        for domains in [
+            &["api.anthropic.com"][..],
+            &["api.openai.com", "chatgpt.com"][..],
+            &["generativelanguage.googleapis.com"][..],
+        ] {
+            let mut s = scope(RunMode::Real);
+            s.api_domains = domains.iter().map(|d| (*d).to_owned()).collect();
+            let expected = s.api_domains.clone();
+
+            let profile = profile_for(&s);
+
+            assert_eq!(profile.egress, Egress::Allow(expected));
+            assert_eq!(profile.writable, baseline.writable, "{domains:?}");
+            assert_eq!(profile.readable, baseline.readable, "{domains:?}");
+            assert_eq!(profile.env, baseline.env, "{domains:?}");
+        }
     }
 
     #[test]
