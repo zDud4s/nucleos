@@ -114,6 +114,16 @@ subscriber: it reads through `read_since`, keeps its own position with `cursor`,
 only after handling the event (at-least-once, so the action must be idempotent). Adding an action
 does not touch the trigger. The full contract is the rustdoc of `src/decision_events/mod.rs`.
 
+## Model choice has one owner
+
+The daemon decides which model an agent runs on, in this order; the first that answers wins:
+
+launch override / RoleMap > pin > floor > router (apply / A-B) > nucleos-models settings > default
+
+The full rule is the rustdoc of `models::route_advice::resolve`. A launch or continuation that builds
+a `RouteQuery` takes its model from `route_advice::launch_model` (floor and retry escalation), never
+from `model_for_stage` on its own, and every continuation insert carries `runs.route_failed`.
+
 ## Constraints
 
 - **This crate is the ONLY writer of SQLite.** Sidecars never open the DB file — they talk to the local HTTP API.

@@ -79,9 +79,8 @@ pub(super) struct AgentOutcomeRequest {
     agent_type: Option<String>,
     #[serde(default)]
     error: bool,
-    // No price helper is reachable from here, so the cost stays NULL (the report ignores such rows).
+    // The subagent's own transcript: where its model and cost are read from.
     #[serde(default)]
-    #[allow(dead_code)]
     transcript_path: Option<String>,
 }
 
@@ -95,13 +94,15 @@ pub(super) async fn agent_outcome(
     } else {
         crate::models::agent_spawns::SpawnOutcome::Ok
     };
+    let spent =
+        crate::models::agent_spawns::spent_by(body.transcript_path, body.agent_id.clone()).await;
     let recorded = crate::models::agent_spawns::record_outcome(
         &state.pool,
         &body.session_id,
         body.agent_id.as_deref(),
         body.agent_type.as_deref(),
         outcome,
-        None,
+        &spent,
     )
     .await;
     Json(serde_json::json!({ "recorded": recorded }))

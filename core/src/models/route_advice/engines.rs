@@ -255,9 +255,18 @@ pub(super) fn engines_without_headroom_now() -> Vec<String> {
     crate::accounts::inter::engines_without_headroom(&view, &weights, chrono::Utc::now())
 }
 
+/// The Claude tiers the router serves, as globs over its model ids. The catalogue names aliases
+/// (`opus`) or other versions (`claude-opus-5`), neither of which fnmatches `claude-opus-5-5`.
+const CLAUDE_TIER_GLOBS: [&str; 4] = [
+    "claude-opus-*",
+    "claude-sonnet-*",
+    "claude-haiku-*",
+    "claude-fable-*",
+];
+
 /// The globs a runner's routed runs may use: the router file's own list for it when it names one,
 /// else every cloud model the daemon's catalogue offers that runner, plus the model it launches by
-/// default.
+/// default, and for Claude the tier families of [`CLAUDE_TIER_GLOBS`].
 pub fn allowed_models(
     models: &crate::config::ModelsConfig,
     config: &RouterConfig,
@@ -293,6 +302,9 @@ pub fn allowed_models(
     // An engine with no default model offers none: an empty id is never a model.
     if !own.is_empty() && !allowed.contains(&own) {
         allowed.push(own);
+    }
+    if kind == RunnerKind::Claude {
+        allowed.extend(CLAUDE_TIER_GLOBS.map(str::to_owned));
     }
     allowed
 }
@@ -445,6 +457,20 @@ mod tests {
         let models = crate::config::ModelsConfig::default();
         let allowed = allowed_models(&models, &RouterConfig::off(), RunnerKind::for_test("zed"));
         assert!(allowed.iter().all(|id| !id.is_empty()), "{allowed:?}");
+    }
+
+    #[test]
+    fn the_claude_shortlist_admits_the_router_tier_ids() {
+        let models = crate::config::ModelsConfig::default();
+        let allowed = allowed_models(&models, &RouterConfig::off(), RunnerKind::Claude);
+        for id in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"] {
+            assert!(
+                allowed
+                    .iter()
+                    .any(|glob| super::super::glob_match(glob, id)),
+                "{id} matches none of {allowed:?}"
+            );
+        }
     }
 
     #[test]

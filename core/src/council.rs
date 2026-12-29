@@ -943,8 +943,8 @@ mod tests {
         panic!("the council never settled");
     }
 
-    /// Every routed seat reports its outcome once, against its own decision: an answering seat is
-    /// `pass`, a seat that failed is `error`, and no decision is reported twice.
+    /// A routed seat that failed reports `error` against its own decision, once. A seat that
+    /// answered reports nothing: no gate judged the answer.
     #[tokio::test]
     async fn each_routed_seat_reports_its_outcome_once_to_the_router() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1022,14 +1022,13 @@ mod tests {
         let id = start(&state, "why?", None).await.unwrap();
         assert_eq!(settled(&state, &id).await.status, STATUS_DONE);
 
-        // Wait for the expected reports (hang guard), then a short silence for any extra one.
+        // Wait for the failed seat's report (hang guard), then a short silence for any extra one.
         let routed = asked.load(Ordering::SeqCst);
         let mut reports = Vec::new();
-        while reports.len() < routed {
-            match tokio::time::timeout(std::time::Duration::from_secs(60), received.recv()).await {
-                Ok(Some(report)) => reports.push(report),
-                _ => break,
-            }
+        if let Ok(Some(report)) =
+            tokio::time::timeout(std::time::Duration::from_secs(60), received.recv()).await
+        {
+            reports.push(report);
         }
         while let Ok(Some(report)) =
             tokio::time::timeout(std::time::Duration::from_millis(300), received.recv()).await
@@ -1037,25 +1036,8 @@ mod tests {
             reports.push(report);
         }
         assert!(routed > 0, "no seat was routed");
-        assert_eq!(
-            reports.len(),
-            routed,
-            "one report per decision: {reports:?}"
-        );
-        let ids: std::collections::BTreeSet<&str> =
-            reports.iter().map(|(id, _)| id.as_str()).collect();
-        assert_eq!(ids.len(), reports.len(), "a decision was reported twice");
-        let errors = reports
-            .iter()
-            .filter(|(_, status)| status == "error")
-            .count();
-        assert_eq!(errors, 1, "{reports:?}");
-        assert!(
-            reports
-                .iter()
-                .all(|(_, status)| status == "pass" || status == "error"),
-            "{reports:?}"
-        );
+        assert_eq!(reports.len(), 1, "only the failed seat: {reports:?}");
+        assert_eq!(reports[0].1, "error", "{reports:?}");
         // Every launch of every phase — answers, critiques and the chairman — went through the one
         // routed seat-launch helper: the router was asked once per request the runner saw.
         let launched = runner.seen.lock().unwrap().len();
@@ -4891,10 +4873,10 @@ mod tests {
     }
 
     /// The multi-round counterpart of `each_routed_seat_reports_its_outcome_once_to_the_router`:
-    /// the revise phase and the second critique go through the same routed launch, and each
-    /// decision is reported exactly once.
+    /// the revise phase and the second critique go through the same routed launch, and seats that
+    /// all answered report nothing.
     #[tokio::test]
-    async fn driver_every_phase_of_a_multi_round_council_is_routed_and_reported_once() {
+    async fn driver_every_phase_of_a_multi_round_council_is_routed_and_reports_no_pass() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let runner = std::sync::Arc::new(ScriptedRunner::default());
         *runner.stage1.lock().unwrap() = three_originals();
@@ -4969,33 +4951,12 @@ mod tests {
         assert_eq!(row.status, STATUS_DONE, "{:?}", row.error);
         assert_eq!(row.rounds_run, 2);
 
-        // Wait for the expected reports (hang guard), then a short silence for any extra one.
+        // A short silence for a report that should not come.
         let routed = asked.load(Ordering::SeqCst);
-        let mut reports = Vec::new();
-        while reports.len() < routed {
-            match tokio::time::timeout(std::time::Duration::from_secs(60), received.recv()).await {
-                Ok(Some(report)) => reports.push(report),
-                _ => break,
-            }
-        }
-        while let Ok(Some(report)) =
-            tokio::time::timeout(std::time::Duration::from_millis(300), received.recv()).await
-        {
-            reports.push(report);
-        }
         assert!(routed > 3, "only the answers were routed: {routed}");
-        assert_eq!(
-            reports.len(),
-            routed,
-            "one report per decision: {reports:?}"
-        );
-        let ids: std::collections::BTreeSet<&str> =
-            reports.iter().map(|(id, _)| id.as_str()).collect();
-        assert_eq!(ids.len(), reports.len(), "a decision was reported twice");
-        assert!(
-            reports.iter().all(|(_, status)| status == "pass"),
-            "{reports:?}"
-        );
+        let report =
+            tokio::time::timeout(std::time::Duration::from_millis(500), received.recv()).await;
+        assert!(report.is_err(), "{report:?}");
         // Every launch — answers, both critiques, the revisions, the chairman — went through the
         // router: 3 + 3 + 3 + 3 + 1.
         let launched = runner.seen.lock().unwrap().len();

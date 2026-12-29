@@ -32,6 +32,12 @@ pub fn node_resume_supported(engine: &str) -> bool {
     engine == crate::engines::CLAUDE || engine == CODEX
 }
 
+/// Whether the engine's models sit on the tier ladder a retry climbs (haiku, sonnet, opus). Only
+/// the default engine's do; no other engine's launch is ever raised to one of them.
+pub fn models_are_ranked(engine: &str) -> bool {
+    engine == crate::engines::CLAUDE
+}
+
 /// The sandbox mode that makes the engine's run read-only, or `None` when it has no such mode of
 /// its own (its read-only phases rely on the daemon gate's phase walls alone).
 pub fn read_only_sandbox(engine: &str) -> Option<&'static str> {

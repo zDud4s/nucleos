@@ -38,6 +38,11 @@ pub struct ModelsConfig {
     #[serde(default, deserialize_with = "deserialize_optional_model")]
     #[schemars(extend("x-widget" = "model-picker"))]
     pub review_model: Option<String>,
+    /// The lowest model a plan or review step runs on: an unset `plan_model` / `review_model`
+    /// takes it, and the router cannot route those steps below it. Unset means `opus`.
+    #[serde(default, deserialize_with = "deserialize_optional_model")]
+    #[schemars(extend("x-widget" = "model-picker"))]
+    pub critical_floor_model: Option<String>,
     /// Where the queue's conflict resolution runs (`resolver.rs`), on the same absent-means-unrouted
     /// posture as `plan_model`: absent keeps it on `claude_model`.
     #[serde(default, deserialize_with = "deserialize_optional_model")]
@@ -1006,6 +1011,7 @@ impl Default for ModelsConfig {
             primary_runner: None,
             plan_model: None,
             review_model: None,
+            critical_floor_model: None,
             resolve_model: None,
             resolve_effort: None,
             local_assistant_model: None,

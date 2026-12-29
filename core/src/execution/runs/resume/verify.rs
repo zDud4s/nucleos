@@ -158,6 +158,26 @@ pub async fn resume_for_verify(
         crate::execution::runner::ToolPolicy::Unrestricted,
         Some(std::path::Path::new(&wt_path)),
     );
+    // The same session continuing, so it is routed as a resume (`codex exec resume` for a Codex
+    // origin): only the runner that holds the session is eligible and the advice is recorded.
+    let route = Some(crate::models::route_advice::RouteQuery {
+        task: prompt_for_route,
+        stage: None,
+        item: None,
+        resume: true,
+        restrict_runners: None,
+        pin: None,
+        judged_later: false,
+        effort: None,
+        codex_profile: None,
+    });
+    let model = crate::models::route_advice::launch_model(
+        &state.pool,
+        wake,
+        state.runner.as_ref(),
+        route.as_ref(),
+    )
+    .await;
     spawn_run(
         state,
         state.runner.clone(),
@@ -191,21 +211,9 @@ pub async fn resume_for_verify(
         run_timeout_for_mode(state.run_timeout, "worktree"),
         progress_timeout_for_mode(state.progress_timeout, "worktree"),
         governed_by_classifier,
-        state.runner.model_for_stage(None),
+        model,
         None,
-        // The same session continuing, so it is routed as a resume (`codex exec resume` for a Codex
-        // origin): only the runner that holds the session is eligible and the advice is recorded.
-        Some(crate::models::route_advice::RouteQuery {
-            task: prompt_for_route,
-            stage: None,
-            item: None,
-            resume: true,
-            restrict_runners: None,
-            pin: None,
-            judged_later: false,
-            effort: None,
-            codex_profile: None,
-        }),
+        route,
         None,
         max_turns,
     );

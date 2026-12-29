@@ -4997,7 +4997,7 @@ mod tests {
     }
 
     /// A landed item tells the router how its seat went, against the decision on its run's row:
-    /// filed is `pass`, failed is `fail`, and an item launched unrouted reports nothing.
+    /// filed reports nothing, failed is `fail`, and an item launched unrouted reports nothing.
     #[tokio::test]
     async fn a_landed_item_reports_its_seats_outcome_to_the_router() {
         let (mut state, _root) = state_with_root().await;
@@ -5065,9 +5065,9 @@ mod tests {
         // A second pass finds nothing still running, so nothing is reported twice.
         ingest_landed_items(&state, &run).await.unwrap();
 
-        // The two expected reports (hang guard), then a short silence for any extra one.
+        // The one expected report (hang guard), then a short silence for any extra one.
         let mut reports = Vec::new();
-        while reports.len() < 2 {
+        while reports.is_empty() {
             match tokio::time::timeout(std::time::Duration::from_secs(60), received.recv()).await {
                 Ok(Some(report)) => reports.push(report),
                 _ => break,
@@ -5081,13 +5081,11 @@ mod tests {
         reports.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(
             reports,
-            vec![
-                ("rt_done".to_owned(), serde_json::json!({"status": "pass"})),
-                (
-                    "rt_failed".to_owned(),
-                    serde_json::json!({"status": "fail"})
-                ),
-            ]
+            // The completed item (`rt_done`) reports nothing: no gate verified it.
+            vec![(
+                "rt_failed".to_owned(),
+                serde_json::json!({"status": "fail"})
+            )]
         );
     }
 

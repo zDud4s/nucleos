@@ -21,6 +21,9 @@ pub struct RouterDoc {
     pub models: BTreeMap<String, Vec<String>>,
     /// Surface name (`runs`, `team`, `council`, `recruit`, `agents`) to mode.
     pub surfaces: BTreeMap<String, String>,
+    /// A/B switch of the `runs` surface, 0.0 to 1.0: the share of eligible runs that launch on the advice,
+    /// the rest staying on the default. 0 is no A/B.
+    pub ab_fraction: f64,
 }
 
 impl Default for RouterDoc {
@@ -33,6 +36,7 @@ impl Default for RouterDoc {
             runners: Vec::new(),
             models: BTreeMap::new(),
             surfaces: BTreeMap::new(),
+            ab_fraction: 0.0,
         }
     }
 }
@@ -47,6 +51,12 @@ impl RouterDoc {
             return Err(format!(
                 "router url {} is not on this machine; only loopback is allowed",
                 self.url
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.ab_fraction) {
+            return Err(format!(
+                "router ab_fraction {} is outside 0.0..=1.0",
+                self.ab_fraction
             ));
         }
         let mut surfaces = BTreeMap::new();
@@ -66,6 +76,7 @@ impl RouterDoc {
             runners: self.runners.clone(),
             models: self.models.clone(),
             surfaces,
+            ab_fraction: self.ab_fraction,
         })
     }
 
@@ -82,6 +93,7 @@ impl RouterDoc {
                 .iter()
                 .map(|(name, mode)| ((*name).to_owned(), mode.as_str().to_owned()))
                 .collect(),
+            ab_fraction: config.ab_fraction,
         }
     }
 }
@@ -101,6 +113,7 @@ mod tests {
             runners: vec!["codex".to_owned()],
             models: BTreeMap::from([("claude".to_owned(), vec!["opus*".to_owned()])]),
             surfaces: BTreeMap::from([("runs".to_owned(), "apply".to_owned())]),
+            ab_fraction: 0.0,
         }
     }
 
@@ -139,6 +152,24 @@ mod tests {
         assert_eq!(doc.timeout_ms, 100);
         assert_eq!(doc.surfaces.get("runs").map(String::as_str), Some("apply"));
         assert_eq!(doc.to_config(), Ok(config));
+    }
+
+    #[test]
+    fn an_ab_fraction_outside_zero_to_one_is_refused() {
+        assert_eq!(RouterDoc::default().ab_fraction, 0.0);
+        for ab_fraction in [-0.1, 1.5, f64::NAN] {
+            let doc = RouterDoc {
+                ab_fraction,
+                ..RouterDoc::default()
+            };
+            assert!(doc.to_config().unwrap_err().contains("ab_fraction"));
+        }
+        let half = RouterDoc {
+            ab_fraction: 0.5,
+            ..shadow_doc()
+        };
+        let config = half.to_config().unwrap();
+        assert_eq!(RouterDoc::from_config(&config).ab_fraction, 0.5);
     }
 
     #[test]

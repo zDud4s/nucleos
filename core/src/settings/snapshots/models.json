@@ -148,6 +148,15 @@
       "type": "string",
       "x-widget": "model-picker"
     },
+    "critical_floor_model": {
+      "default": null,
+      "description": "The lowest model a plan or review step runs on: an unset `plan_model` / `review_model`\ntakes it, and the router cannot route those steps below it. Unset means `opus`.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-widget": "model-picker"
+    },
     "embedding_model": {
       "default": "qwen3-embedding:0.6b",
       "description": "The Ollama model that embeds knowledge rows. Embeddings are always local:\nno text of a project leaves the machine for this.",

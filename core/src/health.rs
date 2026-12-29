@@ -1382,6 +1382,7 @@ mod tests {
             runners: Vec::new(),
             models: std::collections::BTreeMap::new(),
             surfaces: std::collections::BTreeMap::new(),
+            ab_fraction: 0.0,
         }
     }
 

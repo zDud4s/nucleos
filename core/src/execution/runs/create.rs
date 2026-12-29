@@ -492,6 +492,13 @@ async fn create_run_with_policy(
     let item = provisioning.as_ref().and_then(Provisioning::item);
     let correction = provisioning.as_ref().and_then(Provisioning::correction);
     let tree = provisioning.as_ref().and_then(Provisioning::tree);
+    // A requested phase wins; otherwise a run whose stage is already known records it.
+    let phase = phase.or_else(|| {
+        node.map(|node| node.stage.as_str())
+            .or(item.map(|item| item.stage.as_str()))
+            .or(resolution.map(|_| crate::execution::runner::RESOLVE_STAGE))
+            .map(crate::role_policy::recorded_phase)
+    });
     // The house rule, asked once: everything but a job node brings a checkout of its own, and
     // therefore claims a slot, records a row and is charged disk for it.
     let owns_a_tree = provisioning.as_ref().is_none_or(Provisioning::owns_a_tree);
@@ -992,8 +999,8 @@ async fn create_run_with_policy(
         )
         .await;
     }
-    // Which configured role this run's model and effort come from: a job node's stage, or the
-    // resolver's own stage name for a conflict resolution. Asked of the runner at spawn below.
+    // Which configured role this run's effort comes from: a job node's stage, or the resolver's own
+    // stage name for a conflict resolution. The model is asked for the route's stage, below.
     let model_stage = node.map(|node| node.stage.as_str()).or(resolution
         .as_ref()
         .map(|_| crate::execution::runner::RESOLVE_STAGE));
@@ -1014,11 +1021,26 @@ async fn create_run_with_policy(
             (None, None) => None,
         };
         let item_context = match item_ref {
-            Some(item_ref) if state.runner.router().is_some() => {
+            Some(item_ref) => {
                 Some(crate::models::route_advice::item_context(&state.pool, item_ref, id).await)
             }
-            _ => None,
+            None => None,
         };
+        // What already failed this work, stamped on the run before it is spawned so the launch
+        // escalates above it, router or not.
+        let mut failed = item_context
+            .as_ref()
+            .map_or_else(Vec::new, |context| context.failed.clone());
+        if let Some(tree) = tree {
+            let carried = crate::models::route_advice::worktree_failures(
+                &state.pool,
+                &tree.worktree_path,
+                id,
+            );
+            failed.extend(carried.await);
+        }
+        crate::models::route_advice::add_failures(&state.pool, id, &failed).await;
+        let item_context = item_context.filter(|_| state.runner.router().is_some());
         Some(crate::models::route_advice::RouteQuery {
             task: prompt.clone(),
             // A resolution names its own stage, so the router knows a merge conflict from an ad-hoc
@@ -1184,6 +1206,15 @@ async fn create_run_with_policy(
     if let Some(root) = cwd.as_deref() {
         crate::resources::caches::apply_project_opt_out(&mut child_env, std::path::Path::new(root));
     }
+    // A launch nothing routes escalates here; a routed one escalates in `route_advice::resolve`.
+    // A pin is never overridden, and a run with no route query (triage) has no history.
+    let model = crate::models::route_advice::launch_model(
+        &state.pool,
+        id,
+        state.runner.as_ref(),
+        route.as_ref(),
+    )
+    .await;
     spawn_run(
         state,
         runner,
@@ -1207,7 +1238,7 @@ async fn create_run_with_policy(
         // A job node's stage is what may be routed elsewhere, and so is a conflict resolution,
         // under the stage name only it carries; every other run names no stage and so stays on the
         // runner's own model and the CLI's own effort.
-        state.runner.model_for_stage(model_stage),
+        model,
         state.runner.effort_for_stage(model_stage),
         route,
         job_mcp,
@@ -1433,13 +1464,14 @@ mod tests {
         .await
         .expect("a node with any stage string starts");
 
-        let (stage, node_job_id): (String, i64) =
-            sqlx::query_as("SELECT stage, job_id FROM runs WHERE id = ?")
+        let (stage, phase, node_job_id): (String, Option<String>, i64) =
+            sqlx::query_as("SELECT stage, phase, job_id FROM runs WHERE id = ?")
                 .bind(run_id)
                 .fetch_one(&state.pool)
                 .await
                 .unwrap();
         assert_eq!(stage, "triage");
+        assert_eq!(phase.as_deref(), Some("triage"));
         assert_eq!(node_job_id, job_id);
     }
 

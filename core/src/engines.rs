@@ -132,10 +132,17 @@ fn local_installed() -> bool {
 
 /// The Claude runner, built from the models file as `main.rs` builds the primary.
 pub fn claude_runner(models: &ModelsConfig) -> Arc<dyn CommandRunner> {
+    let critical = |explicit: &Option<String>| {
+        crate::models::agent_route::stage_model(
+            explicit.as_deref(),
+            &models.claude_model,
+            models.critical_floor_model.as_deref(),
+        )
+    };
     Arc::new(crate::execution::runner::ClaudeCliRunner {
         model: models.claude_model.clone(),
-        plan_model: models.plan_model.clone(),
-        review_model: models.review_model.clone(),
+        plan_model: critical(&models.plan_model),
+        review_model: critical(&models.review_model),
         resolve_model: models.resolve_model.clone(),
         resolve_effort: models.resolve_effort.clone(),
     })

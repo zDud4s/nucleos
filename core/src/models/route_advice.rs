@@ -29,6 +29,7 @@ use serde::Deserialize;
 use sqlx::SqlitePool;
 
 use crate::execution::runner::{CommandRunner, Permission, ToolPolicy};
+use crate::models::agent_route::{hold_route, is_critical_stage};
 use crate::router_client::{RouteAdvice, RouteRequest, RouterClient};
 use crate::speed::Speed;
 
@@ -37,7 +38,11 @@ mod item_context;
 mod probes;
 pub use engines::{Engines, RoutedRunner, allowed_models, front, front_with, installed_engines};
 use engines::{codex_runner, engines_without_headroom_now, resolve_pin};
-pub use item_context::{ItemContext, ItemRef, failed_label, item_context};
+pub use item_context::{
+    ItemContext, ItemRef, add_failures, escalated, failed_label, is_model_failure, item_context,
+    launch_model, record_failure, worktree_failures,
+};
+use item_context::{escalated_launch, floor_of, prior_failures};
 
 /// Where the router listens unless `router.yaml` says otherwise.
 pub const DEFAULT_URL: &str = "http://127.0.0.1:8080";
@@ -169,6 +174,9 @@ pub struct RouterConfig {
     pub models: BTreeMap<String, Vec<String>>,
     /// A surface's own mode, overriding `mode`.
     pub surfaces: BTreeMap<&'static str, Mode>,
+    /// Share of eligible `runs` launches that apply the advice while the rest stay on the default; 0 is
+    /// no A/B (see [`in_advised_arm`]).
+    pub ab_fraction: f64,
 }
 
 impl RouterConfig {
@@ -180,6 +188,7 @@ impl RouterConfig {
             runners: Vec::new(),
             models: BTreeMap::new(),
             surfaces: BTreeMap::new(),
+            ab_fraction: 0.0,
         }
     }
 
@@ -214,6 +223,8 @@ struct RawConfig {
     models: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     surfaces: BTreeMap<String, serde_yaml::Value>,
+    #[serde(default)]
+    ab_fraction: f64,
 }
 
 /// Reads `router.yaml`, which lives under `machine_config::root()` (`~/.nucleos/`). Anything
@@ -282,6 +293,7 @@ pub fn parse_config(text: &str) -> Result<RouterConfig, String> {
         timeout_ms: raw.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
         runners: raw.runners,
         models: raw.models,
+        ab_fraction: raw.ab_fraction,
         surfaces,
     }
     .to_config()
@@ -905,6 +917,27 @@ pub struct Resolved {
 /// returns its inputs untouched and writes nothing: off is today's launch, byte for byte. Otherwise
 /// every path — advice, 400, 422, timeout, an answer outside the set — writes ONE update, so a row
 /// never holds half a decision, and a failed write only warns.
+///
+/// # Who decides the model
+///
+/// The daemon's model choice has one order, strongest first. A new path goes through it, not around
+/// it:
+///
+/// 1. launch override / RoleMap (`tree_job::node_run::launch_route`), and an explicit `plan_model` /
+///    `review_model`, which launches as written even below the floor;
+/// 2. pin (`RouteQuery::pin`): neither floored nor escalated;
+/// 3. floor: plan and review never launch below `critical_floor_model`, and a retry never below a
+///    tier above what already failed (`runs.route_failed`, carried to every continuation);
+/// 4. router, in `apply` mode or the advised arm of the A/B switch (`shadow` and resumes only record
+///    its advice);
+/// 5. the other nucleos-models settings;
+/// 6. the runner's default.
+///
+/// The launcher applies 3, 5 and 6 with [`launch_model`] before this runs. Here a pin wins first,
+/// and whatever the router picks is held to the floor and to the escalation.
+///
+/// Council and team seats and the Agent tool's `agent_decide` pick a model without this function:
+/// they name no plan or review stage, so the floor does not apply to them.
 #[allow(clippy::too_many_arguments)]
 pub async fn resolve(
     pool: &SqlitePool,
@@ -928,6 +961,16 @@ pub async fn resolve(
         &engines_without_headroom_now,
     )
     .await
+}
+
+/// PURE: whether `run_id` falls in the advised arm of the A/B switch. A hash of the id (splitmix64)
+/// rather than a random draw, so the same run answers the same way every time it is asked.
+fn in_advised_arm(run_id: i64, fraction: f64) -> bool {
+    let mut x = (run_id as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    ((x >> 11) as f64 / (1u64 << 53) as f64) < fraction
 }
 
 /// `resolve` with the inter-provider filter's source given, so a test does not depend on the
@@ -998,6 +1041,15 @@ async fn resolve_with(
     } else {
         mode
     };
+    // The A/B switch splits what is left: resumes keep the mode above, and pins never got here. The arm
+    // is recorded as assigned, advice or not, so a silent router cannot drop runs out of one side only.
+    let ab_fraction = router.config.ab_fraction;
+    let arm = (ab_fraction > 0.0 && !shape.resume).then(|| in_advised_arm(run_id, ab_fraction));
+    let mode = match arm {
+        Some(true) => Mode::Apply,
+        Some(false) => Mode::Shadow,
+        None => mode,
+    };
     let eligible = router.eligible(shape);
     // An engine whose provider pool has no account out of risk is held like a braked
     // one, the primary included. Judged now, on every launch, not when the front was built.
@@ -1057,10 +1109,45 @@ async fn resolve_with(
     };
     let mut choice = choose(
         mode,
-        configured,
+        configured.clone(),
         advice.as_ref().map(|(advice, kind)| (advice, *kind)),
         effort_ceiling(speed),
     );
+    // Before the effort hint, which is judged against the model that finally launches.
+    if query.stage.as_deref().is_some_and(is_critical_stage) {
+        let routed_default = &router
+            .available(choice.kind)
+            .unwrap_or(&router.primary)
+            .default_model;
+        let primary_allowed = query
+            .restrict_runners
+            .as_ref()
+            .is_none_or(|only| only.is_empty() || only.contains(&router.primary.kind));
+        let floor = crate::config::models_config_now().critical_floor_model;
+        choice = hold_route(
+            floor.as_deref(),
+            configured,
+            choice,
+            routed_default,
+            primary_allowed,
+        );
+    }
+    // A retry runs above whatever already failed, in shadow as in apply. Before the effort hint,
+    // which is judged against the model that finally launches.
+    let mut failed = prior_failures(pool, run_id).await;
+    if choice.kind == RunnerKind::Claude {
+        let landed = router.available(choice.kind).unwrap_or(&router.primary);
+        let floor = floor_of(query.stage.as_deref());
+        if let Some(raised) = escalated_launch(
+            choice.model.as_deref(),
+            &landed.default_model,
+            floor.as_deref(),
+            &failed,
+            &landed.models,
+        ) {
+            choice.model = Some(raised);
+        }
+    }
     // The node asked for an effort and pinned no engine: the router still chose runner and model, and
     // the effort holds when the model it landed on takes it.
     if let Some(hint) = hint.as_deref()
@@ -1080,12 +1167,18 @@ async fn resolve_with(
         .model
         .clone()
         .unwrap_or_else(|| launched.default_model.clone());
-    let route_failed = (!request.failed.is_empty())
-        .then(|| serde_json::to_string(&request.failed).unwrap_or_default());
+    for label in &request.failed {
+        if !failed.contains(label) {
+            failed.push(label.clone());
+        }
+    }
+    let route_failed =
+        (!failed.is_empty()).then(|| serde_json::to_string(&failed).unwrap_or_default());
     let advised = advice.as_ref().map(|(advice, _)| advice);
     if let Err(error) = sqlx::query(
         "UPDATE runs SET model = ?, effort = ?, runner = ?, route_mode = ?, route_decision_id = ?,
-                         advised_runner = ?, advised_model = ?, advised_effort = ?, route_failed = ?
+                         advised_runner = ?, advised_model = ?, advised_effort = ?, route_failed = ?,
+                         route_arm = ?
           WHERE id = ?",
     )
     .bind(&effective_model)
@@ -1097,6 +1190,7 @@ async fn resolve_with(
     .bind(advised.map(|advice| advice.model.as_str()))
     .bind(advised.and_then(|advice| advice.effort.as_deref()))
     .bind(&route_failed)
+    .bind(arm.map(|advised| if advised { "apply" } else { "default" }))
     .bind(run_id)
     .execute(pool)
     .await
@@ -2016,6 +2110,77 @@ mod tests {
         (resolved, row)
     }
 
+    #[test]
+    fn the_ab_split_follows_the_fraction_and_is_stable_per_run() {
+        let advised = |fraction| {
+            (1..=1000)
+                .filter(|id| in_advised_arm(*id, fraction))
+                .count()
+        };
+        assert_eq!(advised(0.0), 0);
+        assert_eq!(advised(1.0), 1000);
+        assert!((400..=600).contains(&advised(0.5)), "{}", advised(0.5));
+        assert_eq!(in_advised_arm(7, 0.5), in_advised_arm(7, 0.5));
+    }
+
+    /// From shadow and from apply alike: the advised arm launches the advice, the other the default,
+    /// and each run records the arm it was in. A resume is in neither.
+    #[tokio::test]
+    async fn the_ab_switch_applies_the_advice_to_its_arm_only() {
+        let advised_id = (1..100).find(|id| in_advised_arm(*id, 0.5)).unwrap();
+        let default_id = (1..100).find(|id| !in_advised_arm(*id, 0.5)).unwrap();
+        for mode in [Mode::Shadow, Mode::Apply] {
+            for (wanted, resume, arm, route_mode, model) in [
+                (advised_id, false, Some("apply"), "apply", "claude-opus-5"),
+                (
+                    default_id,
+                    false,
+                    Some("default"),
+                    "shadow",
+                    "claude-sonnet-5",
+                ),
+                (advised_id, true, None, "shadow", "claude-sonnet-5"),
+            ] {
+                let pool = pool().await;
+                while seed_run(&pool).await < wanted {}
+                let (url, _received) = stub_router(
+                    200,
+                    serde_json::json!({"decision_id": "rt_ab", "runner": "claude",
+                                       "model": "claude-opus-5", "effort": "low"}),
+                )
+                .await;
+                let config = RouterConfig {
+                    ab_fraction: 0.5,
+                    ..config(mode, &url)
+                };
+                let (runner, _) = routed(config, Arc::new(Probe));
+
+                resolve(
+                    &pool,
+                    wanted,
+                    runner,
+                    Some("claude-sonnet-5".into()),
+                    None,
+                    Some(query()),
+                    RunShape { resume, ..shape() },
+                    Speed::Normal,
+                )
+                .await;
+
+                let row = route_row(&pool, wanted).await;
+                assert_eq!(row.0.as_deref(), Some(model));
+                assert_eq!(row.3.as_deref(), Some(route_mode));
+                let recorded: Option<String> =
+                    sqlx::query_scalar("SELECT route_arm FROM runs WHERE id = ?")
+                        .bind(wanted)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                assert_eq!(recorded.as_deref(), arm);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn shadow_advice_that_differs_from_the_launch_yields_no_report_decision() {
         let (resolved, row) = resolve_advised_opus(Mode::Shadow, "high", None, None).await;
@@ -2168,6 +2333,48 @@ mod tests {
                 Some("max".into()),
             )
         );
+    }
+
+    /// Under `apply`, a plan or review never leaves the configured choice for a model below the
+    /// floor, on Claude or on another runner; a model that meets it is applied.
+    #[tokio::test]
+    async fn apply_never_routes_a_plan_or_review_below_the_floor() {
+        for (stage, runner_id, advised, launched) in [
+            ("plan", "claude", "claude-sonnet-5", "claude-opus-4-8"),
+            ("review", "codex", "gpt-5.6-terra", "claude-opus-4-8"),
+            ("review", "claude", "claude-opus-5", "claude-opus-5"),
+        ] {
+            let pool = pool().await;
+            let run_id = seed_run(&pool).await;
+            let (url, _received) = stub_router(
+                200,
+                serde_json::json!({"decision_id": "rt_f", "runner": runner_id, "model": advised}),
+            )
+            .await;
+            let (runner, _) = routed(config(Mode::Apply, &url), Arc::new(Probe));
+
+            let resolved = resolve(
+                &pool,
+                run_id,
+                Arc::clone(&runner),
+                Some("claude-opus-4-8".into()),
+                None,
+                Some(RouteQuery {
+                    stage: Some(stage.into()),
+                    ..query()
+                }),
+                shape(),
+                Speed::Normal,
+            )
+            .await;
+
+            assert!(Arc::ptr_eq(&resolved.runner, &runner), "{stage} {advised}");
+            assert_eq!(
+                resolved.model.as_deref(),
+                Some(launched),
+                "{stage} {advised}"
+            );
+        }
     }
 
     /// Resolves an unpinned run under `apply` whose router answers Codex, carrying `profile`.
@@ -3358,8 +3565,9 @@ pub fn judged_by_a_job_gate(query: &RouteQuery) -> bool {
 ///   convention is that only a verdict on the work says `fail`, and a deadline is not one: a run
 ///   cut short never got as far as being judged, and a slow tool or a hung build ends it the same
 ///   way a slow model does.
-/// - A run nothing will gate (`judged_by_a_gate` false: a plan, a review, an ad-hoc run) is judged
-///   by its own exit: `completed` is `pass`; `failed` is what `outcome_of_run_end` says about the
+/// - A run nothing will gate (`judged_by_a_gate` false: a plan, a review, an ad-hoc run) that
+///   `completed` is unknown and reports nothing: finishing is not evidence the work was right.
+///   One that `failed` is what `outcome_of_run_end` says about the
 ///   infrastructure (`rate_limited`, `error`) when it says anything, `error` for a run with no exit
 ///   code of its own (`-1`: killed, or its stream broke), and `fail` otherwise — the turn ceiling
 ///   included, since looping is the model's doing.
@@ -3383,7 +3591,6 @@ pub fn outcome_at_run_end(
         } else {
             Outcome::Fail
         })),
-        ("completed", false) => Some(Outcome::Pass),
         _ => None,
     }
 }
@@ -3561,12 +3768,14 @@ mod outcome_tests {
         }
     }
 
-    /// A run nothing will gate — a plan, a review, an ad-hoc run — is judged by its own exit.
+    /// A run nothing will gate — a plan, a review, an ad-hoc run — reports only what its exit
+    /// proves: a failure, never a pass.
     #[test]
     fn an_ungated_run_reports_on_its_own_exit() {
         let rate_limited = r#"{"type":"result","is_error":true,"terminal_reason":"api_error","api_error_status":429,"result":"API Error"}"#;
         let cases = [
-            ("completed", 0, "", Some(Outcome::Pass)),
+            // Finishing with no gate is not a pass: nothing verified the work.
+            ("completed", 0, "", None),
             ("failed", 1, "", Some(Outcome::Fail)),
             ("failed", 1, rate_limited, Some(Outcome::RateLimited)),
             // No exit code of its own: the daemon killed it or its stream broke.

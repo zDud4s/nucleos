@@ -37,6 +37,7 @@ pub(super) fn retried_launch(
     model: Option<String>,
     effort: Option<String>,
     report: &str,
+    allowed: &[String],
 ) -> super::dispatch::NodeLaunch {
     if let Some(kind) = runner.and_then(crate::models::route_advice::RunnerKind::parse) {
         // The retry pins the engine the first attempt ran on, so it keeps the sandbox that was the
@@ -50,6 +51,21 @@ pub(super) fn retried_launch(
                 .or(launch.codex_sandbox.map(|sandbox| sandbox.as_str()))
                 .unwrap_or("read-only")
         });
+        // The refused answer is a failure of the model, so an unpinned node is retried one tier
+        // above it. A node the user pinned keeps its model.
+        let model = match model {
+            Some(model)
+                if launch.pin.is_none()
+                    && crate::engines::adapters::engine_facts::models_are_ranked(kind.as_str()) =>
+            {
+                let failed = [crate::models::route_advice::failed_label(&model, None)];
+                Some(
+                    crate::models::route_advice::escalated(&model, &failed, allowed)
+                        .unwrap_or(model),
+                )
+            }
+            model => model,
+        };
         launch.pin = Some(super::dispatch::EnginePin {
             runner: kind,
             model,
@@ -309,6 +325,23 @@ async fn land_node(
             facts: &facts,
         };
         if let Some(check) = launcher.output_check(&ctx).await {
+            // An unrouted run records no model; its stream names the one the retry escalates from.
+            let ran = model.clone().or_else(|| {
+                stdout
+                    .as_deref()
+                    .and_then(crate::execution::runner::model_from_stream)
+            });
+            // The models a Claude retry may be raised to; empty is no restriction.
+            let allowed = state
+                .runner
+                .router()
+                .filter(|router| {
+                    crate::engines::adapters::engine_facts::models_are_ranked(
+                        router.primary.kind.as_str(),
+                    )
+                })
+                .map(|router| router.primary.models.clone())
+                .unwrap_or_default();
             // The reply, not the stream: `runs.stdout` is the CLI's whole stream-json, where a
             // `## Section` heading never starts a line. A run with no result event is checked as printed.
             let stdout = stdout.unwrap_or_default();
@@ -340,9 +373,10 @@ async fn land_node(
                         retry_launch = Some(retried_launch(
                             launch,
                             runner.as_deref(),
-                            model.clone(),
+                            ran.clone(),
                             effort.clone(),
                             &report,
+                            &allowed,
                         ));
                     }
                     Err(refused) => {
@@ -377,6 +411,7 @@ async fn land_node(
                 return Ok(());
             };
             tell_the_router(state, decision, Outcome::Fail);
+            crate::models::route_advice::record_failure(pool, run_id).await;
             let claimed = sqlx::query(
                 "UPDATE job_nodes SET gate_attempts = gate_attempts + 1
                  WHERE job_id = ? AND node_id = ? AND round = ? AND ordinal IS NULL

@@ -6,6 +6,11 @@
 //! passed when it ended `completed` and as failed on any ending that is not one (`failed`,
 //! `timed_out`, `interrupted`); a run still running, awaiting approval, cancelled or superseded is
 //! in neither column, because none of those says whether the model was good enough.
+//!
+//! `eval` and `arms` are stricter: they pass or fail on the GATE verdict only (`passed` / `failed`),
+//! taken from the run or from the job node that last ran it. `errored`, no verdict, and a run with
+//! no gate are never a result. A retried job item keeps only its last attempt's run id, so its
+//! earlier failures are not seen and job pass rates lean high.
 
 use axum::{
     Json,
@@ -34,7 +39,43 @@ pub struct Pair {
     pub failed: i64,
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+/// The eval set: advised runs with a gate verdict, per phase, launched model and advised model.
+/// The outcome, cost and duration belong to the LAUNCHED model.
+#[derive(Debug, Serialize, PartialEq, sqlx::FromRow)]
+pub struct EvalRow {
+    pub phase: Option<String>,
+    pub runner: Option<String>,
+    pub model: Option<String>,
+    pub advised_runner: Option<String>,
+    pub advised_model: Option<String>,
+    /// Launched what was advised (runner and model).
+    #[sqlx(skip)]
+    pub matched: bool,
+    pub runs: i64,
+    pub passed: i64,
+    pub failed: i64,
+    /// Over the runs that recorded one.
+    pub avg_cost_usd: Option<f64>,
+    pub avg_duration_secs: Option<f64>,
+}
+
+/// One A/B arm (`apply` or `default`) in one phase. Compare arms here, not in `eval`: the arm is
+/// drawn before the launch, so it is the fair comparison.
+#[derive(Debug, Serialize, PartialEq, sqlx::FromRow)]
+pub struct ArmRow {
+    pub arm: String,
+    pub phase: Option<String>,
+    pub runs: i64,
+    /// Runs of the arm with a gate verdict: `passed + failed`.
+    pub gated: i64,
+    pub passed: i64,
+    pub failed: i64,
+    /// Over every run of the arm that recorded one.
+    pub avg_cost_usd: Option<f64>,
+    pub avg_duration_secs: Option<f64>,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
 pub struct Report {
     pub days: i64,
     pub runs: i64,
@@ -47,7 +88,21 @@ pub struct Report {
     pub shadow_advised: i64,
     pub matched: i64,
     pub pairs: Vec<Pair>,
+    pub eval: Vec<EvalRow>,
+    pub arms: Vec<ArmRow>,
 }
+
+/// Routed runs of the window with their gate verdict; `NULL` when the gate gave none.
+const JUDGED: &str = "WITH judged AS (
+    SELECT phase, runner, model, advised_runner, advised_model, route_decision_id, route_arm,
+           cost_usd,
+           (julianday(completed_at) - julianday(created_at)) * 86400.0 AS duration_secs,
+           COALESCE(r.gate_status,
+                    (SELECT jn.gate_status FROM job_nodes jn
+                     WHERE jn.run_id = r.id AND jn.gate_status IS NOT NULL LIMIT 1)) AS verdict
+    FROM runs r
+    WHERE route_mode IS NOT NULL AND created_at >= ?
+)";
 
 #[derive(Deserialize)]
 pub struct ReportQuery {
@@ -140,6 +195,47 @@ pub async fn report(
     .fetch_all(pool)
     .await?;
 
+    let eval_sql = format!(
+        "{JUDGED}
+         SELECT phase, runner, model, advised_runner, advised_model,
+                COUNT(*) AS runs,
+                SUM(verdict = 'passed') AS passed,
+                SUM(verdict = 'failed') AS failed,
+                AVG(cost_usd) AS avg_cost_usd,
+                AVG(duration_secs) AS avg_duration_secs
+         FROM judged
+         WHERE route_decision_id IS NOT NULL AND verdict IN ('passed', 'failed')
+         GROUP BY phase, runner, model, advised_runner, advised_model
+         ORDER BY phase, runs DESC, runner, model, advised_runner, advised_model"
+    );
+    let mut eval = sqlx::query_as::<_, EvalRow>(sqlx::AssertSqlSafe(eval_sql))
+        .bind(&since)
+        .fetch_all(pool)
+        .await?;
+    for row in &mut eval {
+        row.matched =
+            row.runner == row.advised_runner && model_matches(&row.model, &row.advised_model);
+    }
+
+    let arms_sql = format!(
+        "{JUDGED}
+         SELECT route_arm AS arm, phase,
+                COUNT(*) AS runs,
+                COALESCE(SUM(verdict IN ('passed', 'failed')), 0) AS gated,
+                COALESCE(SUM(verdict = 'passed'), 0) AS passed,
+                COALESCE(SUM(verdict = 'failed'), 0) AS failed,
+                AVG(cost_usd) AS avg_cost_usd,
+                AVG(duration_secs) AS avg_duration_secs
+         FROM judged
+         WHERE route_arm IS NOT NULL
+         GROUP BY route_arm, phase
+         ORDER BY phase, route_arm"
+    );
+    let arms = sqlx::query_as::<_, ArmRow>(sqlx::AssertSqlSafe(arms_sql))
+        .bind(&since)
+        .fetch_all(pool)
+        .await?;
+
     Ok(Report {
         days,
         runs,
@@ -149,6 +245,8 @@ pub async fn report(
         shadow_advised,
         matched,
         pairs,
+        eval,
+        arms,
     })
 }
 
@@ -225,9 +323,53 @@ mod tests {
                 advised: 0,
                 shadow_advised: 0,
                 matched: 0,
-                pairs: vec![]
+                pairs: vec![],
+                eval: vec![],
+                arms: vec![]
             }
         );
+    }
+
+    #[tokio::test]
+    async fn eval_and_arms_judge_by_the_gate_only() {
+        let pool = test_pool().await;
+        let t = "2026-09-30T00:00:00+00:00";
+        // Four completed runs: gate passed, failed, errored and none.
+        for (arm, gate, cost) in [
+            ("apply", Some("passed"), 1.0),
+            ("apply", Some("failed"), 3.0),
+            ("default", Some("errored"), 5.0),
+            ("default", None, 7.0),
+        ] {
+            seed(&pool, "completed", t, Some("shadow"), Some("d"), SAME, SAME).await;
+            sqlx::query(
+                "UPDATE runs SET route_arm = ?, gate_status = ?, cost_usd = ?,
+                                 completed_at = '2026-09-30T00:01:00+00:00'
+                 WHERE id = (SELECT MAX(id) FROM runs)",
+            )
+            .bind(arm)
+            .bind(gate)
+            .bind(cost)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let r = report(&pool, 30, now()).await.unwrap();
+
+        assert_eq!(r.eval.len(), 1);
+        let row = &r.eval[0];
+        assert!(row.matched);
+        assert_eq!((row.runs, row.passed, row.failed), (2, 1, 1));
+        assert_eq!(row.avg_cost_usd, Some(2.0));
+        assert!((row.avg_duration_secs.unwrap() - 60.0).abs() < 0.01);
+
+        let arms: Vec<_> = r
+            .arms
+            .iter()
+            .map(|a| (a.arm.as_str(), a.runs, a.gated, a.passed, a.failed))
+            .collect();
+        assert_eq!(arms, [("apply", 2, 2, 1, 1), ("default", 2, 0, 0, 0)]);
+        assert_eq!(r.arms[1].avg_cost_usd, Some(6.0));
     }
 
     #[tokio::test]

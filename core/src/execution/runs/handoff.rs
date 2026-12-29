@@ -417,6 +417,10 @@ pub const CONTINUATION_COLUMNS: &[(&str, &str)] = &[
 /// fresh attempts through a handoff or a resume.
 pub const CARRIED_DENIALS: &[(&str, &str)] = &[("denials", "denials")];
 
+/// What already failed this work. Every continuation carries it, or it would launch below a model
+/// the task has already failed on.
+const CARRIED_FAILURES: &[(&str, &str)] = &[("route_failed", "route_failed")];
+
 pub(super) fn names_of(columns: &[(&str, &str)]) -> String {
     columns
         .iter()
@@ -438,14 +442,16 @@ pub(super) static DECLINE_INSERT: std::sync::LazyLock<String> = std::sync::LazyL
     format!(
         "INSERT INTO runs (
              project_id, cwd, prompt, status, mode, session_id, created_at, job_id, stage,
-             item_id, steerable, {}, {}
+             item_id, steerable, {}, {}, {}
          )
-         SELECT ?, ?, ?, 'running', 'worktree', ?, ?, ?, ?, ?, ?, {}, {}
+         SELECT ?, ?, ?, 'running', 'worktree', ?, ?, ?, ?, ?, ?, {}, {}, {}
          FROM runs WHERE id = ?",
         names_of(CONTINUATION_COLUMNS),
         names_of(CARRIED_DENIALS),
+        names_of(CARRIED_FAILURES),
         values_of(CONTINUATION_COLUMNS),
-        values_of(CARRIED_DENIALS)
+        values_of(CARRIED_DENIALS),
+        values_of(CARRIED_FAILURES)
     )
 });
 
@@ -454,14 +460,16 @@ pub(super) static DECLINE_INSERT: std::sync::LazyLock<String> = std::sync::LazyL
 pub(super) static CORRECTION_INSERT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "INSERT INTO runs (
-             project_id, cwd, prompt, status, mode, session_id, created_at, steerable, {}, {}
+             project_id, cwd, prompt, status, mode, session_id, created_at, steerable, {}, {}, {}
          )
-         SELECT project_id, ?, ?, 'running', 'worktree', session_id, ?, steerable, {}, {}
+         SELECT project_id, ?, ?, 'running', 'worktree', session_id, ?, steerable, {}, {}, {}
          FROM runs WHERE id = ? AND session_id IS NOT NULL",
         names_of(CONTINUATION_COLUMNS),
         names_of(CARRIED_DENIALS),
+        names_of(CARRIED_FAILURES),
         values_of(CONTINUATION_COLUMNS),
-        values_of(CARRIED_DENIALS)
+        values_of(CARRIED_DENIALS),
+        values_of(CARRIED_FAILURES)
     )
 });
 
@@ -475,12 +483,14 @@ pub(super) static HANDOFF_INSERT: std::sync::LazyLock<String> = std::sync::LazyL
     format!(
         "INSERT INTO runs (
              project_id, cwd, prompt, status, mode, session_id, created_at, job_id, stage,
-             item_id, steerable, {}
+             item_id, steerable, {}, {}
          )
-         SELECT project_id, cwd, ?, 'running', mode, ?, ?, job_id, stage, item_id, steerable, {}
+         SELECT project_id, cwd, ?, 'running', mode, ?, ?, job_id, stage, item_id, steerable, {}, {}
          FROM runs WHERE id = ?",
         names_of(CONTINUATION_COLUMNS),
-        values_of(CONTINUATION_COLUMNS)
+        names_of(CARRIED_FAILURES),
+        values_of(CONTINUATION_COLUMNS),
+        values_of(CARRIED_FAILURES)
     )
 });
 
@@ -488,12 +498,14 @@ pub(super) static RESUME_INSERT: std::sync::LazyLock<String> = std::sync::LazyLo
     format!(
         "INSERT INTO runs (
              project_id, cwd, prompt, status, mode, session_id, created_at, job_id, stage,
-             item_id, steerable, {}
+             item_id, steerable, {}, {}
          )
-         SELECT ?, ?, ?, 'running', 'worktree', ?, ?, ?, ?, ?, ?, {}
+         SELECT ?, ?, ?, 'running', 'worktree', ?, ?, ?, ?, ?, ?, {}, {}
          FROM runs WHERE id = ?",
         names_of(CONTINUATION_COLUMNS),
-        values_of(CONTINUATION_COLUMNS)
+        names_of(CARRIED_FAILURES),
+        values_of(CONTINUATION_COLUMNS),
+        values_of(CARRIED_FAILURES)
     )
 });
 
@@ -1173,6 +1185,58 @@ mod chain_tests {
             next_hop(0, chrono::Duration::seconds(-60), Some(limit)),
             Ok(Some(limit))
         );
+    }
+
+    #[tokio::test]
+    async fn every_continuation_insert_carries_what_already_failed() {
+        let pool = crate::testdb::fresh_pool().await;
+        let origin = chain(&pool, 44151, 1, chrono::Duration::zero()).await;
+        sqlx::query("UPDATE runs SET route_failed = '[\"m\"]', session_id = 's' WHERE id = ?")
+            .bind(origin)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let handoff = sqlx::query(HANDOFF_INSERT.as_str())
+            .bind("p")
+            .bind("s")
+            .bind("")
+            .bind(origin);
+        let correction = sqlx::query(CORRECTION_INSERT.as_str())
+            .bind("wt")
+            .bind("p")
+            .bind("")
+            .bind(origin);
+        let resume = [RESUME_INSERT.as_str(), DECLINE_INSERT.as_str()].map(|sql| {
+            sqlx::query(sql)
+                .bind("project-c")
+                .bind("wt")
+                .bind("p")
+                .bind("s")
+                .bind("")
+                .bind(None::<i64>)
+                .bind(None::<String>)
+                .bind(None::<i64>)
+                .bind(false)
+                .bind(origin)
+        });
+
+        for insert in [handoff, correction].into_iter().chain(resume) {
+            let id = insert.execute(&pool).await.unwrap().last_insert_rowid();
+            let failed: Option<String> =
+                sqlx::query_scalar("SELECT route_failed FROM runs WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(failed.as_deref(), Some("[\"m\"]"));
+            // One open worktree run per project: close this one before the next insert.
+            sqlx::query("UPDATE runs SET status = 'completed' WHERE id = ?")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]

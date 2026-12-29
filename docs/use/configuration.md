@@ -82,7 +82,8 @@ The `models` document routes work to models and holds the provider keys' setting
 |---|---|---|
 | `claude_model`, `codex_model` | | Model used by that runner |
 | `primary_runner` | | Which agent CLI answers a run; an unknown value keeps Claude |
-| `plan_model`, `review_model`, `resolve_model` | | Where a job's plan, review and the queue's conflict resolution run; unset keeps `claude_model` |
+| `plan_model`, `review_model`, `resolve_model` | | Where a job's plan, review and the queue's conflict resolution run; unset `resolve_model` keeps `claude_model`, unset plan and review take the floor below |
+| `critical_floor_model` | `opus` | Lowest model for plan and review steps: used when their own key is unset and `claude_model` is below it, and the router cannot go under it. An explicit `plan_model`, `review_model` or pin still wins |
 | `resolve_effort` | | Reasoning effort for conflict resolution; unset leaves the CLI default |
 | `utility_model` | | Cheap model for background one-shots; unset picks the runner's default |
 | `voice_cleanup_model` | | Model for voice cleanup; unset leaves transcripts raw |

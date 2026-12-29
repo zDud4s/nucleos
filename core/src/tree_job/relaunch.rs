@@ -631,6 +631,13 @@ pub(super) async fn relaunch_node(
     key: &str,
     prompt_suffix: Option<&str>,
 ) -> Result<i64, String> {
+    // A fix or rescue follows work that came back red, so the run it follows failed on its model
+    // and this one escalates above it. Other keys (died, watchdog, quota) are not model failures.
+    if (key.starts_with(FIX_PREFIX) || key.starts_with(RESCUE_PREFIX))
+        && let Ok(run_id) = dead_run.parse::<i64>()
+    {
+        crate::models::route_advice::record_failure(&state.pool, run_id).await;
+    }
     let found = match prompt_suffix {
         Some(_) => base_launch(&state.pool, node_id).await,
         None => latest_launch(&state.pool, node_id).await,

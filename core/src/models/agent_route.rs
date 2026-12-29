@@ -1,5 +1,8 @@
 //! The fixed model ladder for agent spawns: a pure classifier, the escalation step and the
 //! source labels a spawn is recorded under. No IO; the hook endpoint and the spawn store build on it.
+//! It also holds the floor under `plan` and `review` steps, which ranks models on that ladder.
+
+use crate::models::route_advice::Choice;
 
 /// A rung of the ladder, ordered cheapest to dearest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -97,6 +100,90 @@ pub fn rung_of_model_id(id: &str) -> Option<Rung> {
     }
 }
 
+// The floor under critical steps: a `plan` or `review` turn does not run below a configured tier
+// unless something explicit says so. Precedence, strongest first: launch override / RoleMap, pin,
+// this floor, router, the other `nucleos-models` settings, the runner's default. An explicit
+// `plan_model` / `review_model` therefore launches as configured, even below the floor; the floor
+// fills the unset case and bounds what the router may change.
+
+/// The floor when `critical_floor_model` is unset.
+pub const DEFAULT_FLOOR_MODEL: &str = "opus";
+
+/// Whether `stage` is one the floor holds.
+pub fn is_critical_stage(stage: &str) -> bool {
+    matches!(stage, "plan" | "review")
+}
+
+/// Where a model sits, from an alias or a full Claude id, with `fable` above opus. `None` for
+/// anything that cannot be ranked, every non-Claude model included.
+pub(crate) fn tier(model: &str) -> Option<u8> {
+    let name = model
+        .split('[')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    if name == "fable" || (name.starts_with("claude") && name.contains("fable")) {
+        return Some(Rung::Opus as u8 + 1);
+    }
+    Rung::parse_alias(&name)
+        .or_else(|| rung_of_model_id(&name))
+        .map(|rung| rung as u8)
+}
+
+/// `model` when it is at or above `floor`, else `floor`. A model that cannot be ranked is not shown
+/// to meet the floor.
+pub fn at_least<'a>(model: &'a str, floor: &'a str) -> &'a str {
+    match (tier(model), tier(floor)) {
+        (Some(have), Some(need)) if have >= need => model,
+        _ => floor,
+    }
+}
+
+/// The model a Claude runner is built with for a critical stage. `explicit` wins as written. Unset,
+/// the floor applies only where the runner's own model is below it (`None` keeps that model).
+pub fn stage_model(explicit: Option<&str>, own: &str, floor: Option<&str>) -> Option<String> {
+    if let Some(explicit) = explicit {
+        return Some(explicit.to_owned());
+    }
+    let floor = floor.unwrap_or(DEFAULT_FLOOR_MODEL);
+    (at_least(own, floor) != own).then(|| floor.to_owned())
+}
+
+/// What a critical stage launches once the router has answered. `configured` is the choice without
+/// the router; `routed_default` is the model `routed` runs when it names none.
+///
+/// A change of model or runner stands only on a Claude model that meets the floor. Otherwise the
+/// configured choice launches, unless the node's restriction excludes its runner
+/// (`configured_allowed` false): then a choice running a Claude model is raised to the floor, and
+/// any other is left as it is, never handed a Claude model. The model tells them apart: only Claude
+/// aliases and ids have a tier.
+pub fn hold_route(
+    floor: Option<&str>,
+    configured: Choice,
+    routed: Choice,
+    routed_default: &str,
+    configured_allowed: bool,
+) -> Choice {
+    if routed.kind == configured.kind && routed.model == configured.model {
+        return routed;
+    }
+    let floor = floor.unwrap_or(DEFAULT_FLOOR_MODEL);
+    let model = routed.model.as_deref().unwrap_or(routed_default);
+    if at_least(model, floor) == model {
+        return routed;
+    }
+    if configured_allowed {
+        return configured;
+    }
+    if tier(model).is_some() {
+        return Choice {
+            model: Some(floor.to_owned()),
+            ..routed
+        };
+    }
+    routed
+}
+
 /// Subagent types that only read and search.
 const HAIKU_TYPES: &[&str] = &["Explore", "researcher"];
 
@@ -178,6 +265,61 @@ pub fn head_chars(text: &str, max: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::route_advice::RunnerKind;
+
+    fn choice(kind: RunnerKind, model: Option<&str>) -> Choice {
+        Choice {
+            kind,
+            model: model.map(str::to_owned),
+            effort: None,
+        }
+    }
+
+    #[test]
+    fn an_unset_stage_model_takes_the_floor_only_above_the_runners_own() {
+        assert_eq!(
+            stage_model(None, "claude-sonnet-5", None).as_deref(),
+            Some("opus")
+        );
+        assert_eq!(stage_model(None, "claude-opus-4-8", None), None);
+        assert_eq!(stage_model(None, "claude-fable-5", None), None);
+        assert_eq!(stage_model(None, "opus[1m]", None), None);
+        assert_eq!(stage_model(None, "claude-sonnet-5", Some("sonnet")), None);
+    }
+
+    #[test]
+    fn an_explicit_stage_model_wins_even_below_the_floor() {
+        assert_eq!(
+            stage_model(Some("claude-haiku-4-5"), "claude-sonnet-5", None).as_deref(),
+            Some("claude-haiku-4-5")
+        );
+    }
+
+    #[test]
+    fn another_runner_is_never_handed_a_claude_model() {
+        let configured = choice(RunnerKind::Codex, None);
+        let routed = choice(RunnerKind::Codex, Some("gpt-5.6-terra"));
+        assert_eq!(
+            hold_route(None, configured.clone(), routed.clone(), "unused", true),
+            configured
+        );
+        assert_eq!(
+            hold_route(None, configured, routed.clone(), "unused", false),
+            routed
+        );
+    }
+
+    #[test]
+    fn a_restricted_claude_choice_is_raised_to_the_floor() {
+        let held = hold_route(
+            None,
+            choice(RunnerKind::Codex, None),
+            choice(RunnerKind::Claude, Some("claude-haiku-4-5")),
+            "unused",
+            false,
+        );
+        assert_eq!(held, choice(RunnerKind::Claude, Some("opus")));
+    }
 
     #[test]
     fn explore_and_search_descriptions_are_haiku() {

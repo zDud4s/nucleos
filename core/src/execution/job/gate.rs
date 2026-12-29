@@ -839,6 +839,23 @@ pub(super) async fn record_gate(
         .await;
     }
 
+    // A red gate is the model's failure, router or not: the item's next attempt escalates above it.
+    if matches!(outcome, crate::gate::GateOutcome::Failed { .. }) {
+        let run_id: Option<i64> = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT run_id FROM job_nodes WHERE job_id = ? AND ordinal = ?",
+        )
+        .bind(job.id)
+        .bind(ordinal as i64)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+        if let Some(run_id) = run_id {
+            crate::models::route_advice::record_failure(pool, run_id).await;
+        }
+    }
+
     // Green: take the footing the next item will stand on, in the SAME statement as the verdict (two
     // writes leave a window where a `passed` item has no checkpoint and a revert goes past its work). A
     // checkpoint that cannot be taken does not fail the item; `footing_for` falls back to an earlier one.

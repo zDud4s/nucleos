@@ -2,7 +2,13 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {
-    "mode": {
+    "ab_fraction": {
+      "default": 0.0,
+      "description": "A/B switch of the `runs` surface, 0.0 to 1.0: the share of eligible runs that launch on the advice,\nthe rest staying on the default. 0 is no A/B.",
+      "format": "double",
+      "type": "number"
+    },
+    "mode":{
       "default": "off",
       "description": "`off`, `shadow` or `apply`.",
       "type": "string"

@@ -19542,7 +19542,9 @@ mod tests {
                     "runner": "claude", "model": "sonnet", "effort": null,
                     "advised_runner": "claude", "advised_model": "opus", "advised_effort": "high",
                     "runs": 1, "passed": 1, "failed": 0
-                }]
+                }],
+                // No gate verdict and no A/B arm on this run, so neither has a row.
+                "eval": [], "arms": []
             })
         );
     }

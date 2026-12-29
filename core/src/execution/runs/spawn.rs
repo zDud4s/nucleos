@@ -751,6 +751,18 @@ pub(super) fn spawn_run(
                             o.session_id.as_deref().unwrap_or(&session_id),
                         );
                     }
+                    // A run that failed on its work is kept on its row for the retry to escalate
+                    // above, whether or not it was routed.
+                    if terminal_write_won
+                        && crate::models::route_advice::is_model_failure(
+                            terminal_status,
+                            o.exit_code,
+                            &o.stdout,
+                            gate_outcome.as_ref(),
+                        )
+                    {
+                        crate::models::route_advice::record_failure(&pool, id).await;
+                    }
                     // Taken before `gate_outcome` is consumed by the feed `match` below.
                     let gate_failed_exit = match &gate_outcome {
                         Some(crate::gate::GateOutcome::Failed { exit_code, .. }) => {

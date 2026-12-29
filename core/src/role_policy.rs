@@ -380,6 +380,15 @@ pub fn phase_tools(phase: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+/// The `runs.phase` a daemon-launched run of `stage` is born with. A stage named like a walled
+/// phase is prefixed, so recording it never changes what the run may do.
+pub fn recorded_phase(stage: &str) -> String {
+    match phase_tools(stage) {
+        Some(_) => format!("stage:{stage}"),
+        None => stage.to_owned(),
+    }
+}
+
 /// Whether a run playing `phase` may make this tool call. The daemon's own MCP tools pass (each is
 /// governed by its own scope), and so does the Codex spelling of a tool the phase allows; a phase
 /// that is not in [`phase_tools`] has no wall.
@@ -996,5 +1005,20 @@ mod tests {
             let err = role_allows_tool(role, "WebFetch", &serde_json::json!({})).unwrap_err();
             assert!(err.contains("WebFetch"), "{err}");
         }
+    }
+
+    #[test]
+    fn a_recorded_stage_walls_nothing() {
+        for stage in crate::engines::choice::PHASES.iter().chain(&[
+            "implement",
+            "replan",
+            "resolve",
+            "stage:plan",
+        ]) {
+            let phase = recorded_phase(stage);
+            assert!(phase_tools(&phase).is_none(), "{stage} -> {phase}");
+        }
+        assert_eq!(recorded_phase("implement"), "implement");
+        assert_eq!(recorded_phase("review"), "stage:review");
     }
 }

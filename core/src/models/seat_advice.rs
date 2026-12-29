@@ -419,13 +419,13 @@ pub async fn recruit_default(
 // run, and so its own decision. Nothing here awaits the network — a router that is down never costs
 // a seat, a round or a council a second.
 
-/// The router's word for how a team item's run ended. `completed` is the item filed; `failed` is
+/// The router's word for how a team item's run ended. `completed` is only the item filed, which no
+/// gate verified, so it reports nothing; `failed` is
 /// the specialist's own failure unless the run ended on a 429 or a transient API error, or never
 /// launched at all (no stdout), none of which says anything about the model; `timed_out` is the wall clock, not the work. A cancelled or interrupted
 /// run was stopped from outside and is not reported.
 pub fn team_item_outcome(run_status: &str, stdout: &str) -> Option<Outcome> {
     match run_status {
-        "completed" => Some(Outcome::Pass),
         // A run that wrote nothing never launched (a spawn failure lands its reason in stderr):
         // infrastructure, as `runs.rs` reports a run's own launch failure, never the model's fail.
         "failed" if stdout.trim().is_empty() => Some(Outcome::Error),
@@ -436,11 +436,10 @@ pub fn team_item_outcome(run_status: &str, stdout: &str) -> Option<Outcome> {
 }
 
 /// The router's word for a council seat's `SeatOutcome` status. A council has no verdict on an
-/// answer's quality, so a seat that did not answer is `error` (or `rate_limited` on a 429), never
-/// `fail`; a cancelled seat — and a pending or skipped one — is not reported.
+/// answer's quality, so a seat that answered reports nothing and one that did not is `error` (or
+/// `rate_limited` on a 429), never `fail`; a cancelled, pending or skipped seat is not reported.
 pub fn council_seat_outcome(status: &str, stdout: &str) -> Option<Outcome> {
     match status {
-        crate::council::SEAT_OK => Some(Outcome::Pass),
         crate::council::SEAT_ERROR if crate::execution::runner::failed_on_rate_limit(stdout) => {
             Some(Outcome::RateLimited)
         }
@@ -1032,7 +1031,7 @@ mod tests {
 
     #[test]
     fn a_team_items_run_status_maps_to_a_router_outcome() {
-        assert_eq!(team_item_outcome("completed", ""), Some(Outcome::Pass));
+        assert_eq!(team_item_outcome("completed", ""), None);
         assert_eq!(team_item_outcome("failed", "red"), Some(Outcome::Fail));
         assert_eq!(
             team_item_outcome("failed", &ended_on_api_error("429")),
@@ -1066,7 +1065,7 @@ mod tests {
 
     #[test]
     fn a_council_seats_status_maps_to_a_router_outcome() {
-        assert_eq!(council_seat_outcome("ok", ""), Some(Outcome::Pass));
+        assert_eq!(council_seat_outcome("ok", ""), None);
         assert_eq!(council_seat_outcome("error", "boom"), Some(Outcome::Error));
         assert_eq!(
             council_seat_outcome("error", &ended_on_api_error("429")),
@@ -1079,16 +1078,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_done_team_item_reports_pass_and_a_failed_one_reports_fail() {
+    async fn a_done_team_item_reports_nothing_and_a_failed_one_reports_fail() {
         let pool = pool().await;
         let (url, mut received) = outcome_router(200).await;
         let router = router(&url, &[], 1000);
 
         let done = seed_ended(&pool, "completed", "the draft", Some("rt_done")).await;
         report_team_item(&pool, Some(Arc::clone(&router)), done).await;
-        let (id, body) = reported(&mut received).await;
-        assert_eq!(id, "rt_done");
-        assert_eq!(body, serde_json::json!({"status": "pass"}));
+        nothing_reported(&mut received).await;
 
         let failed = seed_ended(&pool, "failed", "red", Some("rt_failed")).await;
         report_team_item(&pool, Some(router), failed).await;
@@ -1150,7 +1147,8 @@ mod tests {
         let pool = pool().await;
         let (url, mut received) = outcome_router(200).await;
         let router = router(&url, &[], 1000);
-        let done = seed_ended(&pool, "completed", "the draft", Some("rt_done")).await;
+        // `failed` would be reported if the launch had matched.
+        let done = seed_ended(&pool, "failed", "red", Some("rt_done")).await;
         sqlx::query("UPDATE runs SET advised_model = 'claude-opus-5' WHERE id = ?")
             .bind(done)
             .execute(&pool)
@@ -1163,19 +1161,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_ok_council_seat_reports_pass_and_one_without_a_decision_reports_nothing() {
+    async fn a_failed_council_seat_reports_error_and_an_ok_one_reports_nothing() {
         let (url, mut received) = outcome_router(200).await;
         let router = router(&url, &[], 1000);
 
         report_council_seat(
             Some(Arc::clone(&router)),
             Some("rt_seat".into()),
-            "ok",
-            "the answer",
+            "error",
+            "boom",
         );
         let (id, body) = reported(&mut received).await;
         assert_eq!(id, "rt_seat");
-        assert_eq!(body, serde_json::json!({"status": "pass"}));
+        assert_eq!(body, serde_json::json!({"status": "error"}));
+
+        report_council_seat(Some(Arc::clone(&router)), Some("rt_ok".into()), "ok", "x");
 
         report_council_seat(Some(Arc::clone(&router)), None, "ok", "x");
         report_council_seat(Some(router), Some("rt_x".into()), "cancelled", "");

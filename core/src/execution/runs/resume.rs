@@ -339,6 +339,26 @@ pub async fn resume_for_correction(
         &mut child_env,
         std::path::Path::new(&project_root),
     );
+    // A correction continues the failed run's session, so it is routed as a resume: only the
+    // runner that holds the session is eligible and the advice is recorded, never applied.
+    let route = Some(crate::models::route_advice::RouteQuery {
+        task: prompt_for_route,
+        stage: None,
+        item: None,
+        resume: true,
+        restrict_runners: None,
+        pin: None,
+        judged_later: false,
+        effort: None,
+        codex_profile: None,
+    });
+    let model = crate::models::route_advice::launch_model(
+        &state.pool,
+        correction,
+        state.runner.as_ref(),
+        route.as_ref(),
+    )
+    .await;
     spawn_run(
         state,
         state.runner.clone(),
@@ -366,21 +386,9 @@ pub async fn resume_for_correction(
         run_timeout_for_mode(state.run_timeout, "worktree"),
         progress_timeout_for_mode(state.progress_timeout, "worktree"),
         governed_by_classifier,
-        state.runner.model_for_stage(None),
+        model,
         None,
-        // A correction continues the failed run's session, so it is routed as a resume: only the
-        // runner that holds the session is eligible and the advice is recorded, never applied.
-        Some(crate::models::route_advice::RouteQuery {
-            task: prompt_for_route,
-            stage: None,
-            item: None,
-            resume: true,
-            restrict_runners: None,
-            pin: None,
-            judged_later: false,
-            effort: None,
-            codex_profile: None,
-        }),
+        route,
         // No job MCP: `after_gate_failed` only ever corrects a run outside jobs.
         None,
         max_turns,
@@ -900,6 +908,28 @@ pub(super) async fn continue_paused_run(
     );
     // Taken before `prompt` moves into the launch.
     let prompt_for_route = prompt.clone();
+    // Asked like any launch, but as a resume: only the runner that holds the session is eligible,
+    // and the advice is recorded in shadow and never applied (`route_advice::resolve`).
+    let route = Some(crate::models::route_advice::RouteQuery {
+        task: prompt_for_route,
+        stage,
+        item: None,
+        resume: true,
+        restrict_runners: None,
+        pin: None,
+        judged_later: false,
+        effort: None,
+        codex_profile: None,
+    });
+    // The resume row carries the node's stage and failed models forward, so an approved plan node
+    // resumes on the plan model and an escalated one stays escalated.
+    let model = crate::models::route_advice::launch_model(
+        &state.pool,
+        resume_id,
+        state.runner.as_ref(),
+        route.as_ref(),
+    )
+    .await;
     // This launch is the owner's answer, so the exec gate holds it to a pause and not to the caps.
     super::limit_brake::in_owner_approval(|| {
         spawn_run(
@@ -939,24 +969,9 @@ pub(super) async fn continue_paused_run(
             // the work its predecessor was doing, which on this workspace means compiling.
             progress_timeout_for_mode(state.progress_timeout, "worktree"),
             governed_by_classifier,
-            // The resume row carries the node's stage forward, so an approved plan node resumes on the
-            // plan model rather than dropping back to the runner's own.
-            state.runner.model_for_stage(stage.as_deref()),
+            model,
             None,
-            // Asked like any launch, but as a resume: only the runner that holds the session is
-            // eligible, and the advice is recorded in shadow and never applied — the session keeps the
-            // model and effort it started with (`route_advice::resolve`).
-            Some(crate::models::route_advice::RouteQuery {
-                task: prompt_for_route,
-                stage: stage.clone(),
-                item: None,
-                resume: true,
-                restrict_runners: None,
-                pin: None,
-                judged_later: false,
-                effort: None,
-                codex_profile: None,
-            }),
+            route,
             JobNodeMcp::for_run(resume_id, job_id),
             max_turns,
         )

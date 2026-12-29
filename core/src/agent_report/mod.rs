@@ -53,19 +53,38 @@ pub async fn runs_gate(pool: &SqlitePool) -> RunsGate {
     }
 }
 
-/// When `runs` is in `apply` and the router does not discriminate, writes `surfaces.runs =
-/// "shadow"`. Never the other direction. Called after each recorded agent outcome.
+fn runs_mode(doc: &crate::models::route_doc::RouterDoc) -> &str {
+    doc.surfaces
+        .get("runs")
+        .map(String::as_str)
+        .unwrap_or(doc.mode.as_str())
+        .trim()
+}
+
+/// Whether any `runs` launch can end up on the advice: `apply`, or an A/B arm while the router is on.
+fn runs_advice_can_launch(doc: &crate::models::route_doc::RouterDoc) -> bool {
+    match runs_mode(doc) {
+        "apply" => true,
+        "off" => false,
+        _ => doc.ab_fraction > 0.0,
+    }
+}
+
+/// Takes the advice away from the launches: `apply` falls back to `shadow`, the A/B arm closes.
+fn stop_applying(doc: &mut crate::models::route_doc::RouterDoc) {
+    if runs_mode(doc) == "apply" {
+        doc.surfaces.insert("runs".into(), "shadow".into());
+    }
+    doc.ab_fraction = 0.0;
+}
+
+/// When the advice can launch `runs` (`apply`, or `ab_fraction > 0`) and the router does not
+/// discriminate, writes `surfaces.runs = "shadow"` and `ab_fraction = 0`. Never the other
+/// direction. Called after each recorded agent outcome.
 pub async fn guard_runs_surface(pool: &SqlitePool) {
     use crate::models::route_doc::RouterDoc;
     use crate::settings::{Scope, get_opt};
-    let in_apply = get_opt::<RouterDoc>(&Scope::Machine).is_some_and(|doc| {
-        doc.surfaces
-            .get("runs")
-            .map(String::as_str)
-            .unwrap_or(doc.mode.as_str())
-            == "apply"
-    });
-    if !in_apply {
+    if !get_opt::<RouterDoc>(&Scope::Machine).is_some_and(|doc| runs_advice_can_launch(&doc)) {
         return;
     }
     let Ok(counts) = runs_advice_counts(pool).await else {
@@ -76,13 +95,11 @@ pub async fn guard_runs_surface(pool: &SqlitePool) {
         return;
     }
     let written =
-        crate::settings::update::<RouterDoc, _>(pool, &Scope::Machine, "runs-guard", |d| {
-            d.surfaces.insert("runs".into(), "shadow".into());
-        })
-        .await;
+        crate::settings::update::<RouterDoc, _>(pool, &Scope::Machine, "runs-guard", stop_applying)
+            .await;
     match written {
         Ok(_) => tracing::warn!(
-            "the router does not discriminate yet; the runs surface fell back from apply to shadow"
+            "the router does not discriminate yet; the runs surface stopped applying its advice"
         ),
         Err(e) => tracing::warn!("runs surface could not fall back to shadow: {e}"),
     }
@@ -112,6 +129,31 @@ mod tests {
     fn a_real_spread_discriminates() {
         assert!(router_discriminates(&[60, 30, 10]));
         assert!(router_discriminates(&[90, 10]));
+    }
+
+    #[test]
+    fn the_guard_closes_the_ab_arm_as_well_as_apply() {
+        use crate::models::route_doc::RouterDoc;
+        let doc = |mode: &str, ab_fraction| RouterDoc {
+            mode: mode.to_owned(),
+            ab_fraction,
+            ..RouterDoc::default()
+        };
+        assert!(runs_advice_can_launch(&doc("apply", 0.0)));
+        assert!(runs_advice_can_launch(&doc("shadow", 0.2)));
+        assert!(!runs_advice_can_launch(&doc("shadow", 0.0)));
+        assert!(!runs_advice_can_launch(&doc("off", 0.2)));
+
+        let mut applying = doc("apply", 0.2);
+        stop_applying(&mut applying);
+        assert_eq!(
+            (runs_mode(&applying), applying.ab_fraction),
+            ("shadow", 0.0)
+        );
+        let mut splitting = doc("shadow", 0.2);
+        stop_applying(&mut splitting);
+        assert!(!runs_advice_can_launch(&splitting));
+        assert!(splitting.surfaces.is_empty());
     }
 
     #[tokio::test]
