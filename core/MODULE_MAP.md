@@ -1359,6 +1359,7 @@ the contract, not a snapshot.
 | `unique_keys/applied.rs` | Applied helper: on the base branch, in any tag, or in a declared environment. |
 | `unique_keys/config.rs` | `unique_keys` schema parsed from project.json. |
 | `unique_keys/detect.rs` | Pure detector: `detect(set, base, branch)` returns collisions and gaps with a recipe hint per kind. |
+| `unique_keys/django.rs` | Minimal Django reader: `dependencies` / `replaces` lists and the heads of each app. |
 | `unique_keys/glob.rs` | Path glob matching for unique-key sets. |
 | `unique_keys/mod.rs` | Unique-key collision detector module root and public API. |
 | `unique_keys/tests.rs` | Unit tests for the unique-key detector. |

@@ -8,12 +8,14 @@
 //! - [`config`]: the `unique_keys` schema and its reader for `project.json`.
 //! - [`detect()`]: `detect(set, base, branch) -> Vec<Collision>` plus the recipe hint per kind.
 //! - [`alembic`]: the minimal `revision` / `down_revision` reader behind `graph` sets.
+//! - `django`: the `dependencies` / `replaces` reader and per-app heads behind Django's graph.
 //! - [`applied`]: what counts as applied (base branch, any tag, declared environments).
 
 pub mod alembic;
 pub mod applied;
 pub mod config;
 mod detect;
+mod django;
 mod glob;
 
 #[cfg(test)]

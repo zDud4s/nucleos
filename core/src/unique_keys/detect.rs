@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use regex::Regex;
 
-use super::alembic;
 use super::config::{Compare, Kind, UniqueKeySet};
+use super::{alembic, django};
 
 /// One file handed to the detector. `content` is only read for `graph` sets.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,9 +98,14 @@ pub fn recipe(set: &UniqueKeySet) -> String {
     }
 }
 
-/// The normalised key of `path` (matched on its base name), or `None` if it has none.
+/// The normalised key of `path` (matched on its base name, or for Prisma's `migration.sql` on its
+/// directory's), or `None` if it has none.
 pub(super) fn key_of(set: &UniqueKeySet, re: &Regex, path: &str) -> Option<String> {
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let mut parts = path.rsplit(['/', '\\']);
+    let mut name = parts.next().unwrap_or(path);
+    if set.tool == "prisma" && name == "migration.sql" {
+        name = parts.next()?;
+    }
     let raw = re.captures(name)?.get(1)?.as_str();
     Some(match set.compare {
         Compare::Numeric => raw
@@ -129,7 +134,7 @@ pub fn detect(set: &UniqueKeySet, base: &[FileEntry], branch: &[FileEntry]) -> V
         recipe: recipe(set),
     };
     if set.kind == Kind::Graph {
-        return graph(set, &files).into_iter().collect();
+        return graph(set, &files);
     }
     let Ok(re) = set.key_regex() else {
         return Vec::new();
@@ -175,29 +180,48 @@ pub fn detect(set: &UniqueKeySet, base: &[FileEntry], branch: &[FileEntry]) -> V
     out
 }
 
-/// `graph`: more than one head over the revisions found in the files' contents.
-fn graph(set: &UniqueKeySet, files: &BTreeMap<String, &FileEntry>) -> Option<Collision> {
+/// `graph`: more than one head over the revisions found in the files' contents, per app for Django.
+fn graph(set: &UniqueKeySet, files: &BTreeMap<String, &FileEntry>) -> Vec<Collision> {
+    let contents = files
+        .iter()
+        .filter_map(|(path, entry)| Some((path.as_str(), entry.content.as_deref()?)));
+    let split = if set.tool == "django" {
+        django::split_apps(contents)
+    } else {
+        alembic_heads(contents).into_iter().collect()
+    };
+    split
+        .into_iter()
+        .map(|heads| {
+            let (keys, paths): (Vec<String>, Vec<&str>) = heads.into_iter().unzip();
+            Collision {
+                set: set.name.clone(),
+                key: keys.join(", "),
+                kind: CollisionKind::MultipleHeads,
+                files: paths.into_iter().map(str::to_owned).collect(),
+                recipe: recipe(set),
+            }
+        })
+        .collect()
+}
+
+/// The `(revision, path)` of each head when there is more than one.
+fn alembic_heads<'a>(
+    files: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Option<Vec<(String, &'a str)>> {
     let mut revisions = Vec::new();
-    let mut origin: BTreeMap<String, String> = BTreeMap::new();
-    for (path, entry) in files {
-        if let Some(rev) = entry.content.as_deref().and_then(alembic::parse) {
-            origin.insert(rev.id.clone(), path.clone());
+    let mut origin: BTreeMap<String, &str> = BTreeMap::new();
+    for (path, content) in files {
+        if let Some(rev) = alembic::parse(content) {
+            origin.insert(rev.id.clone(), path);
             revisions.push(rev);
         }
     }
     let heads = alembic::heads(&revisions);
-    if heads.len() < 2 {
-        return None;
-    }
-    let paths = heads
-        .iter()
-        .filter_map(|h| origin.get(h).cloned())
-        .collect();
-    Some(Collision {
-        set: set.name.clone(),
-        key: heads.join(", "),
-        kind: CollisionKind::MultipleHeads,
-        files: paths,
-        recipe: recipe(set),
+    (heads.len() > 1).then(|| {
+        heads
+            .into_iter()
+            .filter_map(|h| origin.get(&h).map(|path| (h, *path)))
+            .collect()
     })
 }

@@ -48,11 +48,7 @@ pub(super) fn recognise(repo: &Repo) -> Proposal {
             key: NUMBERED,
             compare: Compare::Numeric,
             kind: Kind::Timestamp,
-            warnings: vec![
-                "the id is in the directory name and the detector reads keys from file names, so \
-                 it cannot check this set yet"
-                    .to_owned(),
-            ],
+            warnings: Vec::new(),
         });
     }
     let single = found.len() == 1;
@@ -262,11 +258,7 @@ fn django(repo: &Repo, dir: &str, names: &[String], found: &mut Vec<Found>) {
             key: NUMBERED,
             compare: Compare::Numeric,
             kind: Kind::Graph,
-            warnings: vec![
-                "the detector's graph reader only parses Alembic revisions, so it cannot check \
-                 this set yet"
-                    .to_owned(),
-            ],
+            warnings: Vec::new(),
         });
     }
 }

@@ -25,7 +25,7 @@ pub fn parse(text: &str) -> Option<Revision> {
 }
 
 /// The right-hand side of `name [: type] = rhs`.
-fn assignment<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+pub(super) fn assignment<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     let rest = line.strip_prefix(name)?.trim_start();
     let rest = match rest.strip_prefix(':') {
         Some(typed) => typed.split_once('=')?.1,

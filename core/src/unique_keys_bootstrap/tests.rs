@@ -53,7 +53,7 @@ fn rails_is_timestamp() {
 }
 
 #[test]
-fn prisma_is_timestamp_and_says_it_cannot_be_checked_yet() {
+fn prisma_is_timestamp_and_checked_by_directory_name() {
     let dir = project(&[
         ("prisma/schema.prisma", ""),
         ("prisma/migrations/migration_lock.toml", ""),
@@ -67,8 +67,13 @@ fn prisma_is_timestamp_and_says_it_cannot_be_checked_yet() {
         &["prisma/migrations/*/migration.sql"],
         &["prisma/migrations/20240101120000_init/migration.sql"],
     );
-    assert_eq!(p.warnings.len(), 1);
+    assert!(p.warnings.is_empty(), "{p:?}");
     assert_suggests(&p);
+    let files = [
+        FileEntry::new("prisma/migrations/20240101120000_init/migration.sql"),
+        FileEntry::new("prisma/migrations/20240101120000_other/migration.sql"),
+    ];
+    assert_eq!(detect(&p.set, &files, &[]).len(), 1);
 }
 
 #[test]
@@ -160,6 +165,7 @@ fn django_is_one_graph_per_app() {
         &["blog/migrations/0001_initial.py"],
     );
     assert_ne!(sets[0].set.name, sets[1].set.name);
+    assert!(sets.iter().all(|s| s.warnings.is_empty()), "{sets:?}");
 }
 
 #[test]

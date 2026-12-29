@@ -123,6 +123,107 @@ fn alembic_two_heads_then_merge_revision_is_empty() {
 }
 
 #[test]
+fn prisma_keys_come_from_the_migration_directory() {
+    let prisma = set(
+        Kind::Timestamp,
+        "prisma",
+        r"^(\d+)_",
+        "prisma/migrations/*/migration.sql",
+    );
+    let base = files(&[
+        "prisma/migrations/20261201000000_init/migration.sql",
+        "prisma/migrations/20261205000000_base/migration.sql",
+    ]);
+    assert!(detect(&prisma, &base, &base).is_empty());
+    let branch = files(&["prisma/migrations/20261205000000_branch/migration.sql"]);
+    let found = detect(&prisma, &base, &branch);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].key, "20261205000000");
+    assert_eq!(found[0].kind, CollisionKind::DuplicateKey);
+    assert_eq!(
+        found[0].files,
+        [
+            "prisma/migrations/20261205000000_base/migration.sql",
+            "prisma/migrations/20261205000000_branch/migration.sql"
+        ]
+    );
+}
+
+fn django_set() -> UniqueKeySet {
+    set(Kind::Graph, "django", r"^(\d+)_", "*/migrations/*.py")
+}
+
+fn django_file(path: &str, dependencies: &str) -> FileEntry {
+    FileEntry::with_content(
+        path,
+        format!(
+            "class Migration(migrations.Migration):\n    dependencies = [{dependencies}]\n    \
+             operations = []\n"
+        ),
+    )
+}
+
+#[test]
+fn django_heads_are_computed_per_app_and_a_merge_clears_them() {
+    let base = [
+        django_file("blog/migrations/0001_initial.py", ""),
+        django_file("blog/migrations/0002_base.py", "('blog', '0001_initial')"),
+        django_file(
+            "shop/migrations/0001_initial.py",
+            "\n        # (\"blog\", \"0002_base\") is not read\n        \
+             migrations.swappable_dependency(settings.AUTH_USER_MODEL),\n        \
+             (\"blog\", \"0001_initial\"),\n    ",
+        ),
+        FileEntry::with_content("blog/migrations/__init__.py", ""),
+    ];
+    assert!(detect(&django_set(), &base, &base).is_empty());
+
+    let branch = django_file(
+        "blog/migrations/0002_branch.py",
+        "\n        (\"blog\", \"0001_initial\"),\n    ",
+    );
+    let found = detect(&django_set(), &base, std::slice::from_ref(&branch));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].kind, CollisionKind::MultipleHeads);
+    assert_eq!(found[0].key, "blog.0002_base, blog.0002_branch");
+    assert_eq!(
+        found[0].files,
+        [
+            "blog/migrations/0002_base.py",
+            "blog/migrations/0002_branch.py"
+        ]
+    );
+    assert!(found[0].recipe.contains("makemigrations --merge"));
+
+    let merge = django_file(
+        "blog/migrations/0003_merge.py",
+        "('blog', '0002_base'), ('blog', '0002_branch')",
+    );
+    assert!(detect(&django_set(), &base, &[branch, merge]).is_empty());
+}
+
+#[test]
+fn django_squashes_and_custom_labels_are_one_head() {
+    let squashed = [
+        django_file("blog/migrations/0001_initial.py", ""),
+        django_file("blog/migrations/0002_a.py", "('blog', '0001_initial')"),
+        FileEntry::with_content(
+            "blog/migrations/0001_squashed.py",
+            "class Migration(migrations.Migration):\n    replaces = [('blog', '0001_initial'), \
+             ('blog', '0002_a')]\n    dependencies = []\n",
+        ),
+        django_file("blog/migrations/0003_b.py", "('blog', '0002_a')"),
+    ];
+    assert!(detect(&django_set(), &[], &squashed).is_empty());
+
+    let relabelled = [
+        django_file("blog/migrations/0001_initial.py", ""),
+        django_file("blog/migrations/0002_a.py", "('weblog', '0001_initial')"),
+    ];
+    assert!(detect(&django_set(), &[], &relabelled).is_empty());
+}
+
+#[test]
 fn alembic_reader_handles_annotations_and_comments() {
     let text = "revision: str = \"x1\"\ndown_revision: Union[str, None] = 'x0'  # parent\n";
     let r = alembic::parse(text).unwrap();
