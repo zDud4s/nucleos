@@ -9,7 +9,7 @@
 //! Call sites are keyed by `file:line` of the caller (`#[track_caller]`), so a log line or a metric
 //! names the code that asked, not the helper that ran.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::panic::Location;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use sqlx::sqlite::SqlitePool;
+use sqlx::sqlite::{SqlitePool, SqlitePoolOptions};
 
 /// A write transaction (or an autocommit write through a measured helper) that takes longer than
 /// this is logged at WARN with its caller.
@@ -391,6 +391,9 @@ pub(crate) fn note_wait(
 ) {
     let timed_out = matches!(error, Some(sqlx::Error::PoolTimedOut));
     global().record_wait(pool, waited, timed_out);
+    if timed_out {
+        note_pool_timeout(pool, site);
+    }
     if let Some(error) = error {
         note_error(site, error);
     }
@@ -474,27 +477,208 @@ pub fn tagged_read<F: Future>(fut: F) -> impl Future<Output = F::Output> {
     watched(Location::caller(), SLOW_READ_WARN, fut)
 }
 
-/// Runs one autocommit write, records how long it took against `site`, and warns past `threshold`.
-/// A lock or pool-timeout failure is counted against `site` too.
+/// The span within which pool timeouts count as happening together.
+const STALL_WINDOW: Duration = Duration::from_secs(10);
+/// How many pool timeouts within [`STALL_WINDOW`] make a stall.
+const STALL_THRESHOLD: usize = 8;
+/// How long the stall warning stays quiet after it has been emitted.
+const STALL_COOLDOWN: Duration = Duration::from_secs(300);
+
+/// What one measured write saw of its connection.
+///
+/// An autocommit write (`.execute(pool)`) acquires inside its own future, so the caller cannot see
+/// when the connection arrived. sqlx runs a pool's `before_acquire` / `after_connect` hooks on the
+/// acquiring task, so [`observe_acquires`] notes the moment in a task-local that [`measured_write`]
+/// sets around the future. Outside it the hooks do nothing.
+#[derive(Debug, Default)]
+struct AcquireProbe {
+    /// When the first connection was handed out.
+    acquired: OnceLock<Instant>,
+    /// Set once a pool timeout inside this probe was fed to the stall detector.
+    stall_counted: AtomicBool,
+}
+
+tokio::task_local! {
+    static PROBE: Arc<AcquireProbe>;
+}
+
+fn mark_acquired() {
+    // An error means nobody is probing this task.
+    let _ = PROBE.try_with(|probe| {
+        probe.acquired.get_or_init(Instant::now);
+    });
+}
+
+/// Adds the hooks that let [`measured_write`] see when this pool hands out a connection.
+/// `after_connect` covers a connection opened for the caller, `before_acquire` an idle one.
+pub(super) fn observe_acquires(options: SqlitePoolOptions) -> SqlitePoolOptions {
+    options
+        .after_connect(|_connection, _meta| {
+            Box::pin(async {
+                mark_acquired();
+                Ok(())
+            })
+        })
+        .before_acquire(|_connection, _meta| {
+            Box::pin(async {
+                mark_acquired();
+                Ok(true)
+            })
+        })
+}
+
+/// Where the time of one measured write went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteTime {
+    /// The connection was seen arriving. `after` is execution, SQLite's busy wait and the lock hold
+    /// together: one statement does not let them be told apart.
+    Split { wait: Duration, after: Duration },
+    /// The pool timed out: all of it was waiting and no lock was ever held.
+    NeverAcquired { wait: Duration },
+    /// No acquire was seen (a connection taken earlier, or a pool without the hooks).
+    Unsplit { total: Duration },
+}
+
+impl WriteTime {
+    fn new(started: Instant, acquired: Option<Instant>, ended: Instant, timed_out: bool) -> Self {
+        let total = ended.saturating_duration_since(started);
+        match acquired {
+            Some(at) => Self::Split {
+                wait: at.saturating_duration_since(started),
+                after: ended.saturating_duration_since(at),
+            },
+            None if timed_out => Self::NeverAcquired { wait: total },
+            None => Self::Unsplit { total },
+        }
+    }
+
+    /// The most the write lock can have been held: the wait for a connection is never part of it.
+    fn held_at_most(self) -> Duration {
+        match self {
+            Self::Split { after, .. } => after,
+            Self::NeverAcquired { .. } => Duration::ZERO,
+            Self::Unsplit { total } => total,
+        }
+    }
+
+    /// The slow-write warning for the write issued at `caller`.
+    fn warn(self, caller: &str) {
+        let ms = |d: Duration| d.as_millis() as u64;
+        match self {
+            Self::Split { wait, after } => tracing::warn!(
+                caller,
+                wait_ms = ms(wait),
+                after_acquire_ms = ms(after),
+                "storage: slow autocommit write; after_acquire_ms includes any SQLite busy wait, \
+                 so it is not all write-lock hold"
+            ),
+            Self::NeverAcquired { wait } => tracing::warn!(
+                caller,
+                wait_ms = ms(wait),
+                "storage: autocommit write timed out waiting for a connection; it held no lock"
+            ),
+            Self::Unsplit { total } => tracing::warn!(
+                caller,
+                total_ms = ms(total),
+                "storage: slow autocommit write; connection wait, SQLite busy wait and write-lock \
+                 hold could not be told apart"
+            ),
+        }
+    }
+}
+
+/// Counts pool timeouts in a sliding window and says when to warn. Time is the caller's.
+#[derive(Debug, Default)]
+struct StallDetector {
+    recent: VecDeque<Instant>,
+    quiet_until: Option<Instant>,
+}
+
+impl StallDetector {
+    /// Records one pool timeout at `now`; `true` when it completes a stall that should be logged.
+    fn note_timeout(&mut self, now: Instant) -> bool {
+        if self.quiet_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        while self
+            .recent
+            .front()
+            .is_some_and(|&at| now.saturating_duration_since(at) > STALL_WINDOW)
+        {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(now);
+        if self.recent.len() < STALL_THRESHOLD {
+            return false;
+        }
+        self.recent.clear();
+        self.quiet_until = Some(now + STALL_COOLDOWN);
+        true
+    }
+}
+
+/// Feeds one pool timeout to the process-wide stall detector. Within one probe only the first call
+/// counts, so a timeout reported both by [`note_wait`] and by the measured write around it is one.
+fn note_pool_timeout(pool: &str, site: &Location<'_>) {
+    let counted = PROBE
+        .try_with(|probe| probe.stall_counted.swap(true, Ordering::Relaxed))
+        .unwrap_or(false);
+    if counted {
+        return;
+    }
+    static DETECTOR: OnceLock<Mutex<StallDetector>> = OnceLock::new();
+    let stalled = DETECTOR
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .note_timeout(Instant::now());
+    if stalled {
+        tracing::warn!(
+            pool,
+            caller = %site_key(site),
+            timeouts = STALL_THRESHOLD as u64,
+            window_secs = STALL_WINDOW.as_secs(),
+            quiet_secs = STALL_COOLDOWN.as_secs(),
+            "storage: pool stall: many connection acquires timed out together (pool and caller are \
+             only the latest one)"
+        );
+    }
+}
+
+/// Runs one autocommit write, records it against `site`, and warns when it took longer than
+/// `threshold`, telling the wait for a connection apart from the rest where the acquire was seen.
+/// The hold counted for `site` leaves that wait out. A lock or pool-timeout failure is counted
+/// against `site` too.
 pub(crate) async fn measured_write<T>(
     site: &'static Location<'static>,
     threshold: Duration,
     fut: impl Future<Output = Result<T, sqlx::Error>>,
 ) -> Result<T, sqlx::Error> {
+    let probe = Arc::new(AcquireProbe::default());
     let started = Instant::now();
-    let result = fut.await;
-    let held = started.elapsed();
-    let over = held > threshold;
-    crate::write_latency::record(held);
+    // Cancellation-safe: dropping the scope drops `fut` with it.
+    let result = PROBE
+        .scope(Arc::clone(&probe), async {
+            let result = fut.await;
+            // Inside the probe, so a timeout `note_wait` already reported is not counted twice.
+            if matches!(result, Err(sqlx::Error::PoolTimedOut)) {
+                note_pool_timeout(AUTOCOMMIT_POOL, site);
+            }
+            result
+        })
+        .await;
+    let ended = Instant::now();
+    let total = ended.duration_since(started);
+    let timed_out = matches!(result, Err(sqlx::Error::PoolTimedOut));
+    let time = WriteTime::new(started, probe.acquired.get().copied(), ended, timed_out);
+    // The adaptive write timeout follows the whole latency, wait included.
+    crate::write_latency::record(total);
     let metrics = global();
     metrics.record_write(AUTOCOMMIT_POOL, now_minute());
-    metrics.record_hold(&site_key(site), held, over);
-    if over {
-        tracing::warn!(
-            caller = %site_key(site),
-            held_ms = held.as_millis() as u64,
-            "storage: autocommit write held the write lock past the threshold"
-        );
+    let held = time.held_at_most();
+    metrics.record_hold(&site_key(site), held, held > threshold);
+    if total > threshold {
+        time.warn(&site_key(site));
     }
     if let Err(error) = &result {
         note_error(site, error);
@@ -705,6 +889,87 @@ mod tests {
             Some(ErrorKind::PoolTimeout)
         );
         assert_eq!(classify(&sqlx::Error::RowNotFound), None);
+    }
+
+    const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn a_seen_acquire_splits_the_wait_from_the_rest() {
+        let started = Instant::now();
+        let time = WriteTime::new(
+            started,
+            Some(started + 2_900 * MS),
+            started + 3_000 * MS,
+            false,
+        );
+        assert_eq!(
+            time,
+            WriteTime::Split {
+                wait: 2_900 * MS,
+                after: 100 * MS
+            }
+        );
+        assert_eq!(time.held_at_most(), 100 * MS);
+    }
+
+    #[test]
+    fn a_pool_timeout_is_all_wait_and_no_hold() {
+        let started = Instant::now();
+        let time = WriteTime::new(started, None, started + 3_000 * MS, true);
+        assert_eq!(time, WriteTime::NeverAcquired { wait: 3_000 * MS });
+        assert_eq!(time.held_at_most(), Duration::ZERO);
+    }
+
+    #[test]
+    fn an_unseen_acquire_is_not_called_either() {
+        let started = Instant::now();
+        let time = WriteTime::new(started, None, started + 300 * MS, false);
+        assert_eq!(time, WriteTime::Unsplit { total: 300 * MS });
+        assert_eq!(time.held_at_most(), 300 * MS);
+    }
+
+    #[tokio::test]
+    async fn an_observed_pool_reports_both_a_new_and_an_idle_connection() {
+        let pool = observe_acquires(SqlitePoolOptions::new().max_connections(1))
+            .connect_lazy("sqlite::memory:")
+            .unwrap();
+        for _ in 0..2 {
+            let probe = Arc::new(AcquireProbe::default());
+            PROBE
+                .scope(Arc::clone(&probe), sqlx::query("SELECT 1").execute(&pool))
+                .await
+                .unwrap();
+            assert!(probe.acquired.get().is_some());
+        }
+    }
+
+    #[test]
+    fn a_stall_needs_the_threshold_within_the_window() {
+        let start = Instant::now();
+        let mut detector = StallDetector::default();
+        for _ in 1..STALL_THRESHOLD {
+            assert!(!detector.note_timeout(start));
+        }
+        // The earlier ones have left the window, so this one starts a new count.
+        let later = start + STALL_WINDOW + MS;
+        for _ in 1..STALL_THRESHOLD {
+            assert!(!detector.note_timeout(later));
+        }
+        assert!(detector.note_timeout(later));
+    }
+
+    #[test]
+    fn a_stall_is_warned_once_per_cooldown() {
+        let start = Instant::now();
+        let mut detector = StallDetector::default();
+        let burst = |detector: &mut StallDetector, at: Instant| {
+            (0..STALL_THRESHOLD * 3)
+                .filter(|_| detector.note_timeout(at))
+                .count()
+        };
+        assert_eq!(burst(&mut detector, start), 1);
+        assert_eq!(burst(&mut detector, start + STALL_COOLDOWN - MS), 0);
+        assert_eq!(burst(&mut detector, start + STALL_COOLDOWN), 1);
     }
 
     #[test]

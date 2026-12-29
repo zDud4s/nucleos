@@ -133,9 +133,12 @@ pub(super) async fn chain_origin(
     Ok((id, hops))
 }
 
+/// Shared with the test that checks its plan.
+const PREDECESSOR_SQL: &str = "SELECT id FROM runs WHERE successor_run_id = ?";
+
 /// The run whose `successor_run_id` is `id`, if any: one step back along a chain.
 pub(super) async fn predecessor_of(pool: &sqlx::SqlitePool, id: i64) -> sqlx::Result<Option<i64>> {
-    sqlx::query_scalar("SELECT id FROM runs WHERE successor_run_id = ?")
+    sqlx::query_scalar(PREDECESSOR_SQL)
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -1169,6 +1172,22 @@ mod chain_tests {
         assert_eq!(
             next_hop(0, chrono::Duration::seconds(-60), Some(limit)),
             Ok(Some(limit))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_predecessor_lookup_searches_the_successor_index() {
+        let pool = crate::testdb::fresh_pool().await;
+        let sql = format!("EXPLAIN QUERY PLAN {PREDECESSOR_SQL}");
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(1_i64)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.3.contains("INDEX idx_runs_successor ")),
+            "{plan:?}"
         );
     }
 

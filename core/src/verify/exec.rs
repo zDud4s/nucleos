@@ -150,6 +150,8 @@ pub struct Executor {
     in_flight: Mutex<InFlight>,
     /// Cancel handles of the units this executor drives (`verify/cancel.rs`).
     pub(super) cancels: crate::verify::cancel::Handles,
+    /// The shared poller of the units `settle` waits on.
+    pub(super) settles: Arc<super::settle_poll::SettlePoller>,
     /// A warm sweep is running; the next tick skips rather than overlap it.
     sweeping: AtomicBool,
     /// The runs' heavy-command budget, shared once at startup ([`Self::share_budget`]).
@@ -318,6 +320,7 @@ impl Executor {
             wake: Arc::new(Notify::new()),
             in_flight: Mutex::new(InFlight::default()),
             cancels: crate::verify::cancel::Handles::default(),
+            settles: Arc::default(),
             sweeping: AtomicBool::new(false),
             admission: OnceLock::new(),
             broker_ceiling: broker_ceiling_for(

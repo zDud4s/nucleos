@@ -1430,6 +1430,7 @@ the contract, not a snapshot.
 | `verify/resolve.rs` | Resolving the repository state and paths to verify. |
 | `verify/runs.rs` | The `verify_runs` table: one row per gate the daemon ran or skipped, with scope, verdict, duration and output tail. Recording is best effort and never changes a verdict; it records gates, never runs or judges one. |
 | `verify/scope_gate.rs` | Applying the scoped verification gate. |
+| `verify/settle_poll.rs` | One poller per executor for the units `settle` waits on: each tick reads them all in one batched query and answers each waiter (finished, row missing, limit reached). A dropped waiter leaves no entry. |
 | `verify/skip_clippy.rs` | `NUCLEOS_GATE_SKIP_CLIPPY` for a test unit whose group's check unit already passed at the same worktree and fingerprint, so clippy is not run twice. Never for post-merge, probe, recheck or bisection runs. |
 | `verify/store.rs` | The `verify_requests` (tickets: what was asked and what the planner decided) and `verify_cache` (green units only) tables. Unit state stays in `verify_runs`, read by `run_id`. |
 | `verify/supersede.rs` | Ends the still-queued units of a job's or run's older requests when the same caller asks again for the group at a new fingerprint (`superseded`, not a failure). |

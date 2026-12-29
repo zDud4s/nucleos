@@ -1373,6 +1373,12 @@ mod tests {
     use super::*;
     use crate::verify::batch::{Decision, Idle, decide};
 
+    // `idle_secs` is read off the clock at load time, so whole-state comparisons exclude it.
+    async fn stored(pool: &SqlitePool, project_id: &str) -> Option<State> {
+        let state = load(pool, project_id).await.unwrap();
+        state.map(|s| State { idle_secs: 0, ..s })
+    }
+
     #[tokio::test]
     async fn restart_revert_starts_exactly_one_revert_for_a_reported_unreverted_culprit() {
         let pool = crate::testdb::fresh_pool().await;
@@ -1457,14 +1463,10 @@ mod tests {
     async fn a_second_start_while_one_is_running_is_refused() {
         let pool = crate::testdb::fresh_pool().await;
         assert!(start(&pool, "p", "master", "a1", Some(1)).await.unwrap());
-        let before = load(&pool, "p").await.unwrap();
+        let before = stored(&pool, "p").await;
 
         assert!(!start(&pool, "p", "master", "b2", Some(2)).await.unwrap());
-        assert_eq!(
-            load(&pool, "p").await.unwrap(),
-            before,
-            "state must not change"
-        );
+        assert_eq!(stored(&pool, "p").await, before, "state must not change");
     }
 
     /// Ends the handling of the red for `red_sha` with an empty verdict, the smallest legitimate
@@ -1665,7 +1667,7 @@ mod tests {
     async fn a_finish_for_a_sha_that_is_not_running_changes_nothing() {
         let pool = crate::testdb::fresh_pool().await;
         start(&pool, "p", "master", "a1", Some(1)).await.unwrap();
-        let before = load(&pool, "p").await.unwrap();
+        let before = stored(&pool, "p").await;
 
         assert!(!finish_green(&pool, "p", "zzz").await.unwrap());
         assert!(
@@ -1673,14 +1675,14 @@ mod tests {
                 .await
                 .unwrap()
         );
-        assert_eq!(load(&pool, "p").await.unwrap(), before);
+        assert_eq!(stored(&pool, "p").await, before);
 
         // And with nothing running at all, or no row for the project.
         finish_green(&pool, "p", "a1").await.unwrap();
-        let settled = load(&pool, "p").await.unwrap();
+        let settled = stored(&pool, "p").await;
         assert!(!finish_green(&pool, "p", "a1").await.unwrap());
         assert!(!finish_red(&pool, "other", "a1", &[]).await.unwrap());
-        assert_eq!(load(&pool, "p").await.unwrap(), settled);
+        assert_eq!(stored(&pool, "p").await, settled);
     }
 
     #[tokio::test]
@@ -1724,10 +1726,10 @@ mod tests {
         assert_eq!(s.running_sha.as_deref(), Some("a1"));
 
         // Another sha, or a project with no row, changes nothing.
-        let before = load(&pool, "p").await.unwrap();
+        let before = stored(&pool, "p").await;
         assert!(!set_request(&pool, "p", "zzz", 99).await.unwrap());
         assert!(!set_request(&pool, "other", "a1", 99).await.unwrap());
-        assert_eq!(load(&pool, "p").await.unwrap(), before);
+        assert_eq!(stored(&pool, "p").await, before);
 
         // Once the gate has finished nothing is running, so a late ticket is refused.
         finish_green(&pool, "p", "a1").await.unwrap();
@@ -1744,9 +1746,9 @@ mod tests {
         start(&pool, "p", "master", "a1", Some(5)).await.unwrap();
 
         // A different sha is not the running one: nothing changes.
-        let before = load(&pool, "p").await.unwrap();
+        let before = stored(&pool, "p").await;
         assert!(!abandon(&pool, "p", "zzz").await.unwrap());
-        assert_eq!(load(&pool, "p").await.unwrap(), before);
+        assert_eq!(stored(&pool, "p").await, before);
 
         assert!(abandon(&pool, "p", "a1").await.unwrap());
         let s = load(&pool, "p").await.unwrap().unwrap();
@@ -1799,9 +1801,9 @@ mod tests {
         assert!(!s.running());
 
         // One gate per project, and a red being handled counts: nothing new starts.
-        let before = load(&pool, "p").await.unwrap();
+        let before = stored(&pool, "p").await;
         assert!(!start(&pool, "p", "master", "n2", Some(2)).await.unwrap());
-        assert_eq!(load(&pool, "p").await.unwrap(), before);
+        assert_eq!(stored(&pool, "p").await, before);
         assert_eq!(POSTGATE_RED_KIND, "postgate_red");
     }
 
@@ -1811,10 +1813,10 @@ mod tests {
         red_project(&pool, "g0", "r1").await;
 
         // Wrong sha, wrong project, or the wrong phase: nothing changes.
-        let before = load(&pool, "p").await.unwrap();
+        let before = stored(&pool, "p").await;
         assert!(!flake_green(&pool, "p", "zzz").await.unwrap());
         assert!(!flake_green(&pool, "other", "r1").await.unwrap());
-        assert_eq!(load(&pool, "p").await.unwrap(), before);
+        assert_eq!(stored(&pool, "p").await, before);
         assert!(begin_bisect(&pool, "p", "r1").await.unwrap());
         assert!(!flake_green(&pool, "p", "r1").await.unwrap());
 
@@ -2459,7 +2461,7 @@ mod tests {
     async fn the_transition_and_the_state_update_commit_together() {
         let pool = crate::testdb::fresh_pool().await;
         start(&pool, "p", "master", "a1", None).await.unwrap();
-        let before = load(&pool, "p").await.unwrap();
+        let before = stored(&pool, "p").await;
         sqlx::query(
             "CREATE TRIGGER refuse_transitions BEFORE INSERT ON postgate_transitions \
              BEGIN SELECT RAISE(ABORT, 'injected'); END",
@@ -2474,7 +2476,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(
-            load(&pool, "p").await.unwrap(),
+            stored(&pool, "p").await,
             before,
             "the UPDATE was rolled back"
         );
@@ -2556,10 +2558,10 @@ mod tests {
         red_project(&pool, "g0", "r1").await;
 
         // Wrong sha, wrong project, wrong phase: nothing changes.
-        let before = load(&pool, "p").await.unwrap();
+        let before = stored(&pool, "p").await;
         assert!(!flake_unfinished(&pool, "p", "zzz").await.unwrap());
         assert!(!flake_unfinished(&pool, "other", "r1").await.unwrap());
-        assert_eq!(load(&pool, "p").await.unwrap(), before);
+        assert_eq!(stored(&pool, "p").await, before);
 
         assert!(flake_unfinished(&pool, "p", "r1").await.unwrap());
         let s = load(&pool, "p").await.unwrap().unwrap();

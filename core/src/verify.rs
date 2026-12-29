@@ -48,6 +48,7 @@ mod live;
 mod read_access;
 mod resolve;
 mod scope_gate;
+mod settle_poll;
 
 use evidence::annotate_red_target;
 pub use evidence::{Evidence, covering_request};
@@ -84,7 +85,7 @@ pub use self::handlers::{post_verify, post_verify_status};
 pub use self::resolve::*;
 pub use self::scope_gate::*;
 
-/// How often `settle` re-reads a unit it is waiting on to cache.
+/// How often the units `settle` is waiting on to cache are re-read (`settle_poll`).
 const SETTLE_POLL: Duration = Duration::from_millis(500);
 
 /// After this long `settle` gives up on a unit: the executor's own unit timeout ends a run long
@@ -1023,30 +1024,20 @@ async fn settle(
     map_version: u32,
     candidate: Candidate,
 ) {
-    let started = Instant::now();
-    let state = loop {
-        match executor.get(candidate.run_id).await {
-            Ok(Some(state))
-                if state.status != verify_runs::STATUS_QUEUED
-                    && state.status != verify_runs::STATUS_RUNNING =>
-            {
-                break state;
-            }
-            Ok(Some(_)) => {}
-            Ok(None) => return,
-            Err(error) => {
-                // Transient (a busy database): keep waiting rather than drop a green.
-                tracing::warn!(%error, run = candidate.run_id, "verify: cannot read a unit");
-            }
-        }
-        if started.elapsed() >= SETTLE_LIMIT {
+    // The executor's shared poller reads all waited units in one query per tick.
+    let waited = executor
+        .settles
+        .wait(&executor.pool, candidate.run_id, SETTLE_LIMIT);
+    let state = match waited.await {
+        settle_poll::Outcome::Finished(state) => state,
+        settle_poll::Outcome::Missing => return,
+        settle_poll::Outcome::GaveUp => {
             tracing::warn!(
                 run = candidate.run_id,
                 "verify: gave up waiting to cache a unit"
             );
             return;
         }
-        tokio::time::sleep(poll_delay(SETTLE_POLL, started.elapsed())).await;
     };
     if state.status != verify_runs::STATUS_PASSED {
         return;

@@ -110,31 +110,96 @@ async fn roster_rev(pool: &SqlitePool) -> sqlx::Result<i64> {
     Ok(rev.unwrap_or(0))
 }
 
+/// The single-flight gate of one pool's roster recomputation.
+struct RosterFlight {
+    /// Held by the one caller computing the roster.
+    lock: tokio::sync::Mutex<()>,
+    /// Roster computations started behind this gate.
+    #[cfg(test)]
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+type PoolKey = std::sync::Weak<sqlx::sqlite::SqliteConnectOptions>;
+
+type Flights = Vec<(PoolKey, std::sync::Arc<RosterFlight>)>;
+
+static ROSTER_FLIGHTS: std::sync::LazyLock<std::sync::Mutex<Flights>> =
+    std::sync::LazyLock::new(std::sync::Mutex::default);
+
+/// The gate for this pool, made on first use. Gates of dropped pools go then.
+fn roster_flight(
+    options: &std::sync::Arc<sqlx::sqlite::SqliteConnectOptions>,
+) -> std::sync::Arc<RosterFlight> {
+    let mut flights = ROSTER_FLIGHTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let found = flights.iter().find(|(pool, _)| {
+        pool.upgrade()
+            .is_some_and(|held| std::sync::Arc::ptr_eq(&held, options))
+    });
+    if let Some((_, flight)) = found {
+        return flight.clone();
+    }
+    flights.retain(|(pool, _)| pool.strong_count() > 0);
+    let flight = std::sync::Arc::new(RosterFlight {
+        lock: tokio::sync::Mutex::new(()),
+        #[cfg(test)]
+        reads: Default::default(),
+    });
+    flights.push((std::sync::Arc::downgrade(options), flight.clone()));
+    flight
+}
+
+/// The cached roster of this pool, if it is under [`CACHE_MAX_AGE`] old and `serves` its revision.
+fn cached(
+    options: &std::sync::Arc<sqlx::sqlite::SqliteConnectOptions>,
+    serves: impl Fn(i64) -> bool,
+) -> Option<Vec<ProjectSummary>> {
+    let cache = ROSTER_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache
+        .iter()
+        .find(|entry| {
+            serves(entry.rev)
+                && entry.at.elapsed() < CACHE_MAX_AGE
+                && entry
+                    .pool
+                    .upgrade()
+                    .is_some_and(|held| std::sync::Arc::ptr_eq(&held, options))
+        })
+        .map(|entry| entry.roster.clone())
+}
+
 /// [`project_roster`] behind an in-memory cache, for the shell's 3 s poll.
 ///
 /// A hit costs one primary-key read of `roster_rev`. The entry is served only while that revision
 /// is the one it was computed at AND it is under [`CACHE_MAX_AGE`] old. The revision is read BEFORE
 /// the roster, so a write landing mid-computation leaves the entry stale and the next call
-/// recomputes. A pure read: nothing here mutates durable state, so cancelling it is harmless.
+/// recomputes.
+///
+/// Misses on one pool share one computation: one caller computes while the others wait, then take
+/// what it stored if that is at least as new as the revision they saw on arrival (so a steady
+/// stream of writes cannot make each waiter recompute in turn). A caller dropped or failing while
+/// computing stores nothing and releases the gate, and the next waiter computes. A pure read:
+/// nothing here mutates durable state, so cancelling it is harmless.
 pub async fn project_roster_cached(pool: &SqlitePool) -> sqlx::Result<Vec<ProjectSummary>> {
-    let rev = roster_rev(pool).await?;
+    let arrived_rev = roster_rev(pool).await?;
     let options = pool.connect_options();
-    {
-        let cache = ROSTER_CACHE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let hit = cache.iter().find(|entry| {
-            entry.rev == rev
-                && entry.at.elapsed() < CACHE_MAX_AGE
-                && entry
-                    .pool
-                    .upgrade()
-                    .is_some_and(|held| std::sync::Arc::ptr_eq(&held, &options))
-        });
-        if let Some(entry) = hit {
-            return Ok(entry.roster.clone());
-        }
+    if let Some(roster) = cached(&options, |rev| rev == arrived_rev) {
+        return Ok(roster);
     }
+    let flight = roster_flight(&options);
+    let _computing = flight.lock.lock().await;
+    if let Some(roster) = cached(&options, |rev| rev >= arrived_rev) {
+        return Ok(roster);
+    }
+    // Read again: the wait may have been long, and the entry is labelled with this revision.
+    let rev = roster_rev(pool).await?;
+    #[cfg(test)]
+    flight
+        .reads
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let roster = project_roster(pool).await?;
     let mut cache = ROSTER_CACHE
         .lock()
@@ -375,6 +440,48 @@ mod tests {
             project_roster_cached(&pool).await.unwrap(),
             project_roster(&pool).await.unwrap()
         );
+    }
+
+    fn roster_reads(pool: &SqlitePool) -> usize {
+        roster_flight(&pool.connect_options())
+            .reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn concurrent_callers_share_one_roster_read() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_project(&pool, "p").await;
+        let (a, b, c, d) = tokio::join!(
+            project_roster_cached(&pool),
+            project_roster_cached(&pool),
+            project_roster_cached(&pool),
+            project_roster_cached(&pool),
+        );
+        let expected = a.unwrap();
+        assert_eq!(expected.len(), 1);
+        for other in [b, c, d] {
+            assert_eq!(other.unwrap(), expected);
+        }
+        assert_eq!(roster_reads(&pool), 1);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_leader_leaves_the_waiters_to_compute() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_project(&pool, "p").await;
+        let flight = roster_flight(&pool.connect_options());
+        let mut leader = Box::pin(project_roster_cached(&pool));
+        while flight.lock.try_lock().is_ok() {
+            tokio::select! {
+                biased;
+                _ = &mut leader => panic!("the leader finished before it could be dropped"),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        let follower = project_roster_cached(&pool);
+        drop(leader);
+        assert_eq!(follower.await.unwrap().len(), 1);
     }
 
     #[tokio::test]

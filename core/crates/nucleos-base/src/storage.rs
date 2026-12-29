@@ -303,7 +303,7 @@ async fn open_spec(db_path: &Path, spec: OpenSpec) -> Result<SqlitePool, sqlx::E
         PoolLayout::Shared => None,
     };
     let pool = retry_on_busy(|| {
-        SqlitePoolOptions::new()
+        load::observe_acquires(SqlitePoolOptions::new())
             .max_connections(POOL_MAX_CONNECTIONS)
             .min_connections(if spec.keep_warm {
                 POOL_MAX_CONNECTIONS
@@ -339,7 +339,7 @@ async fn open_spec(db_path: &Path, spec: OpenSpec) -> Result<SqlitePool, sqlx::E
 /// [`WRITE_ACQUIRE_TIMEOUT`] as the wait bound.
 async fn open_write_pool(db_path: &Path, spec: &OpenSpec) -> Result<SqlitePool, sqlx::Error> {
     retry_on_busy(|| {
-        SqlitePoolOptions::new()
+        load::observe_acquires(SqlitePoolOptions::new())
             .max_connections(1)
             .min_connections(u32::from(spec.keep_warm))
             .acquire_timeout(spec.write_acquire_timeout)
@@ -505,7 +505,7 @@ pub async fn open_split_for_test(
 /// Every call opens a new connection: a maintenance task opens its own rather than sharing
 /// another writer's. It runs no migrations: [`open`] must already have run on the same `db_path`.
 pub async fn open_background(db_path: &Path) -> Result<SqlitePool, sqlx::Error> {
-    SqlitePoolOptions::new()
+    load::observe_acquires(SqlitePoolOptions::new())
         .max_connections(1)
         .connect_with(connect_options(db_path, BACKGROUND_BUSY_TIMEOUT))
         .await

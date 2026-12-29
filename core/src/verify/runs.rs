@@ -1119,9 +1119,65 @@ impl QueueRow {
     }
 }
 
+/// The columns and the two filters every shape of the queue listing shares. `?1` project, `?2`
+/// worktree, `?3` limit.
+macro_rules! queue_select {
+    ($status:literal, $order:expr) => {
+        concat!(
+            "SELECT id, origin, origin_id, project_id, worktree, requested_by, group_name, kind, \
+             argv, status, started_at, finished_at, timeout_ms, exit_code, duration_ms \
+             FROM verify_runs \
+             WHERE (?1 IS NULL OR project_id = ?1) AND (?2 IS NULL OR worktree = ?2)",
+            $status,
+            $order,
+            " LIMIT ?3"
+        )
+    };
+}
+
+/// Running first, then queued (both oldest first), then the rest newest first.
+macro_rules! queue_ranked {
+    ($status:literal) => {
+        queue_select!(
+            $status,
+            " ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, \
+             CASE WHEN status IN ('running', 'queued') THEN id ELSE -id END"
+        )
+    };
+}
+
+// One statement per filter shape: the live statuses are written literally because SQLite only picks
+// a partial index whose predicate the query visibly implies.
+const QUEUE_LIVE_SQL: &str = queue_ranked!(" AND status IN ('queued', 'running')");
+const QUEUE_RUNNING_SQL: &str = queue_ranked!(" AND status = 'running'");
+const QUEUE_QUEUED_SQL: &str = queue_ranked!(" AND status = 'queued'");
+const QUEUE_ALL_SQL: &str = queue_ranked!("");
+/// A terminal status (`?4`): all rows rank the same, so newest first is a backwards walk of the
+/// primary key that stops at the limit. No index covers these statuses.
+const QUEUE_STATUS_SQL: &str = queue_select!(" AND status = ?4", " ORDER BY id DESC");
+
+/// The statement for `filter`, and the status to bind as `?4` when it takes one.
+fn queue_sql(filter: &QueueFilter) -> (&'static str, Option<&str>) {
+    match filter.status.as_deref() {
+        Some("running") => (QUEUE_RUNNING_SQL, None),
+        Some("queued") => (QUEUE_QUEUED_SQL, None),
+        Some(other) => (QUEUE_STATUS_SQL, Some(other)),
+        None if filter.include_finished => (QUEUE_ALL_SQL, None),
+        None => (QUEUE_LIVE_SQL, None),
+    }
+}
+
 /// Units for the queue view: running first, then queued (both oldest first), then, if asked, the
 /// finished ones newest first. Bounded by `filter.limit` (1..=200).
 pub async fn queue(pool: &SqlitePool, filter: &QueueFilter) -> sqlx::Result<Vec<QueueRow>> {
+    let (sql, status) = queue_sql(filter);
+    let mut query = sqlx::query_as::<sqlx::Sqlite, _>(sql)
+        .bind(&filter.project_id)
+        .bind(&filter.worktree)
+        .bind(filter.limit.clamp(1, 201));
+    if let Some(status) = status {
+        query = query.bind(status);
+    }
     #[allow(clippy::type_complexity)]
     let rows: Vec<(
         i64,
@@ -1139,22 +1195,7 @@ pub async fn queue(pool: &SqlitePool, filter: &QueueFilter) -> sqlx::Result<Vec<
         Option<i64>,
         Option<i64>,
         Option<i64>,
-    )> = sqlx::query_as(
-        "SELECT id, origin, origin_id, project_id, worktree, requested_by, group_name, kind, argv, \
-         status, started_at, finished_at, timeout_ms, exit_code, duration_ms FROM verify_runs \
-         WHERE (?1 IS NULL OR project_id = ?1) AND (?2 IS NULL OR worktree = ?2) \
-         AND (CASE WHEN ?3 IS NOT NULL THEN status = ?3 WHEN ?4 THEN 1 \
-              ELSE status IN ('queued', 'running') END) \
-         ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, \
-         CASE WHEN status IN ('running', 'queued') THEN id ELSE -id END LIMIT ?5",
-    )
-    .bind(&filter.project_id)
-    .bind(&filter.worktree)
-    .bind(&filter.status)
-    .bind(filter.include_finished)
-    .bind(filter.limit.clamp(1, 201))
-    .fetch_all(pool)
-    .await?;
+    )> = query.fetch_all(pool).await?;
     Ok(rows
         .into_iter()
         .map(|r| QueueRow {
@@ -1202,6 +1243,81 @@ mod tests {
                     && step.3.contains("INDEX verify_runs_running")),
                 "{sql}: {plan:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_queue_listings_use_the_partial_indexes() {
+        let pool = test_pool().await;
+        for (status, index) in [
+            (None, "verify_runs_live"),
+            (Some("running"), "verify_runs_running"),
+            (Some("queued"), "verify_runs_queued_order"),
+        ] {
+            let filter = QueueFilter {
+                status: status.map(str::to_owned),
+                limit: 10,
+                ..QueueFilter::default()
+            };
+            let (sql, _) = queue_sql(&filter);
+            let plan: Vec<(i64, i64, i64, String)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                    .bind(None::<String>)
+                    .bind(None::<String>)
+                    .bind(10_i64)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|step| step.3.contains(&format!("INDEX {index}"))),
+                "{status:?}: {plan:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn every_queue_filter_shape_keeps_its_rows_and_order() {
+        let pool = test_pool().await;
+        let mut ids = Vec::new();
+        for (n, status) in ["passed", "queued", "running", "passed", "queued", "running"]
+            .into_iter()
+            .enumerate()
+        {
+            let request = queue_request(ORIGIN_VERIFY, n as i64, "/w", &["x"]);
+            let id = enqueue(&pool, &request, 1_000).await.unwrap().id;
+            sqlx::query("UPDATE verify_runs SET status = ? WHERE id = ?")
+                .bind(status)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        let cases: [(Option<&str>, bool, i64, &[usize]); 7] = [
+            (None, false, 10, &[2, 5, 1, 4]),
+            (None, true, 10, &[2, 5, 1, 4, 3, 0]),
+            (None, true, 5, &[2, 5, 1, 4, 3]),
+            (Some("running"), false, 10, &[2, 5]),
+            (Some("queued"), true, 10, &[1, 4]),
+            (Some("passed"), false, 10, &[3, 0]),
+            (Some("passed"), false, 1, &[3]),
+        ];
+        for (status, include_finished, limit, expected) in cases {
+            let filter = QueueFilter {
+                status: status.map(str::to_owned),
+                include_finished,
+                limit,
+                ..QueueFilter::default()
+            };
+            let got: Vec<i64> = queue(&pool, &filter)
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.id)
+                .collect();
+            let expected: Vec<i64> = expected.iter().map(|&n| ids[n]).collect();
+            assert_eq!(got, expected, "{filter:?}");
         }
     }
 
