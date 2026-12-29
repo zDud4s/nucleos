@@ -946,6 +946,7 @@ the contract, not a snapshot.
 | `ownership.rs` | Who is the legitimate author of a file in a project, as data: every row names what it is for and its home (relative to the project root), served by `GET /projects/{id}/ownership`. Decides who may author; performs no write. |
 | `phase_prompt.rs` | The role and phase instruction block, identical for every engine: `role_instructions` condenses what each cockpit allows, bounds and emits, and `phase_prompt` puts it ahead of the task behind a marker, so a second application is a no-op. |
 | `plan_guard_tests.rs` | Test only: query-plan regression tests with `sqlite_stat1` fixtures, so a hot query that stops using its index fails a test. |
+| `power_throttle.rs` | Keeps the daemon and every process it spawns out of Windows execution-speed throttling (EcoQoS): self opt-out, plus a no-limit job whose completion port names each new process to opt out. No-op off Windows. |
 | `presets.rs` | Saved run configurations (create/list/get/update/delete), owning the `run_presets` table and preserving the same launch fields as `runs::CreateRunRequest`; never starts a run itself. |
 | `price_refresh.rs` | Keeps `prices_as_of`/`model_prices` of the `models` settings document fresh: fetches Anthropic's pricing page and OpenRouter's catalogue and writes through `settings::update`. Runs daily and on `POST /analytics/devtime/prices/refresh`. |
 | `price_refresh/parse.rs` | The pure half of the refresh: two fetched bodies in, the typed prices and the warning lines out, both pinned by a test; no network, database or clock. |

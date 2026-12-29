@@ -120,6 +120,9 @@ windows-sys = { version = "0.61.2", features = [
     # `sandbox::win::launch` tests only: `OpenClipboard` and `GlobalAddAtomW` probe the job's UI limits.
     "Win32_System_DataExchange",
     "Win32_System_JobObjects",
+    # `power_throttle`: the completion port of the daemon's job and its `JOB_OBJECT_MSG_*` values.
+    "Win32_System_IO",
+    "Win32_System_SystemServices",
     "Win32_System_StationsAndDesktops",
     # `capabilities::total_memory_bytes` only, for `GlobalMemoryStatusEx` — one call, so the model
     # picker can say whether a download will actually run on this machine before it spends the

@@ -106,6 +106,9 @@ async fn daemon_main() -> std::process::ExitCode {
 
     let log_dir = data_dir.join("logs");
     let _log_guard = logging::init(&log_dir);
+    // Before the first spawn, and here rather than in `main` so that only the daemon does it: the
+    // supervisor, the relauncher and the subcommands have all returned by now.
+    power_throttle::start();
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         pid = std::process::id(),

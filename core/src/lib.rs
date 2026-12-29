@@ -96,6 +96,7 @@ pub mod onboarding;
 pub mod owner_notes;
 pub mod ownership;
 pub mod phase_prompt;
+pub mod power_throttle;
 pub use nucleos_base::pressure;
 pub use nucleos_base::process_tree;
 pub mod project;
