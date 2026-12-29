@@ -629,6 +629,14 @@ pub async fn open_branch(
             .await;
     let admission =
         super::slots::with_finishers(admission, job.project_id.as_deref(), &branch.layer);
+    let admission = super::resume_queue::yield_to_queued(
+        pool,
+        &job.manifest,
+        branch_name,
+        &branch.layer,
+        admission,
+    )
+    .await;
     if !admission.admit {
         return Err(OpenError::NotAdmitted(admission.reasons));
     }

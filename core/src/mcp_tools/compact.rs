@@ -210,8 +210,22 @@ fn last_of(branch: &Value, key: &str) -> Value {
     }
 }
 
-/// Why a branch is in the state it is in: the question it is parked on, or why it was dropped.
+/// The queued resume of a parked branch whose decision is answered and which waits for a slot.
+fn queued_resume(branch: &Value) -> Option<&Value> {
+    if branch.get("state").and_then(Value::as_str) != Some("parked") {
+        return None;
+    }
+    branch
+        .get("park")
+        .and_then(|park| park.get("queued_resume"))
+}
+
+/// Why a branch is in the state it is in: that it waits for a slot, the question it is parked on,
+/// or why it was dropped.
 fn reason_of(branch: &Value) -> Option<String> {
+    if queued_resume(branch).is_some() {
+        return Some("queued_for_slot".to_owned());
+    }
     let park = branch.get("park").filter(|park| !park.is_null());
     text_of(park.and_then(|p| p.get("question")), 300)
         .or_else(|| text_of(park.and_then(|p| p.get("reason")), 300))
@@ -243,6 +257,9 @@ fn branch_entry(name: &str, branch: &Value, nodes: &[Value], deep: bool) -> Valu
         .filter(|since| !since.is_null());
     if let Some(since) = turn_since {
         entry.insert("gate_turn_waiting_since".to_owned(), since.clone());
+    }
+    if let Some(at) = queued_resume(branch).and_then(|queued| queued.get("queued_at")) {
+        entry.insert("queued_at".to_owned(), at.clone());
     }
     if let Some(reason) = reason_of(branch) {
         entry.insert("reason".to_owned(), json!(reason));
@@ -646,6 +663,23 @@ mod tests {
         assert_eq!(entry("api")["gate_turn_waiting_since"], json!(1700));
         assert_eq!(entry("held")["reason"], json!("which way?"));
         assert_eq!(entry("held")["gate_turn_waiting_since"], json!(1800));
+    }
+
+    #[test]
+    fn a_branch_queued_for_a_slot_says_so_instead_of_the_answered_question() {
+        let status = json!({"manifest": {"branches": {"api": {
+            "state": "parked",
+            "park": {
+                "question": "which way?",
+                "queued_resume": {"text": "go", "origin": "owner", "queued_at": "t1"},
+            },
+        }}}, "nodes": []});
+
+        let out = summarize_tree(status, None);
+
+        let entry = &out["branches"][0];
+        assert_eq!(entry["reason"], json!("queued_for_slot"));
+        assert_eq!(entry["queued_at"], json!("t1"));
     }
 
     fn big_tree() -> Value {

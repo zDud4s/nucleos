@@ -15,6 +15,8 @@
 //!
 //! Each action rewrites the job, which restarts the quiet time, so the rungs are `STALL_SECS` apart.
 
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::json;
 
@@ -85,13 +87,50 @@ fn red_tickets(progress: &[(String, serde_json::Value)]) -> Vec<(&str, &str)> {
         .collect()
 }
 
+/// Whether every branch still in play only waits for a slot: it is answered and queued, or it is a
+/// parent (not parked) whose children still in play all wait that way. The sweep admits a queued
+/// branch once a slot frees, so this wait is not a stall.
+fn waits_on_slot(manifest: &Manifest) -> bool {
+    let live: Vec<_> = manifest
+        .branches
+        .iter()
+        .filter(|(_, branch)| !matches!(branch.state.as_str(), "merged" | "dropped"))
+        .collect();
+    let mut waiting: BTreeSet<&str> = live
+        .iter()
+        .filter(|(_, branch)| super::resume_queue::is_queued(branch))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    loop {
+        let before = waiting.len();
+        for (name, branch) in &live {
+            let mut children = live
+                .iter()
+                .filter(|(_, child)| child.parent.as_deref() == Some(name.as_str()))
+                .peekable();
+            if branch.state != "parked"
+                && children.peek().is_some()
+                && children.all(|(child, _)| waiting.contains(child.as_str()))
+            {
+                waiting.insert(name.as_str());
+            }
+        }
+        if waiting.len() == before {
+            break;
+        }
+    }
+    !live.is_empty() && waiting.len() == live.len()
+}
+
 /// What the tree waits on, as short clauses: the branches still in play with their state (a parked
-/// one with the state it left), the starts queued for room and the red gate tickets. No timestamps,
-/// so the same blockers always read the same.
+/// one with the state it left), the starts queued for room and the red gate tickets. A branch queued
+/// for a slot is not named. No timestamps, so the same blockers always read the same.
 fn blocker_parts(job: &TreeJob, progress: &[(String, serde_json::Value)]) -> Vec<String> {
     let mut parts = Vec::new();
     for (name, branch) in &job.manifest.branches {
-        if matches!(branch.state.as_str(), "merged" | "dropped") {
+        if matches!(branch.state.as_str(), "merged" | "dropped")
+            || super::resume_queue::is_queued(branch)
+        {
             continue;
         }
         let mut part = format!("branch {name} {}", branch.state);
@@ -461,6 +500,7 @@ pub(super) async fn check(
         if job.state == JOB_TERMINAL_STATE
             || super::after::is_waiting(&job)
             || waits_on_admission(&job)
+            || waits_on_slot(&job.manifest)
             || super::inherited_wait::only_waits_on_base(&job.manifest)
             || !quiet(&job, now)
             || has_live_run(state, &job).await?
@@ -1347,6 +1387,69 @@ mod tests {
 
         assert_eq!(feed_lines(&fx).await, 1);
         assert_eq!(nudges_spent(&fx.job(JOB).await), 1);
+    }
+
+    /// Parks `name` as an answered branch that waits for a free slot.
+    async fn queue_for_slot(fx: &Fixture, name: &str) {
+        let mut job = fx.job(JOB).await;
+        let branch = job.manifest.branches.get_mut(name).unwrap();
+        branch.state = "parked".to_owned();
+        branch.park = Some(json!({
+            "prev_state": "fixing",
+            "decision_id": "d1",
+            "queued_resume": { "text": "go", "origin": "owner", "queued_at": "2026-12-27T00:00:00Z" },
+        }));
+        store::update(&fx.state.pool, &job).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_quiet_tree_whose_branch_is_queued_for_a_slot_is_not_stalled() {
+        let fx = Fixture::new().await;
+        quiet_tree_with(&fx, None).await;
+        queue_for_slot(&fx, "api").await;
+
+        assert_never_stalled(&fx).await;
+    }
+
+    #[tokio::test]
+    async fn a_parent_that_only_waits_on_queued_children_is_not_stalled() {
+        let fx = Fixture::new().await;
+        let mut child = code_branch("web", "building", None);
+        child.parent = Some("api".to_owned());
+        fx.seed_job(JOB, vec![code_branch("api", "green", None), child], None)
+            .await;
+        queue_for_slot(&fx, "web").await;
+
+        check(&fx.state, JOB, later(STALL_SECS / 60 + 1))
+            .await
+            .unwrap();
+
+        assert_eq!(feed_lines(&fx).await, 0);
+        assert_eq!(nudges_spent(&fx.job(JOB).await), 0);
+    }
+
+    #[tokio::test]
+    async fn a_tree_stalled_for_another_branch_is_reported_without_the_queued_one() {
+        let fx = Fixture::new().await;
+        fx.seed_job(
+            JOB,
+            vec![
+                code_branch("api", "building", None),
+                code_branch("web", "green", None),
+            ],
+            None,
+        )
+        .await;
+        queue_for_slot(&fx, "api").await;
+
+        check(&fx.state, JOB, later(STALL_SECS / 60 + 1))
+            .await
+            .unwrap();
+
+        assert_eq!(feed_lines(&fx).await, 1);
+        let text = blockers(&fx.job(JOB).await, &[], None);
+        assert!(text.contains("branch web green"), "{text}");
+        assert!(!text.contains("branch api"), "{text}");
     }
 
     /// A verify ticket with one unit, queued; answers `(ticket id, run id)`.

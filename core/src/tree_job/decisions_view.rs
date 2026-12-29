@@ -58,7 +58,8 @@ async fn last_run_of(pool: &sqlx::SqlitePool, node_id: &str) -> Value {
 /// Puts each parked branch's question, read from the decisions table, into `manifest` (the
 /// serialized `job.manifest`) as `park.question`, with `park.last_run` beside a question asked after
 /// repeated ends, and answers the tree's open decisions as `[{id, branch, node_id, question}]`. The
-/// branch of a decision is the one parked on it, else the one its node is bound to, else null.
+/// branch of a decision is the one parked on it, else the one its node is bound to, else null. A
+/// branch queued for a slot has its answer already and gets no question.
 pub(super) async fn decisions_view(
     pool: &sqlx::SqlitePool,
     job: &TreeJob,
@@ -76,6 +77,9 @@ pub(super) async fn decisions_view(
             .map(str::to_owned)
     };
     for (name, branch) in &job.manifest.branches {
+        if super::resume_queue::is_queued(branch) {
+            continue;
+        }
         let Some(decision_id) = parked_on(branch) else {
             continue;
         };
@@ -125,4 +129,39 @@ pub(super) async fn decisions_view(
         })
         .collect::<Vec<_>>();
     Ok(json!(open))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree_job::driver::tests::{Fixture, code_branch};
+
+    #[tokio::test]
+    async fn a_branch_queued_for_a_slot_gets_no_park_question() {
+        const JOB: &str = "view-job";
+        let fx = Fixture::new().await;
+        fx.seed_job(
+            JOB,
+            vec![code_branch("api", "parked", Some("view-api"))],
+            None,
+        )
+        .await;
+        let asked =
+            crate::tree_job::decisions::ask_pending(&fx.state.pool, JOB, "view-api", "which way?")
+                .await
+                .unwrap();
+        let mut job = fx.job(JOB).await;
+        job.manifest.branches.get_mut("api").unwrap().park = Some(json!({
+            "prev_state": "building",
+            "decision_id": asked.id,
+            "queued_resume": { "text": "go", "origin": "owner", "queued_at": "t1" },
+        }));
+        let mut manifest = serde_json::to_value(&job.manifest).unwrap();
+
+        let view = decisions_view(&fx.state.pool, &job, &mut manifest).await;
+
+        assert!(view.is_ok());
+        let park = &manifest["branches"]["api"]["park"];
+        assert!(park.get("question").is_none(), "{park:?}");
+    }
 }

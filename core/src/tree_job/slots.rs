@@ -127,10 +127,13 @@ pub fn branch_admission(
     // other start.
     // An orchestrator that only waits on its children holds no slot either, or its own queued
     // child would wait on it for ever. The root's children name no parent, so it waits as soon
-    // as the tree holds any unfinished branch or pending start besides it.
+    // as the tree holds any unfinished branch or pending start besides it. An answered branch
+    // queued for a slot is unfinished though `parked`, or the root would hold its slot for ever.
     let waiting = waiting_parents(manifest);
     let root_waits = manifest.branches.values().any(|branch| {
-        branch.name != ROOT_BRANCH && !TERMINAL_STATES.contains(&branch.state.as_str())
+        branch.name != ROOT_BRANCH
+            && (!TERMINAL_STATES.contains(&branch.state.as_str())
+                || crate::tree_job::resume_queue::is_queued(branch))
     }) || pending_records(manifest).next().is_some();
     let live = live_code_branches(manifest)
         .filter(|branch| !super::retry::gate_waiting_on_load(&branch.extra))
