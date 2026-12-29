@@ -1,0 +1,27 @@
+/* The living view takes the whole page column: no page measure, no padding, no scrolling. What stands above
+   it (the phone's top bar, the sandbox line) keeps its own height and the view takes the rest. */
+.app-main:has(.living-page) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.app-page:has(> .ui-page-transition > .living-page) {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  max-width: none;
+  margin: 0;
+  padding: 0;
+}
+.app-page > .ui-page-transition:has(> .living-page) {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+.living-page {
+  flex: 1;
+  min-height: 0;
+}

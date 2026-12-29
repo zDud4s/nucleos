@@ -81,7 +81,7 @@ export interface NodeTree {
 const jobKey = (treeId: string) => ["tree-diagram", "job", treeId] as const;
 const nodesKey = (rootId: string | null) => ["tree-diagram", "nodes", rootId] as const;
 
-const jobQuery = (treeId: string) => ({
+export const jobQuery = (treeId: string) => ({
   queryKey: jobKey(treeId),
   queryFn: () => apiFetch<TreeJob>(`/trees/${encodeURIComponent(treeId)}`),
   retry: false,

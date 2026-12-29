@@ -18,6 +18,10 @@ const sources = readdirSync(dir, { recursive: true, encoding: "utf8" })
   .filter((name) => /\.(ts|tsx|css)$/.test(name) && !/\.test\./.test(name) && !name.startsWith("room/"))
   .map((name) => ({ name, text: readFileSync(join(dir, name), "utf8") }));
 
+// living/ is the owner-approved living logo prototype ported as is: it keeps its gradients, glow and
+// transitions. Every other prohibition, and the size ceiling, still hold for it.
+const notLiving = (name: string) => !name.startsWith("living/");
+
 /** Source with comments removed, so prose that names a forbidden thing is not a violation. */
 function code(text: string): string {
   return text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
@@ -45,7 +49,7 @@ describe("prohibitions (source scan)", () => {
   });
 
   it("has no colour gradient on links: the only gradient is the fade mask, all white", () => {
-    const gradients = hits(/linear-?gradient|radial-?gradient|conic-?gradient/i);
+    const gradients = hits(/linear-?gradient|radial-?gradient|conic-?gradient/i, notLiving);
     expect(gradients.filter((g) => !g.startsWith("common/encoding.tsx:")), gradients.join("\n")).toEqual([]);
     const tsx = sources.find((s) => s.name === "common/encoding.tsx")!.text;
     const colours = [...code(tsx).matchAll(/stopColor=\{?["']?([^"'}\s/]+)/g)].map((m) => m[1]);
@@ -56,7 +60,7 @@ describe("prohibitions (source scan)", () => {
   });
 
   it("has no fixed glow", () => {
-    const found = hits(/drop-shadow|box-shadow|boxShadow|text-shadow|textShadow|shadowBlur|filter\s*:\s*blur|feGaussianBlur|\bglow\b/i);
+    const found = hits(/drop-shadow|box-shadow|boxShadow|text-shadow|textShadow|shadowBlur|filter\s*:\s*blur|feGaussianBlur|\bglow\b/i, notLiving);
     expect(found, found.join("\n")).toEqual([]);
   });
 
@@ -66,13 +70,16 @@ describe("prohibitions (source scan)", () => {
   });
 
   it("animates only in motion.css, and only the three motions", () => {
-    const outside = hits(/@keyframes|\banimation(?:-[a-z-]+)?\s*:|\banimation[A-Z]\w*\s*[:=]|<animate|<animateTransform|\btransition\s*:\s*(?:all|none|opacity|transform|stroke|fill|[\d.]+m?s)\b|transition-property/, (n) => n !== "common/motion.css");
+    const outside = hits(/@keyframes|\banimation(?:-[a-z-]+)?\s*:|\banimation[A-Z]\w*\s*[:=]|<animate|<animateTransform|\btransition\s*:\s*(?:all|none|opacity|transform|stroke|fill|[\d.]+m?s)\b|transition-property/, (n) => n !== "common/motion.css" && notLiving(n));
     expect(outside, outside.join("\n")).toEqual([]);
+    // living/ may transition, and nothing more: it still animates nothing in CSS.
+    const moving = hits(/@keyframes|\banimation(?:-[a-z-]+)?\s*:|\banimation[A-Z]\w*\s*[:=]|<animate|<animateTransform/, (n) => !notLiving(n));
+    expect(moving, moving.join("\n")).toEqual([]);
 
     const css = code(sources.find((s) => s.name === "common/motion.css")!.text);
     const frames = [...css.matchAll(/@keyframes\s+([\w-]+)/g)].map((m) => m[1]).sort();
     expect(frames).toEqual(["dv-comet", "dv-spin", "dv-wave"]);
-    for (const other of sources.filter((s) => s.name.endsWith(".css") && s.name !== "common/motion.css")) {
+    for (const other of sources.filter((s) => s.name.endsWith(".css") && s.name !== "common/motion.css" && notLiving(s.name))) {
       expect(code(other.text), other.name).not.toMatch(/animation|@keyframes|transition/);
     }
   });

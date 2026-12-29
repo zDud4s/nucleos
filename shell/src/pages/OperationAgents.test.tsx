@@ -117,7 +117,7 @@ describe("Operation node drawer", () => {
   });
 
   it("does not open the fleet stream when nothing shows sessions", async () => {
-    await open("/operation");
+    await open("/operation?layer=room");
     expect(daemon.openStream).not.toHaveBeenCalled();
   });
 });

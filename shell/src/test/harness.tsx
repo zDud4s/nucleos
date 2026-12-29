@@ -7,6 +7,7 @@ import {
   createRootRoute,
   createRoute,
   createRouter,
+  type RouterHistory,
 } from "@tanstack/react-router";
 import { render, type RenderResult } from "@testing-library/react";
 import type { ContextFitReport } from "../data/context-fit";
@@ -1622,6 +1623,9 @@ export function daemonFetch(state: DaemonState): (path: string, init?: RequestIn
         return state.budget;
       case "/projects":
         return state.projects;
+      // The living logo, the bare operation page, lists the latest runs.
+      case "/runs?limit=100":
+        return [];
       case "/proposals":
         return state.proposals;
       // `GET /waiting/count`, from the one decision list this fake holds; the rest are empty.
@@ -1698,7 +1702,7 @@ export interface HarnessResult extends RenderResult {
    * which is a one-line cast from `unknown` rather than a claim layered over a
    * type that disagrees.
    */
-  router: { state: { location: { pathname: string; search: unknown } } };
+  router: { state: { location: { pathname: string; search: unknown } }; history: RouterHistory };
   queryClient: QueryClient;
 }
 

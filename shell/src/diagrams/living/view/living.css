@@ -1,0 +1,141 @@
+/* The approved design is dark: this surface stays dark in the light theme too, so its colours are its own.
+   The font is the design's as well, not the shell's: the names are measured and placed with it. */
+.living-view {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #0b0d10;
+  color: #e6e9ee;
+  font: 400 16px/normal system-ui, "Segoe UI", sans-serif;
+  letter-spacing: normal;
+  text-align: left;
+}
+.living-view canvas { display: block; position: absolute; left: 0; top: 0; transition: filter .6s; }
+.living-view.living-stale canvas { filter: saturate(.1) brightness(.62); }
+.living-view button {
+  font: inherit;
+  letter-spacing: inherit;
+  background: none;
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  min-height: 0;
+  height: auto;
+  box-shadow: none;
+  cursor: pointer;
+}
+.living-crumbs {
+  position: absolute;
+  z-index: 2;
+  left: 18px;
+  top: 8px;
+  height: 24px;
+  line-height: 24px;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 13px;
+  white-space: nowrap;
+  max-width: calc(50% - 160px);
+  overflow: hidden;
+  color: #59616c;
+}
+.living-step { display: flex; gap: 8px; min-width: 0; }
+.living-step.living-home, .living-step.living-mid { flex: none; }
+.living-view .living-crumbs button {
+  color: #9aa4af;
+  font-size: 13px;
+  line-height: 24px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.living-view .living-crumbs .living-home button { font-size: 14px; }
+.living-view .living-crumbs .living-mid button { max-width: 200px; }
+.living-view .living-crumbs button:hover { color: #fff; }
+.living-view .living-crumbs button[aria-current] { color: #fff; font-weight: 600; cursor: default; }
+.living-counts {
+  position: absolute;
+  z-index: 2;
+  left: 18px;
+  top: 34px;
+  display: flex;
+  gap: 12px;
+  font-size: 13px;
+  line-height: 20px;
+  white-space: nowrap;
+}
+.living-w { color: #3edaec; }
+.living-s { color: #f0903c; }
+.living-q { color: #9aa4af; }
+.living-key {
+  position: absolute;
+  z-index: 2;
+  left: 18px;
+  bottom: 8px;
+  display: flex;
+  gap: 13px;
+  font-size: 12px;
+  color: #7b8591;
+  white-space: nowrap;
+}
+.living-key i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; vertical-align: 0; }
+.living-key i.living-ring { width: 6px; height: 6px; border: 1.5px solid #3edaec; }
+.living-mkey svg { display: inline; margin-right: 5px; fill: #c8d0d8; }
+.living-mkey svg.living-line { fill: none; stroke: #c8d0d8; stroke-width: 2; }
+.living-range {
+  position: absolute;
+  z-index: 2;
+  right: 14px;
+  top: 36px;
+  display: flex;
+  gap: 2px;
+  align-items: center;
+}
+.living-view .living-range button { font-size: 12.5px; line-height: 22px; padding: 0 9px; color: #9aa4af; border-radius: 6px; }
+.living-view .living-range button[aria-current] { background: #272d36; color: #fff; }
+.living-range span { font-size: 12px; color: #7b8591; margin-left: 8px; }
+.living-asof {
+  position: absolute;
+  z-index: 2;
+  right: 14px;
+  bottom: 8px;
+  font-size: 12.5px;
+  color: #7b8591;
+  white-space: nowrap;
+}
+.living-asof::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  margin-right: 6px;
+  vertical-align: 1px;
+  background: #5f6873;
+}
+.living-asof.living-live::before { background: #3edaec; }
+.living-stale .living-asof { color: #c9a27a; }
+.living-stale .living-asof::before { background: #f0903c; }
+.living-tip {
+  position: absolute;
+  z-index: 4;
+  pointer-events: none;
+  font-size: 12.5px;
+  line-height: 17px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  background: #1b1f26;
+  border: 1px solid #2d333d;
+  display: none;
+  max-width: 340px;
+  overflow-wrap: anywhere;
+}
+.living-tip b { display: block; font-weight: 600; }
+.living-tip span { color: #9aa4af; white-space: pre-line; }
+@media (prefers-reduced-motion: reduce) {
+  .living-view canvas { transition: none; }
+}

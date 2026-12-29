@@ -1,6 +1,7 @@
-// §spec diagramas-vivos §7: the operation room. The root is the camadas v18 System scene (five stage
-// circles in a row of flow, the Machine apart), each circle opens onto its items, and the chrome around
-// it (explorer, detail pane, log) is the prototype's. The address says which layer is shown.
+// §spec diagramas-vivos §7: the operation page. Bare, it is the living logo; with a layer in the address it
+// is the operation room, whose root is the camadas v18 System scene (five stage circles in a row of
+// flow, the Machine apart), each circle opening onto its items, inside the prototype's chrome
+// (explorer, detail pane, log). The address says which is shown.
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Announcer } from "../fleet/Announcer";
@@ -25,9 +26,16 @@ import { AgentsLayer } from "./OperationAgents";
 import { DiffModal, ProjectFilter, useLiveTrees } from "./OperationLayers";
 import { TreeDecision, TreePane } from "./OperationTree";
 import { NodeDrawer } from "./OperationNodeDrawer";
-import { NO_PROJECT, drawerOf, layerAbove, validateOperationSearch, type OperationSearch } from "./operationSearch";
+import { LivingHome } from "./OperationLiving";
+import { NO_PROJECT, drawerOf, isLiving, layerAbove, validateOperationSearch, type OperationSearch } from "./operationSearch";
 
+/** Each of the two reads the daemon only while it is the one shown. */
 export function Operation() {
+  const search = validateOperationSearch(useSearch({ strict: false }) as Record<string, unknown>);
+  return isLiving(search) ? <LivingHome search={search} /> : <OperationRoom />;
+}
+
+function OperationRoom() {
   const live = useOpsLive();
   // The fetched snapshot covers the moment before the stream's first frame.
   const fetched = useOpsSnapshot();
