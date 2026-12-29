@@ -795,6 +795,7 @@ impl GitExecutor {
                 },
             )
             .await;
+            crate::tree_job::open::sweep_after_proof(pool);
             return Outcome::Succeeded {
                 sha: Some(green),
                 output_tail: format!("{to} is already at the green sha"),
@@ -851,6 +852,9 @@ impl GitExecutor {
                 },
             )
             .await;
+            // What this promotion proved landed may now be cleaned up; detached, so it cannot fail
+            // or delay the promotion.
+            crate::tree_job::open::sweep_after_proof(pool);
         }
         outcome
     }

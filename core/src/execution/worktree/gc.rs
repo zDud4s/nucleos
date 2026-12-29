@@ -284,42 +284,77 @@ pub async fn gc_pass(
         let feed_run_id = owner.feed_run_id();
         let subject = feed_subject(pool, owner).await;
 
-        // A conflict-resolver run that ended before finishing leaves its merge staged, and
-        // `preserve_uncommitted` refuses such a tree, so it would never be collected. The owner is
-        // terminal and past retention, so drop the unfinished merge first.
-        match abort_stale_merge(Path::new(&worktree.path)).await {
-            Ok(Some(StaleMerge::Aborted)) => tracing::info!(
-                owner_id = owner.id(),
-                path = %worktree.path,
-                "aborted a stale merge left by a finished owner"
-            ),
-            Ok(Some(StaleMerge::Discarded { reference })) => tracing::info!(
-                owner_id = owner.id(),
-                path = %worktree.path,
-                %reference,
-                "saved the state of a stale merge that could not be aborted, then discarded it"
-            ),
-            Ok(None) => {}
-            Err(error) => tracing::warn!(
-                owner_id = owner.id(),
-                path = %worktree.path,
-                %error,
-                "failed to clear a stale merge; leaving it to the removal path"
-            ),
+        let project_root = Path::new(&worktree.project_root);
+        let tree = PathBuf::from(&worktree.path);
+        let leftover = proof::is_leftover(&tree);
+
+        // A finished run that left a merge, cherry-pick or revert stopped would be kept for ever.
+        // Its index and conflicts may only be dropped when its commits are already promoted.
+        if !leftover
+            && matches!(
+                operation_in_progress(&tree).await,
+                Ok(Some("merge" | "cherry-pick" | "revert"))
+            )
+            && proof::proven_work(&worktree.project_id, project_root, &tree, &worktree.branch)
+                .await
+                .is_ok()
+        {
+            match abort_stale_merge(&tree).await {
+                Ok(Some(StaleMerge::Aborted)) => tracing::info!(
+                    owner_id = owner.id(),
+                    path = %worktree.path,
+                    "aborted a stale operation left by a finished owner"
+                ),
+                Ok(Some(StaleMerge::Discarded { reference })) => tracing::info!(
+                    owner_id = owner.id(),
+                    path = %worktree.path,
+                    %reference,
+                    "saved the state of a stale operation that could not be aborted, then discarded it"
+                ),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(
+                    owner_id = owner.id(),
+                    path = %worktree.path,
+                    %error,
+                    "failed to clear a stale operation; keeping the worktree"
+                ),
+            }
         }
 
         // The owner is terminal: drop the multi-GB build output first, so it goes even when the
-        // removal below fails and the tree lingers.
-        let tree = PathBuf::from(&worktree.path);
-        let _ = tokio::task::spawn_blocking(move || remove_heavy_dirs(&tree)).await;
+        // tree itself is kept or its removal fails. A leftover directory is not touched.
+        if !leftover {
+            let heavy = tree.clone();
+            let _ = tokio::task::spawn_blocking(move || remove_heavy_dirs(&heavy)).await;
+        }
 
-        match remove(
-            Path::new(&worktree.project_root),
-            Path::new(&worktree.path),
-            backoff,
-        )
-        .await
+        if let Some(reason) =
+            proof::kept_reason(&worktree.project_id, project_root, &tree, &worktree.branch).await
         {
+            proof::report_kept(
+                pool,
+                &worktree.project_id,
+                &worktree_name(&worktree),
+                &reason,
+                feed_run_id,
+                subject.as_ref(),
+            )
+            .await;
+            // A leftover is git's to forget (the prune above) and a person's to delete: retiring
+            // the row ends the retries.
+            if leftover && let Err(error) = mark_removed(pool, owner).await {
+                tracing::warn!(owner_id = owner.id(), %error, "failed to retire a leftover's row");
+            }
+            continue;
+        }
+
+        // An empty leftover has nothing to lose, and `git worktree remove` would refuse it.
+        let removed = if leftover && !is_dangerous_removal_path(&tree, project_root) {
+            remove_leftover_dir(&tree).map(|_| ())
+        } else {
+            remove(project_root, &tree, backoff).await
+        };
+        match removed {
             Ok(()) => {
                 if let Err(error) = mark_removed(pool, owner).await {
                     tracing::warn!(
@@ -329,8 +364,12 @@ pub async fn gc_pass(
                     );
                 }
 
-                let branch_deleted =
-                    delete_branch_if_merged(&worktree.project_root, &worktree.branch).await;
+                let branch_deleted = delete_branch_if_merged(
+                    &worktree.project_id,
+                    &worktree.project_root,
+                    &worktree.branch,
+                )
+                .await;
                 // Named by branch, or by folder: the absolute path stays in the app.
                 let summary = if branch_deleted {
                     format!(
@@ -668,18 +707,35 @@ pub async fn reconcile_orphaned_worktrees(
     backoff: &[Duration],
 ) -> sqlx::Result<usize> {
     // Both sources matter: a project switched off still owns whatever its runs left behind.
-    let roots: Vec<String> = sqlx::query_scalar(
-        "SELECT project_root FROM autopilot_state WHERE project_root IS NOT NULL
-         UNION
-         SELECT project_root FROM worktrees",
+    let roots: std::collections::BTreeMap<String, String> = sqlx::query_as::<_, (String, String)>(
+        "SELECT project_root, project_id FROM autopilot_state WHERE project_root IS NOT NULL
+             UNION
+             SELECT project_root, project_id FROM worktrees",
     )
     .fetch_all(pool)
-    .await?;
+    .await?
+    .into_iter()
+    .collect();
 
     let mut collected = 0;
-    for root in roots {
+    for (root, project_id) in roots {
         let project_root = Path::new(&root);
         for orphan in orphaned_worktrees(pool, project_root, min_age).await? {
+            // No row does not mean no work: the same proof as for a tree that has one.
+            let name = orphan
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let Some(owner) = owner_from_dir_name(&name) else {
+                continue;
+            };
+            if let Some(reason) =
+                proof::kept_reason(&project_id, project_root, &orphan, &owner.branch_name()).await
+            {
+                proof::report_kept(pool, &project_id, &name, &reason, owner.feed_run_id(), None)
+                    .await;
+                continue;
+            }
             // `git worktree remove` first, so git's own bookkeeping is updated when it still knows
             // about the worktree; a bare directory it never registered falls through to the fs.
             let removed = match remove(project_root, &orphan, backoff).await {

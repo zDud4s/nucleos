@@ -753,6 +753,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "post_workflow_publish",
     },
     RouteEntry {
+        method: "GET",
+        path: "/worktrees/kept",
+        purpose: "`GET /worktrees/kept`: per project, the worktrees and daemon branches still there and why (in use, dirty, not proven in the promoted branch, or removable).",
+        body: Body::None,
+        handler: "get_kept",
+    },
+    RouteEntry {
         method: "POST",
         path: "/worktrees/{run_id}/release",
         purpose: "Post worktree release.",

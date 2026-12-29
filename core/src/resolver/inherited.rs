@@ -226,11 +226,11 @@ async fn parent_steps(
     }
     let checkout = checkout_detached(&request.worktree, sha).await?;
     let outcome = runner(GateRequest {
-        worktree: checkout.clone(),
+        worktree: checkout.dir.clone(),
         ..request.clone()
     })
     .await;
-    remove_checkout(&request.worktree, &checkout).await;
+    checkout.remove().await;
     match outcome {
         GateOutcome::Passed => Some(BTreeMap::new()),
         GateOutcome::Failed { output, .. } => failing_evidence(&output),
@@ -300,9 +300,53 @@ async fn parent_shas(worktree: &Path) -> Option<Vec<String>> {
     )
 }
 
-async fn checkout_detached(worktree: &Path, sha: &str) -> Option<PathBuf> {
+/// The name every parent-gate checkout starts with; the owner's pid and the sha follow.
+const CHECKOUT_PREFIX: &str = "nucleos-parent-gate-";
+
+/// A throwaway checkout, removed when dropped: a cancelled gate run never reaches the line after
+/// its await, so the removal cannot be written there.
+struct Checkout {
+    repo: PathBuf,
+    dir: PathBuf,
+    armed: bool,
+}
+
+impl Checkout {
+    /// Removes the checkout without blocking the runtime. Still armed while it runs, so a
+    /// cancellation in the middle of it is finished by the drop.
+    async fn remove(mut self) {
+        unlink_checkout_links(&self.dir);
+        let _ = git_in(&self.repo)
+            .args(["worktree", "remove", "--force"])
+            .arg(&self.dir)
+            .output()
+            .await;
+        self.armed = self.dir.exists();
+    }
+}
+
+impl Drop for Checkout {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        unlink_checkout_links(&self.dir);
+        // Twice forced: a `worktree add` cut short leaves its checkout locked.
+        let removed = git_in(&self.repo)
+            .args(["worktree", "remove", "--force", "--force"])
+            .arg(&self.dir)
+            .as_std_mut()
+            .output();
+        if !removed.is_ok_and(|output| output.status.success()) && self.dir.exists() {
+            tracing::warn!(path = %self.dir.display(),
+                "resolver: could not remove a parent-gate checkout; the next startup retries");
+        }
+    }
+}
+
+async fn checkout_detached(worktree: &Path, sha: &str) -> Option<Checkout> {
     let dir = std::env::temp_dir().join(format!(
-        "nucleos-parent-gate-{}-{}",
+        "{CHECKOUT_PREFIX}{}-{}",
         std::process::id(),
         &sha[..sha.len().min(12)]
     ));
@@ -311,22 +355,136 @@ async fn checkout_detached(worktree: &Path, sha: &str) -> Option<PathBuf> {
         .arg(&dir)
         .output()
         .await;
+    // Armed before the add, which can itself be cancelled half way.
+    let checkout = Checkout {
+        repo: worktree.to_path_buf(),
+        dir,
+        armed: true,
+    };
     let output = git_in(worktree)
         .args(["worktree", "add", "--detach", "-q"])
-        .arg(&dir)
+        .arg(&checkout.dir)
         .arg(sha)
         .output()
         .await
         .ok()?;
-    output.status.success().then_some(dir)
+    output.status.success().then_some(checkout)
 }
 
-async fn remove_checkout(worktree: &Path, checkout: &Path) {
-    let _ = git_in(worktree)
-        .args(["worktree", "remove", "--force"])
-        .arg(checkout)
+/// Unlinks the links inside a checkout, so removing it cannot reach through one.
+fn unlink_checkout_links(dir: &Path) {
+    if dir.is_dir()
+        && let Err(error) = crate::execution::worktree::unlink_links(dir)
+    {
+        tracing::warn!(path = %dir.display(), %error,
+            "resolver: could not unlink a checkout's links");
+    }
+}
+
+/// The pid in a parent-gate checkout's directory name; `None` for any other directory.
+fn owner_pid(dir: &Path) -> Option<u32> {
+    let name = dir.file_name()?.to_str()?;
+    let (pid, sha) = name.strip_prefix(CHECKOUT_PREFIX)?.split_once('-')?;
+    if sha.is_empty() || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    pid.parse().ok()
+}
+
+/// Removes the parent-gate checkouts a previous daemon left registered in any known project,
+/// returning how many went. Meant for startup.
+pub async fn sweep_parent_gate_checkouts(pool: &sqlx::SqlitePool) -> sqlx::Result<usize> {
+    let roots: Vec<String> = sqlx::query_scalar(
+        "SELECT project_root FROM autopilot_state WHERE project_root IS NOT NULL
+         UNION
+         SELECT project_root FROM worktrees",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut removed = 0;
+    for root in roots {
+        removed += sweep_repository(Path::new(&root)).await;
+    }
+    Ok(removed)
+}
+
+/// One repository's share of the sweep. A checkout goes only when its owner is another process that
+/// is not running (a second daemon keeps its own), its HEAD is detached and it holds no change
+/// beyond ignored build output. Any doubt keeps it.
+async fn sweep_repository(repo: &Path) -> usize {
+    let listed = git_in(repo)
+        .args(["worktree", "list", "--porcelain"])
         .output()
         .await;
+    let Ok(listed) = listed else {
+        return 0;
+    };
+    if !listed.status.success() {
+        tracing::debug!(project = %repo.display(), "resolver: no worktree list to sweep");
+        return 0;
+    }
+    let listed = String::from_utf8_lossy(&listed.stdout).replace("\r\n", "\n");
+    let mut removed = 0;
+    for entry in listed.split("\n\n") {
+        let Some(dir) = entry
+            .lines()
+            .find_map(|line| line.strip_prefix("worktree "))
+            .map(PathBuf::from)
+        else {
+            continue;
+        };
+        let Some(pid) = owner_pid(&dir) else {
+            continue;
+        };
+        if pid == std::process::id() || crate::relaunch::pid_alive(pid) {
+            continue;
+        }
+        if !entry.lines().any(|line| line == "detached") {
+            tracing::warn!(path = %dir.display(),
+                "resolver: keeping a leftover parent-gate checkout whose HEAD is not detached");
+            continue;
+        }
+        // A directory already gone holds nothing: only its registration is left to drop.
+        if dir.exists() {
+            if !is_clean(&dir).await {
+                tracing::warn!(path = %dir.display(),
+                    "resolver: keeping a leftover parent-gate checkout with changes, or unreadable");
+                continue;
+            }
+            unlink_checkout_links(&dir);
+        }
+        let output = git_in(repo)
+            .args(["worktree", "remove", "--force"])
+            .arg(&dir)
+            .output()
+            .await;
+        if output.is_ok_and(|output| output.status.success()) {
+            removed += 1;
+        } else {
+            tracing::warn!(path = %dir.display(),
+                "resolver: could not remove a leftover parent-gate checkout");
+        }
+    }
+    removed
+}
+
+/// Whether the checkout has no tracked or untracked change; ignored files do not count.
+async fn is_clean(checkout: &Path) -> bool {
+    // Without its own `.git`, git would answer for whatever repository surrounds the directory.
+    if !checkout.join(".git").exists() {
+        return false;
+    }
+    git_lines(
+        checkout,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )
+    .await
+    .is_some_and(|changes| changes.is_empty())
 }
 
 #[cfg(test)]
@@ -436,5 +594,58 @@ mod tests {
             changed.into_iter().collect::<Vec<_>>(),
             vec!["base.txt".to_owned(), "new.txt".to_owned()]
         );
+    }
+
+    /// A repository with one commit that ignores `target/`, plus that commit's sha.
+    fn committed_repo() -> (tempfile::TempDir, PathBuf, String) {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git_sync(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+        git_sync(&repo, &["add", "."]);
+        git_sync(&repo, &["commit", "-q", "-m", "base"]);
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let sha = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+        (root, repo, sha)
+    }
+
+    #[tokio::test]
+    async fn a_dropped_parent_gate_checkout_is_removed() {
+        let (_root, repo, sha) = committed_repo();
+        let checkout = checkout_detached(&repo, &sha).await.unwrap();
+        let dir = checkout.dir.clone();
+        assert!(dir.join(".gitignore").exists());
+        drop(checkout);
+        assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn the_sweep_removes_a_dead_owners_clean_checkout_and_keeps_the_rest() {
+        let (root, repo, sha) = committed_repo();
+        // No process has this pid: pids do not reach it on any platform.
+        let dead = u32::MAX - 1;
+        let add = |name: String| {
+            let dir = root.path().join(name);
+            let path = dir.to_str().unwrap().to_owned();
+            git_sync(&repo, &["worktree", "add", "--detach", "-q", &path, &sha]);
+            dir
+        };
+        let clean = add(format!("{CHECKOUT_PREFIX}{dead}-aaaa"));
+        std::fs::create_dir(clean.join("target")).unwrap();
+        std::fs::write(clean.join("target/out"), "o").unwrap();
+        let dirty = add(format!("{CHECKOUT_PREFIX}{dead}-bbbb"));
+        std::fs::write(dirty.join("work.txt"), "w").unwrap();
+        let own = add(format!("{CHECKOUT_PREFIX}{}-cccc", std::process::id()));
+        let other = add("unrelated".to_owned());
+
+        assert_eq!(sweep_repository(&repo).await, 1);
+        assert!(!clean.exists());
+        assert!(dirty.exists() && own.exists() && other.exists());
     }
 }

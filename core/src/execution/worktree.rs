@@ -12,6 +12,7 @@ use checkpoint_message::fallback_checkpoint_message;
 pub use checkpoint_message::{CheckpointContext, checkpoint_message, is_checkpoint_message};
 mod gc;
 mod links;
+mod proof;
 mod rearm;
 mod reconcile;
 pub(crate) use reconcile::remove_leftover_dir;
@@ -203,8 +204,10 @@ pub async fn create(project_root: &Path, owner: Owner) -> io::Result<WorktreeInf
 /// `create_at`, for an owner whose name is the same every time it comes back.
 ///
 /// Prunes first, then: tree present, reuse it (a retry's work is still in it); branch present
-/// without a tree (a crash), delete the branch and create; neither, `create_at`.
+/// without a tree (a crash), delete the branch and create if it is proven in the promoted branch,
+/// else re-attach the tree to it; neither, `create_at`.
 pub async fn adopt_or_create_at(
+    project_id: &str,
     project_root: &Path,
     owner: Owner,
     base: Option<&str>,
@@ -239,28 +242,19 @@ pub async fn adopt_or_create_at(
                 return Err(error);
             }
             // The branch may carry commits nothing else holds: a checkpoint, or the commit the
-            // orphan sweep made to preserve a tree before collecting it. Deleting it is only safe
-            // when its work has already landed on where the new tree starts; otherwise the branch
-            // IS the work, and the tree is re-attached to it instead.
-            let start = base.unwrap_or("HEAD");
-            if has_landed(project_root, &format!("refs/heads/{branch}"), start).await {
-                // Only try this once. `git branch -D` also refuses a branch some worktree is using,
-                // which is the one case where deleting would take somebody else's checkout.
-                let deleted = git()
-                    .arg("-C")
-                    .arg(project_root)
-                    .arg("branch")
-                    .arg("-D")
-                    .arg(&branch)
-                    .output()
-                    .await;
-                return match deleted {
-                    Ok(output) if output.status.success() => {
-                        create_at(project_root, owner, base).await
-                    }
-                    _ => Err(error),
-                };
+            // orphan sweep made to preserve a tree before collecting it. It is deleted only when
+            // proven in the promoted branch (its tip saved first); otherwise the branch IS the
+            // work, and the tree is re-attached to it instead.
+            let root = project_root.to_string_lossy();
+            if registry::delete_branch_if_merged(project_id, &root, &branch).await {
+                return create_at(project_root, owner, base).await;
             }
+            let start = format!("{}^{{commit}}", base.unwrap_or("HEAD"));
+            // Resolved in the project's checkout: inside the new tree `HEAD` is the branch itself.
+            let start =
+                tree_state::git_text(project_root, &["rev-parse", "--verify", &start], None)
+                    .await
+                    .ok();
             let attached = git()
                 .arg("-C")
                 .arg(project_root)
@@ -273,15 +267,29 @@ pub async fn adopt_or_create_at(
             if !attached.status.success() {
                 let stderr = String::from_utf8_lossy(&attached.stderr);
                 return Err(io::Error::other(format!(
-                    "{error}; re-attaching {branch}, which carries unmerged work, failed too: {stderr}"
+                    "{error}; re-attaching {branch}, which was kept, failed too: {stderr}"
                 )));
             }
-            // Where it was born is no longer known and HEAD is where it stands, so no base,
-            // exactly as for an adopted tree.
+            // A branch with no work beyond `start` would otherwise begin stale.
+            let mut base_sha = None;
+            if let Some(start) = start
+                && is_ancestor(project_root, &format!("refs/heads/{branch}"), &start).await
+            {
+                match tree_state::git_text(&path, &["merge", "--ff-only", "--quiet", &start], None)
+                    .await
+                {
+                    Ok(_) => base_sha = Some(start),
+                    Err(error) => {
+                        tracing::warn!(%branch, %error, "could not fast-forward the re-attached tree");
+                    }
+                }
+            }
+            // Otherwise where it was born is no longer known, so no base, exactly as for an
+            // adopted tree.
             Ok(WorktreeInfo {
                 path,
                 branch,
-                base_sha: None,
+                base_sha,
             })
         }
     }
@@ -2295,7 +2303,7 @@ mod tests {
         let _env = WorktreeRootOverride::set(repo.path(), root.path());
 
         // (3) Neither the tree nor the branch is there.
-        let first = adopt_or_create_at(repo.path(), Owner::Item(7), None)
+        let first = adopt_or_create_at("proj", repo.path(), Owner::Item(7), None)
             .await
             .expect("create the item's tree");
         assert!(first.path.is_dir());
@@ -2309,7 +2317,7 @@ mod tests {
 
         // (1) The tree is there. The retry continues in it — with the rejected attempt's work still
         // in the checkout, which is the whole reason the name is stable.
-        let adopted = adopt_or_create_at(repo.path(), Owner::Item(7), None)
+        let adopted = adopt_or_create_at("proj", repo.path(), Owner::Item(7), None)
             .await
             .expect("adopt the item's tree");
         assert_eq!(adopted.path, first.path);
@@ -2321,7 +2329,7 @@ mod tests {
         // (2) The branch is there and the tree is not: a crash between `worktree add` and the row
         // that records it, or a checkout removed with its branch left behind.
         std::fs::remove_dir_all(&first.path).expect("remove the checkout");
-        let recreated = adopt_or_create_at(repo.path(), Owner::Item(7), None)
+        let recreated = adopt_or_create_at("proj", repo.path(), Owner::Item(7), None)
             .await
             .expect("recreate over the orphan branch");
         assert_eq!(recreated.path, first.path);
@@ -2577,7 +2585,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn reconcile_preserves_before_collecting_an_orphan() {
+    async fn reconcile_keeps_a_dirty_orphan() {
         let pool = test_pool().await;
         let repo = init_space_free_repo();
         let root = space_free_tempdir();
@@ -2601,20 +2609,16 @@ mod tests {
             .await
             .expect("reconcile orphaned worktrees");
 
-        assert_eq!(collected, 1);
-        assert!(!orphan.path.exists());
+        assert_eq!(collected, 0);
         assert_eq!(
-            commit_count(repo.path(), &orphan.branch),
-            commits_before + 1
+            std::fs::read_to_string(orphan.path.join("crash-recovery.txt")).expect("read the work"),
+            "survived startup\n"
         );
-        let object = format!("{}:crash-recovery.txt", orphan.branch);
-        assert_eq!(
-            git_stdout(
-                repo.path(),
-                &[OsStr::new("show"), OsStr::new(object.as_str())],
-            ),
-            "survived startup"
-        );
+        assert_eq!(commit_count(repo.path(), &orphan.branch), commits_before);
+        let entries = crate::feed::list_feed(&pool, Some("project-a"), 50)
+            .await
+            .unwrap();
+        assert!(entries.iter().any(|entry| entry.kind == "worktree_kept"));
         pool.close().await;
     }
 
@@ -3750,7 +3754,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn gc_keeps_an_unmerged_branch_and_deletes_a_merged_branch() {
+    async fn gc_keeps_an_unmerged_worktree_and_removes_a_merged_one() {
         let pool = test_pool().await;
         let repo = init_repo();
         let root = space_free_tempdir();
@@ -3795,7 +3799,7 @@ mod tests {
         )
         .await;
 
-        assert!(!unmerged.path.exists());
+        assert!(unmerged.path.exists());
         assert!(!merged.path.exists());
         assert!(
             !git_stdout(
@@ -3823,9 +3827,9 @@ mod tests {
             .await
             .unwrap();
         assert!(entries.iter().any(|entry| {
-            entry.kind == "worktree_branch_kept"
+            entry.kind == "worktree_kept"
                 && entry.run_id == Some(unmerged_run_id)
-                && entry.summary.contains(&unmerged.branch)
+                && entry.summary.contains("not proven")
         }));
         assert!(
             entries.iter().any(
@@ -3915,29 +3919,13 @@ mod tests {
         )
         .await;
         let info = create_and_record(&pool, repo.path(), run_id).await;
-        std::fs::write(
-            info.path.join("failure.txt"),
-            "must survive
-",
-        )
-        .expect("write uncommitted work");
-        // The same persistent failure `a_failed_preserve_leaves_the_worktree_alone` uses: signing
-        // through an absent binary makes every preservation commit fail, pass after pass.
+        // A locked worktree is clean and proven, and git refuses to remove it, pass after pass.
         assert!(git_ok(
-            &info.path,
+            repo.path(),
             &[
-                OsStr::new("config"),
-                OsStr::new("commit.gpgSign"),
-                OsStr::new("true"),
-            ],
-        ));
-        let missing_signer = root.path().join("missing-gpg.exe");
-        assert!(git_ok(
-            &info.path,
-            &[
-                OsStr::new("config"),
-                OsStr::new("gpg.program"),
-                missing_signer.as_os_str(),
+                OsStr::new("worktree"),
+                OsStr::new("lock"),
+                info.path.as_os_str(),
             ],
         ));
         let retention = chrono::Duration::hours(72);
@@ -3949,7 +3937,7 @@ mod tests {
 
         assert!(
             info.path.is_dir(),
-            "the worktree must survive a failed preservation"
+            "the worktree must survive a failed removal"
         );
         let failures = crate::feed::list_feed(&pool, Some("project-a"), 50)
             .await
@@ -4579,14 +4567,14 @@ mod tests {
         let root = space_free_tempdir();
         let _env = WorktreeRootOverride::set(repo.path(), root.path());
 
-        let first = adopt_or_create_at(repo.path(), Owner::Item(8), None)
+        let first = adopt_or_create_at("proj", repo.path(), Owner::Item(8), None)
             .await
             .expect("create the item's tree");
         commit_file(&first.path, "checkpoint.txt");
         let checkpoint = git_stdout(&first.path, &[OsStr::new("rev-parse"), OsStr::new("HEAD")]);
         std::fs::remove_dir_all(&first.path).expect("remove the checkout");
 
-        let again = adopt_or_create_at(repo.path(), Owner::Item(8), None)
+        let again = adopt_or_create_at("proj", repo.path(), Owner::Item(8), None)
             .await
             .expect("re-attach the item's branch");
         assert_eq!(again.path, first.path);
@@ -4601,6 +4589,54 @@ mod tests {
             ),
             checkpoint,
             "the branch carrying unmerged work was deleted"
+        );
+    }
+
+    /// Landed in the base the new tree starts on is not landed: only the promoted branch counts.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_branch_landed_in_the_base_but_not_promoted_is_reattached() {
+        let repo = init_repo();
+        let root = space_free_tempdir();
+        let _env = WorktreeRootOverride::set(repo.path(), root.path());
+        let git = |dir: &Path, args: &[&str]| {
+            let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+            git_stdout(dir, &args)
+        };
+        git(repo.path(), &["branch", "-M", "master"]);
+        git(repo.path(), &["branch", "integration"]);
+
+        // Item 9 is squash-landed in the base, item 10 is merged into it.
+        let mut tips = Vec::new();
+        for item in [9, 10] {
+            let tree = adopt_or_create_at("proj", repo.path(), Owner::Item(item), None)
+                .await
+                .expect("create the item's tree");
+            commit_file(&tree.path, &format!("item-{item}.txt"));
+            tips.push(git(&tree.path, &["rev-parse", "HEAD"]));
+            std::fs::remove_dir_all(&tree.path).expect("remove the checkout");
+        }
+        git(repo.path(), &["checkout", "-q", "integration"]);
+        git(repo.path(), &["merge", "-q", "--squash", "nucleos/item-9"]);
+        git(repo.path(), &["commit", "-q", "-m", "land item 9"]);
+        git(repo.path(), &["merge", "-q", "--no-ff", "nucleos/item-10"]);
+        let base = git(repo.path(), &["rev-parse", "HEAD"]);
+        git(repo.path(), &["checkout", "-q", "master"]);
+
+        let squashed = adopt_or_create_at("proj", repo.path(), Owner::Item(9), Some(&base))
+            .await
+            .expect("re-attach the squash-landed branch");
+        assert_eq!(git(&squashed.path, &["rev-parse", "HEAD"]), tips[0]);
+        assert_eq!(squashed.base_sha, None);
+
+        let merged = adopt_or_create_at("proj", repo.path(), Owner::Item(10), Some(&base))
+            .await
+            .expect("re-attach the merged branch");
+        assert_eq!(git(&merged.path, &["rev-parse", "HEAD"]), base);
+        assert_eq!(merged.base_sha.as_deref(), Some(base.as_str()));
+        assert_eq!(
+            git(repo.path(), &["for-each-ref", "refs/nucleos/discarded"]),
+            "",
+            "nothing was deleted"
         );
     }
 

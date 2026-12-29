@@ -51,6 +51,7 @@ pub fn routes() -> Router<AppState> {
         .merge(super::pending_rebase::routes())
         .merge(super::merge_base::routes())
         .merge(super::queue_order::routes())
+        .merge(super::kept::routes())
 }
 
 pub(super) type Refusal = (StatusCode, Json<Value>);
@@ -323,6 +324,26 @@ async fn project_of_root(state: &AppState, root: &str) -> Result<String, Refusal
     }
 }
 
+/// The job's root branch is `tree/<id>/root`, and git cannot hold a ref that is also a directory of
+/// refs: a feature branch at or above it, or anywhere under `tree/<id>/`, would leave the job
+/// `root_pending` for ever.
+fn refuse_own_namespace(id: &str, feature_branch: &str) -> Result<(), Refusal> {
+    let name = feature_branch
+        .strip_prefix("refs/heads/")
+        .unwrap_or(feature_branch);
+    let own = format!("tree/{id}");
+    if name == "tree" || name == own || name.starts_with(&format!("{own}/")) {
+        return Err(refuse(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "feature_branch {feature_branch:?} collides with the refs the job creates under \
+                 {own}/; name a branch outside it"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// `POST /trees`: opens a root node, stores the job and links the two. A repeated id answers with
 /// the stored job and opens nothing. A root run that cannot start (the disk floor, git) answers
 /// `state: "root_pending"` with the `reason`; the job stays open and the driver retries the start.
@@ -364,6 +385,7 @@ async fn post_tree(
         return Ok(Json(summary(&job, true)));
     }
     let (launch_title, launch_purpose) = launch_fields(body.title.clone(), body.purpose.clone())?;
+    refuse_own_namespace(&id, &feature_branch)?;
     let waiting_reason = crate::tree_job::after::at_launch(
         &state,
         &id,
@@ -2543,6 +2565,33 @@ mod tests {
                 .branches
                 .contains_key("notes")
         );
+    }
+
+    #[tokio::test]
+    async fn post_trees_refuses_a_feature_branch_in_its_own_ref_namespace() {
+        let state = test_state().await;
+        let app = app(&state);
+        let under = format!("tree/{JOB}/x");
+        let exact = format!("tree/{JOB}");
+        let full = format!("refs/heads/tree/{JOB}");
+        for branch in ["tree", exact.as_str(), under.as_str(), full.as_str()] {
+            let mut body = tree_body(JOB);
+            body["feature_branch"] = json!(branch);
+
+            let refused = post(&app, "/trees", body).await;
+
+            assert_error_naming(&refused, StatusCode::UNPROCESSABLE_ENTITY, "feature_branch");
+        }
+        assert_eq!(job_rows(&state.pool).await, 0);
+        assert_eq!(node_rows(&state.pool).await, 0);
+
+        let mut other = tree_body(JOB);
+        other["feature_branch"] = json!("tree/other");
+        assert_eq!(post(&app, "/trees", other).await.0, StatusCode::OK);
+        // A replay of an existing job answers as before, whatever branch its body names.
+        let mut again = tree_body(JOB);
+        again["feature_branch"] = json!(exact);
+        assert_replayed(&post(&app, "/trees", again).await);
     }
 
     async fn stored_launch_fields(pool: &SqlitePool, id: &str) -> (Option<String>, Option<String>) {

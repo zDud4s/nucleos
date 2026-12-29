@@ -273,20 +273,21 @@ pub(super) async fn save_stale_merge_state(worktree_path: &Path) -> io::Result<S
     snapshot_worktree(worktree_path, &dir_name, &message).await
 }
 
-/// Clears a merge left stopped in `worktree_path`; `None` means there was none.
+/// Clears a merge, cherry-pick or revert left stopped in `worktree_path`; `None` means there was
+/// none.
 ///
 /// Only for the gc, which reaches terminal owners, so no run is still working in the tree. When
-/// `merge --abort` refuses, the full state is first saved under `refs/nucleos/discarded/` and only
-/// then forced away with `reset --hard HEAD`, so nothing is lost. Rebase, cherry-pick and revert
-/// are left alone.
+/// `--abort` refuses, the full state is first saved under `refs/nucleos/discarded/` and only then
+/// forced away with `reset --hard HEAD`, so nothing is lost. A rebase is left alone.
 pub(crate) async fn abort_stale_merge(worktree_path: &Path) -> io::Result<Option<StaleMerge>> {
-    if operation_in_progress(worktree_path).await? != Some("merge") {
-        return Ok(None);
-    }
+    let operation = match operation_in_progress(worktree_path).await? {
+        Some(operation @ ("merge" | "cherry-pick" | "revert")) => operation,
+        _ => return Ok(None),
+    };
     let output = git()
         .arg("-C")
         .arg(worktree_path)
-        .arg("merge")
+        .arg(operation)
         .arg("--abort")
         .output()
         .await?;
@@ -299,14 +300,14 @@ pub(crate) async fn abort_stale_merge(worktree_path: &Path) -> io::Result<Option
         .await
         .map_err(|error| {
             io::Error::other(format!(
-                "git merge --abort failed ({abort_error}) and the state could not be saved: {error}"
+                "git {operation} --abort failed ({abort_error}) and the state could not be saved: {error}"
             ))
         })?;
     git_text(worktree_path, &["reset", "--hard", "HEAD"], None)
         .await
         .map_err(|error| {
             io::Error::other(format!(
-                "git merge --abort failed ({abort_error}); state saved in {reference} but the forced reset failed: {error}"
+                "git {operation} --abort failed ({abort_error}); state saved in {reference} but the forced reset failed: {error}"
             ))
         })?;
     Ok(Some(StaleMerge::Discarded { reference }))
@@ -401,11 +402,18 @@ mod tests {
                 OsStr::new("refs/nucleos/discarded/"),
             ],
         );
-        let reference = refs.trim();
-        assert!(
-            reference.starts_with("refs/nucleos/discarded/") && !reference.contains('\n'),
-            "exactly one saved ref expected, got: {refs:?}"
+        // The state is named after the tree; the deleted branch's tip is saved beside it, as
+        // `nucleos-run-<id>-<secs>`.
+        let states = refs
+            .lines()
+            .filter(|name| name.starts_with("refs/nucleos/discarded/run-"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            states.len(),
+            1,
+            "exactly one saved state expected: {refs:?}"
         );
+        let reference = states[0];
         let saved = git_stdout(
             repo.path(),
             &[

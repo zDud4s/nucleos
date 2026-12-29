@@ -1,4 +1,4 @@
-//! The worktree a failed root start left behind.
+//! The worktree a failed root start left behind, and the sweep of finished tree worktrees.
 //!
 //! The root branch is `queued` until `open_branch` succeeds, so a worktree already standing at the
 //! root's path belongs to an earlier attempt that died half way (a crash between `git worktree add`
@@ -9,15 +9,17 @@
 //! without following them: `git worktree remove` and `remove_dir_all` both follow a junction on
 //! Windows and would empty the main checkout's `node_modules`.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use sqlx::SqlitePool;
 
 use super::model::{Branch, JOB_TERMINAL_STATE, Manifest};
 use super::open::{self, WORKTREES_DIR};
 use super::root::ROOT_BRANCH;
-use crate::execution::git_exec::{OPERATION_TIMEOUT, is_landed};
+use crate::execution::git_exec::OPERATION_TIMEOUT;
+use crate::execution::git_exec::proven;
 
 /// A dropped branch keeps its worktree this long after the drop, so a wrong drop can be undone.
 const DROPPED_HOLD_SECS: i64 = 24 * 60 * 60;
@@ -85,13 +87,44 @@ pub async fn live_tree_worktrees(pool: &SqlitePool) -> Option<Vec<PathBuf>> {
     Some(live)
 }
 
-/// Whether the worktree at `path` may go: its HEAD is `git_branch`, the branch is contained in the
-/// tree's feature branch or the project's current HEAD, and its status holds no work of its own.
+/// Whether the checkout at `path` holds a change of its own, or cannot say. A path with no `.git`
+/// is not a checkout: git would walk up and answer for the main repository, so it is not asked.
+/// The daemon's links must already be off (`open::no_links_left`): they would read as changes.
+pub(super) async fn holds_unsaved_work(path: &Path) -> bool {
+    is_worktree_dir(path)
+        && !matches!(
+            open::git(&open::path_text(path), &["status", "--porcelain"]).await,
+            Ok(porcelain) if !has_work_changes(&porcelain, &[])
+        )
+}
+
+/// Whether deleting `git_branch` loses no commit: another local or remote branch already holds its
+/// tip. For the branches that never had a node, whose tip is the one they were opened at.
+pub(super) async fn holds_no_own_commits(project_root: &str, git_branch: &str) -> bool {
+    let reference = format!("refs/heads/{git_branch}");
+    let listed = open::git(
+        project_root,
+        &[
+            "for-each-ref",
+            "--contains",
+            &reference,
+            "--format=%(refname)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )
+    .await;
+    matches!(listed, Ok(refs) if refs.lines().any(|other| other != reference))
+}
+
+/// Whether the worktree at `path` may go: its HEAD is `git_branch`, the branch's work is proven to
+/// be in `promoted`, and its status holds no work of its own.
 async fn finished_and_clean(
     root: &str,
     path: &Path,
     git_branch: &str,
-    feature: &str,
+    promoted: &str,
+    land_record: Option<&str>,
     links: &[String],
 ) -> bool {
     // Never run git in a directory with no `.git` of its own: git would walk up to the main
@@ -109,28 +142,101 @@ async fn finished_and_clean(
         _ => return false,
     }
     let reference = format!("refs/heads/{git_branch}");
-    for target in [format!("refs/heads/{feature}"), "HEAD".to_owned()] {
-        let deadline = Instant::now() + OPERATION_TIMEOUT;
-        if is_landed(Path::new(root), &reference, &target, deadline).await == Ok(true) {
-            return true;
-        }
-    }
-    false
+    let deadline = Instant::now() + OPERATION_TIMEOUT;
+    proven::proven_in_promoted(Path::new(root), &reference, promoted, land_record, deadline).await
+        == Ok(true)
 }
 
-/// Removes the worktrees under `<project>/.claude/worktrees` that a tree is finished with: the
-/// branch is `merged`, or `dropped` at least 24 h ago (or the tree is `finished`, which also takes
-/// its root worktree), git says the branch is contained in the feature branch or the project's
-/// HEAD, nothing but daemon files has changed in it, and it is at least `min_age` old. A worktree
-/// of a branch that is still moving (`open`, `building`, ...), a dirty one, an unmerged one and one with unreadable state
-/// all stay. Returns how many were removed. Fail open: every doubt leaves the directory, and a
-/// failure is logged and goes on to the next.
+/// A branch the sweep may remove, with the worktree it was opened in and the node that owns it.
+struct Candidate {
+    worktree: Option<PathBuf>,
+    git_branch: String,
+    owner: Option<String>,
+}
+
+/// Whether the run of node `node_id` is still going, so its worktree is in use. Doubt says yes.
+async fn held_by_a_live_run(pool: &SqlitePool, node_id: &str) -> bool {
+    let run: Result<Option<Option<String>>, _> =
+        sqlx::query_scalar("SELECT run_id FROM work_nodes WHERE id = ?")
+            .bind(node_id)
+            .fetch_optional(pool)
+            .await;
+    match run {
+        Ok(Some(Some(run_id))) => super::relaunch::run_is_live(pool, &run_id)
+            .await
+            .unwrap_or(true),
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+/// The local branch names of the repository at `root`; empty when git cannot say.
+async fn local_branches(root: &str) -> HashSet<String> {
+    open::git(root, &["for-each-ref", "--format=%(refname)", "refs/heads"])
+        .await
+        .map(|listed| {
+            listed
+                .lines()
+                .filter_map(|line| line.strip_prefix("refs/heads/"))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Deletes `git_branch` when its work is proven to be in `promoted`; otherwise it stays.
+async fn delete_if_proven(
+    root: &Path,
+    git_branch: &str,
+    promoted: &str,
+    integration: Option<&str>,
+    land_record: Option<&str>,
+) {
+    let deadline = Instant::now() + OPERATION_TIMEOUT;
+    match proven::delete_proven_branch(
+        root,
+        git_branch,
+        promoted,
+        integration,
+        land_record,
+        deadline,
+    )
+    .await
+    {
+        Ok(proven::Deletion::Deleted { tip, saved_ref }) => {
+            tracing::info!(%git_branch, %tip, %saved_ref, "removed a proven tree branch");
+        }
+        Ok(proven::Deletion::Kept { reason }) => {
+            tracing::debug!(%git_branch, %reason, "tree branch kept");
+        }
+        Err(error) => tracing::warn!(%git_branch, %error, "tree branch not removed"),
+    }
+}
+
+/// Sweeps now, detached: called by the events that can prove work (a land, a promote). The caller
+/// neither waits for it nor fails with it, and dropping the caller does not stop it.
+pub fn sweep_after_proof(pool: &SqlitePool) {
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        sweep_finished_worktrees(&pool, Duration::ZERO).await;
+    });
+}
+
+/// Removes what a tree is finished with: the worktree under `<project>/.claude/worktrees` and the
+/// git branch of a branch that is `merged`, or `dropped` at least 24 h ago (or of any branch once
+/// the tree is `finished`, which also takes the root and, after a land, the feature branch). Only
+/// work proven to be in the promoted branch goes (`proven`); landed in the integration branch is
+/// not enough. A worktree of a branch that is still moving (`open`, `building`, ...), a dirty one,
+/// an unproven one, one younger than `min_age`, one whose node still runs and one with unreadable
+/// state all stay. Returns how many worktrees were removed. Fail open: every doubt leaves things
+/// as they are, and a failure is logged and goes on to the next.
 ///
 /// `tree_jobs` is the only registry of these worktrees (they have no `worktrees` row), so
 /// `gc_pass` never sees them; `run_gc` calls this beside it.
-pub async fn sweep_finished_worktrees(pool: &SqlitePool, min_age: std::time::Duration) -> usize {
-    let rows: Vec<(String, String, String)> =
-        match sqlx::query_as("SELECT id, state, manifest FROM tree_jobs")
+pub async fn sweep_finished_worktrees(pool: &SqlitePool, min_age: Duration) -> usize {
+    type Row = (String, String, String, Option<String>, String);
+    let rows: Vec<Row> =
+        match sqlx::query_as("SELECT id, state, manifest, project_id, root_node_id FROM tree_jobs")
             .fetch_all(pool)
             .await
         {
@@ -140,97 +246,195 @@ pub async fn sweep_finished_worktrees(pool: &SqlitePool, min_age: std::time::Dur
                 return 0;
             }
         };
+    // A feature branch another unfinished tree works on is not swept with a landed one.
+    let in_use: HashSet<(String, String)> = rows
+        .iter()
+        .filter(|row| row.1 != JOB_TERMINAL_STATE)
+        .filter_map(|row| serde_json::from_str::<Manifest>(&row.2).ok())
+        .map(|manifest| (manifest.project_root, manifest.feature_branch))
+        .collect();
+    let mut branches_of: HashMap<String, HashSet<String>> = HashMap::new();
     let mut removed = 0;
-    for (tree_id, job_state, manifest) in rows {
+    for (tree_id, job_state, manifest, project_id, root_node_id) in rows {
         let Ok(manifest) = serde_json::from_str::<Manifest>(&manifest) else {
             continue;
         };
         let finished = job_state == JOB_TERMINAL_STATE;
         let root = PathBuf::from(&manifest.project_root);
         let fence = root.join(WORKTREES_DIR);
-        // (worktree path, git branch) of each candidate.
-        let mut candidates: Vec<(PathBuf, String)> = manifest
+        let mut candidates: Vec<Candidate> = manifest
             .branches
             .values()
             .filter(|branch| finished || branch.state == "merged" || dropped_long_ago(branch))
             .filter_map(|branch| {
-                Some((
-                    PathBuf::from(branch.worktree.as_ref()?),
-                    branch.git_branch.clone()?,
-                ))
+                Some(Candidate {
+                    worktree: branch.worktree.as_ref().map(PathBuf::from),
+                    git_branch: branch.git_branch.clone()?,
+                    owner: branch.node_id.clone(),
+                })
             })
             .collect();
+        let land_record = manifest
+            .extra
+            .get("land_sha")
+            .and_then(|value| value.as_str());
+        let mut feature = None;
         if finished {
-            candidates.push((
-                open::worktree_path(&root, &tree_id, ROOT_BRANCH),
-                open::git_branch_name(&tree_id, ROOT_BRANCH),
-            ));
+            candidates.push(Candidate {
+                worktree: Some(open::worktree_path(&root, &tree_id, ROOT_BRANCH)),
+                git_branch: open::git_branch_name(&tree_id, ROOT_BRANCH),
+                owner: Some(root_node_id),
+            });
+            let key = (
+                manifest.project_root.clone(),
+                manifest.feature_branch.clone(),
+            );
+            if land_record.is_some() && !in_use.contains(&key) {
+                feature = Some(manifest.feature_branch.as_str());
+                candidates.push(Candidate {
+                    worktree: None,
+                    git_branch: manifest.feature_branch.clone(),
+                    owner: None,
+                });
+            }
         }
         if candidates.is_empty() {
             continue;
         }
         let root_text = open::path_text(&root);
+        if !branches_of.contains_key(&root_text) {
+            let listed = local_branches(&root_text).await;
+            branches_of.insert(root_text.clone(), listed);
+        }
+        let branches = &branches_of[&root_text];
+        candidates.retain(|candidate| {
+            branches.contains(&candidate.git_branch)
+                || candidate
+                    .worktree
+                    .as_ref()
+                    .is_some_and(|path| path.symlink_metadata().is_ok())
+        });
+        if candidates.is_empty() {
+            continue;
+        }
+        let project_id = project_id.unwrap_or_default();
+        let deadline = Instant::now() + OPERATION_TIMEOUT;
+        // With no promoted branch nothing can be proven; leftover directories are still cleared.
+        let promoted = proven::promoted_branch(&project_id, &root, deadline)
+            .await
+            .ok();
         let (_, links) = open::project_tree_config(&root_text).await;
         let links: Vec<String> = links
             .into_iter()
             .filter(|name| open::safe_relative(name))
             .collect();
-        let feature = manifest.feature_branch.as_str();
-        for (path, git_branch) in candidates {
+        for candidate in candidates {
             if removed >= SWEEP_LIMIT {
                 return removed;
             }
-            // Only a directory directly under this project's tree worktrees is ours to remove.
-            if path.parent() != Some(fence.as_path()) || path.symlink_metadata().is_err() {
+            if let Some(owner) = &candidate.owner
+                && held_by_a_live_run(pool, owner).await
+            {
                 continue;
             }
-            let old_enough = path
-                .metadata()
-                .ok()
-                .and_then(|metadata| metadata.modified().ok())
-                .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age >= min_age);
-            if !old_enough {
-                continue;
-            }
-            // A finished tree's directory with no `.git` is not a worktree: nothing for git to
-            // remove, and no git command may run in it. Clear it as a leftover, unless git still
-            // lists the path.
-            if !is_worktree_dir(&path) {
-                if !matches!(
-                    crate::execution::worktree::registration(&root, &path).await,
-                    Ok(crate::execution::worktree::Registration::Absent)
-                ) {
+            let git_branch = candidate.git_branch.as_str();
+            if let Some(path) = candidate.worktree.as_ref()
+                && path.symlink_metadata().is_ok()
+            {
+                // Only a directory directly under this project's tree worktrees is ours to remove.
+                if path.parent() != Some(fence.as_path()) {
                     continue;
                 }
-                match crate::execution::worktree::remove_leftover_dir(&path) {
-                    Ok(files) => {
-                        removed += 1;
-                        tracing::info!(worktree = %path.display(), files, "removed a finished tree's leftover directory");
-                    }
-                    Err(error) => {
-                        tracing::warn!(worktree = %path.display(), %error, "finished tree's leftover directory not removed");
-                    }
+                let old_enough = path
+                    .metadata()
+                    .ok()
+                    .and_then(|metadata| metadata.modified().ok())
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_some_and(|age| age >= min_age);
+                if !old_enough {
+                    continue;
                 }
+                // A finished tree's directory with no `.git` is not a worktree: nothing for git to
+                // remove, and no git command may run in it. Clear it as a leftover, unless git
+                // still lists the path.
+                if !is_worktree_dir(path) {
+                    if !matches!(
+                        crate::execution::worktree::registration(&root, path).await,
+                        Ok(crate::execution::worktree::Registration::Absent)
+                    ) {
+                        continue;
+                    }
+                    match crate::execution::worktree::remove_leftover_dir(path) {
+                        Ok(files) => {
+                            removed += 1;
+                            tracing::info!(worktree = %path.display(), files, "removed a finished tree's leftover directory");
+                        }
+                        Err(error) => {
+                            tracing::warn!(worktree = %path.display(), %error, "finished tree's leftover directory not removed");
+                            continue;
+                        }
+                    }
+                } else {
+                    let Some(promoted) = promoted.as_deref() else {
+                        continue;
+                    };
+                    if !finished_and_clean(
+                        &root_text,
+                        path,
+                        git_branch,
+                        promoted,
+                        land_record,
+                        &links,
+                    )
+                    .await
+                    {
+                        continue;
+                    }
+                    // The branch is deleted below, on its own proof.
+                    open::discard_unbound_worktree(&root_text, &open::path_text(path), None).await;
+                    if path.symlink_metadata().is_ok() {
+                        continue;
+                    }
+                    removed += 1;
+                    tracing::info!(worktree = %path.display(), %git_branch, "removed a finished tree worktree");
+                }
+            }
+            let Some(promoted) = promoted.as_deref() else {
+                continue;
+            };
+            if !branches.contains(git_branch) {
                 continue;
             }
-            if !finished_and_clean(&root_text, &path, &git_branch, feature, &links).await {
-                continue;
-            }
-            open::discard_unbound_worktree(&root_text, &open::path_text(&path), Some(&git_branch))
-                .await;
-            if path.symlink_metadata().is_err() {
-                removed += 1;
-                tracing::info!(worktree = %path.display(), %git_branch, "removed a finished tree worktree");
-            }
+            // A feature branch may carry any name, so the integration branch is asked for and
+            // protected; unknown means keep.
+            let integration = if feature == Some(git_branch) {
+                let deadline = Instant::now() + OPERATION_TIMEOUT;
+                match crate::execution::land::integration_branch(pool, &project_id, &root, deadline)
+                    .await
+                {
+                    Ok(branch) => Some(branch.as_str().to_owned()),
+                    Err(_) => continue,
+                }
+            } else {
+                None
+            };
+            delete_if_proven(
+                &root,
+                git_branch,
+                promoted,
+                integration.as_deref(),
+                land_record,
+            )
+            .await;
         }
     }
     removed
 }
 
 /// Removes the leftover root worktree of `tree_id` under `project_root`, then its git branch.
-/// Nothing is done when no worktree stands at the path. Best effort: a step that fails is logged
-/// and the start goes on to report whatever it then meets.
+/// Nothing is done when no worktree stands at the path; a checkout with changes of its own stays,
+/// and so does a branch with commits no other branch holds. Best effort: a step that fails is
+/// logged and the start goes on to report whatever it then meets.
 pub(super) async fn clear(project_root: &str, tree_id: &str) {
     let root = PathBuf::from(project_root);
     let worktree = open::worktree_path(&root, tree_id, ROOT_BRANCH);
@@ -239,6 +443,10 @@ pub(super) async fn clear(project_root: &str, tree_id: &str) {
     }
     tracing::warn!(worktree = %worktree.display(), "removing the worktree an earlier root start left");
     if !open::no_links_left(&worktree) {
+        return;
+    }
+    if holds_unsaved_work(&worktree).await {
+        tracing::warn!(worktree = %worktree.display(), "orphan root worktree kept: it holds changes");
         return;
     }
     let path = worktree.to_string_lossy().replace('\\', "/");
@@ -261,6 +469,7 @@ pub(super) async fn clear(project_root: &str, tree_id: &str) {
     )
     .await
     .is_ok()
+        && holds_no_own_commits(project_root, &branch).await
         && let Err(error) = open::git(project_root, &["branch", "-D", &branch]).await
     {
         tracing::warn!(%error, "orphan root worktree: branch not removed");
@@ -377,6 +586,165 @@ mod tests {
 
         assert_eq!(swept, 1);
         assert!(leftover.symlink_metadata().is_err(), "the leftover is gone");
+    }
+
+    fn commit(dir: &Path, name: &str) {
+        std::fs::write(dir.join(name), name).unwrap();
+        git_text(dir, &["add", "-A"]);
+        git_text(dir, &["commit", "-q", "-m", name]);
+    }
+
+    /// A repository on `master` and a finished job whose `api` branch, one commit ahead, was
+    /// squash-landed on `integration` only; the job records that commit as its land.
+    struct Landed {
+        _container: tempfile::TempDir,
+        repo: PathBuf,
+        worktree: PathBuf,
+        pool: SqlitePool,
+    }
+
+    async fn landed_on_integration() -> Landed {
+        let container = space_free_tempdir("tree-sweep-proof-");
+        let repo = container.path().join("repo");
+        initialize_repo(&repo);
+        git_text(&repo, &["branch", "-M", "master"]);
+        let worktree = open::worktree_path(&repo, "job-1", "api");
+        git_text(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "tree/job-1/api",
+                &worktree.to_string_lossy(),
+            ],
+        );
+        commit(&worktree, "work.txt");
+        git_text(&repo, &["branch", "feat/x", "tree/job-1/api"]);
+        git_text(&repo, &["checkout", "-q", "-b", "integration"]);
+        git_text(&repo, &["merge", "-q", "--squash", "feat/x"]);
+        git_text(&repo, &["commit", "-q", "-m", "land"]);
+        let land = git_text(&repo, &["rev-parse", "HEAD"]);
+        git_text(&repo, &["checkout", "-q", "master"]);
+
+        let pool = crate::testdb::fresh_pool().await;
+        let mut job = finished_job(&repo.to_string_lossy().replace('\\', "/"));
+        let mut api = Branch::new("api", &[], "backend", None);
+        api.state = "merged".to_owned();
+        api.worktree = Some(open::path_text(&worktree));
+        api.git_branch = Some("tree/job-1/api".to_owned());
+        job.manifest.branches.insert("api".to_owned(), api);
+        job.manifest
+            .extra
+            .insert("land_sha".to_owned(), serde_json::json!(land));
+        crate::tree_job::store::save(&pool, &job).await.unwrap();
+        Landed {
+            _container: container,
+            repo,
+            worktree,
+            pool,
+        }
+    }
+
+    fn branches_of_the_job(repo: &Path) -> String {
+        git_text(repo, &["branch", "--list", "tree/*", "feat/*"])
+    }
+
+    #[tokio::test]
+    async fn a_squash_land_is_swept_only_once_promoted_to_master() {
+        let landed = landed_on_integration().await;
+
+        assert_eq!(
+            sweep_finished_worktrees(&landed.pool, Duration::ZERO).await,
+            0
+        );
+        assert!(landed.worktree.join("work.txt").exists());
+        let kept = branches_of_the_job(&landed.repo);
+        assert!(
+            kept.contains("tree/job-1/api") && kept.contains("feat/x"),
+            "{kept}"
+        );
+
+        git_text(&landed.repo, &["merge", "-q", "--ff-only", "integration"]);
+
+        assert_eq!(
+            sweep_finished_worktrees(&landed.pool, Duration::ZERO).await,
+            1
+        );
+        assert!(landed.worktree.symlink_metadata().is_err());
+        assert_eq!(branches_of_the_job(&landed.repo), "");
+    }
+
+    #[tokio::test]
+    async fn dirty_or_later_work_is_kept_after_a_promoted_land() {
+        let landed = landed_on_integration().await;
+        git_text(&landed.repo, &["merge", "-q", "--ff-only", "integration"]);
+        std::fs::write(landed.worktree.join("unsaved.txt"), "x").unwrap();
+
+        assert_eq!(
+            sweep_finished_worktrees(&landed.pool, Duration::ZERO).await,
+            0
+        );
+        assert!(landed.worktree.join("unsaved.txt").exists());
+
+        commit(&landed.worktree, "later.txt");
+
+        assert_eq!(
+            sweep_finished_worktrees(&landed.pool, Duration::ZERO).await,
+            0
+        );
+        assert!(landed.worktree.join("later.txt").exists());
+        assert!(branches_of_the_job(&landed.repo).contains("tree/job-1/api"));
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_trees_unproven_work_is_not_removed() {
+        let landed = landed_on_integration().await;
+        let mut job = crate::tree_job::store::load(&landed.pool, "job-1")
+            .await
+            .unwrap()
+            .unwrap();
+        job.manifest.extra.remove("land_sha");
+        job.manifest.extra.insert(
+            "finish".to_owned(),
+            serde_json::json!({"status": "abandoned"}),
+        );
+        crate::tree_job::store::update(&landed.pool, &job)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            sweep_finished_worktrees(&landed.pool, Duration::ZERO).await,
+            0
+        );
+        assert!(landed.worktree.join("work.txt").exists());
+        let kept = branches_of_the_job(&landed.repo);
+        assert!(
+            kept.contains("tree/job-1/api") && kept.contains("feat/x"),
+            "{kept}"
+        );
+    }
+
+    #[tokio::test]
+    async fn discarding_and_clearing_keep_dirty_or_own_work() {
+        let container = space_free_tempdir("tree-discard-");
+        let repo = container.path().join("repo");
+        initialize_repo(&repo);
+        let (worktree, _modules) = orphan(&repo);
+        let root = repo.to_string_lossy().replace('\\', "/");
+        let path = open::path_text(&worktree);
+        std::fs::write(worktree.join("unsaved.txt"), "x").unwrap();
+
+        clear(&root, "job-1").await;
+        open::discard_unbound_worktree(&root, &path, Some("tree/job-1/root")).await;
+        assert!(worktree.join("unsaved.txt").exists());
+
+        commit(&worktree, "own.txt");
+        open::discard_unbound_worktree(&root, &path, Some("tree/job-1/root")).await;
+        assert!(worktree.symlink_metadata().is_err(), "a clean one goes");
+        let kept = git_text(&repo, &["branch", "--list", "tree/job-1/root"]);
+        assert!(!kept.is_empty(), "its commits are nowhere else");
     }
 
     fn dropped(stamp: Option<chrono::DateTime<chrono::Utc>>) -> Branch {

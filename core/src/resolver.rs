@@ -33,6 +33,7 @@ use finished::{
     announce_once, branch_already_queued, finished_merge_head, request_is_moot, short_head,
 };
 use gate_retry::{GateRequest, GateRunner, MAX_ERRORED_RELEASES, Refusals, Retry};
+pub use inherited::sweep_parent_gate_checkouts;
 use moot::{MootCursor, settle_moot, settle_moot_batch};
 use prompt::resolution_prompt;
 

@@ -473,7 +473,8 @@ async fn roll_back(
 /// it goes first, without following it; when one cannot be removed the worktree stays on disk,
 /// since `git worktree remove --force` would follow a junction into the project. Best effort:
 /// every failure is logged, and a worktree left behind makes the next open answer
-/// `WorktreeExists`.
+/// `WorktreeExists`. A worktree with changes of its own stays, and so does a branch with commits no
+/// other branch holds.
 pub(super) async fn discard_unbound_worktree(
     project_root: &str,
     worktree: &str,
@@ -484,6 +485,10 @@ pub(super) async fn discard_unbound_worktree(
         if !no_links_left(&path) {
             return;
         }
+        if super::root_orphan::holds_unsaved_work(&path).await {
+            tracing::warn!(worktree, "unbound worktree kept: it holds changes");
+            return;
+        }
         let text = path_text(&path);
         if let Err(error) = git(project_root, &["worktree", "remove", "--force", &text]).await {
             tracing::warn!(worktree, %error, "unbound worktree not removed");
@@ -491,6 +496,7 @@ pub(super) async fn discard_unbound_worktree(
         }
     }
     if let Some(git_branch) = git_branch
+        && super::root_orphan::holds_no_own_commits(project_root, git_branch).await
         && let Err(error) = git(project_root, &["branch", "-D", git_branch]).await
     {
         tracing::warn!(git_branch, %error, "unbound worktree's git branch not removed");
@@ -499,7 +505,7 @@ pub(super) async fn discard_unbound_worktree(
 
 // The sweep of finished tree worktrees lives in `root_orphan.rs`, beside the other worktree
 // collection; this is its public path.
-pub use super::root_orphan::{live_tree_worktrees, sweep_finished_worktrees};
+pub use super::root_orphan::{live_tree_worktrees, sweep_after_proof, sweep_finished_worktrees};
 
 // ----- open -----
 
@@ -1801,6 +1807,8 @@ mod tests {
     #[tokio::test]
     async fn a_merged_clean_worktree_is_swept_with_its_branch() {
         let (pool, checkout, worktree) = opened_as("merged").await;
+        // Merged into the feature branch is not enough: the work must be in the promoted branch.
+        git(&checkout.repo, &["merge", "-q", "--ff-only", FEATURE]);
         let swept = sweep_finished_worktrees(&pool, std::time::Duration::ZERO).await;
         assert_eq!(swept, 1);
         assert!(worktree.symlink_metadata().is_err());

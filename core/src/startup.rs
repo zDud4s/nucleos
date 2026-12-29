@@ -297,6 +297,20 @@ pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
         // Hygiene, not a prerequisite: a daemon that cannot tidy up must still start.
         Err(error) => tracing::warn!(%error, "orphaned-worktree reconciliation failed"),
     }
+
+    // The throwaway checkouts of a resolution's parent gate that a previous daemon never removed.
+    match step(
+        "parent_gate_checkouts",
+        resolver::sweep_parent_gate_checkouts(pool),
+    )
+    .await
+    {
+        Ok(removed) if removed > 0 => {
+            tracing::warn!("removed {removed} leftover parent-gate checkout(s) on startup");
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "parent-gate checkout sweep failed"),
+    }
 }
 
 /// Gives every rostered project already wired the hooks this build wires. Primary only: a second

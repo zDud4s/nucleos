@@ -1,6 +1,8 @@
 //! Worktree database rows and release operations.
 
 use super::*;
+use crate::execution::git_exec::OPERATION_TIMEOUT;
+use crate::execution::git_exec::proven::{Deletion, delete_proven_branch, promoted_branch};
 
 #[derive(Debug, Clone, sqlx::FromRow, PartialEq)]
 pub struct WorktreeRow {
@@ -163,6 +165,28 @@ pub async fn release(pool: &SqlitePool, run_id: i64) -> sqlx::Result<ReleaseOutc
     .await?;
 
     if let Some(worktree) = &worktree {
+        // Releasing the run frees its slot; the tree itself goes only when nothing in it would be
+        // lost. The gc asks again, so a tree kept here is collected once its work is promoted.
+        if let Some(reason) = proof::kept_reason(
+            &worktree.project_id,
+            Path::new(&worktree.project_root),
+            Path::new(&worktree.path),
+            &worktree.branch,
+        )
+        .await
+        {
+            let subject = crate::feed::run_subject(pool, run_id).await;
+            proof::report_kept(
+                pool,
+                &worktree.project_id,
+                &worktree_name(worktree),
+                &reason,
+                Some(run_id),
+                Some(&subject),
+            )
+            .await;
+            return Ok(ReleaseOutcome::Released);
+        }
         if let Err(error) = remove(
             Path::new(&worktree.project_root),
             Path::new(&worktree.path),
@@ -193,10 +217,12 @@ pub async fn release(pool: &SqlitePool, run_id: i64) -> sqlx::Result<ReleaseOutc
 
     if let Some(worktree) = worktree {
         // A discarded run's branch was left behind until now, so every rejected proposal leaked one.
-        // `-d` keeps anything with unmerged commits, so this only collects the branches that carry
-        // no work — which is exactly the case for a run blocked at its first high-risk action.
-        let branch_deleted =
-            delete_branch_if_merged(&worktree.project_root, &worktree.branch).await;
+        let branch_deleted = delete_branch_if_merged(
+            &worktree.project_id,
+            &worktree.project_root,
+            &worktree.branch,
+        )
+        .await;
         let summary = if branch_deleted {
             format!(
                 "released worktree {} + branch {}",
@@ -220,20 +246,31 @@ pub async fn release(pool: &SqlitePool, run_id: i64) -> sqlx::Result<ReleaseOutc
     Ok(ReleaseOutcome::Released)
 }
 
-/// Best-effort `git branch -d`, reporting whether the branch went away.
-///
-/// Always `-d`, never `-D`: a branch with unmerged work, preservation commit included, is kept, so
-/// autonomous cleanup cannot destroy work the human has not seen.
-pub(super) async fn delete_branch_if_merged(project_root: &str, branch: &str) -> bool {
-    git()
-        .arg("-C")
-        .arg(project_root)
-        .arg("branch")
-        .arg("-d")
-        .arg(branch)
-        .output()
-        .await
-        .is_ok_and(|output| output.status.success())
+/// Best-effort deletion of a branch proven to be in the promoted branch, reporting whether it went
+/// away. The tip stays under `refs/nucleos/discarded/`.
+pub(super) async fn delete_branch_if_merged(
+    project_id: &str,
+    project_root: &str,
+    branch: &str,
+) -> bool {
+    let root = Path::new(project_root);
+    let deadline = std::time::Instant::now() + OPERATION_TIMEOUT;
+    let deleted = async {
+        let promoted = promoted_branch(project_id, root, deadline).await?;
+        delete_proven_branch(root, branch, &promoted, None, None, deadline).await
+    }
+    .await;
+    match deleted {
+        Ok(Deletion::Deleted { .. }) => true,
+        Ok(Deletion::Kept { reason }) => {
+            tracing::debug!(branch, %reason, "keeping the branch");
+            false
+        }
+        Err(error) => {
+            tracing::warn!(branch, %error, "could not delete the branch");
+            false
+        }
+    }
 }
 
 /// What a feed line about this owner's worktree is about; an item whose row cannot be read gets

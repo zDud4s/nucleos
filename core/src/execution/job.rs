@@ -3567,6 +3567,7 @@ mod tests {
             .await
             .unwrap();
         let tree = crate::execution::worktree::adopt_or_create_at(
+            "nucleos",
             &repo,
             crate::execution::worktree::Owner::Item(item_id),
             Some(&base),
@@ -3649,6 +3650,7 @@ mod tests {
             .await
             .unwrap();
         let tree = crate::execution::worktree::adopt_or_create_at(
+            "nucleos",
             &repo,
             crate::execution::worktree::Owner::Item(item_id),
             Some(&before),
@@ -3747,6 +3749,7 @@ mod tests {
                 .await
                 .unwrap();
             let tree = crate::execution::worktree::adopt_or_create_at(
+                "nucleos",
                 &repo,
                 crate::execution::worktree::Owner::Item(item_id),
                 Some(&base),
@@ -3860,6 +3863,7 @@ mod tests {
                 .await
                 .unwrap();
             let tree = crate::execution::worktree::adopt_or_create_at(
+                "nucleos",
                 &repo,
                 crate::execution::worktree::Owner::Item(item_id),
                 Some(&base),

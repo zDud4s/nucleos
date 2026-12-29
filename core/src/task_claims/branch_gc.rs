@@ -2,9 +2,9 @@
 //! `tree/*`, `fix/ticket-*` and the `nucleos/run-<n>` of terminal runs.
 //!
 //! A branch is deleted only when **nothing live holds it** — no tree job that is not `finished`
-//! names it, no run that is not terminal owns it, no worktree has it checked out — and it is either
-//! already landed on the integration branch (`git_exec::is_landed`, so nothing is lost) or has
-//! not moved for [`BRANCH_GRACE_DAYS`]. Anything else is left alone, whatever its name.
+//! names it, no run that is not terminal owns it, no worktree has it checked out — and its work is
+//! proven to be in the promoted branch (`git_exec::proven`). Being landed in the integration branch
+//! is not enough, and no branch is ever deleted for its age. Anything else is left alone.
 //!
 //! The first pass of a project never deletes: it writes the list it *would* delete to the feed as a
 //! `dry-run` line (nothing is deleted in silence), and the passes after it delete for real. A row in
@@ -13,17 +13,17 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
 use crate::execution::git_exec;
+use crate::execution::git_exec::proven::{
+    Deletion, delete_proven_branch, promoted_branch, proven_in_promoted,
+};
 use crate::execution::land::{self, IntegrationBranch};
 
-/// A branch no job or run holds and whose tip is not in the integration branch is deleted once its
-/// tip is this many days old.
-pub const BRANCH_GRACE_DAYS: i64 = 7;
 /// Feed kind of both the dry-run line and the deletion lines.
 pub const FEED_KIND: &str = "branch_gc";
 
@@ -47,18 +47,12 @@ const BUDGET: Duration = Duration::from_secs(30);
 /// What one pass over one project did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pass {
-    /// Nothing could be decided (no integration branch).
+    /// Nothing could be decided (no promoted branch).
     Skipped(&'static str),
     /// The one-off dry-run: these branches would be deleted, none was.
     DryRun(Vec<String>),
     /// These branches were deleted.
     Deleted(Vec<String>),
-}
-
-struct Branch {
-    name: String,
-    tip: String,
-    committed: i64,
 }
 
 /// Runs [`gc_project`] for every project with a folder. Fail-open: a failed project is logged.
@@ -89,30 +83,38 @@ pub async fn gc_project(
     root: &Path,
     now: DateTime<Utc>,
 ) -> Result<Pass, String> {
-    let deadline = std::time::Instant::now() + BUDGET;
-    let target = match land::integration_branch_reading(pool, project_id, deadline).await? {
-        IntegrationBranch::Declared { branch } | IntegrationBranch::Derived { branch } => branch,
-        IntegrationBranch::Stale { .. } | IntegrationBranch::Unknown { .. } => {
-            return Ok(Pass::Skipped("no integration branch"));
+    let deadline = Instant::now() + BUDGET;
+    let promoted = match promoted_branch(project_id, root, deadline).await {
+        Ok(promoted) => promoted,
+        Err(error) => {
+            tracing::debug!(project = %project_id, %error, "branch gc: nothing to prove against");
+            return Ok(Pass::Skipped("no promoted branch"));
         }
+    };
+    // Only so the integration branch itself is never deleted; landing there proves nothing.
+    let integration = match land::integration_branch_reading(pool, project_id, deadline).await? {
+        IntegrationBranch::Declared { branch } | IntegrationBranch::Derived { branch } => {
+            Some(branch)
+        }
+        IntegrationBranch::Stale { .. } | IntegrationBranch::Unknown { .. } => None,
     };
     let mut held = held_by_worktrees(root).await?;
     held.extend(held_by_jobs(pool).await.map_err(|e| e.to_string())?);
     held.extend(held_by_runs(pool).await.map_err(|e| e.to_string())?);
+    held.extend(integration.clone());
+    held.insert(promoted.clone());
 
-    let cutoff = now.timestamp() - BRANCH_GRACE_DAYS * 86_400;
     let mut doomed = Vec::new();
-    for branch in owned_branches(root).await? {
-        if held.contains(&branch.name) {
+    for (name, tip) in owned_branches(root).await? {
+        if held.contains(&name) {
             continue;
         }
-        // The cheap test first: an old tip needs no git question.
-        let collectable = branch.committed < cutoff
-            || git_exec::is_landed(root, &branch.tip, &target, deadline)
-                .await
-                .unwrap_or(false);
-        if collectable {
-            doomed.push(branch.name);
+        // A question that cannot be answered keeps the branch.
+        if proven_in_promoted(root, &tip, &promoted, None, deadline)
+            .await
+            .unwrap_or(false)
+        {
+            doomed.push(name);
         }
     }
 
@@ -134,12 +136,20 @@ pub async fn gc_project(
     doomed.truncate(MAX_DELETES_PER_PASS);
     let mut deleted = Vec::new();
     for name in doomed {
-        // `-D` refuses a branch checked out in a worktree: a second guard behind `held`.
-        let args = [OsStr::new("branch"), OsStr::new("-D"), OsStr::new(&name)];
-        match git_exec::run_git(root, &args, Duration::from_secs(10)).await {
-            Ok(result) if result.succeeded() => deleted.push(name),
-            Ok(result) => {
-                tracing::warn!(branch = %name, output = %result.output_tail.trim(), "branch gc: could not delete");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let outcome = delete_proven_branch(
+            root,
+            &name,
+            &promoted,
+            integration.as_deref(),
+            None,
+            deadline,
+        )
+        .await;
+        match outcome {
+            Ok(Deletion::Deleted { .. }) => deleted.push(name),
+            Ok(Deletion::Kept { reason }) => {
+                tracing::debug!(branch = %name, %reason, "branch gc: keeping the branch");
             }
             Err(error) => tracing::warn!(branch = %name, %error, "branch gc: could not delete"),
         }
@@ -192,11 +202,11 @@ async fn mark_dry_run_done(
     Ok(())
 }
 
-/// Local branches of the families this pass owns, with the tip and its committer time.
-async fn owned_branches(root: &Path) -> Result<Vec<Branch>, String> {
+/// Local branches of the families this pass owns, as `(name, tip)`.
+async fn owned_branches(root: &Path) -> Result<Vec<(String, String)>, String> {
     let args = [
         OsStr::new("for-each-ref"),
-        OsStr::new("--format=%(refname:short)%09%(objectname)%09%(committerdate:unix)"),
+        OsStr::new("--format=%(refname:short)%09%(objectname)"),
         OsStr::new("refs/heads"),
     ];
     let out = git_exec::run_git(root, &args, BUDGET).await?;
@@ -210,18 +220,12 @@ async fn owned_branches(root: &Path) -> Result<Vec<Branch>, String> {
         .stdout
         .lines()
         .filter_map(|row| {
-            let mut cols = row.split('\t');
-            let name = cols.next()?.trim();
-            let tip = cols.next()?.trim();
-            let committed = cols.next()?.trim().parse().ok()?;
+            let (name, tip) = row.split_once('\t')?;
+            let name = name.trim();
             OWNED_PREFIXES
                 .iter()
                 .any(|prefix| name.starts_with(prefix))
-                .then(|| Branch {
-                    name: name.to_owned(),
-                    tip: tip.to_owned(),
-                    committed,
-                })
+                .then(|| (name.to_owned(), tip.trim().to_owned()))
         })
         .collect())
 }
@@ -337,6 +341,14 @@ mod tests {
         git(repo, &["checkout", "-q", "master"]);
     }
 
+    /// Squash-lands `branch` onto whatever is checked out, the way the daemon lands.
+    fn squash_land(repo: &Path, branch: &str) {
+        let tip = git(repo, &["rev-parse", branch]);
+        let message = git_exec::landing_message("land", &[], branch, &tip);
+        git(repo, &["merge", "-q", "--squash", branch]);
+        git(repo, &["commit", "-q", "-m", &message]);
+    }
+
     async fn setup() -> (SqlitePool, tempfile::TempDir, PathBuf) {
         let pool = crate::testdb::fresh_pool().await;
         let (container, repo) = testkit::init_contained_repo("nucleos-branch-gc-");
@@ -416,30 +428,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn after_the_dry_run_a_merged_branch_goes_and_a_young_unmerged_one_stays() {
+    async fn after_the_dry_run_a_merged_branch_goes_and_an_unmerged_one_stays() {
         let (pool, _c, repo) = setup().await;
         git(&repo, &["branch", "tree/merged"]);
-        unmerged(&repo, "tree/young");
+        unmerged(&repo, "tree/unmerged");
         past_the_dry_run(&pool, &repo).await;
         let second = pass(&pool, &repo, Utc::now()).await;
         assert_eq!(second, Pass::Deleted(vec!["tree/merged".to_owned()]));
         let left = branches(&repo);
         assert!(!left.contains(&"tree/merged".to_owned()), "{left:?}");
-        assert!(left.contains(&"tree/young".to_owned()), "{left:?}");
+        assert!(left.contains(&"tree/unmerged".to_owned()), "{left:?}");
         assert!(feed_lines(&pool).await[1].starts_with("removed 1 branch: tree/merged"));
     }
 
     #[tokio::test]
-    async fn a_young_branch_is_collectable_only_once_it_is_squash_landed() {
+    async fn a_branch_is_collectable_only_once_it_is_squash_landed_in_the_promoted_branch() {
         let (pool, _c, repo) = setup().await;
+        git(&repo, &["branch", "integration"]);
+        sqlx::query("UPDATE autopilot_state SET integration_branch = 'integration'")
+            .execute(&pool)
+            .await
+            .unwrap();
         unmerged(&repo, "tree/squashed");
         past_the_dry_run(&pool, &repo).await;
-        assert_eq!(pass(&pool, &repo, Utc::now()).await, Pass::Deleted(vec![]));
 
-        let tip = git(&repo, &["rev-parse", "tree/squashed"]);
-        let message = git_exec::landing_message("land", &[], "tree/squashed", &tip);
-        git(&repo, &["merge", "-q", "--squash", "tree/squashed"]);
-        git(&repo, &["commit", "-q", "-m", &message]);
+        git(&repo, &["checkout", "-q", "integration"]);
+        squash_land(&repo, "tree/squashed");
+        git(&repo, &["checkout", "-q", "master"]);
+        assert_eq!(pass(&pool, &repo, Utc::now()).await, Pass::Deleted(vec![]));
+        assert!(branches(&repo).contains(&"tree/squashed".to_owned()));
+
+        git(&repo, &["merge", "-q", "--ff-only", "integration"]);
         assert_eq!(
             pass(&pool, &repo, Utc::now()).await,
             Pass::Deleted(vec!["tree/squashed".to_owned()])
@@ -447,15 +466,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unmerged_branch_older_than_the_grace_is_deleted() {
+    async fn an_unproven_branch_is_never_deleted_for_its_age() {
         let (pool, _c, repo) = setup().await;
         unmerged(&repo, "fix/ticket-9");
         past_the_dry_run(&pool, &repo).await;
-        let later = Utc::now() + chrono::Duration::days(BRANCH_GRACE_DAYS + 1);
-        assert_eq!(
-            pass(&pool, &repo, later).await,
-            Pass::Deleted(vec!["fix/ticket-9".to_owned()])
-        );
+        let later = Utc::now() + chrono::Duration::days(365);
+        assert_eq!(pass(&pool, &repo, later).await, Pass::Deleted(vec![]));
+        assert!(branches(&repo).contains(&"fix/ticket-9".to_owned()));
     }
 
     #[tokio::test]
@@ -474,8 +491,7 @@ mod tests {
         .await
         .expect("insert the job");
         past_the_dry_run(&pool, &repo).await;
-        let later = Utc::now() + chrono::Duration::days(30);
-        assert_eq!(pass(&pool, &repo, later).await, Pass::Deleted(vec![]));
+        assert_eq!(pass(&pool, &repo, Utc::now()).await, Pass::Deleted(vec![]));
         let left = branches(&repo);
         assert!(left.contains(&"tree/held".to_owned()), "{left:?}");
         assert!(left.contains(&"fix/ticket-3".to_owned()), "{left:?}");
@@ -484,7 +500,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let Pass::Deleted(gone) = pass(&pool, &repo, later).await else {
+        let Pass::Deleted(gone) = pass(&pool, &repo, Utc::now()).await else {
             panic!("a real pass");
         };
         assert_eq!(gone.len(), 2, "{gone:?}");
@@ -506,8 +522,7 @@ mod tests {
             ],
         );
         past_the_dry_run(&pool, &repo).await;
-        let later = Utc::now() + chrono::Duration::days(30);
-        assert_eq!(pass(&pool, &repo, later).await, Pass::Deleted(vec![]));
+        assert_eq!(pass(&pool, &repo, Utc::now()).await, Pass::Deleted(vec![]));
         assert!(branches(&repo).contains(&"tree/in-use".to_owned()));
     }
 
@@ -540,8 +555,7 @@ mod tests {
         let (pool, _c, repo) = setup().await;
         git(&repo, &["branch", "feat/x"]);
         past_the_dry_run(&pool, &repo).await;
-        let later = Utc::now() + chrono::Duration::days(30);
-        assert_eq!(pass(&pool, &repo, later).await, Pass::Deleted(vec![]));
+        assert_eq!(pass(&pool, &repo, Utc::now()).await, Pass::Deleted(vec![]));
         assert!(branches(&repo).contains(&"feat/x".to_owned()));
     }
 }

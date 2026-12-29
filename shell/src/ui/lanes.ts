@@ -130,6 +130,7 @@ const LANE_OF: Record<string, FeedLane> = {
   worktree_workflow_missing: "runs",
   worktree_released: "runs",
   worktree_branch_kept: "runs",
+  worktree_kept: "runs",
   worktree_removed: "runs",
   worktree_gc_failed: "runs",
   judge_needs_owner: "runs",

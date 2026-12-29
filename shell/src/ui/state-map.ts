@@ -285,6 +285,7 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     worktree_workflow_missing: { tone: "danger", label: "worktree has no workflow" },
     worktree_released: { tone: "off", label: "worktree released" },
     worktree_branch_kept: { tone: "info", label: "unmerged branch kept" },
+    worktree_kept: { tone: "info", label: "worktree kept" },
     worktree_removed: { tone: "off", label: "worktree removed" },
     worktree_gc_failed: { tone: "danger", label: "worktree cleanup failed" },
     // The resolver's own lines: `worktree_gate_failed` is never edited. `judge_needs_owner` waits

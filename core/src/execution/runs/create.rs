@@ -704,6 +704,7 @@ async fn create_run_with_policy(
                     }
                     Some(_) => {
                         crate::execution::worktree::adopt_or_create_at(
+                            project_id.as_deref().unwrap_or_default(),
                             std::path::Path::new(project_root),
                             owner,
                             base,

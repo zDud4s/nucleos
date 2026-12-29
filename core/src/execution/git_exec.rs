@@ -28,6 +28,7 @@ mod map_claims;
 mod map_conflict;
 mod marker_scan;
 mod ops;
+pub mod proven;
 mod publish;
 mod repo;
 mod resolution;

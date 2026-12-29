@@ -1,12 +1,14 @@
 //! Daemon-facing adapters for finishing the spec backlog.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use sqlx::SqlitePool;
+use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
-use super::audit::{self, AuditReport, SpecLineage, VerifyRunner};
+use super::audit::{self, AuditReport, SpecLineage};
 use super::backoff::{backing_off, clear_backoff, note_failure};
 use super::extract::{self, ExtractionRunner};
 use super::finish::{
@@ -16,11 +18,8 @@ use super::finish::{
 use super::model::{Criterion, Spec, SpecStatus};
 use super::review::NoToolsReviewer;
 use super::scan::ScanRoots;
-use super::scope_ticket::{
-    TicketBasis, reusable_scope_ticket, settle_scope_poll, store_scope_ticket,
-};
+use super::scope_ticket::{DaemonVerify, has_scope_ticket};
 use super::store::{self, StoreError};
-use super::verdict::VerifyState;
 use crate::execution::runner::ToolPolicy;
 use crate::state::AppState;
 
@@ -153,100 +152,6 @@ impl ExtractionRunner for RecordingExtractor<'_> {
     }
 }
 
-struct DaemonVerify {
-    pool: SqlitePool,
-    worktree: PathBuf,
-    caller_id: i64,
-    /// What the audit's change list is taken against. The audit worktree is detached with no
-    /// recorded base, so without it the scope gate sees an empty diff and measures nothing.
-    diff_base: String,
-}
-
-/// The files `worktree`'s HEAD changed against `diff_base`; empty when git cannot say.
-async fn files_changed_since(worktree: &Path, diff_base: &str) -> Vec<String> {
-    let Ok(output) = crate::execution::worktree::git()
-        .arg("-C")
-        .arg(worktree)
-        .args([
-            "diff",
-            "--name-only",
-            "--no-renames",
-            diff_base,
-            "HEAD",
-            "--",
-        ])
-        .output()
-        .await
-    else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-#[async_trait::async_trait]
-impl VerifyRunner for DaemonVerify {
-    async fn verify(&self, spec: &Spec, _criteria: &[Criterion]) -> VerifyState {
-        let Some(executor) = crate::verify::installed() else {
-            return VerifyState::Unknown;
-        };
-        // A stored ticket for what this pass audits is polled, never replaced: submitting again
-        // supersedes the earlier ticket and cancels its units. A store that cannot be read is a
-        // wait too, for the same reason.
-        let basis = TicketBasis {
-            head: head_sha(&self.worktree).await.unwrap_or_default(),
-            content_sha: spec.content_sha.clone(),
-        };
-        let pending = match reusable_scope_ticket(&self.pool, &spec.id, &basis).await {
-            Err(error) => {
-                tracing::warn!(spec = %spec.id, %error, "cannot read the stored scope ticket");
-                return VerifyState::Queued;
-            }
-            Ok(Some(pending)) => pending,
-            Ok(None) => {
-                let files = files_changed_since(&self.worktree, &self.diff_base).await;
-                match crate::verify::submit_caller_scope(
-                    &executor,
-                    crate::verify::Caller::Job(self.caller_id),
-                    &self.worktree,
-                    &files,
-                )
-                .await
-                {
-                    Ok(pending) => {
-                        if let Err(error) =
-                            store_scope_ticket(&self.pool, &spec.id, &pending, &basis).await
-                        {
-                            tracing::warn!(spec = %spec.id, %error, "cannot store the scope ticket");
-                        }
-                        pending
-                    }
-                    Err(_) => return VerifyState::Unknown,
-                }
-            }
-        };
-        let poll = crate::verify::poll_job_scope(
-            &executor,
-            pending,
-            &self.worktree,
-            VERIFY_SLICE,
-            crate::state::DEFAULT_GATE_TIMEOUT,
-        )
-        .await;
-        settle_scope_poll(&self.pool, &spec.id, &basis, poll).await
-    }
-}
-
-/// How long one audit pass waits on its scope ticket before holding as `Queued`.
-const VERIFY_SLICE: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// Where a spec is audited, and what its change list is taken against.
 #[derive(Debug)]
 struct AuditCheckout {
@@ -319,7 +224,7 @@ async fn audit_checkout(
 }
 
 /// The commit `worktree` is at, or `None` when git cannot say.
-async fn head_sha(worktree: &Path) -> Option<String> {
+pub(super) async fn head_sha(worktree: &Path) -> Option<String> {
     let output = crate::execution::worktree::git()
         .arg("-C")
         .arg(worktree)
@@ -331,6 +236,137 @@ async fn head_sha(worktree: &Path) -> Option<String> {
     (output.status.success() && !sha.is_empty()).then_some(sha)
 }
 
+/// Where the spec is audited: one address per spec, reused by every audit of it.
+fn audit_worktree_path(project_root: &Path, spec_id: &str) -> PathBuf {
+    let short: String = spec_id.chars().take(12).collect();
+    crate::execution::worktree::worktree_root(project_root).join(format!("spec-audit-{short}"))
+}
+
+/// Audits of one worktree share its read lock; removing it takes the write one.
+fn audit_lock(path: &Path) -> Arc<RwLock<()>> {
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<RwLock<()>>>>> =
+        LazyLock::new(Mutex::default);
+    let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    locks.entry(path.to_path_buf()).or_default().clone()
+}
+
+/// One audit's hold on its spec's worktree. The last one to leave removes it, through `release` or,
+/// when the audit's future is dropped, through `Drop`.
+struct AuditHold {
+    pool: SqlitePool,
+    spec_id: String,
+    project_root: PathBuf,
+    path: PathBuf,
+    lock: Arc<RwLock<()>>,
+    held: Option<OwnedRwLockReadGuard<()>>,
+}
+
+impl AuditHold {
+    async fn take(pool: &SqlitePool, project_root: &Path, spec_id: &str) -> AuditHold {
+        let path = audit_worktree_path(project_root, spec_id);
+        let lock = audit_lock(&path);
+        // Waits out a removal already under way.
+        let held = Some(lock.clone().read_owned().await);
+        AuditHold {
+            pool: pool.clone(),
+            spec_id: spec_id.to_owned(),
+            project_root: project_root.to_path_buf(),
+            path,
+            lock,
+            held,
+        }
+    }
+
+    /// The removal runs on a task of its own, so dropping whoever awaits it does not stop it.
+    fn leave(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        drop(self.held.take()?);
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let (pool, spec_id) = (self.pool.clone(), self.spec_id.clone());
+        let (project_root, path) = (self.project_root.clone(), self.path.clone());
+        let lock = self.lock.clone();
+        Some(runtime.spawn(async move {
+            // Held by another audit of the spec: whoever leaves last removes it.
+            let Ok(_removing) = lock.try_write_owned() else {
+                return;
+            };
+            // A pending scope ticket's units still run there: verify expires them if it is gone.
+            // A store that cannot be read counts as one.
+            if !has_scope_ticket(&pool, &spec_id).await.unwrap_or(true) {
+                remove_audit_worktree(&project_root, &path).await;
+            }
+        }))
+    }
+
+    async fn release(mut self) {
+        if let Some(removal) = self.leave()
+            && let Err(error) = removal.await
+        {
+            tracing::warn!(path = %self.path.display(), %error, "the audit worktree removal failed");
+        }
+    }
+}
+
+impl Drop for AuditHold {
+    fn drop(&mut self) {
+        drop(self.leave());
+    }
+}
+
+/// Whether `worktree`'s HEAD holds commits no branch has; also true when git cannot say.
+async fn has_own_commits(worktree: &Path) -> bool {
+    let output = crate::execution::worktree::git()
+        .arg("-C")
+        .arg(worktree)
+        .args(["rev-list", "--max-count=1", "HEAD", "--not", "--branches"])
+        .output()
+        .await;
+    !output.is_ok_and(|output| output.status.success() && output.stdout.is_empty())
+}
+
+/// Removes an audit worktree that holds no work. Never forced: a dirty one, one with commits of
+/// its own, or one git cannot judge is left and reported.
+async fn remove_audit_worktree(project_root: &Path, path: &Path) {
+    use crate::execution::worktree as wt;
+
+    if !path.join(".git").exists() {
+        return;
+    }
+    let kept = |why: String| {
+        tracing::warn!(path = %path.display(), %why, "the audit worktree was kept");
+    };
+    let status = wt::git()
+        .arg("-C")
+        .arg(path)
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .output()
+        .await;
+    if !status.is_ok_and(|output| output.status.success() && output.stdout.is_empty()) {
+        return kept("it has changes, or git cannot read them".to_owned());
+    }
+    if has_own_commits(path).await {
+        return kept("its HEAD holds commits no branch has".to_owned());
+    }
+    // On Windows git deletes through a junction: every link goes first.
+    let tree = path.to_path_buf();
+    match tokio::task::spawn_blocking(move || wt::unlink_links(&tree)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => return kept(format!("a link could not be unlinked: {error}")),
+        Err(error) => return kept(format!("a link could not be unlinked: {error}")),
+    }
+    let removed = wt::git()
+        .arg("-C")
+        .arg(project_root)
+        .args(["worktree", "remove"])
+        .arg(path)
+        .output()
+        .await;
+    match removed {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => kept(String::from_utf8_lossy(&output.stderr).into_owned()),
+        Err(error) => kept(error.to_string()),
+    }
+}
+
 /// The spec's audit worktree, detached at `branch`: made on first use, moved there after.
 async fn detached_audit_worktree(
     project_root: &Path,
@@ -340,9 +376,13 @@ async fn detached_audit_worktree(
     use crate::execution::worktree as wt;
 
     let root = wt::worktree_root(project_root);
-    let short: String = spec.id.chars().take(12).collect();
-    let path = root.join(format!("spec-audit-{short}"));
+    let path = audit_worktree_path(project_root, &spec.id);
     let ready = if path.join(".git").exists() {
+        // Moving HEAD off commits no branch holds would orphan them.
+        if has_own_commits(&path).await {
+            tracing::warn!(path = %path.display(), "the audit worktree holds commits of its own; kept");
+            return None;
+        }
         wt::git()
             .arg("-C")
             .arg(&path)
@@ -475,6 +515,8 @@ impl DaemonPreparer<'_> {
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("spec {spec_id} not found"))?;
         let landed = landed_merge(&self.state.pool, &spec).await;
+        // Built before the checkout is made: a dropped audit still removes it.
+        let hold = AuditHold::take(&self.state.pool, &self.project_root, &spec.id).await;
         let checkout = audit_checkout(
             &self.project_root,
             &spec,
@@ -550,9 +592,12 @@ impl DaemonPreparer<'_> {
             spec: &spec,
             branch_sha: head.as_deref(),
         };
-        super::audit_memo::audit_once(pool, key, &worktree, lineage, &reviewer, &verify, mode)
-            .await
-            .map_err(|error| format!("{error:?}"))
+        let report =
+            super::audit_memo::audit_once(pool, key, &worktree, lineage, &reviewer, &verify, mode)
+                .await
+                .map_err(|error| format!("{error:?}"));
+        hold.release().await;
+        report
     }
 
     /// Whether the spec file's header says it is implemented; a file that cannot be found or read
@@ -1188,6 +1233,7 @@ pub async fn run_sweep_loop(state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spec_backlog::scope_ticket::files_changed_since;
 
     #[test]
     fn a_pass_launches_nothing_new_at_the_global_cap_and_only_the_room_below_it() {
@@ -1629,6 +1675,111 @@ mod tests {
 
         assert_eq!(head_of(&after.path), repo.git(&["rev-parse", &branch]));
         assert_eq!(after.diff_base, "master");
+    }
+
+    /// An audit through `audit_with`: with criteria it ends held (no verify installed), without
+    /// them it fails. Either way its worktree is gone afterwards.
+    #[tokio::test]
+    async fn an_audit_leaves_no_worktree_behind_whether_it_succeeds_or_fails() {
+        use crate::spec_backlog::model::{CriterionKind, CriterionStatus, NewCriterion};
+
+        let state = sweep_state().await;
+        let repo = AuditRepo::new();
+        let preparer = DaemonPreparer {
+            state: &state,
+            project_root: repo.path.clone(),
+            integration_branch: "master".to_owned(),
+            state_dir: None,
+        };
+        let lineage = SpecLineage::default();
+        let failing = audit_spec(&state.pool, "no-criteria").await;
+        let passing = audit_spec(&state.pool, "with-criteria").await;
+        store::replace_criteria(
+            &state.pool,
+            &passing.id,
+            &passing.content_sha,
+            &[NewCriterion {
+                text: "it works".to_owned(),
+                kind: CriterionKind::Behavior,
+                verify_hint: None,
+                status: CriterionStatus::Open,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let failed = preparer.audit_with(&failing.id, &lineage, false).await;
+        let succeeded = preparer.audit_with(&passing.id, &lineage, false).await;
+
+        assert!(failed.is_err(), "{failed:?}");
+        assert!(succeeded.is_ok(), "{succeeded:?}");
+        for spec in [&failing, &passing] {
+            assert!(!audit_worktree_path(&repo.path, &spec.id).exists());
+        }
+        assert_eq!(repo.git(&["worktree", "list"]).trim().lines().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_dirty_audit_worktree_or_one_with_its_own_commit_is_kept() {
+        let pool = crate::testdb::fresh_pool().await;
+        let repo = AuditRepo::new();
+        for name in ["dirty", "committed"] {
+            let spec = audit_spec(&pool, name).await;
+            let hold = AuditHold::take(&pool, &repo.path, &spec.id).await;
+            let path = audit_checkout(&repo.path, &spec, "master", None, false)
+                .await
+                .path;
+            std::fs::write(path.join("work.txt"), "not to be lost\n").unwrap();
+            if name == "committed" {
+                let tree = path.to_str().unwrap();
+                repo.git(&["-C", tree, "add", "work.txt"]);
+                repo.git(&["-C", tree, "commit", "-q", "-m", "own"]);
+            }
+
+            hold.release().await;
+
+            assert!(path.join("work.txt").exists(), "{name} was removed");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_hold_removes_the_worktree_and_a_shared_or_pending_one_stays() {
+        let pool = crate::testdb::fresh_pool().await;
+        let repo = AuditRepo::new();
+        let spec = audit_spec(&pool, "dropped").await;
+        sqlx::query(
+            "INSERT INTO spec_scope_tickets (spec_id, pending, audited_head, content_sha) \
+             VALUES (?, '', '', '')",
+        )
+        .bind(&spec.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let pending = AuditHold::take(&pool, &repo.path, &spec.id).await;
+        let path = audit_checkout(&repo.path, &spec, "master", None, false)
+            .await
+            .path;
+        pending.release().await;
+        assert!(path.exists(), "a pending scope ticket still needs it");
+        sqlx::query("DELETE FROM spec_scope_tickets")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // The leftover goes by the same rule when a later audit of the spec is done with it.
+        let first = AuditHold::take(&pool, &repo.path, &spec.id).await;
+        let second = AuditHold::take(&pool, &repo.path, &spec.id).await;
+        first.release().await;
+        assert!(path.exists(), "the other audit is still reading it");
+
+        drop(second);
+        for _ in 0..500 {
+            if !path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!path.exists());
     }
 
     // ---- Fix C: durable finish intents and the sweeper ---------------------------------------------

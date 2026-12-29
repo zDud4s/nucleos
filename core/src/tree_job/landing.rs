@@ -976,6 +976,9 @@ pub(super) async fn finish_landed(
     } else {
         super::ticket_end::on_tree_landed_elsewhere(pool, job).await;
     }
+    // A land straight to the promoted branch proves the tree's work now; one to the integration
+    // branch is kept until the promote sweeps again.
+    super::open::sweep_after_proof(pool);
     // The conflict ticket the landing opened (if any) is resolved: the tree landed.
     super::land_conflict::close_ticket(pool, job).await;
     Ok(())

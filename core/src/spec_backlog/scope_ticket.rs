@@ -1,9 +1,110 @@
 //! The scope ticket an audit pass leaves in `spec_scope_tickets` while verify's queue works on it,
 //! so the next pass polls that ticket instead of submitting another.
 
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
 use sqlx::SqlitePool;
 
+use super::audit::VerifyRunner;
+use super::daemon::head_sha;
+use super::model::{Criterion, Spec};
 use super::verdict::VerifyState;
+
+/// How long one audit pass waits on its scope ticket before holding as `Queued`.
+const VERIFY_SLICE: Duration = Duration::from_secs(5);
+
+/// The daemon's audit gate: verify's scope check of the audit worktree.
+pub(super) struct DaemonVerify {
+    pub(super) pool: SqlitePool,
+    pub(super) worktree: PathBuf,
+    pub(super) caller_id: i64,
+    /// What the audit's change list is taken against. The audit worktree is detached with no
+    /// recorded base, so without it the scope gate sees an empty diff and measures nothing.
+    pub(super) diff_base: String,
+}
+
+/// The files `worktree`'s HEAD changed against `diff_base`; empty when git cannot say.
+pub(super) async fn files_changed_since(worktree: &Path, diff_base: &str) -> Vec<String> {
+    let Ok(output) = crate::execution::worktree::git()
+        .arg("-C")
+        .arg(worktree)
+        .args([
+            "diff",
+            "--name-only",
+            "--no-renames",
+            diff_base,
+            "HEAD",
+            "--",
+        ])
+        .output()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[async_trait::async_trait]
+impl VerifyRunner for DaemonVerify {
+    async fn verify(&self, spec: &Spec, _criteria: &[Criterion]) -> VerifyState {
+        let Some(executor) = crate::verify::installed() else {
+            return VerifyState::Unknown;
+        };
+        // A stored ticket for what this pass audits is polled, never replaced: submitting again
+        // supersedes the earlier ticket and cancels its units. A store that cannot be read is a
+        // wait too, for the same reason.
+        let basis = TicketBasis {
+            head: head_sha(&self.worktree).await.unwrap_or_default(),
+            content_sha: spec.content_sha.clone(),
+        };
+        let pending = match reusable_scope_ticket(&self.pool, &spec.id, &basis).await {
+            Err(error) => {
+                tracing::warn!(spec = %spec.id, %error, "cannot read the stored scope ticket");
+                return VerifyState::Queued;
+            }
+            Ok(Some(pending)) => pending,
+            Ok(None) => {
+                let files = files_changed_since(&self.worktree, &self.diff_base).await;
+                match crate::verify::submit_caller_scope(
+                    &executor,
+                    crate::verify::Caller::Job(self.caller_id),
+                    &self.worktree,
+                    &files,
+                )
+                .await
+                {
+                    Ok(pending) => {
+                        if let Err(error) =
+                            store_scope_ticket(&self.pool, &spec.id, &pending, &basis).await
+                        {
+                            tracing::warn!(spec = %spec.id, %error, "cannot store the scope ticket");
+                        }
+                        pending
+                    }
+                    Err(_) => return VerifyState::Unknown,
+                }
+            }
+        };
+        let poll = crate::verify::poll_job_scope(
+            &executor,
+            pending,
+            &self.worktree,
+            VERIFY_SLICE,
+            crate::state::DEFAULT_GATE_TIMEOUT,
+        )
+        .await;
+        settle_scope_poll(&self.pool, &spec.id, &basis, poll).await
+    }
+}
 
 /// What a stored scope ticket was submitted for: the commit the audit worktree held and the spec
 /// text the audit read. The audit worktree is checked out afresh between passes, so a ticket only
