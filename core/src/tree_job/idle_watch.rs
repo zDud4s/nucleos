@@ -309,7 +309,11 @@ async fn resume_answered(
     };
     if branch.state == "parked" {
         if resume_queue::is_queued(branch) {
-            resume_queue::admit_queued(state, &job.id).await?;
+            {
+                let whole = super::advance_queue::advance_lock(&job.id);
+                let _whole = whole.lock().await;
+                resume_queue::admit_queued(state, &job.id).await?;
+            }
             let still = load(pool, &job.id).await?.is_some_and(|job| {
                 job.manifest
                     .branches
@@ -604,7 +608,11 @@ async fn start_waiting(
     if due.is_empty() {
         return Ok(());
     }
-    super::pending_start::retry_pending_starts(state, &job.id).await?;
+    {
+        let whole = super::advance_queue::advance_lock(&job.id);
+        let _whole = whole.lock().await;
+        super::pending_start::retry_pending_starts(state, &job.id).await?;
+    }
     let Some(after) = load(pool, &job.id).await? else {
         return Ok(());
     };

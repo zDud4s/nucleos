@@ -230,6 +230,10 @@ pub(super) fn verdict_of(verdict: ScopeVerdict) -> Result<GateVerdict, NotMeasur
 
 /// Runs one pass over one job, then the parks it asked for. Errors are logged.
 async fn advance(state: &AppState, job_id: &str, gate: Option<GateFn>) {
+    // The sweep and the event queue reach the same job: one whole pass at a time.
+    let whole = super::advance_queue::advance_lock(job_id);
+    let _whole = whole.lock().await;
+    let mut clock = super::advance_queue::PassClock::start();
     let mut parks: Vec<Park> = Vec::new();
     let outcome = {
         let lock = job_lock(job_id);
@@ -239,6 +243,7 @@ async fn advance(state: &AppState, job_id: &str, gate: Option<GateFn>) {
     if let Err(error) = outcome {
         tracing::warn!(job = job_id, %error, "tree driver failed to advance the job");
     }
+    clock.pass_done();
     for (node, question) in parks {
         // Only a newly created decision is announced: a park that already waits answers `None`.
         // A red gate parked after its fixes carries the failure parsed at landing as evidence.
@@ -287,6 +292,7 @@ async fn advance(state: &AppState, job_id: &str, gate: Option<GateFn>) {
             }
         }
     }
+    clock.parks_done();
     // Outside the job's lock: the start goes through the routes that take it. An answered branch
     // waiting for a slot goes first, as it already has work to finish.
     if let Err(error) = super::resume_queue::admit_queued(state, job_id).await {
@@ -309,6 +315,7 @@ async fn advance(state: &AppState, job_id: &str, gate: Option<GateFn>) {
     if let Err(error) = super::root_pending::retry(state, job_id).await {
         tracing::warn!(job = job_id, %error, "tree driver could not retry the root start");
     }
+    clock.report(job_id);
 }
 
 async fn pass(

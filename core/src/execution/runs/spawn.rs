@@ -97,6 +97,7 @@ where
             // back before the wake, so a woken reader finds them tidy.
             super::lifecycle::release_claims_if_over(&pool, id).await;
             nucleos_base::wake::bump(nucleos_base::wake::Topic::Runs);
+            crate::tree_job::advance_queue::run_ended(&pool, id);
             return;
         };
         // A cancel: `finalize_termination` wrote the status and signalled; the wake below is a
@@ -116,6 +117,7 @@ where
         }
         // After the UPDATE, so a woken reader finds the run already `failed`.
         nucleos_base::wake::bump(nucleos_base::wake::Topic::Runs);
+        crate::tree_job::advance_queue::run_ended(&pool, id);
     });
 }
 

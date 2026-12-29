@@ -56,7 +56,6 @@ pub(super) fn spawn_gate(state: &AppState, gate: &GateFn, job_id: &str, branch: 
     let state = state.clone();
     let (job_id, branch) = (job_id.to_owned(), branch.to_owned());
     tokio::spawn(async move {
-        let _guard = guard;
         // Ask the queue for a turn first (spec gates-sob-carga §4.2): while waiting, the branch
         // is `waiting_gate` and the gate future is not polled, so no bash/heavy.py is alive.
         set_reserved(&state).await;
@@ -68,6 +67,9 @@ pub(super) fn spawn_gate(state: &AppState, gate: &GateFn, job_id: &str, branch: 
         })
         .await;
         record_verdict(&state, &job_id, &branch, head, verdict).await;
+        // Freed first, so the pass the verdict queues does not see this gate as still in flight.
+        drop(guard);
+        crate::tree_job::advance_queue::enqueue(&job_id);
     });
 }
 

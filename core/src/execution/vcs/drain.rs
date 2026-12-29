@@ -424,6 +424,7 @@ pub(super) async fn write_terminal(
                 // the driver, which would otherwise find it up to a sweep tick later.
                 if other.is_ok() {
                     crate::conductor::sweep::wake();
+                    crate::tree_job::advance_queue::vcs_ended(pool, id);
                 }
                 return other;
             }

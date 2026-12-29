@@ -1101,6 +1101,8 @@ async fn daemon_main() -> std::process::ExitCode {
     tree_job::decision_triage_engine::spawn(state.clone());
     // Closes a tree node the moment its run ends; the sweep above stays as the backstop.
     tree_job::run_end::spawn_listener(state.clone());
+    // Advances one tree job as soon as its run ends, its gate answers or its merge settles.
+    tree_job::advance_queue::spawn_consumer(state.clone());
     // Wakes the session that launched a tree when it lands, is held/abandoned or needs a decision.
     tree_job::session_wake::spawn_listener(state.clone());
     if scheduled_routines_wanted {

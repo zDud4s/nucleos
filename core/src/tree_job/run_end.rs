@@ -6,7 +6,8 @@
 //! `reconcile_running` every tick, as the backstop for a bump nobody heard (a daemon restart, a
 //! writer that ended a run without bumping). The same bump then wakes the sweep, and with it the
 //! tree-job driver (`conductor::sweep::wake`), so a finished run advances its job without waiting
-//! out the periodic tick.
+//! out the periodic tick. The jobs of the nodes it fails also go to `advance_queue`, which advances
+//! each one alone without waiting for a whole sweep.
 
 use std::time::Duration;
 
@@ -46,7 +47,10 @@ pub fn spawn_listener(state: AppState) -> JoinHandle<()> {
         while runs.changed().await.is_ok() {
             tokio::time::sleep(COALESCE).await;
             runs.borrow_and_update();
-            settle(&state.pool).await;
+            // A node failed here was not yet failed when its run end queued the job: queue it again.
+            for node in settle(&state.pool).await {
+                crate::tree_job::advance_queue::node_settled(&state.pool, &node).await;
+            }
             // After the settle, so the pass the wake starts finds the node already closed.
             crate::conductor::sweep::wake();
         }

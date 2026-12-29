@@ -1,5 +1,6 @@
 //! Tree jobs: the daemon-side driver of a tree of work nodes, from manifest to landing.
 
+pub mod advance_queue;
 pub mod after;
 #[cfg(test)]
 mod agnostic_tree_tests;

@@ -304,6 +304,7 @@ pub async fn finalize_termination(state: &AppState, id: i64, status: &str) -> bo
             if won {
                 super::run_events::wake(id);
                 nucleos_base::wake::bump(nucleos_base::wake::Topic::Runs);
+                crate::tree_job::advance_queue::run_ended(&state.pool, id);
             }
             if won && let Some(stream) = stream {
                 let seen = stream

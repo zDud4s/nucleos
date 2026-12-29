@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, Weak};
+use std::time::Instant;
 
 use chrono::{DateTime, Duration, Utc};
 
@@ -109,12 +110,19 @@ where
     }
 }
 
+/// A sweep longer than this logs how long each of its phases took.
+const SLOW_SWEEP: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub async fn tick(
     state: &AppState,
     observed: &[Observed],
     limits: &Limits,
     now: DateTime<Utc>,
 ) -> sqlx::Result<SweepReport> {
+    let started = Instant::now();
+    let mut mark = started;
+    // The time since the previous lap, which is what the phase that just ended took.
+    let mut lap = move || std::mem::replace(&mut mark, Instant::now()).elapsed();
     let mut report = SweepReport::default();
     for observed in observed {
         // One failing subject (a locked database, say) must not leave the rest of the tick undone:
@@ -123,18 +131,37 @@ pub async fn tick(
             tracing::warn!(%error, "liveness sweep could not handle one observed run or session");
         }
     }
+    let observed_runs = lap();
     // Before `terminal_feed`, so a node reaped here has its failure announced in this same tick.
     if let Err(error) = crate::tree_job::node_run::reconcile_running(&state.pool).await {
         tracing::warn!(%error, "could not reconcile the running tree nodes");
     }
+    let reconcile_running = lap();
     // Both ticks log their own failures and return nothing, so neither can fail the sweep.
     crate::tree_job::wrap::tick(state).await;
+    let wrap = lap();
     crate::tree_job::driver::tick(state).await;
+    let driver = lap();
     if let Err(error) = continue_handoffs(state, now, &mut report).await {
         tracing::warn!(%error, "liveness sweep could not continue the handed-off nodes");
     }
+    let continue_handoffs = lap();
     if let Err(error) = terminal_feed(state, now, &mut report).await {
         tracing::warn!(%error, "liveness sweep could not announce the terminal nodes");
+    }
+    let terminal_feed = lap();
+    let total = started.elapsed();
+    if total > SLOW_SWEEP {
+        tracing::info!(
+            ?total,
+            ?observed_runs,
+            ?reconcile_running,
+            ?wrap,
+            ?driver,
+            ?continue_handoffs,
+            ?terminal_feed,
+            "slow liveness sweep"
+        );
     }
     Ok(report)
 }

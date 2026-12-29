@@ -1190,6 +1190,8 @@ the contract, not a snapshot.
 | `tree_cost/report.rs` | Stub, not implemented yet: the cache report. |
 | `tree_cost/wait_policy.rs` | Stub, not implemented yet: the wait policy decision. |
 | `tree_job/account_limit.rs` | Judges a node run that died on its account's limit (usage limit or 429): marks the account exhausted and re-picks; relaunch now when another account has room, else wait until the earliest reset plus a margin, with one feed row. |
+| `tree_job/advance_queue.rs` | Advances one tree job on the event it waits for (a run end, a gate verdict, a settled merge or land): the bounded event channel, the consumer that dedups ids and runs `driver::advance_job`, the per-job lock a whole driver pass holds, and the slow-pass warning. |
+| `tree_job/advance_queue_tests.rs` | Tests that a job advances on those events without a sweep tick, that an event during a pass causes one more, and that two passes over one job do not overlap. |
 | `tree_job/after.rs` | A tree job that waits for another tree to land (`after` in `POST /trees`): the mark in `manifest.extra`, the pure evaluation of a predecessor, the launch rules and `release`, called by the driver before `root_pending::retry`. |
 | `tree_job/agnostic_tree_tests.rs` | `#[cfg(test)]`: the engine matrix for trees (Codex only, Claude only, mixed): completion on each config, the context wrap limit, Codex readiness pins, cost totals, and a scan that no engine launches another. |
 | `tree_job/already_landed.rs` | Finishes an integration tree as landed when its work reached the integration branch another way (a manual merge, a land outside the tree's own queue request): all branches settled with one merged and the feature branch an ancestor of the integration branch; records the tip as `land_sha`. |
