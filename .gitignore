@@ -194,3 +194,6 @@ __pycache__/
 .handoff-*.md
 # A root's report (and the `-rescue` variant a rescue run writes) must never reach the checkpoint commit.
 .nucleos-root-report*.md
+
+# Temp inputs git writes at the repository root for a custom merge driver (`merge-tree`).
+/.merge_file_*

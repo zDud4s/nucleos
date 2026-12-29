@@ -10,8 +10,8 @@ use sqlx::SqlitePool;
 
 use super::http::{DOCS_LAYER, global_cap, job_lock, project_live_branches};
 use super::pending_start::{
-    ParentGate, base_is_gone, base_still_unmerged, fifo_order, is_due, parent_gate,
-    parent_is_closed, tree_admission,
+    BASE_CONFLICT, BASE_CONFLICT_TOLD, ParentGate, base_is_gone, base_still_unmerged,
+    conflict_stands, fifo_order, is_due, parent_gate, parent_is_closed, tree_admission,
 };
 use super::store::{self, TreeJob};
 use crate::work_nodes;
@@ -159,6 +159,9 @@ async fn eligible_older(pool: &SqlitePool, job: &TreeJob, mine: QueueKey<'_>) ->
         {
             continue;
         }
+        if conflict_stands(&manifest.project_root, record).await {
+            continue;
+        }
         if let Some(branch) = branch {
             let waits = branch
                 .base
@@ -194,6 +197,9 @@ pub(super) enum Hold<'a> {
     Order,
     /// No room: what refused it, a text or a list of texts.
     Capacity(&'a Value),
+    /// The feature branch does not merge with the integration branch: the commits and the reason
+    /// (`open::BaseConflict` as JSON). About this start alone, and replaced by no other hold.
+    BaseConflict(&'a Value),
 }
 
 /// PURE: writes `hold` on one record; false when it already said so. The detail of a capacity
@@ -201,6 +207,9 @@ pub(super) enum Hold<'a> {
 /// Waiting for room keeps the yield clock running: it counts from the first yield, so slots that
 /// flap between free and full cannot restart it for ever.
 fn mark_hold(record: &mut Map<String, Value>, hold: &Hold<'_>) -> bool {
+    if !matches!(hold, Hold::BaseConflict(_)) && record.contains_key(BASE_CONFLICT) {
+        return false;
+    }
     let current = record.get("reason").and_then(Value::as_str);
     match hold {
         Hold::Order => {
@@ -236,10 +245,18 @@ fn mark_hold(record: &mut Map<String, Value>, hold: &Hold<'_>) -> bool {
             // moment let an older start that never runs hold the younger ones back for hours.
             !said
         }
+        Hold::BaseConflict(conflict) => {
+            let changed = record.get(BASE_CONFLICT) != Some(*conflict);
+            record.insert(BASE_CONFLICT.to_owned(), (*conflict).clone());
+            record.insert(BASE_CONFLICT_TOLD.to_owned(), json!(true));
+            record.insert("reason".to_owned(), conflict["reason"].clone());
+            changed
+        }
     }
 }
 
-/// Records why the sweep stopped at `name`, on it and on every record queued behind it. Writes only
+/// Records why the sweep stopped at `name`, on it and on every record queued behind it (a base
+/// conflict on it alone). Writes only
 /// when something changes and leaves the job's `updated_at`: waiting is not progress. A failed
 /// write is logged and the sweep goes on.
 pub(super) async fn note_hold(pool: &SqlitePool, job_id: &str, name: &str, hold: Hold<'_>) {
@@ -271,6 +288,10 @@ async fn write_hold(
         .into_iter()
         .map(|(held, _)| held.clone())
         .skip_while(|held| held != name)
+        .take(match hold {
+            Hold::BaseConflict(_) => 1,
+            _ => usize::MAX,
+        })
         .collect();
     let mut changed = false;
     for held in held {

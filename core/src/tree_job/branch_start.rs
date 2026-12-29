@@ -535,20 +535,20 @@ pub(super) async fn start_pending(
 ) -> Result<Value, String> {
     start_pending_status(state, job_id, name, record)
         .await
-        .map_err(|(status, reason)| format!("{status}: {reason}"))
+        .map_err(|(status, Json(refusal))| format!("{status}: {}", refusal["error"]))
 }
 
 /// Replays the stored start of a pending branch through `/branch_start`, with the body it was
 /// refused with: every step is idempotent and the launch key is `branch-<name>`, so a replay after
-/// a crash makes nothing twice. The caller must not hold the job's lock. The status of a refusal is
-/// kept apart from its reason, so that the driver can tell a
-/// refusal that will never pass (a bad request) from one that may pass later.
+/// a crash makes nothing twice. The caller must not hold the job's lock. A refusal answers as it
+/// came, so that the driver can tell one that will never pass (a bad request) or that names the
+/// commits that do not merge from one that may pass later.
 pub(super) async fn start_pending_status(
     state: &AppState,
     job_id: &str,
     name: &str,
     record: &Value,
-) -> Result<Value, (StatusCode, String)> {
+) -> Result<Value, Refusal> {
     let body = json!({
         "name": name,
         "goal": record["goal"],
@@ -572,10 +572,6 @@ pub(super) async fn start_pending_status(
         body,
     )
     .await
-    .map_err(|(status, Json(refusal))| {
-        let reason = refusal["error"].as_str().unwrap_or("no reason given");
-        (status, reason.to_owned())
-    })
 }
 
 /// Marks a request as the driver's replay of a pending record, which consumes that record itself.

@@ -4,7 +4,58 @@
 //! when it has no commits of its own, else a merge of the integration branch made with `merge-tree` and
 //! `commit-tree`, on refs only, so no checkout is touched.
 
-use super::open::git;
+use std::process::Stdio;
+
+use super::open::{BaseConflict, git};
+
+/// Why a feature branch could not be brought up to date.
+#[derive(Debug)]
+pub(super) enum Behind {
+    /// The merge of the two tips conflicts: the outcome of that pair of commits, whoever asks again.
+    Conflict(Box<BaseConflict>),
+    /// git failed for any other reason, which may clear by itself.
+    Git(String),
+}
+
+impl From<String> for Behind {
+    fn from(reason: String) -> Self {
+        Behind::Git(reason)
+    }
+}
+
+/// `git merge-tree --write-tree` of two commits: the merged tree's id, or `Err` with the conflicted
+/// files (exit 1) or with git's own failure.
+async fn merge_tree(
+    root: &str,
+    ours: &str,
+    theirs: &str,
+) -> Result<Result<String, String>, String> {
+    let output = tokio::process::Command::new("git")
+        .args(["-c", "core.fsmonitor="])
+        .arg("-C")
+        .arg(root)
+        .args(["merge-tree", "--write-tree", "--name-only", ours, theirs])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|error| format!("git merge-tree: {error}"))?;
+    let out = String::from_utf8_lossy(&output.stdout);
+    let mut lines = out.lines();
+    let tree = lines.next().unwrap_or_default().to_owned();
+    match output.status.code() {
+        Some(0) => Ok(Ok(tree)),
+        Some(1) => Ok(Err(lines
+            .take_while(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(", "))),
+        _ => Err(format!(
+            "git merge-tree {ours} {theirs} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+    }
+}
 
 async fn is_ancestor(root: &str, ancestor: &str, of: &str) -> bool {
     git(root, &["merge-base", "--is-ancestor", ancestor, of])
@@ -13,8 +64,8 @@ async fn is_ancestor(root: &str, ancestor: &str, of: &str) -> bool {
 }
 
 /// Brings `refs/heads/<feature>` up to date with `refs/heads/<base>`. `Ok(())` when it already contains
-/// the base tip, or now does; `Err(reason)` when the merge conflicts or git fails (nothing is changed).
-pub(super) async fn bring_up_to_date(root: &str, feature: &str, base: &str) -> Result<(), String> {
+/// the base tip, or now does; `Err` when the merge conflicts or git fails (nothing is changed).
+pub(super) async fn bring_up_to_date(root: &str, feature: &str, base: &str) -> Result<(), Behind> {
     let feature_ref = format!("refs/heads/{feature}");
     let base_ref = format!("refs/heads/{base}");
     let Ok(base_sha) = git(root, &["rev-parse", "--verify", "--quiet", &base_ref]).await else {
@@ -37,18 +88,24 @@ pub(super) async fn bring_up_to_date(root: &str, feature: &str, base: &str) -> R
         );
         return Ok(());
     }
-    let behind = |why: String| {
-        format!("the feature branch {feature} is behind {base} and does not merge cleanly: {why}")
-    };
     let new = if is_ancestor(root, &old, &base_sha).await {
         base_sha.clone()
     } else {
-        let tree = git(
-            root,
-            &["merge-tree", "--write-tree", &feature_ref, &base_sha],
-        )
-        .await
-        .map_err(behind)?;
+        let tree = match merge_tree(root, &old, &base_sha).await? {
+            Ok(tree) => tree,
+            Err(files) => {
+                return Err(Behind::Conflict(Box::new(BaseConflict {
+                    reason: format!(
+                        "the feature branch {feature} is behind {base} and does not merge \
+                         cleanly: conflicts in {files}"
+                    ),
+                    feature: feature.to_owned(),
+                    base: base.to_owned(),
+                    feature_sha: old,
+                    base_sha,
+                })));
+            }
+        };
         let message = format!("Merge {base} into {feature}");
         git(
             root,
@@ -58,7 +115,7 @@ pub(super) async fn bring_up_to_date(root: &str, feature: &str, base: &str) -> R
                 "-c",
                 "user.email=nucleos@localhost",
                 "commit-tree",
-                tree.lines().next().unwrap_or_default(),
+                &tree,
                 "-p",
                 &old,
                 "-p",
@@ -160,7 +217,17 @@ mod tests {
         let error = bring_up_to_date(&root(&dir), "feat", "master")
             .await
             .unwrap_err();
-        assert!(error.contains("does not merge cleanly"), "{error}");
+        let Behind::Conflict(conflict) = error else {
+            panic!("a conflict, not {error:?}");
+        };
+        assert!(
+            conflict.reason.contains("does not merge cleanly"),
+            "{}",
+            conflict.reason
+        );
+        assert!(conflict.reason.contains("same.txt"), "{}", conflict.reason);
+        assert_eq!(conflict.feature_sha, before);
+        assert_eq!(conflict.base_sha, sh(p, &["rev-parse", "master"]));
         assert_eq!(sh(p, &["rev-parse", "feat"]), before);
     }
 

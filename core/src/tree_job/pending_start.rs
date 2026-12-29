@@ -291,6 +291,13 @@ async fn retry_pending_start(
         }
         return Ok(Replay::Settled);
     }
+    // A merge that conflicted is not run again until one of its two commits moves.
+    if record.get(BASE_CONFLICT).is_some() {
+        if conflict_stands(&job.manifest.project_root, record).await {
+            return Ok(Replay::Settled);
+        }
+        clear_conflict(pool, &job.id, name).await?;
+    }
     let _replay = REPLAY.lock().await;
     // A branch already added by an earlier, half-finished replay needs no admission: the replay
     // only finishes its remaining steps.
@@ -344,15 +351,28 @@ async fn retry_pending_start(
     }
     let body = match super::branch_start::start_pending_status(state, &job.id, name, record).await {
         Ok(body) => body,
+        // The merge of those two commits will not come out otherwise: held, and told once.
+        Err((_, Json(refusal))) if refusal["base_conflict"].is_object() => {
+            let conflict = &refusal["base_conflict"];
+            // Told before the hold marks it: a crash between the two asks again, under the same id.
+            if record[BASE_CONFLICT_TOLD] != json!(true) {
+                tell_conflict(state, job, &caller_node, name, record, conflict).await;
+            }
+            note_hold(pool, &job.id, name, Hold::BaseConflict(conflict)).await;
+            return Ok(Replay::Settled);
+        }
         // A request the route will refuse however often it is replayed (an absolute owned path,
         // a bad field) is failed now and its caller told, instead of waiting for ever.
-        Err((status, reason)) if fails_for_good(status, &reason) => {
+        Err((status, Json(refusal))) => {
+            let reason = refusal["error"].as_str().unwrap_or("no reason given");
+            if !fails_for_good(status, reason) {
+                return Err(format!("{status}: {reason}"));
+            }
             let reason = format!("the start was refused ({status}): {reason}");
             fail_pending_start(state, job, name, record, &reason).await?;
             tell_caller(state, job, &caller_node, name, record, &reason).await;
             return Ok(Replay::Settled);
         }
-        Err((status, reason)) => return Err(format!("{status}: {reason}")),
     };
     // Answered `queued`: nothing started, so the record stays and nothing is announced.
     if body["queued"] == json!(true) {
@@ -372,6 +392,8 @@ async fn retry_pending_start(
     // A record with a decision goes on to answer it, whatever it also waited for.
     if waits_for_base.is_some() && record["decision_id"].as_str().is_none() {
         // No owner question was ever asked for it: the record is consumed and the start announced.
+        let text = format!("branch {name} started: its base conflict is gone");
+        answer_conflict_decision(pool, &job.id, name, record, &text).await;
         drop_pending_start(pool, &job.id, name).await?;
         let line = format!(
             "{}: branch «{name}» started automatically, its base is merged",
@@ -425,6 +447,7 @@ async fn answer_pending_decision(
     record: &Value,
     text: &str,
 ) {
+    answer_conflict_decision(pool, job_id, name, record, text).await;
     if record["congestion"] == json!(true) && record["decision_id"].as_str().is_none() {
         return;
     }
@@ -733,6 +756,120 @@ async fn tell_caller(
     }
 }
 
+/// The record key holding the commits whose merge conflicted (`open::BaseConflict` as JSON).
+pub(super) const BASE_CONFLICT: &str = "base_conflict";
+/// The record key saying the caller was already told of a base conflict; kept across retries.
+pub(super) const BASE_CONFLICT_TOLD: &str = "base_conflict_told";
+
+/// Whether the base conflict of `record` still holds: both branches are at the commits that did not
+/// merge. False when the record has none, or a branch moved or cannot be read.
+pub(super) async fn conflict_stands(root: &str, record: &Value) -> bool {
+    let conflict = &record[BASE_CONFLICT];
+    for (branch, sha) in [("feature", "feature_sha"), ("base", "base_sha")] {
+        let (Some(branch), Some(sha)) = (conflict[branch].as_str(), conflict[sha].as_str()) else {
+            return false;
+        };
+        let at = super::open::git(
+            root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ],
+        )
+        .await;
+        if at.ok().as_deref() != Some(sha) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Lifts the base conflict of `name` before its merge is tried again, under the job's lock, so that
+/// whatever holds the retry back can be recorded.
+async fn clear_conflict(pool: &SqlitePool, job_id: &str, name: &str) -> Result<(), String> {
+    let lock = job_lock(job_id);
+    let _guard = lock.lock().await;
+    let Some(mut job) = store::load(pool, job_id).await.map_err(|e| e.to_string())? else {
+        return Ok(());
+    };
+    let Some(record) = job
+        .manifest
+        .extra
+        .get_mut("pending_starts")
+        .and_then(|held| held.get_mut(name))
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    record.remove(BASE_CONFLICT);
+    record.remove("reason");
+    store::update(pool, &job).await.map_err(|e| e.to_string())
+}
+
+/// The decision id of a base conflict, fixed by job, name and the record's generation.
+fn conflict_decision_id(job_id: &str, name: &str, record: &Value) -> String {
+    let generation = record["generation"].as_u64().unwrap_or(1);
+    format!("base-conflict-{job_id}-{name}-{generation}")
+}
+
+/// Tells `caller` that the start of `name` is held by a base conflict, as [`tell_caller`] does: a
+/// turn on its live run, else an open decision on its node.
+async fn tell_conflict(
+    state: &AppState,
+    job: &TreeJob,
+    caller: &work_nodes::Node,
+    name: &str,
+    record: &Value,
+    conflict: &Value,
+) {
+    let text = format!(
+        "Tree {}: the start of branch {name} that node {} asked for is held: {}. It is tried again \
+         only when {} or {} moves: merge {} into {} and resolve the conflicts.",
+        job.id,
+        caller.id,
+        conflict["reason"].as_str().unwrap_or_default(),
+        conflict["feature"].as_str().unwrap_or_default(),
+        conflict["base"].as_str().unwrap_or_default(),
+        conflict["base"].as_str().unwrap_or_default(),
+        conflict["feature"].as_str().unwrap_or_default(),
+    );
+    if deliver_to_run(state, caller.run_id.as_deref(), &text).await {
+        return;
+    }
+    let id = conflict_decision_id(&job.id, name, record);
+    if let Err(error) =
+        decisions::ask_pending_with_id(&state.pool, &job.id, &caller.id, &text, &id).await
+    {
+        tracing::warn!(job = %job.id, branch = name, %error, "could not tell the caller of a base conflict");
+    }
+}
+
+/// Answers the decision a base conflict of `name` may have opened: the start no longer waits on it.
+async fn answer_conflict_decision(
+    pool: &SqlitePool,
+    job_id: &str,
+    name: &str,
+    record: &Value,
+    text: &str,
+) {
+    if record[BASE_CONFLICT_TOLD] != json!(true) {
+        return;
+    }
+    let id = conflict_decision_id(job_id, name, record);
+    match decisions::answer(pool, &id, text, "driver").await {
+        // Answered already, or the caller was told through its run and no row exists.
+        Ok(_)
+        | Err(
+            decisions::DecisionError::AlreadyDecided(_) | decisions::DecisionError::NotFound(_),
+        ) => {}
+        Err(error) => {
+            tracing::warn!(job = job_id, decision = %id, %error, "could not answer a base conflict's decision");
+        }
+    }
+}
+
 /// Sends `text` as a later turn to run `run_id` when it is running and takes turns: steerable, not
 /// a triage run, not toolless. False when it did not reach a listening run.
 async fn deliver_to_run(state: &AppState, run_id: Option<&str>, text: &str) -> bool {
@@ -843,6 +980,7 @@ async fn fail_pending_start(
     reason: &str,
 ) -> Result<(), String> {
     drop_waiting_branch(&state.pool, &job.id, name, reason, Some(record)).await?;
+    answer_conflict_decision(&state.pool, &job.id, name, record, reason).await;
     if let Some(decision) = record["decision_id"].as_str() {
         // The owner may have answered first (or nothing was asked): either way the answer stays.
         let _ = decisions::answer(&state.pool, decision, reason, "driver").await;
@@ -1596,5 +1734,110 @@ mod tests {
         );
         manifest.branches.get_mut("kid-3").unwrap().state = "dropped".to_owned();
         assert_eq!(parent_gate(&manifest, "api", "kid", true), ParentGate::Open);
+    }
+
+    /// The status of each decision of the tree.
+    async fn statuses(state: &AppState) -> Vec<String> {
+        sqlx::query_scalar("SELECT status FROM decisions WHERE tree_id = ?")
+            .bind(TREE)
+            .fetch_all(&state.pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_conflicting_base_is_merged_once_and_again_only_when_a_branch_moves() {
+        const FEATURE: &str = "feat/pending-refused";
+        let (state, repo, root) = tree().await;
+        let path = repo.path().join("repo");
+        let sh = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&path)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let commit = |file: &str, text: &str| {
+            std::fs::write(path.join(file), text).unwrap();
+            sh(&["add", file]);
+            sh(&["commit", "-q", "-m", text.trim()]);
+        };
+        sh(&["config", "user.email", "t@t"]);
+        sh(&["config", "user.name", "t"]);
+        let base = sh(&["symbolic-ref", "--short", "HEAD"]);
+        std::fs::write(
+            path.join(".nucleos/workflow/speed.yaml"),
+            format!("tree:\n  floor_gb: 0\n  base_branch: {base}\n"),
+        )
+        .unwrap();
+        commit("same.txt", "start\n");
+        sh(&["checkout", "-q", "-B", FEATURE]);
+        commit("same.txt", "feature\n");
+        sh(&["checkout", "-q", &base]);
+        commit("same.txt", "base\n");
+        // A merge driver that fails, so every merge run leaves one line behind.
+        let log = repo.path().join("merges.log");
+        sh(&[
+            "config",
+            "merge.count.driver",
+            &format!(
+                "echo merged >> '{}'; exit 1",
+                log.to_string_lossy().replace('\\', "/")
+            ),
+        ]);
+        std::fs::write(path.join(".git/info/attributes"), "same.txt merge=count\n").unwrap();
+        let merges = || {
+            std::fs::read_to_string(&log)
+                .map(|text| text.lines().count())
+                .unwrap_or(0)
+        };
+        sqlx::query("UPDATE work_nodes SET run_id = NULL WHERE id = ?")
+            .bind(&root)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let mut job = store::load(&state.pool, TREE).await.unwrap().unwrap();
+        job.manifest.extra.insert(
+            "pending_starts".to_owned(),
+            json!({ "api": {
+                "generation": 1,
+                "congestion": true,
+                "caller": root,
+                "goal": "Build the api",
+                "prompt": "Do not run.",
+                "paths": ["core/**"],
+                "layer": "core",
+                "kind": "leaf",
+            }}),
+        );
+        store::update(&state.pool, &job).await.unwrap();
+
+        retry_pending_starts(&state, TREE).await.unwrap();
+        retry_pending_starts(&state, TREE).await.unwrap();
+
+        assert_eq!(merges(), 1, "the same two commits are merged once");
+        let job = store::load(&state.pool, TREE).await.unwrap().unwrap();
+        let record = &job.manifest.extra["pending_starts"]["api"];
+        let reason = record["reason"].as_str().unwrap();
+        assert!(reason.contains("does not merge cleanly"), "{reason}");
+        assert!(record["attempts"].is_null(), "held, not backing off");
+        assert_eq!(statuses(&state).await, [decisions::STATUS_OPEN]);
+
+        commit("other.txt", "moved\n");
+        retry_pending_starts(&state, TREE).await.unwrap();
+        retry_pending_starts(&state, TREE).await.unwrap();
+        assert_eq!(merges(), 2, "tried again once the base moved");
+        assert_eq!(statuses(&state).await.len(), 1, "told once");
+
+        // The base takes the feature's text: the merge is clean and the branch starts.
+        commit("same.txt", "feature\n");
+        retry_pending_starts(&state, TREE).await.unwrap();
+        let job = store::load(&state.pool, TREE).await.unwrap().unwrap();
+        assert!(!job.manifest.extra.contains_key("pending_starts"));
+        assert!(job.manifest.branches["api"].node_id.is_some());
+        assert_ne!(statuses(&state).await, [decisions::STATUS_OPEN]);
     }
 }

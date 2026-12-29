@@ -161,6 +161,17 @@ pub struct Bound {
     pub replayed: bool,
 }
 
+/// A feature branch that does not merge with the integration branch, and the two commits that say
+/// so: the merge has the same outcome until one of them moves.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BaseConflict {
+    pub feature: String,
+    pub base: String,
+    pub feature_sha: String,
+    pub base_sha: String,
+    pub reason: String,
+}
+
 #[derive(Debug)]
 pub enum OpenError {
     JobNotFound(String),
@@ -180,6 +191,7 @@ pub enum OpenError {
     OverIntegration(String),
     WorktreeExists(PathBuf),
     Git(String),
+    BaseConflict(Box<BaseConflict>),
     Link(String),
     NodeNotFound(String),
     AlreadyBound {
@@ -226,6 +238,7 @@ impl fmt::Display for OpenError {
             ),
             OpenError::WorktreeExists(path) => write!(f, "{} already exists", path.display()),
             OpenError::Git(reason) => write!(f, "{reason}"),
+            OpenError::BaseConflict(conflict) => write!(f, "{}", conflict.reason),
             OpenError::Link(reason) => write!(f, "could not link: {reason}"),
             OpenError::NodeNotFound(id) => write!(f, "work node {id} not found"),
             OpenError::AlreadyBound { branch, node_id } => {
@@ -640,7 +653,12 @@ pub async fn open_branch(
         // A reused branch may be days behind the integration branch: never build on a stale base.
         super::feature_fresh::bring_up_to_date(&root_text, &feature, &config.base_branch)
             .await
-            .map_err(OpenError::Git)?;
+            .map_err(|behind| match behind {
+                super::feature_fresh::Behind::Conflict(conflict) => {
+                    OpenError::BaseConflict(conflict)
+                }
+                super::feature_fresh::Behind::Git(reason) => OpenError::Git(reason),
+            })?;
         None
     } else {
         git(&root_text, &["branch", &feature, &config.base_branch])
@@ -997,6 +1015,12 @@ fn refusal(error: OpenError) -> Refusal {
         return (
             status,
             Json(json!({ "error": error.to_string(), "reasons": reasons })),
+        );
+    }
+    if let OpenError::BaseConflict(conflict) = &error {
+        return (
+            status,
+            Json(json!({ "error": error.to_string(), "base_conflict": conflict })),
         );
     }
     if status == StatusCode::INTERNAL_SERVER_ERROR {
