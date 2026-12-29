@@ -1242,6 +1242,35 @@ async fn land_finished(pool: &sqlx::SqlitePool, refused: &mut Refusals) {
     land_finished_with(pool, refused, &gate_retry::project_gate()).await;
 }
 
+/// Whether the loop has refused, for good, what resolution run `run` left for `request`: the
+/// durable refusal `land_finished` records for that (request, head), the empty head standing for a
+/// run with no finished merge commit. A refused run that `release_unfinished` does not free (a gate
+/// errored on infrastructure, or with its errored releases spent) is never acted on again, so the
+/// tree driver must stop counting the request as the resolver's. Fails toward "not refused".
+pub(crate) async fn gave_up(pool: &sqlx::SqlitePool, request: i64, run: i64) -> bool {
+    let worktree: sqlx::Result<Option<(String, Option<String>)>> = sqlx::query_as(
+        "SELECT w.path, w.base_sha
+           FROM runs AS r
+           JOIN worktrees AS w
+             ON w.owner_kind = 'run' AND w.removed_at IS NULL AND w.path = r.cwd
+            AND w.owner_id = (SELECT MAX(w2.owner_id) FROM worktrees w2
+                         WHERE w2.owner_kind = 'run' AND w2.removed_at IS NULL
+                           AND w2.path = r.cwd)
+          WHERE r.id = ?",
+    )
+    .bind(run)
+    .fetch_optional(pool)
+    .await;
+    let Ok(Some((path, base_sha))) = worktree else {
+        return false;
+    };
+    let head = finished_merge_head(std::path::Path::new(&path), base_sha.as_deref())
+        .await
+        .unwrap_or_default();
+    let mut cache = refusal_store::RefusalCache::default();
+    refusal_store::is_refused(pool, &mut cache, request, &head).await
+}
+
 /// `land_finished` with the gate re-run behind `gate_runner`, which tests replace.
 ///
 /// A resolution whose run's gate `failed` or `errored` gets the gate re-run once at its head (`gate_retry`): the

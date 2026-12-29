@@ -33,8 +33,10 @@ type RunEndRow = (String, Option<String>, Option<i64>);
 /// `running`/`awaiting_approval`; or one under `MAX_RESOLUTION_ATTEMPTS` that the loop already
 /// worked on (`resolution_attempts > 0`) and whose run ended in a way `release_unfinished` frees
 /// (`cancelled`, `interrupted`, a completed run whose gate failed or errored) or that holds no run.
-/// Not owned: attempts exhausted, a run that failed or gave up (stays a person's), a settled
-/// request, and a request the loop never touched (the resolver is down: the grace is for that).
+/// Not owned: attempts exhausted, a run that failed or gave up (stays a person's), a completed run
+/// with an errored gate the loop has refused (`resolver::gave_up`: its gate-only retries are spent,
+/// whatever the attempts say), a settled request, and a request the loop never touched (the
+/// resolver is down: the grace is for that).
 pub(super) async fn resolver_owns(pool: &SqlitePool, request: i64) -> bool {
     let row: sqlx::Result<Option<RequestRow>> = sqlx::query_as(
         "SELECT status, settled_at, from_resolution, resolution_run_id, resolution_attempts
@@ -67,7 +69,12 @@ pub(super) async fn resolver_owns(pool: &SqlitePool, request: i64) -> bool {
         || (run_status == "completed"
             && successor.is_none()
             && matches!(gate.as_deref(), Some("errored" | "failed")));
-    freed && attempts < MAX_RESOLUTION_ATTEMPTS
+    if !freed || attempts >= MAX_RESOLUTION_ATTEMPTS {
+        return false;
+    }
+    // Only an errored gate can stay attached after a refusal; a failed one is always released.
+    let errored = run_status == "completed" && gate.as_deref() == Some("errored");
+    !(errored && crate::resolver::gave_up(pool, request, run).await)
 }
 
 /// Whether a landing that failed with `reason` on request `failed` conflicted only because the
@@ -253,5 +260,98 @@ mod tests {
             !resolver_owns(&pool, request).await,
             "a continuation that ended with a verdict is no longer the resolver's to wait on"
         );
+    }
+
+    /// A completed resolution with an errored gate stays the resolver's while its gate-only re-runs
+    /// are pending, and stops being so once the loop refused its (request, head): waiting on it then
+    /// would never end, since nothing releases or re-runs it again.
+    #[tokio::test]
+    async fn resolver_owns_lets_go_of_a_refused_errored_resolution() {
+        use crate::backoff_store::{self, KIND_RESOLVER};
+        use crate::execution::git_exec::testkit::{initialize_repo, space_free_tempdir};
+
+        let pool = crate::testdb::fresh_pool().await;
+        let dir = space_free_tempdir("resolver-owns-");
+        let checkout = dir.path().join("resolution");
+        std::fs::create_dir(&checkout).unwrap();
+        initialize_repo(&checkout);
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&checkout)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        let base = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "-q", "-b", "side"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "side"]);
+        git(&["checkout", "-q", "-"]);
+        git(&["merge", "-q", "--no-ff", "-m", "merge side", "side"]);
+        let head = git(&["rev-parse", "HEAD"]);
+
+        let repo = crate::execution::vcs::ResolvedRepo::synthetic("proj", "C:/repo", "proj");
+        let op = Op::Merge {
+            source: "feat/x".into(),
+            target: "master".into(),
+        };
+        let request =
+            crate::execution::vcs::submit(&pool, &repo, &op, crate::execution::vcs::Origin::Shell)
+                .await
+                .expect("admit the merge");
+        let path = checkout.to_string_lossy().into_owned();
+        sqlx::query(
+            "INSERT INTO runs (id, project_id, prompt, status, mode, created_at, cwd,
+                               gate_status, gate_output)
+             VALUES (21, 'proj', 'resolve it', 'completed', 'worktree', ?, ?,
+                     'errored', 'the gate command timed out')",
+        )
+        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(&path)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO worktrees (owner_kind, owner_id, project_id, project_root, path, branch,
+                                    created_at, base_sha)
+             VALUES ('run', 21, 'proj', 'C:/repo', ?, 'nucleos/run-21', ?, ?)",
+        )
+        .bind(&path)
+        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(&base)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE vcs_requests
+                SET status = 'escalated', resolution_run_id = 21, resolution_attempts = 1
+              WHERE id = ?",
+        )
+        .bind(request)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(
+            resolver_owns(&pool, request).await,
+            "no refusal yet: the gate-only re-run is the resolver's"
+        );
+
+        let refuse = async |key: String| {
+            let until = chrono::Utc::now() + chrono::Duration::days(1);
+            backoff_store::record_failure(&pool, KIND_RESOLVER, &key, 1, until)
+                .await
+                .unwrap();
+        };
+        refuse(format!("{request}/{base}")).await;
+        assert!(
+            resolver_owns(&pool, request).await,
+            "a refusal of another head says nothing about this one"
+        );
+        refuse(format!("{request}/{head}")).await;
+        assert!(!resolver_owns(&pool, request).await);
     }
 }
