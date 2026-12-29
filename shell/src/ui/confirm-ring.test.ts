@@ -22,9 +22,9 @@ describe("the armed ring", () => {
     expect(outer).not.toBeNull();
     expect(outer?.[1]).toMatch(/box-shadow:\s*0\s+0\s+0\s+3px\s+var\(--text\)/);
 
-    // Four rules name the armed state, and exactly two of them DRAW: the outer ring and
-    // the inset one for the track that clips it. The other two give the ring a box and move
-    // the focus ring off it, and neither paints anything. A third ring would be a variant
+    // Three rules name the armed state, and exactly two of them DRAW: the outer ring and
+    // the inset one for the track that clips it. The third moves the focus ring off it and
+    // paints nothing. A third ring would be a variant
     // answering "is this live?" in its own colour again, at poor contrast.
     //
     // A rule that names the class only to EXCLUDE it — `:not(.ui-confirm-armed)`, the at-rest
@@ -32,7 +32,7 @@ describe("the armed ring", () => {
     const armed = ui
       .split("}")
       .filter((chunk) => chunk.replace(/:not\(\.ui-confirm-armed\)/g, "").includes("ui-confirm-armed"));
-    expect(armed).toHaveLength(4);
+    expect(armed).toHaveLength(3);
 
     const rings = armed.filter((chunk) => chunk.includes("box-shadow"));
     expect(rings).toHaveLength(2);
@@ -45,17 +45,11 @@ describe("the armed ring", () => {
   });
 
   it("a quiet interlock has a box for its ring to sit on", () => {
-    const quiet = /\.ui-confirm-armed\s*>\s*\.ui-button-quiet\s*\{([^}]*)\}/.exec(ui);
-    expect(quiet).not.toBeNull();
-
-    // The primitive's own vertical, so an armed quiet button is as tall as a real one;
-    // `--space-1` horizontally, because every container that holds a quiet interlock gives it
-    // `gap: var(--space-2)` and a 3px ring at 4px still leaves 1px before the neighbour.
-    expect(quiet?.[1]).toMatch(/padding:\s*0\.34rem\s+var\(--space-1\)/);
-
-    // And negated, so the box grows outward from the word and the word does not move. This is
-    // the assertion that would catch a row jumping when it arms, which no shot can show.
-    expect(quiet?.[1]).toMatch(/margin:\s*-0\.34rem\s+calc\(\s*-1\s*\*\s*var\(--space-1\)\s*\)/);
+    // The quiet button carries its own box at rest, so arming adds a ring and moves nothing.
+    const quiet = /(?:^|\})\s*\.ui-button-quiet\s*\{([^}]*)\}/.exec(ui);
+    expect(quiet?.[1]).toMatch(/min-height:\s*1\.75rem/);
+    expect(quiet?.[1]).toMatch(/padding:\s*0\s+var\(--space-2\)/);
+    expect(ui).not.toMatch(/\.ui-confirm-armed\s*>\s*\.ui-button-quiet/);
   });
 
   it("the focus ring and the armed ring do not share a band", () => {
@@ -69,7 +63,7 @@ describe("the armed ring", () => {
   });
 
   it("the two labels stack in one cell, so the button is the wider of them", () => {
-    const stack = /\.ui-confirm-stack\s*\{([^}]*)\}/.exec(ui);
+    const stack = /(?:^|\})\s*\.ui-confirm-stack\s*\{([^}]*)\}/.exec(ui);
     expect(stack).not.toBeNull();
     expect(stack?.[1]).toMatch(/display:\s*inline-grid/);
 

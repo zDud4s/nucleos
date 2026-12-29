@@ -349,7 +349,7 @@ function VerdictCard({
       <div className="ap-card-head">
         <span className="ap-card-id">verdict #{verdict.id}</span>
         <span className="ap-card-title">{verdict.tool_name}</span>
-        <Badge tone="info">{verdict.action_class}</Badge>
+        <Badge tone="info" literal>{verdict.action_class}</Badge>
         <Badge tone={verdict.band === "deny" ? "danger" : "pending"}>{readJudgeBand(verdict)}</Badge>
         <RelativeTime at={verdict.created_at} />
       </div>

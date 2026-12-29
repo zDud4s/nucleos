@@ -218,7 +218,7 @@ function WorkflowNode({ data, selected }: NodeProps<WorkflowFlowNode>) {
           ) : null}
         </div>
         <div className="flex items-center gap-1.5">
-          <span className="flex items-center gap-1 text-xs uppercase tracking-wide text-text-muted">
+          <span className="flex items-center gap-1 text-xs capitalize text-text-muted">
             <ShapeIcon shape={shape} />
             {shape}
           </span>

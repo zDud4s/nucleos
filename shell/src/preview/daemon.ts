@@ -1,3 +1,4 @@
+import { PREVIEW_SETTINGS } from "./settings";
 import { PREVIEW_WAITING_ITEMS_ENVELOPE, previewWaitingHandled } from "./waiting-items-fixture";
 import type { ChatSummary } from "../data/chats";
 import type { DeclarableGitOp, DeclarableOp, Landing, ShellRule } from "../data/project-policy";
@@ -48,7 +49,6 @@ import type {
   StorageReport,
 } from "../data/system";
 import type { VoiceConfigView } from "../data/voice";
-import type { SchemaNode } from "../settings/schema";
 import type {
   NoteDetail,
   NoteLink,
@@ -3337,88 +3337,6 @@ const EMAIL_CONFIG = {
   local_triage_disabled: null,
 } satisfies EmailConfigView;
 
-const STRING_LIST_SCHEMA: SchemaNode = { type: "array", items: { type: "string" } };
-
-/**
- * The machine settings documents the Settings tab and the Channels details edit, with the schema the
- * núcleo would serve beside each. A PUT stores the body and bumps the version, so a save in the preview
- * reads back; nothing survives a reload.
- */
-const PREVIEW_SETTINGS: Record<string, { schema: SchemaNode; body: Record<string, unknown>; version: number }> = {
-  email: {
-    version: 3,
-    body: {
-      enabled: EMAIL_CONFIG.enabled,
-      host: EMAIL_CONFIG.host,
-      username: EMAIL_CONFIG.username,
-      mailbox: EMAIL_CONFIG.mailbox,
-      sent_mailbox: EMAIL_CONFIG.sent_mailbox,
-      poll_interval_secs: EMAIL_CONFIG.poll_interval_secs,
-      notify_classes: EMAIL_CONFIG.notify_classes,
-      digest_hour_utc: EMAIL_CONFIG.digest_hour_utc,
-      retain_bodies_days: EMAIL_CONFIG.retain_bodies_days,
-    },
-    schema: {
-      type: "object",
-      properties: {
-        enabled: { type: "boolean", title: "Enabled" },
-        host: { type: "string", title: "Host" },
-        username: { type: "string", title: "Username" },
-        mailbox: { type: "string", title: "Mailbox" },
-        sent_mailbox: { type: ["string", "null"], title: "Sent mailbox" },
-        poll_interval_secs: { type: "integer", title: "Poll interval (s)", minimum: 30 },
-        notify_classes: { ...STRING_LIST_SCHEMA, title: "Notify classes" },
-        digest_hour_utc: { type: "integer", title: "Digest hour (UTC)", minimum: 0, maximum: 23 },
-        retain_bodies_days: { type: "integer", title: "Retain bodies (days)", minimum: 0 },
-      },
-    },
-  },
-  voice: {
-    version: 2,
-    body: {
-      hotkey: "Ctrl+Shift+D",
-      memo_hotkey: "Ctrl+Shift+M",
-      cleanup_model: "local/whisper-cleanup",
-      cleanup_prompt: "Tidy the transcript. Keep the words; drop the ums.",
-      retain_dictations_days: 30,
-      max_capture_seconds: 120,
-      max_body_bytes: 8 * 1024 * 1024,
-      hints: ["NucleOS", "núcleo", "worktree", "autopilot", "sidecar"],
-    },
-    schema: {
-      type: "object",
-      properties: {
-        hotkey: { type: "string", title: "Hotkey" },
-        memo_hotkey: { type: "string", title: "Memo hotkey" },
-        cleanup_model: { type: ["string", "null"], title: "Cleanup model" },
-        cleanup_prompt: { type: "string", title: "Cleanup prompt" },
-        retain_dictations_days: { type: "integer", title: "Retain dictations (days)", minimum: 0 },
-        max_capture_seconds: { type: "integer", title: "Max capture (s)", minimum: 1 },
-        max_body_bytes: { type: "integer", title: "Max body (bytes)", minimum: 1 },
-        hints: { ...STRING_LIST_SCHEMA, title: "Hints" },
-      },
-    },
-  },
-  calendar: {
-    version: 1,
-    body: {
-      default_tz: "Europe/Lisbon",
-      working_hours_start: "09:00",
-      working_hours_end: "18:00",
-      working_weekdays: ["mon", "tue", "wed", "thu", "fri"],
-    },
-    schema: {
-      type: "object",
-      properties: {
-        default_tz: { type: "string", title: "Default timezone" },
-        working_hours_start: { type: "string", title: "Working hours start" },
-        working_hours_end: { type: "string", title: "Working hours end" },
-        working_weekdays: { ...STRING_LIST_SCHEMA, title: "Working weekdays" },
-      },
-    },
-  },
-};
-
 /**
  * Every supervised sidecar, and the second half of `/health/readout`'s story above.
  *
@@ -3516,6 +3434,20 @@ const MACHINE_CONFIG: PreviewMachineConfig = {
     contents,
     resolved: `C:/Users/owner/.nucleos/${area}.yaml`,
   })),
+};
+
+/** Two numbers on the daemon's own judgement and one the owner fixed. */
+const CAPACITY = {
+  heavy_dir: "C:/nucleos-dev/heavy",
+  at: 1_787_600_000,
+  snapshot: { ts: 1_787_600_000, f: 0.8 },
+  fallback: null,
+  probed: true,
+  numbers: [
+    { key: "slots", mode: "auto", fixed: 3, H: 8, value: 6, last_change: null, reason: "up: f>0.5" },
+    { key: "total", mode: "auto", fixed: 12, H: 24, value: 16, last_change: null, reason: "steady" },
+    { key: "wave_workers", mode: "fixed", fixed: 4, H: 8, value: 4, last_change: null, reason: "" },
+  ],
 };
 
 const MACHINE_SECRETS: MachineSecret[] = [
@@ -4450,6 +4382,7 @@ export function answer(path: string, init?: RequestInit): unknown {
       { id: 2, name: "Laptop (owner)", access_level: "admin", created_at: ago(30 * DAY), last_seen_at: ago(10 * 60_000), revoked_at: null, owner: true },
     ];
   }
+  if (path === "/concurrency/capacity") return CAPACITY;
   if (path === "/system/autostart" && init?.method === undefined) {
     return { mode: "at-login", at_boot: true, needs_password: true, why_not: null };
   }
@@ -4459,14 +4392,14 @@ export function answer(path: string, init?: RequestInit): unknown {
       name,
       kind: "machine",
       takes_effect: "when the daemon restarts",
-      present: true,
+      present: doc.version > 0,
       unreadable: false,
       version: doc.version,
     }));
   }
   const settingsDoc = /^\/settings\/machine\/([^/]+)(\/history)?$/.exec(path);
-  if (settingsDoc !== null && Object.prototype.hasOwnProperty.call(PREVIEW_SETTINGS, settingsDoc[1])) {
-    const doc = PREVIEW_SETTINGS[settingsDoc[1]];
+  if (settingsDoc !== null && Object.prototype.hasOwnProperty.call(PREVIEW_SETTINGS, decodeURIComponent(settingsDoc[1]))) {
+    const doc = PREVIEW_SETTINGS[decodeURIComponent(settingsDoc[1])];
     if (settingsDoc[2] !== undefined) return [];
     if (init?.method === "PUT") {
       const sent = JSON.parse(String(init.body)) as { body: Record<string, unknown> };
@@ -4513,10 +4446,6 @@ export function answer(path: string, init?: RequestInit): unknown {
   if (topicsRoute !== null) {
     if (topicsRoute[2] !== undefined) return undefined;
     return CHANNEL_TOPICS[decodeURIComponent(topicsRoute[1])] ?? { supported: false, topics_auto: true, topics: [] };
-  }
-  if (path === "/settings/machine/channels%2Ftelegram") {
-    if (init?.method === "PUT") return { version: 2 };
-    return { body: { topics_auto: true }, version: 1, schema: { type: "object", properties: { topics_auto: { type: "boolean" } } } };
   }
   const channelRoute = /^\/channels\/([^/]+)\/(pairing|identities)(?:\/([^/]+)(\/home)?)?$/.exec(route);
   if (channelRoute !== null) {

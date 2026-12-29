@@ -20,7 +20,7 @@ import { RefusalNote } from "../ui/RefusalNote";
 import { Row, Rows } from "../ui/Rows";
 import { Skeleton } from "../ui/Skeleton";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../ui/vendor/dropdown-menu";
-import { ChannelCardBox } from "./ChannelDetail";
+import { ChannelGroup } from "./ChannelDetail";
 import "./identities.css";
 
 const SENTENCES: Record<string, string> = {
@@ -67,23 +67,25 @@ export function IdentitiesPanel({ channel, primary = false }: { channel: Channel
 
   if (identities.isPending) {
     return (
-      <ChannelCardBox title="Paired">
-        <Skeleton label="Reading the identities" lines={3} />
-      </ChannelCardBox>
+      <ChannelGroup title="Paired">
+        <div className="chd-note"><Skeleton label="Reading the identities" lines={3} /></div>
+      </ChannelGroup>
     );
   }
   if (identities.isError) {
     const error = identities.error;
     return (
-      <ChannelCardBox title="Paired">
-        {isApiRefusal(error) ? (
-          <RefusalNote refusal={error} />
-        ) : (
-          <ErrorNote onRetry={() => void identities.refetch()}>
-            Could not reach the {DAEMON_NAME}: the paired identities are not known
-          </ErrorNote>
-        )}
-      </ChannelCardBox>
+      <ChannelGroup title="Paired">
+        <div className="chd-note">
+          {isApiRefusal(error) ? (
+            <RefusalNote refusal={error} />
+          ) : (
+            <ErrorNote onRetry={() => void identities.refetch()}>
+              Could not reach the {DAEMON_NAME}: the paired identities are not known
+            </ErrorNote>
+          )}
+        </div>
+      </ChannelGroup>
     );
   }
 
@@ -130,7 +132,7 @@ export function IdentitiesPanel({ channel, primary = false }: { channel: Channel
   return (
     <div className="identities-panel">
       {outcome !== null && (
-        <div className="identities-outcome">
+        <div>
           <Quiet compact announce says={outcome} />
         </div>
       )}
@@ -178,9 +180,9 @@ export function IdentitiesPanel({ channel, primary = false }: { channel: Channel
             <ErrorNote>Could not reach the {DAEMON_NAME}: nothing was removed</ErrorNote>
           ))}
       </Modal>
-      <ChannelCardBox title="Paired">
+      <ChannelGroup title="Paired">
         {senders.length === 0 ? (
-          <Quiet compact says="Nobody paired" />
+          <div className="chd-note"><Quiet compact says="Nobody paired" /></div>
         ) : (
           <Rows label="Paired senders">
             {senders.map((sender) => (
@@ -201,18 +203,18 @@ export function IdentitiesPanel({ channel, primary = false }: { channel: Channel
             ))}
           </Rows>
         )}
-      </ChannelCardBox>
+      </ChannelGroup>
       {projects.length > 0 && (
-        <ChannelCardBox title="Projects">
+        <ChannelGroup title="Projects">
           <Rows label="Project conversations">
             {projects.map((p) => (
-              <Row key={p.project_id} layout="line" dense>
+              <Row key={p.project_id} className="identities-project">
                 <span>{p.project_id}</span>
                 <span className="identities-conversation-ref">{p.conversation_ref}</span>
               </Row>
             ))}
           </Rows>
-        </ChannelCardBox>
+        </ChannelGroup>
       )}
       {/* Read-only here: the mapping lives in channels/<id>.yaml; the card's header links to Machine. */}
     </div>
@@ -237,7 +239,7 @@ function SenderGroup({
         <span className="identities-sender-name">{named ? sender.sender_name : sender.sender_ref}</span>
         {named && <span className="identities-sender-ref">{sender.sender_ref}</span>}
         <span className="identities-actions">
-          <Button variant="ghost" disabled={busy} onClick={() => onRemove(null)}>
+          <Button variant="quiet" disabled={busy} onClick={() => onRemove(null)}>
             Remove sender
           </Button>
         </span>

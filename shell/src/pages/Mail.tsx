@@ -139,7 +139,7 @@ export function Mail() {
         headline={headline(rows, config.data, stale)}
         actions={
           <>
-            <Link to="/system/$view" params={{ view: "settings" }}>
+            <Link to="/system/$view" params={{ view: "settings" }} search={{ section: "email" } as never}>
               Mail settings
             </Link>
             <TriageButton triage={triage} />

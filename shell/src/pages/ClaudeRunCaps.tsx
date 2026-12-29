@@ -8,7 +8,7 @@ import {
   type WriteFailure,
 } from "../data/settings";
 import { DAEMON_NAME } from "../copy";
-import { Button, ErrorNote, Field, Panel, RefusalNote, Row, Rows, Skeleton, Tip, toastManager } from "../ui";
+import { ErrorNote, Field, RefusalNote, Row, Rows, SaveActions, SettingsCard, SettingsSection, Skeleton, Tip, toastManager } from "../ui";
 
 const CAPS = [
   { key: "max_claude_runs_per_hour", label: "Claude runs per hour" },
@@ -124,7 +124,7 @@ export function ClaudeRunCaps() {
   };
 
   return (
-    <Panel
+    <SettingsSection
       title="Claude run caps"
       tip={
         <Tip
@@ -144,9 +144,10 @@ export function ClaudeRunCaps() {
           </ErrorNote>
         )
       ) : (
+        <SettingsCard>
         <Rows label="Claude run caps">
           {CAPS.map(({ key, label }) => (
-            <Row dense key={key} className="sy-limit-row">
+            <Row key={key} className="sy-limit-row">
               <Field label={label}>
                 <input
                   type="text"
@@ -166,13 +167,20 @@ export function ClaudeRunCaps() {
             </Row>
           ))}
         </Rows>
-      )}
-      {draft !== null && (
-        <div className="sy-limit-foot">
-          <Button variant="ghost" disabled={write.isPending || doc.isFetching} onClick={save}>
-            Save run caps
-          </Button>
-        </div>
+        <SaveActions
+          foot
+          dirty={draft !== null}
+          saving={write.isPending}
+          blocked={doc.isFetching}
+          label="Save run caps"
+          onSave={save}
+          onDiscard={() => {
+            setDraft(null);
+            setBad([]);
+            setFailure(null);
+          }}
+        />
+        </SettingsCard>
       )}
       {bad.length > 0 && (
         <div id="sy-run-caps-error">
@@ -180,6 +188,6 @@ export function ClaudeRunCaps() {
         </div>
       )}
       {failure !== null && <ErrorNote>{failureWords(failure)}</ErrorNote>}
-    </Panel>
+    </SettingsSection>
   );
 }

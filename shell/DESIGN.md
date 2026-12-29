@@ -9,7 +9,7 @@ reference screen.
 1. **Air.** Space separates; lines do not. Cards sit `--section-gap` apart and pad `--card-pad`. If a screen feels dense, remove an element before shrinking a gap.
 2. **Hierarchy.** One thing leads per screen (the figure that can need you). Quiet readings are quieter: smaller, lower contrast, no lift. A fault wears the danger tone on the one clause that is wrong, plus words; colour is never the only signal.
 3. **Minimal text.** Labels, values and actions only. Explanation goes behind `Tip`, `Term`, `Disclosure` or a `title`. No paragraph under a heading. Button labels start with a capital.
-4. **Instrument, not poster.** Figures are mono (`--font-mono`, tabular), labels are small caps with tracking, edges are hairlines. Depth appears only on what rises (hover lift, overlays).
+4. **Instrument, not poster.** Figures are mono (`--font-mono`, tabular), labels are sentence case and muted (small caps with tracking only name a group), edges are hairlines. Depth appears only on what rises (hover lift, overlays).
 5. **One list rule.** Lists show what is not well, plus a count of what is. Never ten identical "ok" rows.
 
 ## 2. Tokens
@@ -127,7 +127,7 @@ shared primitives are `src/pages/workspace.css` (frame owner only); each tab own
 ### Frame (do not edit from a tab)
 - Inside `.app-page` (max 78rem, `--page-pad`). Order: `PageHeader` (title, headline, three actions) then `nav.ws-tabs` then the tab.
 - Header: 28px display title, one headline line (mode badge, id, folder), actions boxed on `--surface` (`Open in VS Code`, `Browse files`, the `More actions` icon button). No rule: the strip draws the page's one.
-- Strip: sticky, `--bg`, hairline under it, 40px tabs in the body face semibold. The current tab is full ink with the 2px `--text` mark on its bottom border (never `--accent`; drawn by `.ws-tabs .ui-tab[data-state="active"]`, the strip has no `SlideMark`). The first label's text sits on the title's left edge (its padding hangs into the margin above 900px). Counts are mono pills (`.ui-count`), the current one in full ink, a zero on an unvisited tab sinks to `--text-faint` with no ground.
+- Strip: sticky, `--bg`, hairline under it, 40px tabs in the body face semibold. The current tab is full ink with the 2px `--text` mark on its bottom border (never `--accent`; drawn by `.ws-tabs .ui-tab[data-state="active"]`, the strip has no `SlideMark`). Tabs carry no side padding (section 12): the first label's text sits on the title's left edge and the mark is as wide as its word. Counts are mono pills (`.ui-count`), the current one in full ink, a zero on an unvisited tab sinks to `--text-faint` with no ground.
 - The tab starts `--section-gap` (18px) under the strip. Never add top margin or a title of your own: the tab name is already in the strip.
 
 ### Tab root and grid
@@ -136,17 +136,17 @@ shared primitives are `src/pages/workspace.css` (frame owner only); each tab own
 - Never two columns of prose. A card holds one subject.
 
 ### Sections and cards
-- The section is `<Panel title aside tip>` from `../ui`: title is `.ui-panel-title` (16px semibold), the aside (count, link, filter) is the corner, the info mark is `tip`, never a paragraph. Heading rule is `--border-row`. No section title outside a `Panel`, except `.ws-title` / `.ws-section-head` for a group that is not a card (flush left, same type). Uppercase small-caps is a label (`.ws-eyebrow`), never a heading.
+- The section is `<Panel title aside tip>` from `../ui`: title is `.ui-panel-title` (16px semibold), the aside (count, link, filter) is the corner, the info mark is `tip`, never a paragraph. Heading rule is `--border-row`. No section title outside a `Panel`, except `.ws-title` / `.ws-section-head` for a group that is not a card (flush left, same type). Uppercase small-caps names a group (`.ws-eyebrow`), never a heading, a field or a figure.
 - No shadow at rest. Card = `--surface`, `--border`, `--radius-lg`. No card inside a card: a nested block is a hairline-separated region (`border-top: 1px solid var(--border-row)`) or a `ui-panel-inset` at most once.
 - A card that is a link or door adds `.ws-lift` (rise, `--shadow-lift`, press `--t3-press`).
-- Readings: `<div className="ws-cards">` of `StatCard`s. Label (small caps) over mono figure over one detail line, 2px `--border-strong` top edge. The one wrong figure adds `ws-wrong`; its detail clause wears `.ui-wrong`. Never red numerals.
+- Readings: `<div className="ws-cards">` of `StatCard`s. Label (sentence case, muted) over mono figure over one detail line, 2px `--border-strong` top edge. The one wrong figure adds `ws-wrong`; its detail clause wears `.ui-wrong`. Never red numerals.
 
 ### Rows and lists
 - A list in a panel is `<ul className="ws-list">` of `<li className="ws-li">` (or `a.ws-li` / `button.ws-li` when the row goes somewhere; whole row clickable, raised ground on hover). It bleeds to the card edge. Row: min 2rem (`--hit-min`), `--space-2` by `--space-5`, 13px, `--border-row` between.
 - Row parts: optional `.ws-dot[data-tone]`, `.ws-li-name` (grows, truncates), optional `.ws-li-meta`, trailing `.ws-li-val[data-tone]` (mono 11px, quiet). Tone attributes use `active|pending|danger|info` only; colour is never the only signal.
 - For rows that need the app's shared stacked list use `Rows` from `../ui`. Do not hand-roll a second row style.
 - One list rule (principle 5): show what is not well plus a count of what is.
-- Tables: header cells `.ws-eyebrow`, body 13px, figures `.ws-figure`, `--border-row` between rows, no zebra.
+- Tables: header cells sentence case and muted, body 13px, figures `.ws-figure`, `--border-row` between rows, no zebra.
 
 ### Type, density, spacing
 - Spacing is the 4px scale only: inside a card `--space-5` inline and `--space-4`/`--space-3` block; between cards `--section-gap`; between a label and its value `--space-1`/`--space-2`. No pixel literals for gaps.
@@ -167,3 +167,35 @@ shared primitives are `src/pages/workspace.css` (frame owner only); each tab own
 - Tab sheets (each imported by its component, after `workspace.css`): `Overview` `project/mode-state.css` (`ModeState.tsx`; also its `Branches`, `Occupancy`), `Map` `project/mode-map.css` (`ModeMap.tsx`; also `Atlas`, `AtlasLayers`, `DecisionsWaiting`, `ExtractSpec`, `JunctionPanel`), `Review` `project/mode-code.css` (`ModeCode.tsx`), `Workflows` `project/mode-workflows.css` (`ModeWorkflows.tsx`, `Workflows.tsx`), `Permissions` `project/mode-github.css` (`ModeGithub.tsx`; also `Settings`), `Analytics` `analytics/analytics.css`.
 - Every tab rule is scoped under its root class (`.ws-state .x`), so sheets cannot bleed. Sub-components shared across tabs keep their classes in `workspace.css`: `ws-group`, `ws-lead*`, `ws-foot`, `ws-chevron`, `ws-metrics`, `ws-disclosure`, `ws-unit`, `ws-dialog-*`, `ws-switch` overrides. If a tab needs a different look for one, override it under its root class.
 - Behaviour, routes, aria names and keyboard shortcuts (Ctrl/Cmd 1-6) do not change in a restyle.
+
+## 11. The settings pattern (`src/ui/Settings.tsx`)
+
+For any screen that is mostly labels and controls. System (`/system/*`) is the reference screen. The primitives are exported from `../ui`; a page does not redraw them.
+
+| Primitive | Use |
+|---|---|
+| `SettingsSection` | One titled group: a 16px semibold h2 on the page ground, its info mark right after it, one action at the end of the heading, then one card. In this pattern the title stands outside the card, so no `Panel` |
+| `SettingsCard` | The group's card when it holds parts of different kinds (facts, rows, a table), with a `--border-row` hairline between them. A group that is only a list is a bare `Rows` |
+| `SettingsRow` | Label left, control or value right. At least 3.25rem high; fields share one width (17rem, numbers 6rem) and `--hit-min` height |
+| `Facts` | Read-only figures in one line, a small label over each value. Only the wrong figure takes a tone |
+
+- Sections sit `--space-6` apart, a heading `--space-3` above its card. Figures here are tabular in the body face, not mono.
+- One left list navigates (`SettingsNav`, 12rem): groups under a faint title, rarely opened entries folded under Advanced, a mark only on an entry that needs the owner. Below 60rem one `Select` replaces it. Never tabs over a second menu.
+- A choice between siblings inside one view (the channels) is the shared tab strip (`.ui-tab-list`, `.ui-tab`), not a second list.
+- A comparable set (accounts, tokens, backups) is rows in shared columns, stacked with their labels on a phone. Not one card per item.
+- A state is written only when it is not the normal one, with the action that fixes it beside it.
+- An edited group ends in `SaveActions` (section 12).
+
+## 12. Controls
+
+One treatment each, in `src/ui.css`. A page sets a control's width and never redraws it.
+
+- **Fields and selects.** Same height (`--hit-min`), `--space-3` inline padding, `--border-field` edge, `--radius-md`. `Select` draws its own chevron (`--icon-chevron`); a rule that sets its padding leaves 2.25rem on the right. `density="sm"` is for a dense row.
+- **Labels.** Field labels, column heads, figure labels: sentence case, muted, no tracking. Small caps only name a group.
+- **Badges.** Sentence case, whatever the daemon's casing. An identifier (`literal`) is drawn as written.
+- **Quiet button.** A muted word with its own box and a raised ground on hover, no underline. Inline in a sentence it is `.ui-quiet-ask`, underlined.
+- **Destructive action in a row, card or table.** Muted at rest, the danger tone on hover, focus and press. On its own (a dialog, a page action) it wears the tone at rest.
+- **Save.** Nothing while the form is clean. Edited: "Unsaved changes", a quiet Discard, a primary Save (`SaveActions`; `foot` inside a card, `action` for a save that is confirmed).
+- **Info mark.** Recedes until its line is hovered or focused.
+- **Meters.** A 4px track on `--border`, no ring. Full adds the paused edge; no ceiling is a dashed line.
+- **Tabs.** No inline padding, `--space-5` between words, a 2px `--text` mark the width of the word.

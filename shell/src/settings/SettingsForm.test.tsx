@@ -69,7 +69,7 @@ describe("SettingsForm", () => {
     ]);
     // The editor moved to what the server now holds, so nothing is left to save.
     await waitFor(() => {
-      expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+      expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
     });
   });
 
@@ -259,18 +259,18 @@ describe("SettingsForm", () => {
     });
   });
 
-  it("reverts to what the server holds, and reports dirtiness both ways", async () => {
+  it("discards back to what the server holds, and reports dirtiness both ways", async () => {
     world();
     const onDirty = vi.fn();
     open(onDirty);
 
     fireEvent.change(await hostBox(), { target: { value: "b.example" } });
-    expect(screen.getByText("unsaved changes")).toBeTruthy();
+    expect(screen.getByText("Unsaved changes")).toBeTruthy();
     expect(onDirty).toHaveBeenLastCalledWith(true);
 
-    fireEvent.click(screen.getByRole("button", { name: "Revert" }));
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
     expect((await hostBox()).value).toBe("a.example");
-    expect(screen.queryByText("unsaved changes")).toBeNull();
+    expect(screen.queryByText("Unsaved changes")).toBeNull();
     expect(onDirty).toHaveBeenLastCalledWith(false);
   });
 
@@ -407,9 +407,9 @@ describe("SettingsForm, history", () => {
 
     const restore = (await screen.findByRole("button", { name: "Restore version 1" })) as HTMLButtonElement;
     expect(restore.disabled).toBe(true);
-    expect(restore.title).toBe("Save or revert your edit first");
+    expect(restore.title).toBe("Save or discard your edit first");
 
-    fireEvent.click(screen.getByRole("button", { name: "Revert" }));
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
     await waitFor(() => {
       expect(restore.disabled).toBe(false);
     });
@@ -531,7 +531,7 @@ describe("SettingsForm: the git document", () => {
   });
 });
 
-describe("SettingsForm rows layout", () => {
+describe("SettingsForm - grouped list", () => {
   const ROWS_SCHEMA: SchemaNode = {
     type: "object",
     description: "The mailbox this machine reads.",
@@ -545,7 +545,7 @@ describe("SettingsForm rows layout", () => {
 
   function openRows(groups?: Parameters<typeof SettingsForm>[0]["groups"]) {
     const double = world({ schema: ROWS_SCHEMA, body: { host: "a.example" } });
-    renderWithQuery(<SettingsForm scope="machine" name="email" layout="rows" groups={groups} />);
+    renderWithQuery(<SettingsForm scope="machine" name="email" layout="list" groups={groups} />);
     return double;
   }
 
@@ -556,7 +556,7 @@ describe("SettingsForm rows layout", () => {
     ]);
 
     await hostBox();
-    const cards = screen.getAllByRole("heading", { level: 3 }).map((h) => h.closest("section") as HTMLElement);
+    const cards = screen.getAllByRole("heading", { level: 3 }).map((h) => h.closest(".set-group") as HTMLElement);
     expect(cards.map((c) => c.querySelector("h3")?.textContent)).toEqual(["Account", "Behaviour"]);
     expect(cards[0].querySelectorAll(".set-row")).toHaveLength(2);
     expect(cards[0].textContent).toContain("extra row");
@@ -576,12 +576,61 @@ describe("SettingsForm rows layout", () => {
     });
     expect(double.writes[0].body).toEqual({ host: "b.example" });
   });
+});
 
-  it("draws a short root as one untitled card when no groups are given", async () => {
-    openRows();
+describe("SettingsForm - list layout", () => {
+  const LIST_SCHEMA: SchemaNode = {
+    type: "object",
+    required: ["host", "enabled", "limits"],
+    properties: {
+      limits: {
+        type: "object",
+        properties: { inner: { type: "object", properties: { depth_max: { type: "integer" } } } },
+      },
+      host: { type: "string" },
+      enabled: { type: "boolean" },
+    },
+  };
 
+  function openList(seed: Partial<SeedDoc> = {}) {
+    const double = world({
+      schema: LIST_SCHEMA,
+      body: { host: "a.example", enabled: true, limits: { inner: { depth_max: 3 } } },
+      ...seed,
+    });
+    renderWithQuery(<SettingsForm scope="machine" name="email" layout="list" heading="Email" />);
+    return double;
+  }
+
+  it("heads the document with its title and draws the on/off switch before every other field", async () => {
+    openList();
+
+    const host = await hostBox();
+    expect(screen.getByRole("heading", { level: 2, name: "Email" })).toBeTruthy();
+    const enabled = screen.getByRole("switch", { name: "Enabled" });
+    expect(enabled.compareDocumentPosition(host) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("keeps a nested group closed until it is opened", async () => {
+    openList();
     await hostBox();
-    expect(document.querySelectorAll(".chd-card")).toHaveLength(1);
-    expect(screen.queryByRole("heading", { level: 3 })).toBeNull();
+
+    const toggle = screen.getByRole("button", { name: "Inner" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByLabelText("Depth max")).toBeNull();
+
+    fireEvent.click(toggle);
+    expect((screen.getByLabelText("Depth max") as HTMLInputElement).value).toBe("3");
+  });
+
+  it("opens a closed group when a refusal names a field inside it", async () => {
+    openList({ validate: () => ({ message: "too deep", field: "/limits/inner/depth_max" }) });
+
+    fireEvent.change(await hostBox(), { target: { value: "b.example" } });
+    expect(screen.getByText("Unsaved changes")).toBeTruthy();
+    clickSave();
+
+    expect(await screen.findByText("too deep")).toBeTruthy();
+    expect(screen.getByLabelText("Depth max")).toBeTruthy();
   });
 });

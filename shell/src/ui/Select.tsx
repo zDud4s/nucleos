@@ -17,7 +17,7 @@ export interface SelectProps extends Omit<ComponentPropsWithoutRef<"select">, "c
  *
  * It stays the native element on purpose: the keyboard, the type-ahead, the OS popup
  * list and `userEvent.selectOptions` in tests are the browser's, and `color-scheme` (in
- * `ui.css`) themes the popup and the arrow it draws.
+ * `ui.css`) themes the popup. The arrow is ours (`--icon-chevron`).
  *
  * Every native prop passes through, `onChange` included, so a `<select>` becomes a `Select` by
  * renaming the tag. It works as the child of a `Field`, which writes its `id` and

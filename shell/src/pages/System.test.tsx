@@ -40,6 +40,7 @@ import type {
 } from "../data/system";
 import type { ScopedKill } from "../data/autopilot";
 import type { RouteReport } from "../data/route";
+import { documentLabel, isConnection } from "../settings/documents";
 import { daemonFetch, daemonState, project, renderWithRouter } from "../test/harness";
 
 /** The dwell `ConfirmButton` needs between arming and confirming — a fast `findBy*` resolves inside it. */
@@ -415,15 +416,31 @@ async function renderSystemAt(initialPath: string) {
   return { ...result, router, queryClient };
 }
 
-/** The settings tab shows one document at a time: pick it from the list first. */
+/** A document's entry in the settings navigation, named as the owner reads it. */
+async function settingItem(area: string): Promise<HTMLElement> {
+  const nav = await screen.findByRole("navigation", { name: "System views" });
+  if (area !== "General" && !isConnection(area)) {
+    // The daemon's own documents are folded under Advanced.
+    const fold = await within(nav).findByRole("button", { name: /^Advanced/ });
+    if (fold.getAttribute("aria-expanded") === "false") fireEvent.click(fold);
+  }
+  return within(nav).findByRole("link", { name: documentLabel(area) });
+}
+
+/** The settings tab shows one section at a time: pick it from the navigation first. */
 async function openSetting(area: string): Promise<void> {
-  const list = await screen.findByRole("list", { name: "Settings documents" });
-  fireEvent.click(within(list).getByRole("button", { name: new RegExp(`^${area}\\b`) }));
+  fireEvent.click(await settingItem(area));
 }
 
 /** The chosen document's panel. An opened panel stays mounted, so a query must be scoped to its own. */
 async function settingPanel(area: string): Promise<HTMLElement> {
-  return (await screen.findByRole("heading", { name: area })).closest("section") as HTMLElement;
+  // Read inside the wait: the loading header is replaced when the document arrives, the section is not.
+  return waitFor(() => {
+    const heading = screen.getByRole("heading", { level: 2, name: documentLabel(area) });
+    const panel = heading.closest("section");
+    if (panel === null) throw new Error(`no panel for ${area}`);
+    return panel;
+  });
 }
 
 function rowFor(list: HTMLElement, name: string): HTMLElement {
@@ -659,7 +676,7 @@ describe("System - health readout", () => {
     fireEvent.click(within(list).getByRole("button", { name: "Restart" }));
     await afterDwell();
     fireEvent.click(
-      await within(list).findByRole("button", { name: "Start it again" }),
+      await within(list).findByRole("button", { name: "Restart it" }),
     );
 
     await waitFor(() => {
@@ -690,7 +707,7 @@ describe("System - health readout", () => {
     fireEvent.click(within(list).getByRole("button", { name: "Restart" }));
     await afterDwell();
     fireEvent.click(
-      await within(list).findByRole("button", { name: "Start it again" }),
+      await within(list).findByRole("button", { name: "Restart it" }),
     );
 
     // The refusal surfaces as a toast, not in the row.
@@ -814,9 +831,11 @@ describe("System - sidecar cards", () => {
     expect(within(list).getAllByText("Started")).toHaveLength(1);
     expect(within(list).getAllByText("Restarts")).toHaveLength(1);
 
-    // browser: no recorded start, so an empty cell; the failure, the last line and the restart
-    // count all show.
+    // browser: no recorded start, so an empty cell; the failure and the restart count show, and the
+    // last line waits for the toggle.
     expect(browserCard.textContent).toMatch(/exited: exit code: 1/);
+    expect(browserCard.textContent).not.toMatch(/panic: no display/);
+    fireEvent.click(within(browserCard).getByRole("button", { name: "Show browser output" }));
     expect(browserCard.textContent).toMatch(/panic: no display/);
     expect(browserCard.textContent).toMatch(/3/);
 
@@ -825,7 +844,7 @@ describe("System - sidecar cards", () => {
     expect(within(webCard).queryByRole("alert")).toBeNull();
 
     // The liveness word comes from the sidecar domain of the state map.
-    expect(within(webCard).getByText("running")).toBeDefined();
+    expect(within(webCard).getByText("Running")).toBeDefined();
     expect(within(browserCard).getByText("down")).toBeDefined();
   });
 });
@@ -1246,19 +1265,19 @@ describe("System - backups", () => {
 
     await renderSystemAt("/system/backups");
 
-    const database = (await screen.findByText("Database")).closest("article");
+    const database = (await screen.findByText("Database")).closest(".st-fact");
     expect(database?.textContent).toMatch(/440\.0 MB/);
     expect(database?.textContent).toMatch(/4\.0 MB write-ahead log/);
     // The reclaimable pages are drawn against the whole file, in words as well as width.
     expect(screen.getByRole("img", { name: /Reclaimable/ }).getAttribute("aria-label")).toMatch(/19\.0 MB/);
-    expect(screen.getByText("Backups", { selector: ".ui-stat-label" }).closest("article")?.textContent).toMatch(
+    expect(screen.getByText("Backups", { selector: "dt" }).closest(".st-fact")?.textContent).toMatch(
       /90\.0 MB/,
     );
     // A folder the daemon could not measure in time is not an empty one.
-    const files = screen.getByText("Files").closest("article");
+    const files = screen.getByText("Files", { selector: "dt" }).closest(".st-fact");
     expect(files?.textContent).toMatch(/not measured in time/);
     expect(files?.textContent).not.toMatch(/0 B/);
-    expect(screen.getByText(/2\.0 MB of old database copies/)).toBeTruthy();
+    expect(screen.getByText("Old database copies").closest("li")?.textContent).toMatch(/2\.0 MB/);
   });
 
   const storageReading: StorageReport = {
@@ -1517,10 +1536,10 @@ describe("System - tokens", () => {
 
     await renderSystemAt("/system/tokens");
 
-    const level = await screen.findByRole("group", { name: "Level" });
-    expect(within(level).getByRole("button", { name: "read-only" }).getAttribute("aria-pressed")).toBe("true");
-    fireEvent.click(within(level).getByRole("button", { name: "admin" }));
-    expect(within(level).getByRole("button", { name: "admin" }).getAttribute("aria-pressed")).toBe("true");
+    const level = (await screen.findByLabelText("Level")) as HTMLSelectElement;
+    expect(level.value).toBe("read-only");
+    fireEvent.change(level, { target: { value: "admin" } });
+    expect(level.value).toBe("admin");
     expect(screen.getByText(/The admin level can do everything\./)).toBeDefined();
 
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "root-ish" } });
@@ -1576,7 +1595,7 @@ describe("System - this machine's settings", () => {
 
     for (const area of MACHINE_AREAS) {
       await openSetting(area);
-      expect(await screen.findByRole("heading", { name: area })).toBeDefined();
+      expect(await settingPanel(area)).toBeDefined();
     }
     expect(daemon.apiFetch).toHaveBeenCalledWith("/settings");
   });
@@ -1603,9 +1622,9 @@ describe("System - this machine's settings", () => {
 
     await renderSystemAt("/system/settings");
 
-    const list = await screen.findByRole("list", { name: "Settings documents" });
-    expect(within(list).getByRole("button", { name: /^email\b/ })).toBeDefined();
-    expect(within(list).queryByRole("button", { name: /^autopilot\b/ })).toBeNull();
+    expect(await settingItem("email")).toBeDefined();
+    const nav = screen.getByRole("navigation", { name: "System views" });
+    expect(within(nav).queryByRole("link", { name: /autopilot/i })).toBeNull();
   });
 
   it("does not fetch a document until it is chosen", async () => {
@@ -1614,8 +1633,9 @@ describe("System - this machine's settings", () => {
 
     await renderSystemAt("/system/settings");
 
-    // The first document is open from the start; nothing else is asked for up front.
-    await waitFor(() => expect(daemon.apiFetch).toHaveBeenCalledWith("/settings/machine/email"));
+    // General is open from the start; no document is asked for up front.
+    await settingItem("voice");
+    expect(daemon.apiFetch).not.toHaveBeenCalledWith("/settings/machine/email");
     expect(daemon.apiFetch).not.toHaveBeenCalledWith("/settings/machine/voice");
 
     await openSetting("voice");
@@ -1685,9 +1705,8 @@ describe("System - this machine's settings", () => {
     const field = await within(panel).findByLabelText("Host");
     fireEvent.change(field, { target: { value: "half-written" } });
 
-    const list = await screen.findByRole("list", { name: "Settings documents" });
-    const row = within(list).getByRole("button", { name: /^calendar\b/ });
-    await waitFor(() => expect(within(row).getByText("unsaved")).toBeDefined());
+    const row = await settingItem("calendar");
+    await waitFor(() => expect(within(row).getByText("Unsaved")).toBeDefined());
 
     await openSetting("voice");
     await settingPanel("voice");
@@ -1705,12 +1724,32 @@ describe("System - this machine's settings", () => {
 
     await renderSystemAt("/system/settings");
 
-    const list = await screen.findByRole("list", { name: "Settings documents" });
-    expect(
-      within(list).getByRole("button", { name: /^voice\b/ }).getAttribute("aria-describedby"),
-    ).toBe("marks-voice");
+    expect((await settingItem("voice")).getAttribute("aria-describedby")).toBe("marks-voice");
     expect(document.getElementById("marks-voice")?.textContent).toBe("written");
     expect(document.getElementById("marks-email")?.textContent).toBe("never written");
+  });
+
+  it("opens the section the address names, and puts a chosen one in the address", async () => {
+    daemon.apiFetch.mockImplementation(systemFetch(systemWorld()));
+
+    const { router } = await renderSystemAt("/system/settings?section=channels%2Ftelegram");
+
+    expect(await within(await settingPanel("channels/telegram")).findByLabelText("Host")).toBeDefined();
+    expect((await settingItem("channels/telegram")).getAttribute("aria-current")).toBe("page");
+
+    await openSetting("web");
+    await waitFor(() => expect(router.state.location.search).toEqual({ section: "web" }));
+    expect((await settingItem("web")).getAttribute("aria-current")).toBe("page");
+  });
+
+  it("falls back to General for a section the núcleo does not serve", async () => {
+    daemon.apiFetch.mockImplementation(systemFetch(systemWorld()));
+
+    await renderSystemAt("/system/settings?section=nothing");
+
+    expect(await screen.findByRole("heading", { level: 2, name: "Daemon" })).toBeDefined();
+    expect((await settingItem("General")).getAttribute("aria-current")).toBe("page");
+    expect(daemon.apiFetch).not.toHaveBeenCalledWith("/settings/machine/nothing");
   });
 });
 
@@ -1727,6 +1766,7 @@ describe("System - a settings document that does not read", () => {
 
     await renderSystemAt("/system/settings");
 
+    await openSetting("email");
     await settingPanel("email");
     expect(await screen.findByText(/does not read: did not find expected ',' or '\]' at line 2/)).toBeDefined();
 
@@ -1749,11 +1789,9 @@ describe("System - credentials", () => {
     // The github credential renders inside the github panel, not in a list of
     // its own: a pillar and its key are one decision.
     await openSetting("github");
-    const githubPanel = (await screen.findByRole("heading", { name: "github" })).closest(
-      "section",
-    ) as HTMLElement;
-    expect(within(githubPanel).getByText("github-token")).toBeDefined();
-    expect(within(githubPanel).getByText("not set")).toBeDefined();
+    const githubPanel = await settingPanel("github");
+    expect(within(githubPanel).getByText("Token")).toBeDefined();
+    expect(within(githubPanel).getByText("Not set")).toBeDefined();
 
     // The input is a password field and starts empty, whatever is stored.
     const input = within(githubPanel).getByLabelText("github-token");
@@ -1768,9 +1806,7 @@ describe("System - credentials", () => {
     await renderSystemAt("/system/settings");
 
     await openSetting("github");
-    const githubPanel = (await screen.findByRole("heading", { name: "github" })).closest(
-      "section",
-    ) as HTMLElement;
+    const githubPanel = await settingPanel("github");
     const input = within(githubPanel).getByLabelText("github-token");
     fireEvent.change(input, { target: { value: "ghp_a_real_looking_token" } });
     fireEvent.click(within(githubPanel).getByRole("button", { name: "Set" }));
@@ -1828,7 +1864,9 @@ describe("System - map-authored readings", () => {
     );
     if (pick === undefined) throw new Error("no Email entry in the list");
     fireEvent.click(pick);
-    const panel = (await screen.findByRole("heading", { level: 2, name: "Email" })).closest("section");
+    // The header is drawn again once the document has been read, so wait for the form first.
+    await screen.findByLabelText("Host");
+    const panel = screen.getByRole("heading", { level: 2, name: "Email" }).closest("section");
     if (panel === null) throw new Error("no email configuration panel");
     for (const label of ["enabled", "armed"]) {
       const badge = within(panel).getByText(label);
@@ -1853,7 +1891,9 @@ describe("System - map-authored readings", () => {
     );
     if (pick === undefined) throw new Error("no Email entry in the list");
     fireEvent.click(pick);
-    const panel = (await screen.findByRole("heading", { level: 2, name: "Email" })).closest("section");
+    // The header is drawn again once the document has been read, so wait for the form first.
+    await screen.findByLabelText("Host");
+    const panel = screen.getByRole("heading", { level: 2, name: "Email" }).closest("section");
     if (panel === null) throw new Error("no email configuration panel");
 
     // The badges stay, and the values live in the form rather than in a second read-only list.
@@ -2001,7 +2041,9 @@ describe("System - the channels tab", () => {
       "Channels",
       "Notifications",
       "Accounts",
-      "Machine",
+      "General",
+      "Brain",
+      "Agents",
     ]);
   });
 

@@ -1,4 +1,5 @@
-import { useEffect, useState, type ComponentProps, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ComponentProps, type ReactNode } from "react";
+import { ChevronDown, ChevronRight } from "lucide-react";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { validateSystemSearch } from "./systemSearch";
 import { apiFetch, isApiRefusal } from "../data/client";
@@ -51,43 +52,44 @@ import {
   type SubsystemReadout,
 } from "../data/system";
 import {
-  Badge,
   Button,
   Callout,
-  Drawer,
   ConfirmButton,
   CopyButton,
   CopyOnce,
+  Drawer,
   ErrorNote,
+  type Fact,
+  Facts,
   Field,
-  LinkTabs,
+  IconButton,
+  Meter,
   PageHeader,
-  Panel,
-  Quiet,
-  Tip,
   RefusalNote,
   RelativeTime,
   Row,
   Rows,
-  Section,
-  Segmented,
-  Skeleton,
-  StatCard,
-  StateView,
+  SaveActions,
   Select,
+  SettingsCard,
+  SettingsRow,
+  SettingsSection,
+  Skeleton,
   StateBadge,
   Switch,
   Table,
   Td,
   Th,
-  Meter,
+  Tip,
   toastManager,
 } from "../ui";
 import { RemoteDevices } from "../system/RemoteDevices";
-import { levelWord } from "../system/levelLabel";
+import { levelName } from "../system/levelLabel";
 import { Autostart } from "../system/Autostart";
 import { RestartDaemon } from "../system/RestartDaemon";
 import { MachineSettings, SecretControl } from "./MachineSettings";
+import { SettingsNav } from "./SettingsNav";
+import { useMachineSections } from "./machineSections";
 import { useMachineSecrets } from "../data/secrets";
 import { SettingsForm } from "../settings/SettingsForm";
 import type { SettingsGroup } from "../settings/FieldNode";
@@ -113,7 +115,7 @@ import { BackupRowsSkeleton, PiiTableSkeleton, TokenRowsSkeleton } from "../syst
 /**
  * System — the machine's own state, not a project's.
  *
- * Tabs. The health view (the daemon's own subsystem readout and the sidecars'
+ * One list on the left (`SettingsNav`) and the open view beside it. The health view (the daemon's own subsystem readout and the sidecars'
  * liveness) with the project brakes and the editable budget; backups (snapshots,
  * staged restore, the PII tally); tokens (mint and revoke API tokens with a
  * show-once secret). Health data is read off `data/system.ts`'s
@@ -129,7 +131,7 @@ import { BackupRowsSkeleton, PiiTableSkeleton, TokenRowsSkeleton } from "../syst
  * preference the núcleo stores and the sidecar obeys.
  */
 
-/** The tabs, in the order they read. */
+/** The views, in the order they read. */
 const VIEWS = ["health", "limits", "backups", "tokens", "channels", "notifications", "accounts", "settings"] as const;
 export type SystemView = (typeof VIEWS)[number];
 
@@ -142,13 +144,15 @@ const VIEW_LABEL: Record<SystemView, string> = {
   channels: "Channels",
   notifications: "Notifications",
   accounts: "Accounts",
-  // The slug stays `settings`; only the word changed, because "System" inside the page
-  // called System named nothing.
+  // Not a row of its own in the list: its sections are (`SettingsNav`).
   settings: "Machine",
 };
 
+/** The views with a row in the page's list; Machine is there as its sections. */
+const NAV_VIEWS = VIEWS.filter((id) => id !== "settings").map((id) => ({ id, label: VIEW_LABEL[id] }));
+
 /**
- * A `$view` param as one of the tabs.
+ * A `$view` param as one of the views.
  *
  * Falls back to `health` rather than refusing: a route parameter is a string,
  * anybody can type one, and a typo in a path is not a missing page.
@@ -165,61 +169,82 @@ export { validateSystemSearch };
 export function System() {
   const params = useParams({ strict: false }) as { view?: string };
   const view = normaliseView(params.view);
-  const { channel } = validateSystemSearch(useSearch({ strict: false }) as Record<string, unknown>);
+  const { channel, section } = validateSystemSearch(useSearch({ strict: false }) as Record<string, unknown>);
   const navigate = useNavigate();
   const health = useSystemHealth();
   const sidecars = useSidecars();
+  const machine = useMachineSections(section);
+  const [machineOpened, setMachineOpened] = useState(view === "settings");
+  if (view === "settings" && !machineOpened) setMachineOpened(true);
+  // Which documents have an unsaved draft: without this a half-written one is invisible once another is open.
+  const [unsaved, setUnsaved] = useState<ReadonlySet<string>>(new Set());
+  const markDirty = useCallback((area: string, dirty: boolean) => {
+    setUnsaved((previous) => {
+      if (previous.has(area) === dirty) return previous;
+      const next = new Set(previous);
+      if (dirty) next.add(area);
+      else next.delete(area);
+      return next;
+    });
+  }, []);
 
   return (
     <>
-      <PageHeader title="System" headline={headlineNodeFor(health.data)} reserveHeadline />
-      <ViewTabs view={view} />
-      <div className="sy-sections">
-        {view === "health" && (
-          <HealthView health={health} sidecars={sidecars} />
-        )}
-        {view === "limits" && (
-          <>
-            <SpendBrakesPanel />
-            <BudgetPanel trail={<ClaudeRunCaps />} />
-          </>
-        )}
-        {view === "backups" && <BackupsView />}
-        {view === "tokens" && <TokensView />}
-        {view === "channels" && <ChannelsView configs={RUNNING_CONFIGS} />}
-        {view === "accounts" && <AccountsView />}
-        {view === "notifications" && (
-          <NotificationsView
-            channel={channel}
-            onChannelChange={(next) => {
-              void navigate({
-                to: "/system/$view",
-                params: { view: "notifications" },
-                search: (next === undefined ? {} : { channel: next }) as never,
-              });
-            }}
-          />
-        )}
-        {view === "settings" && (
-          <MachineSettings
-            lead={
-              <Panel title="Daemon">
-                <Rows label="Daemon">
-                  <Autostart />
-                  <RestartDaemon />
-                </Rows>
-              </Panel>
-            }
-            /* A preference of this screen, not a limit: it lives with the machine's own settings,
-               as one more panel beside them rather than under a heading of its own. */
-            trail={
-              <>
-                <AppearanceSettings />
-                <NotchProviders />
-              </>
-            }
-          />
-        )}
+      <PageHeader title="System" headline={headlineNodeFor(health.data)} reserveHeadline ruled={false} />
+      <div className="st-page">
+        <SettingsNav views={NAV_VIEWS} view={view} machine={machine} unsaved={unsaved} />
+        <div className="st-pane">
+          {view !== "settings" && (
+            <div className="st-pane-body">
+              {view === "health" && (
+                <HealthView health={health} sidecars={sidecars} />
+              )}
+              {view === "limits" && (
+                <>
+                  <SpendBrakesPanel />
+                  <BudgetPanel trail={<ClaudeRunCaps />} />
+                </>
+              )}
+              {view === "backups" && <BackupsView />}
+              {view === "tokens" && <TokensView />}
+              {view === "channels" && <ChannelsView configs={RUNNING_CONFIGS} />}
+              {view === "accounts" && <AccountsView />}
+              {view === "notifications" && (
+                <NotificationsView
+                  channel={channel}
+                  onChannelChange={(next) => {
+                    void navigate({
+                      to: "/system/$view",
+                      params: { view: "notifications" },
+                      search: (next === undefined ? {} : { channel: next }) as never,
+                    });
+                  }}
+                />
+              )}
+            </div>
+          )}
+          {/* Once opened it stays mounted, so an unsaved draft survives a look at another view. */}
+          {machineOpened && (
+            <div hidden={view !== "settings"}>
+              <MachineSettings
+                machine={machine}
+                onDirty={markDirty}
+                general={
+                  <>
+                    <AppearanceSettings />
+                    <SettingsSection title="Daemon">
+                      <Rows label="Daemon">
+                        <Autostart />
+                        <RestartDaemon />
+                      </Rows>
+                    </SettingsSection>
+                    <NotchProviders />
+                  </>
+                }
+              />
+            </div>
+          )}
+        </div>
       </div>
     </>
   );
@@ -259,29 +284,9 @@ export function headlineNodeFor(readout: HealthReadout | undefined): ReactNode {
   // The triangle is the second signal: colour alone is not a state.
   return (
     <>
-      <span aria-hidden="true">▲ </span>
+      <span className="ui-wrong" aria-hidden="true">▲&nbsp;</span>
       <span className="ui-wrong">{text}</span>
     </>
-  );
-}
-
-/**
- * The views, as `LinkTabs`: routes rather than panels, so each tab is a real `<a href>` to
- * `/system/<view>` marked with `aria-current="page"` (see `ui/LinkTabs`).
- */
-function ViewTabs({ view }: { view: SystemView }) {
-  return (
-    <div className="sy-tabs">
-      <LinkTabs
-        label="System views"
-        tabs={VIEWS.map((candidate) => ({
-          key: candidate,
-          to: `/system/${candidate}`,
-          label: VIEW_LABEL[candidate],
-          current: candidate === view,
-        }))}
-      />
-    </div>
   );
 }
 
@@ -318,6 +323,12 @@ function subsystemDetail(row: SubsystemReadout): string {
   return parts.filter((part) => part !== null).join(" · ");
 }
 
+/** The detail beside a state that already says it: "Not configured" next to a disabled badge is one fact twice. */
+function attentionDetail(row: SubsystemReadout): string {
+  const repeats = row.status === "disabled" && row.reason !== undefined && /not-(configured|enabled)|disabled/.test(row.reason);
+  return subsystemDetail(repeats ? { ...row, reason: undefined } : row);
+}
+
 /** The first instant a subsystem keeps (a `*_unix` tally), as an ISO time; null when it keeps none. */
 function subsystemSince(row: SubsystemReadout): string | null {
   const instant = subsystemCounts(row).find((count) => count.instant);
@@ -327,28 +338,6 @@ function subsystemSince(row: SubsystemReadout): string | null {
 /** The names that fit the one attention line, and how many are left for "+N more". */
 function attentionNames<T>(items: readonly T[], shown: number): { head: T[]; more: number } {
   return { head: items.slice(0, shown), more: Math.max(0, items.length - shown) };
-}
-
-interface KpiItem {
-  label: string;
-  value: string | number;
-  tone?: string;
-}
-
-/** Compact KPI tiles (the Limits tab's tile style) for a panel body. */
-function KpiTiles({ items }: { items: readonly KpiItem[] }) {
-  return (
-    <div className="sy-kpis sy-kpis-compact">
-      {items.map((item) => (
-        <div key={item.label} className="sy-kpi">
-          <dl>
-            <dt>{item.label}</dt>
-            <dd className={item.tone}>{item.value}</dd>
-          </dl>
-        </div>
-      ))}
-    </div>
-  );
 }
 
 function HealthReadoutPanel({
@@ -368,10 +357,10 @@ function HealthReadoutPanel({
     .filter((row) => row.status !== "ok" && !row.name.endsWith("_sidecar"))
     .sort(bySubsystemHealth);
   const shown = attention.length > 4 ? attention.slice(0, 3) : attention;
-  const stats: KpiItem[] = [
+  const stats: Fact[] = [
     { label: "Ok", value: count("ok") },
-    { label: "Degraded", value: count("degraded"), tone: count("degraded") > 0 ? "sy-stat-warn" : undefined },
-    { label: "Down", value: count("down"), tone: count("down") > 0 ? "sy-stat-danger" : undefined },
+    { label: "Degraded", value: count("degraded"), tone: count("degraded") > 0 ? "warn" : undefined },
+    { label: "Down", value: count("down"), tone: count("down") > 0 ? "danger" : undefined },
     { label: "Disabled", value: count("disabled") },
   ];
   const aside = ready ? (
@@ -380,9 +369,9 @@ function HealthReadoutPanel({
     </Button>
   ) : undefined;
   return (
-    <Panel title="Subsystems" aside={aside}>
+    <SettingsSection title="Subsystems" aside={aside}>
       {health.data === undefined && !health.isError && (
-        <Skeleton label="Reading the subsystems" variant="cards" count={4} gridClassName="sy-kpis-skeleton" height="3.75rem" />
+        <Skeleton label="Reading the subsystems" variant="cards" count={1} height="4rem" />
       )}
       {health.isError && health.data === undefined && (
         <HealthError error={health.error} />
@@ -397,28 +386,33 @@ function HealthReadoutPanel({
         </Notice>
       )}
       {ready && (
-        <>
-          <KpiTiles items={stats} />
-          {attention.length === 0 && count("ok") === rows.length && <Quiet compact says="All ok" />}
+        <SettingsCard>
+          <Facts items={stats} />
+          {attention.length === 0 && count("ok") === rows.length && (
+            <p className="st-card-note st-quiet">All ok</p>
+          )}
           {attention.length > 0 && (
-            <Rows label="Subsystems" className="sy-attn">
-              {shown.map((row) => (
-                <Row key={row.name} dense className="sy-attn-row">
-                  <span className="sy-sidecar-name" title={row.name}>{row.name}</span>
-                  <span className="sy-sidecar-state">
-                    <StateBadge domain="pillar" state={row.status} />
-                  </span>
-                  <span className="sy-attn-detail" title={subsystemDetail(row)}>{subsystemDetail(row)}</span>
-                </Row>
-              ))}
+            <Rows label="Subsystems">
+              {shown.map((row) => {
+                const detail = attentionDetail(row);
+                return (
+                  <Row key={row.name} className="st-line">
+                    <span className="st-line-name" title={row.name}>{humanizeReason(row.name)}</span>
+                    {detail !== "" && <span className="st-line-detail" title={detail}>{detail}</span>}
+                    <span className="st-line-end">
+                      <StateBadge domain="pillar" state={row.status} />
+                    </span>
+                  </Row>
+                );
+              })}
               {shown.length < attention.length && (
-                <Row dense className="sy-attn-row">
-                  <span className="sy-attn-more">+{attention.length - shown.length} more</span>
+                <Row className="st-line">
+                  <span className="st-line-detail">+{attention.length - shown.length} more</span>
                 </Row>
               )}
             </Rows>
           )}
-        </>
+        </SettingsCard>
       )}
       {open && ready && (
         <Drawer title="Subsystems" onClose={() => { setOpen(false); }}>
@@ -460,7 +454,7 @@ function HealthReadoutPanel({
           </table>
         </Drawer>
       )}
-    </Panel>
+    </SettingsSection>
   );
 }
 
@@ -495,22 +489,22 @@ function RouterReportPanel() {
   const data = report.data;
   if (data === undefined || data.runs <= 0) {
     return (
-      <Panel title="Router">
+      <SettingsSection title="Router">
         {report.isError ? (
-          <Quiet compact says="Router report unavailable" />
+          <SettingsCard><p className="st-card-note st-quiet">Router report unavailable</p></SettingsCard>
         ) : data === undefined ? (
-          <Skeleton label="Reading the router report" variant="cards" count={5} gridClassName="sy-kpis-skeleton" height="3.75rem" />
+          <Skeleton label="Reading the router report" variant="cards" count={1} height="4rem" />
         ) : (
-          <Quiet compact says="No routed runs in the last 30 days" />
+          <SettingsCard><p className="st-card-note st-quiet">No routed runs in the last 30 days</p></SettingsCard>
         )}
-      </Panel>
+      </SettingsSection>
     );
   }
   // Among shadow runs with advice only: an apply run launched its advice and cannot disagree.
   const shadowAdvised = data.shadow_advised;
   const rate = shadowAdvised > 0 ? percentText(data.matched / shadowAdvised) : "n/a";
   const pairs: RoutePair[] = data.pairs.slice(0, 5);
-  const totals: readonly KpiItem[] = [
+  const totals: readonly Fact[] = [
     { label: "Routed runs", value: String(data.runs) },
     { label: "Shadow", value: String(data.shadow) },
     { label: "Applied", value: String(data.apply) },
@@ -518,7 +512,7 @@ function RouterReportPanel() {
     { label: "Match rate", value: rate },
   ];
   return (
-    <Panel
+    <SettingsSection
       title="Router"
       tip={
         <Tip
@@ -526,9 +520,10 @@ function RouterReportPanel() {
           tip="Shadow: the router advised and the run kept its own choice. Applied: the run launched the advice. Not the Runs page's shadow mode. Each row counts runs that ran on one model while the router advised another, and how many passed."
         />
       }
-      aside={<span className="sy-panel-quiet">{String(data.days)} days</span>}
+      meta={`Last ${String(data.days)} days`}
     >
-      <KpiTiles items={totals} />
+      <SettingsCard>
+      <Facts items={totals} />
       {pairs.length > 0 && (
         <div className="sy-table-scroll">
           <Table label="Runs by model and advice">
@@ -558,7 +553,8 @@ function RouterReportPanel() {
           </Table>
         </div>
       )}
-    </Panel>
+      </SettingsCard>
+    </SettingsSection>
   );
 }
 
@@ -574,93 +570,95 @@ function SidecarCardsPanel({
 }: {
   sidecars: ReturnType<typeof useSidecars>;
 }) {
-  if (sidecars.data !== undefined && sidecars.data.length === 0) {
-    return <Section label="Sidecars"><Quiet says="no sidecar is registered." /></Section>;
-  }
-
   return (
-    <Panel title="Sidecars">
+    <SettingsSection title="Sidecars">
       {sidecars.data === undefined && !sidecars.isError && (
         <Skeleton label="Reading the sidecars" variant="row" count={3} />
       )}
       {sidecars.isError && sidecars.data === undefined && (
         <ErrorNote>Daemon not responding</ErrorNote>
       )}
-      {sidecars.data !== undefined && sidecars.data.length > 0 && (
-        <Rows label="Sidecars">
-          <Row dense className="sy-sidecar-row sy-sidecar-head">
-            <span>Name</span>
-            <span>State</span>
-            <span>Started</span>
-            <span>Restarts</span>
-            <span>Last output</span>
-            <span />
-          </Row>
-          {sidecars.data.map((row) => (
-            <SidecarCard key={row.name} sidecar={row} />
-          ))}
-        </Rows>
+      {sidecars.data !== undefined && (
+        <SettingsCard>
+          {sidecars.data.length === 0 ? (
+            <p className="st-card-note st-quiet">No sidecar registered</p>
+          ) : (
+            <Rows label="Sidecars">
+              <Row className="sy-sidecar-row sy-sidecar-head">
+                <span>Name</span>
+                <span>State</span>
+                <span>Started</span>
+                <span className="sy-sidecar-num">Restarts</span>
+                <span />
+              </Row>
+              {sidecars.data.map((row) => (
+                <SidecarCard key={row.name} sidecar={row} />
+              ))}
+            </Rows>
+          )}
+        </SettingsCard>
       )}
-    </Panel>
+    </SettingsSection>
   );
 }
 
 function SidecarCard({ sidecar }: { sidecar: SidecarState }) {
-  // The failure and the last line are clipped to one line in the row; this opens them in full.
-  // A `title` did that for a mouse only — a keyboard or a finger never saw the rest.
-  const [wide, setWide] = useState(false);
+  // A failure always shows, clipped to one line; the rest of the output waits for the toggle.
+  const [open, setOpen] = useState(false);
+  const { name, last_failure: failure, last_line: line } = sidecar;
   return (
-    <Row dense className="sy-sidecar-row">
-      {/* Every cell is drawn for every row (an empty one when there is nothing to say), so the
-          grid tracks give each column one x position whatever the row holds. */}
-      <span className="sy-sidecar-name" title={sidecar.name}>{sidecar.name}</span>
-      <span className="sy-sidecar-state">
-        <StateBadge domain="sidecar" state={sidecar.state} />
-      </span>
+    <Row className="sy-sidecar-row">
+      <span className="sy-sidecar-name" title={name}>{name}</span>
       <span className="sy-sidecar-fact">
+        {/* Only a state that is not the normal one gets a badge. */}
+        {sidecar.state === "running" ? "Running" : <StateBadge domain="sidecar" state={sidecar.state} />}
+      </span>
+      <span className="sy-sidecar-fact" data-label="Started">
         {sidecar.started_at !== null && <RelativeTime at={sidecar.started_at} />}
       </span>
-      <span className="sy-sidecar-fact">{sidecar.restarts}</span>
-      {/* What the sidecar last said, and the failure above it when there is one — each one
-          clipped line, the whole text in the tooltip. */}
-      <div className={wide ? "sy-sidecar-out sy-sidecar-out-wide" : "sy-sidecar-out"}>
-        {sidecar.last_failure !== null && (
-          <p className="sy-sidecar-failure" role="alert" title={sidecar.last_failure}>
-            {sidecar.last_failure}
-            {sidecar.last_failure_at !== null && (
-              <span className="sy-sidecar-when">
-                {" "}
-                <RelativeTime at={sidecar.last_failure_at} />
-              </span>
-            )}
-          </p>
-        )}
-        {sidecar.last_line !== null && (
-          <p className="sy-sidecar-line" title={sidecar.last_line}>
-            <code>{sidecar.last_line}</code>
-            {sidecar.last_line_at !== null && (
-              <span className="sy-sidecar-when">
-                {" "}
-                <RelativeTime at={sidecar.last_line_at} />
-              </span>
-            )}
-          </p>
-        )}
-      </div>
-      {/* The last column, right-aligned: the buttons stand at one edge on every row. */}
+      <span className="sy-sidecar-fact sy-sidecar-num" data-label="Restarts">{sidecar.restarts}</span>
       <span className="sy-sidecar-tools">
-        {(sidecar.last_failure !== null || sidecar.last_line !== null) && (
-          <>
-            <Button variant="quiet" aria-expanded={wide} onClick={() => { setWide(!wide); }}>
-              {wide ? "Show less" : "Show all"}
-            </Button>
-            <CopyButton
-              value={[sidecar.last_failure, sidecar.last_line].filter((t) => t !== null).join("\n")}
-              label={`Copy ${sidecar.name} output`}
-            />
-          </>
+        {(failure !== null || line !== null) && (
+          <IconButton
+            icon={open ? ChevronDown : ChevronRight}
+            label={`${open ? "Hide" : "Show"} ${name} output`}
+            aria-expanded={open}
+            onClick={() => { setOpen(!open); }}
+          />
         )}
       </span>
+      {(failure !== null || open) && (
+        <div className={open ? "sy-sidecar-out sy-sidecar-out-open" : "sy-sidecar-out"}>
+          {failure !== null && (
+            <p className="sy-sidecar-failure" role="alert">
+              {failure}
+              {sidecar.last_failure_at !== null && (
+                <span className="sy-sidecar-when">
+                  {" "}
+                  <RelativeTime at={sidecar.last_failure_at} />
+                </span>
+              )}
+            </p>
+          )}
+          {open && line !== null && (
+            <p className="sy-sidecar-line">
+              <code>{line}</code>
+              {sidecar.last_line_at !== null && (
+                <span className="sy-sidecar-when">
+                  {" "}
+                  <RelativeTime at={sidecar.last_line_at} />
+                </span>
+              )}
+            </p>
+          )}
+          {open && (
+            <CopyButton
+              value={[failure, line].filter((t) => t !== null).join("\n")}
+              label={`Copy ${name} output`}
+            />
+          )}
+        </div>
+      )}
     </Row>
   );
 }
@@ -709,52 +707,38 @@ function SpendBrakesPanel() {
   const dash = <span aria-hidden="true">—</span>;
 
   return (
-    <section aria-label="Spend & brakes" className="sy-kpi-section">
+    <SettingsSection title="Brakes" label="Spend & brakes" tip={hint} aside={tools}>
       {kills.isError && kills.data === undefined && <SystemListError error={kills.error} what="the project brakes" />}
       {projects.isError && projects.data === undefined && (
         <SystemListError error={projects.error} what="the projects" />
       )}
-      {/* Same column template as `.sy-limits`, so each tile sits above one limits panel. */}
-      <div className="sy-kpis">
-        <div className="sy-kpi">
-          <dl>
-            <dt>Projects</dt>
-            <dd>{loaded ? list.length : dash}</dd>
-          </dl>
-        </div>
-        <div className="sy-kpi">
-          <dl>
-            <dt>Running</dt>
-            <dd>{loaded ? list.length - braked.length : dash}</dd>
-          </dl>
-        </div>
-        <div className="sy-kpi">
-          <dl>
-            <dt>
-              Braked
-              {hint}
-            </dt>
-            <dd>
-              {!loaded || kills.data === undefined ? (
-                dash
-              ) : attention.head.length === 0 ? (
-                "None"
-              ) : (
-                <span className="sy-strip-braked">
-                  {attention.head.map((project) => (
-                    <span key={project.project_id} className="sy-attention-item" title={project.project_id}>
-                      <span className="sy-dot sy-tone-danger" aria-hidden="true" />
-                      {project.project_id}
-                    </span>
-                  ))}
-                  {attention.more > 0 && <span className="sy-attention-more">+{attention.more} more</span>}
-                </span>
-              )}
-            </dd>
-          </dl>
-          {tools}
-        </div>
-      </div>
+      <SettingsCard>
+        <Facts
+          items={[
+            { label: "Projects", value: loaded ? list.length : dash },
+            { label: "Running", value: loaded ? list.length - braked.length : dash },
+            {
+              label: "Braked",
+              value:
+                !loaded || kills.data === undefined ? (
+                  dash
+                ) : attention.head.length === 0 ? (
+                  "None"
+                ) : (
+                  <span className="sy-strip-braked">
+                    {attention.head.map((project) => (
+                      <span key={project.project_id} className="sy-attention-item" title={project.project_id}>
+                        <span className="sy-dot sy-tone-danger" aria-hidden="true" />
+                        {project.project_id}
+                      </span>
+                    ))}
+                    {attention.more > 0 && <span className="sy-attention-more">+{attention.more} more</span>}
+                  </span>
+                ),
+            },
+          ]}
+        />
+      </SettingsCard>
       {open && loaded && (
         <Drawer title="Project brakes" onClose={() => { setOpen(false); }}>
           <table className="sy-dtable" aria-label="All project brakes">
@@ -806,7 +790,7 @@ function SpendBrakesPanel() {
           that brake was not changed: the {DAEMON_NAME} refused or is not responding
         </ErrorNote>
       )}
-    </section>
+    </SettingsSection>
   );
 }
 
@@ -968,17 +952,25 @@ function BudgetPanel({ trail }: { trail?: ReactNode }) {
           Autonomous work is currently held: {budget.data.reason}
         </Notice>
       )}
-      <div className="sy-limits">
         {form === null && !budget.isError && <LimitsSkeletonSpend />}
         {form !== null && (
-          <Panel title="Spend limits">
+          <SettingsSection
+            title="Spend limits"
+            tip={
+              <Tip
+                name="About the relay chain limit"
+                tip="The relay chain limit is what one chain of conversations handing work to each other may spend."
+              />
+            }
+          >
+            <SettingsCard>
             <Rows label="Spend limits">
-              <Row dense className="sy-limit-row sy-unit-usd">
+              <Row className="sy-limit-row sy-unit-usd">
               <Field label="Window limit">
                 <input
                   type="text"
                   inputMode="decimal"
-                  placeholder="no ceiling"
+                  placeholder="None"
                   value={form.windowLimit}
                   aria-invalid={badCeilings.includes("the window limit") ? true : undefined}
                   aria-describedby={badCeilings.length > 0 ? "sy-budget-error" : undefined}
@@ -992,12 +984,31 @@ function BudgetPanel({ trail }: { trail?: ReactNode }) {
                 <SpendCells spent={budget.data.window_spend_usd} ceiling={budget.data.limit_usd} what="Window spend" />
               )}
               </Row>
-              <Row dense className="sy-limit-row sy-unit-usd">
+              <Row className="sy-limit-row">
+              <Field label="Period">
+                <Select
+                  value={form.period}
+                  onChange={(event) =>
+                    setForm({
+                      ...form,
+                      period: event.target.value as BudgetView["period"],
+                    })
+                  }
+                >
+                  {BUDGET_PERIODS.map((period) => (
+                    <option key={period} value={period}>
+                      {period.charAt(0).toUpperCase() + period.slice(1)}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+              </Row>
+              <Row className="sy-limit-row sy-unit-usd">
               <Field label="Hourly limit">
                 <input
                   type="text"
                   inputMode="decimal"
-                  placeholder="no ceiling"
+                  placeholder="None"
                   value={form.hourlyLimit}
                   aria-invalid={badCeilings.includes("the hourly limit") ? true : undefined}
                   aria-describedby={badCeilings.length > 0 ? "sy-budget-error" : undefined}
@@ -1011,40 +1022,7 @@ function BudgetPanel({ trail }: { trail?: ReactNode }) {
                 <SpendCells spent={budget.data.hourly_spend_usd} ceiling={budget.data.hourly_limit_usd} what="Hourly spend" />
               )}
               </Row>
-              <Row dense className="sy-limit-row">
-              <Field label="Period">
-                <Select
-                  value={form.period}
-                  onChange={(event) =>
-                    setForm({
-                      ...form,
-                      period: event.target.value as BudgetView["period"],
-                    })
-                  }
-                >
-                  {BUDGET_PERIODS.map((period) => (
-                    <option key={period} value={period}>
-                      {period}
-                    </option>
-                  ))}
-                </Select>
-              </Field>
-              </Row>
-            </Rows>
-          </Panel>
-        )}
-        {form !== null && (
-          <Panel
-            title="Run costs"
-            tip={
-              <Tip
-                name="About the relay chain limit"
-                tip="The relay chain limit is what one chain of conversations handing work to each other may spend."
-              />
-            }
-          >
-            <Rows label="Run costs">
-              <Row dense className="sy-limit-row sy-unit-usd">
+              <Row className="sy-limit-row sy-unit-usd">
               <Field label="Per-run reserve">
                 <input
                   type="text"
@@ -1056,7 +1034,7 @@ function BudgetPanel({ trail }: { trail?: ReactNode }) {
                 />
               </Field>
               </Row>
-              <Row dense className="sy-limit-row sy-unit-usd">
+              <Row className="sy-limit-row sy-unit-usd">
               <Field label="Time cost per hour">
                 <input
                   type="text"
@@ -1068,7 +1046,7 @@ function BudgetPanel({ trail }: { trail?: ReactNode }) {
                 />
               </Field>
               </Row>
-              <Row dense className="sy-limit-row sy-unit-usd">
+              <Row className="sy-limit-row sy-unit-usd">
               <Field label="Relay chain limit">
                 <input
                   type="text"
@@ -1081,37 +1059,44 @@ function BudgetPanel({ trail }: { trail?: ReactNode }) {
               </Field>
               </Row>
             </Rows>
-            {budgetDirty && (
-            <div className="sy-limit-foot">
-            <ConfirmButton
-              label="Save budget"
-              confirmLabel="Send these six fields"
-              variant="ghost"
-              disabled={setBudget.isPending}
-              onConfirm={() => {
-                const windowLimit = parseCeiling(form.windowLimit);
-                const hourlyLimit = parseCeiling(form.hourlyLimit);
-                const invalid: string[] = [];
-                if (!windowLimit.ok) invalid.push("the window limit");
-                if (!hourlyLimit.ok) invalid.push("the hourly limit");
-                if (!windowLimit.ok || !hourlyLimit.ok) {
-                  setBadCeilings(invalid);
-                  return;
-                }
+            <SaveActions
+              foot
+              dirty={budgetDirty}
+              onDiscard={() => {
+                if (budget.data !== undefined) setForm(formFromBudget(budget.data));
                 setBadCeilings([]);
-                const change: BudgetChange = {
-                  limit_usd: windowLimit.value,
-                  period: form.period,
-                  hourly_limit_usd: hourlyLimit.value,
-                  per_run_reserve_usd: parseAmount(form.perRunReserve),
-                  time_cost_per_hour_usd: parseAmount(form.timeCost),
-                  relay_chain_limit_usd: parseAmount(form.relayChainLimit),
-                };
-                setBudget.mutate(change, { onSuccess: () => toastManager.add({ type: "success", title: "Budget saved" }) });
               }}
+              action={
+                <ConfirmButton
+                  label="Save budget"
+                  confirmLabel="Send these six fields"
+                  variant="primary"
+                  disabled={setBudget.isPending}
+                  onConfirm={() => {
+                    const windowLimit = parseCeiling(form.windowLimit);
+                    const hourlyLimit = parseCeiling(form.hourlyLimit);
+                    const invalid: string[] = [];
+                    if (!windowLimit.ok) invalid.push("the window limit");
+                    if (!hourlyLimit.ok) invalid.push("the hourly limit");
+                    if (!windowLimit.ok || !hourlyLimit.ok) {
+                      setBadCeilings(invalid);
+                      return;
+                    }
+                    setBadCeilings([]);
+                    const change: BudgetChange = {
+                      limit_usd: windowLimit.value,
+                      period: form.period,
+                      hourly_limit_usd: hourlyLimit.value,
+                      per_run_reserve_usd: parseAmount(form.perRunReserve),
+                      time_cost_per_hour_usd: parseAmount(form.timeCost),
+                      relay_chain_limit_usd: parseAmount(form.relayChainLimit),
+                    };
+                    setBudget.mutate(change, { onSuccess: () => toastManager.add({ type: "success", title: "Budget saved" }) });
+                  }}
+                />
+              }
             />
-            </div>
-            )}
+            </SettingsCard>
             {badCeilings.length > 0 && (
               <div id="sy-budget-error">
                 <ErrorNote>
@@ -1125,10 +1110,10 @@ function BudgetPanel({ trail }: { trail?: ReactNode }) {
                 the budget was not changed: the {DAEMON_NAME} refused or is not responding
               </ErrorNote>
             )}
-          </Panel>
+          </SettingsSection>
         )}
         {quotaBrakeForm !== null && quotaBrake.data !== undefined && (
-          <Panel
+          <SettingsSection
             title="Quota brake"
             tip={
               <Tip
@@ -1137,8 +1122,9 @@ function BudgetPanel({ trail }: { trail?: ReactNode }) {
               />
             }
           >
+            <SettingsCard>
             <Rows label="Quota brake">
-              <Row dense className="sy-limit-row sy-limit-switch">
+              <Row className="sy-limit-row sy-limit-switch">
                 <Switch
                   label="Enable quota brake"
                   checked={quotaBrakeForm.enabled}
@@ -1147,7 +1133,7 @@ function BudgetPanel({ trail }: { trail?: ReactNode }) {
                   }}
                 />
               </Row>
-              <Row dense className="sy-limit-row sy-unit-pct">
+              <Row className="sy-limit-row sy-unit-pct">
               <Field label="Pause above 5h usage">
                 <input
                   type="text"
@@ -1162,7 +1148,7 @@ function BudgetPanel({ trail }: { trail?: ReactNode }) {
                 />
               </Field>
               </Row>
-              <Row dense className="sy-limit-row sy-unit-pct">
+              <Row className="sy-limit-row sy-unit-pct">
               <Field label="Pause above 7d usage">
                 <input
                   type="text"
@@ -1178,33 +1164,40 @@ function BudgetPanel({ trail }: { trail?: ReactNode }) {
               </Field>
               </Row>
             </Rows>
-            {quotaDirty && (
-            <div className="sy-limit-foot">
-            <ConfirmButton
-              label="Save quota brake"
-              confirmLabel="Save these three settings"
-              variant="ghost"
-              disabled={setQuotaBrake.isPending}
-              onConfirm={() => {
-                const fiveHour = parseQuotaPercent(quotaBrakeForm.fiveHour);
-                const sevenDay = parseQuotaPercent(quotaBrakeForm.sevenDay);
-                if (fiveHour === null || sevenDay === null) {
-                  setBadQuotaBrake(true);
-                  return;
-                }
+            <SaveActions
+              foot
+              dirty={quotaDirty}
+              onDiscard={() => {
+                setQuotaBrakeForm(formFromQuotaBrake(quotaBrake.data));
                 setBadQuotaBrake(false);
-                setQuotaBrake.mutate(
-                  {
-                    enabled: quotaBrakeForm.enabled,
-                    pause_above_percent_5h: fiveHour,
-                    pause_above_percent_7d: sevenDay,
-                  },
-                  { onSuccess: () => toastManager.add({ type: "success", title: "Quota brake saved" }) },
-                );
               }}
+              action={
+                <ConfirmButton
+                  label="Save quota brake"
+                  confirmLabel="Save these three settings"
+                  variant="primary"
+                  disabled={setQuotaBrake.isPending}
+                  onConfirm={() => {
+                    const fiveHour = parseQuotaPercent(quotaBrakeForm.fiveHour);
+                    const sevenDay = parseQuotaPercent(quotaBrakeForm.sevenDay);
+                    if (fiveHour === null || sevenDay === null) {
+                      setBadQuotaBrake(true);
+                      return;
+                    }
+                    setBadQuotaBrake(false);
+                    setQuotaBrake.mutate(
+                      {
+                        enabled: quotaBrakeForm.enabled,
+                        pause_above_percent_5h: fiveHour,
+                        pause_above_percent_7d: sevenDay,
+                      },
+                      { onSuccess: () => toastManager.add({ type: "success", title: "Quota brake saved" }) },
+                    );
+                  }}
+                />
+              }
             />
-            </div>
-            )}
+            </SettingsCard>
             {badQuotaBrake && (
               <div id="sy-quota-error">
                 <ErrorNote>the quota brake was not sent: usage must be an integer from 1 to 100</ErrorNote>
@@ -1213,11 +1206,10 @@ function BudgetPanel({ trail }: { trail?: ReactNode }) {
             {setQuotaBrake.isError && (
               <ErrorNote>the quota brake was not changed: the {DAEMON_NAME} refused or is not responding</ErrorNote>
             )}
-          </Panel>
+          </SettingsSection>
         )}
         {quotaBrakeForm === null && (form === null ? !budget.isError : !quotaBrake.isError) && <LimitsSkeletonQuota />}
         {trail}
-      </div>
     </>
   );
 }
@@ -1226,11 +1218,11 @@ function BudgetPanel({ trail }: { trail?: ReactNode }) {
 
 function BackupsView() {
   return (
-    <div className="sy-backups-layout">
+    <>
       <SpacePanel />
       <BackupsPanel />
       <PiiObservations />
-    </div>
+    </>
   );
 }
 
@@ -1246,135 +1238,107 @@ function SpacePanel() {
   const storage = useStorage();
   const stageCompaction = useStageCompaction();
   const space = storage.data;
-  const unmeasured = "not measured in time";
 
   return (
-    <Panel title="Space">
+    <SettingsSection title="Space">
       {storage.isError && space === undefined && (
         <SystemListError error={storage.error} what="the space readout" />
       )}
       {!storage.isError && space === undefined && (
-        <>
-          <Skeleton label="Reading the space used" variant="cards" count={4} gridClassName="sy-space-cards" height="4.75rem" />
-          {/* The reclaimable bar, the notes line and the compact button: what sits under the figures. */}
-          <div aria-hidden="true">
-            <div className="sy-space-meter">
-              <span className="ui-skeleton-bar" style={{ height: "1.7rem" }} />
-            </div>
-            <p className="sy-space-notes" style={{ display: "flex", alignItems: "center", minHeight: "1lh" }}>
-              <span className="ui-skeleton-bar" style={{ width: "50%" }} />
-            </p>
-            <div className="sy-space-compact">
-              <span className="ui-skeleton-bar" style={{ width: "10rem", height: "2rem", borderRadius: "var(--radius-md)" }} />
-              <span className="sy-space-notes" style={{ display: "block", flex: "1 1 16rem" }}>
-                {[100, 100, 60].map((w, i) => (
-                  <span key={i} style={{ display: "flex", alignItems: "center", minHeight: "1lh" }}>
-                    <span className="ui-skeleton-bar" style={{ width: `${w}%` }} />
-                  </span>
-                ))}
-              </span>
-            </div>
-          </div>
-        </>
+        <Skeleton label="Reading the space used" variant="cards" count={1} height="13rem" />
       )}
       {space !== undefined && (
-        <>
-          <div className="sy-space-cards">
-            <StatCard
-              label="Database"
-              value={formatBytes(space.db_bytes)}
-              detail={`${formatBytes(space.wal_bytes)} write-ahead log`}
-            />
-            <StatCard
-              label="Backups"
-              value={space.backups_bytes === null ? undefined : formatBytes(space.backups_bytes)}
-              unread={unmeasured}
-            />
-            <StatCard
-              label="Files"
-              value={space.files_bytes === null ? undefined : formatBytes(space.files_bytes)}
-              unread={unmeasured}
-            />
-            <StatCard
-              label="Logs"
-              value={space.logs_bytes === null ? undefined : formatBytes(space.logs_bytes)}
-              unread={unmeasured}
-            />
-          </div>
-          {/* The reclaimable share of the database, full width under the four figures. */}
-          <div className="sy-space-meter">
-            <Meter
-              label="Reclaimable"
-              value={space.reclaimable_bytes}
-              ceiling={space.db_bytes}
-              tone="quantity"
-              format={formatBytes}
-            />
-          </div>
-          {/* The compact button sits at the right end of the "Last automatic backup" line. */}
-          <div className="sy-space-foot">
-          <div className="sy-space-lead">
-            <p className="sy-space-notes">
-              {space.auto_backup_last === null ? (
-                "No automatic backup has been taken yet."
-              ) : (
-                <>
-                  Last automatic backup <RelativeTime at={space.auto_backup_last} />.
-                </>
-              )}
-              {space.loose_bytes > 0 && (
-                <>
-                  {" "}
-                  {formatBytes(space.loose_bytes)} of old database copies lie beside the database.
-                </>
-              )}
-            </p>
-            {!space.compaction_pending && space.reclaimable_bytes > 0 && (
-              <Tip
-                name="About compaction"
-                persist
-                tip={
-                  <>
-                    Gives back about {formatBytes(space.reclaimable_bytes)}. The next start takes
-                    longer while the file is rewritten. A safety copy of about{" "}
-                    {formatBytes(Math.max(space.db_bytes - space.reclaimable_bytes, 0))} stays in
-                    backups/ until the next compaction.
-                  </>
-                }
-              />
-            )}
-          </div>
-          {!space.compaction_pending && (
-            <div className="sy-space-compact">
-              <ConfirmButton
-                label="Compact on next start"
-                confirmLabel="Compact when it next starts"
-                sayAs={`Rewrite the database on the next start to give back ${formatBytes(space.reclaimable_bytes)}`}
-                variant="ghost"
-                disabled={stageCompaction.isPending}
-                unavailable={space.reclaimable_bytes === 0}
-                describedBy={space.reclaimable_bytes === 0 ? "space-compact-note" : undefined}
-                onConfirm={() => stageCompaction.mutate()}
-              />
-              {space.reclaimable_bytes === 0 && (
-                <span className="sy-space-notes" id="space-compact-note">
+        <SettingsCard>
+          <Facts
+            items={[
+              {
+                label: "Database",
+                value: formatBytes(space.db_bytes),
+                detail: `${formatBytes(space.wal_bytes)} write-ahead log`,
+              },
+              sizeFact("Backups", space.backups_bytes),
+              sizeFact("Files", space.files_bytes),
+              sizeFact("Logs", space.logs_bytes),
+            ]}
+          />
+          <Rows label="Space">
+            <Row>
+              <div className="sy-prefrow">
+                <div className="sy-space-meter">
+                  <Meter
+                    label="Reclaimable"
+                    value={space.reclaimable_bytes}
+                    ceiling={space.db_bytes}
+                    tone="quantity"
+                    format={formatBytes}
+                  />
+                </div>
+                <div className="sy-prefrow-control">
+                  {!space.compaction_pending && space.reclaimable_bytes > 0 && (
+                    <Tip
+                      name="About compaction"
+                      persist
+                      tip={
+                        <>
+                          Gives back about {formatBytes(space.reclaimable_bytes)}. The next start takes
+                          longer while the file is rewritten. A safety copy of about{" "}
+                          {formatBytes(Math.max(space.db_bytes - space.reclaimable_bytes, 0))} stays in
+                          backups/ until the next compaction.
+                        </>
+                      }
+                    />
+                  )}
+                  {space.compaction_pending ? (
+                    <span className="st-value" role="status">
+                      Compaction is scheduled
+                      <Tip
+                        name="About the scheduled compaction"
+                        tip={`The ${DAEMON_NAME} rewrites the database when it next starts, and that start takes longer.`}
+                      />
+                    </span>
+                  ) : (
+                    <ConfirmButton
+                      label="Compact on next start"
+                      confirmLabel="Compact when it next starts"
+                      sayAs={`Rewrite the database on the next start to give back ${formatBytes(space.reclaimable_bytes)}`}
+                      variant="ghost"
+                      disabled={stageCompaction.isPending}
+                      unavailable={space.reclaimable_bytes === 0}
+                      describedBy={space.reclaimable_bytes === 0 ? "space-compact-note" : undefined}
+                      onConfirm={() => stageCompaction.mutate()}
+                    />
+                  )}
+                </div>
+              </div>
+              {!space.compaction_pending && space.reclaimable_bytes === 0 && (
+                <span className="st-quiet" id="space-compact-note">
                   Nothing to give back: the database has no free pages.
                 </span>
               )}
-            </div>
-          )}
-          </div>
-          {space.compaction_pending && (
-            <Notice tone="info" role="status">
-              Compaction is scheduled: the {DAEMON_NAME} rewrites the database when it next starts,
-              and that start takes longer.
-            </Notice>
-          )}
-          {stageCompaction.isError && <CompactionError error={stageCompaction.error} />}
-        </>
+              {stageCompaction.isError && <CompactionError error={stageCompaction.error} />}
+            </Row>
+            <SettingsRow label="Last automatic backup">
+              <span className="st-value">
+                {space.auto_backup_last === null ? "None yet" : <RelativeTime at={space.auto_backup_last} />}
+              </span>
+            </SettingsRow>
+            {space.loose_bytes > 0 && (
+              <SettingsRow label="Old database copies">
+                <span className="st-value">{formatBytes(space.loose_bytes)}</span>
+              </SettingsRow>
+            )}
+          </Rows>
+        </SettingsCard>
       )}
-    </Panel>
+    </SettingsSection>
   );
+}
+
+/** One folder's size; a folder that was not measured in time says so, never zero. */
+function sizeFact(label: string, bytes: number | null): Fact {
+  return bytes === null
+    ? { label, value: "—", detail: "not measured in time" }
+    : { label, value: formatBytes(bytes) };
 }
 
 function CompactionError({ error }: { error: unknown }) {
@@ -1420,11 +1384,10 @@ function BackupsPanel() {
   const backups = useBackups();
   const takeBackup = useTakeBackup();
   const noBackups = backups.data !== undefined && backups.data.length === 0;
-  const latest = backups.data?.map((backup) => takenAt(backup.name)).find((at) => at !== null);
   const total = backups.data?.reduce((sum, backup) => sum + backup.size_bytes, 0) ?? 0;
 
   return (
-    <Panel
+    <SettingsSection
       title="Backups"
       tip={
         noBackups ? undefined : (
@@ -1433,43 +1396,17 @@ function BackupsPanel() {
           </PanelNote>
         )
       }
+      meta={
+        backups.data === undefined || noBackups
+          ? undefined
+          : `${plural(backups.data.length, "snapshot")} · ${formatBytes(total)}`
+      }
       aside={
-        noBackups ? undefined : (
-          <Button variant="ghost" disabled={takeBackup.isPending} onClick={() => takeBackup.mutate()}>
-            {takeBackup.isPending ? "Taking a backup…" : "Take a backup now"}
-          </Button>
-        )
+        <Button variant="ghost" disabled={takeBackup.isPending} onClick={() => takeBackup.mutate()}>
+          {takeBackup.isPending ? "Taking a backup…" : "Take a backup now"}
+        </Button>
       }
     >
-      {!backups.isError && backups.data === undefined && (
-        <p className="sy-backups-summary" aria-hidden="true" style={{ display: "flex", alignItems: "center", minHeight: "1lh" }}>
-          <span className="ui-skeleton-bar" style={{ width: "14rem" }} />
-        </p>
-      )}
-      {backups.data !== undefined && backups.data.length > 0 && (
-        <p className="sy-backups-summary">
-          {plural(backups.data.length, "snapshot")} ·{" "}
-          {formatBytes(total)}
-          {latest !== undefined && (
-            <>
-              {" "}
-              · latest <RelativeTime at={latest} />
-            </>
-          )}
-        </p>
-      )}
-      {noBackups && (
-        <StateView
-          kind="empty"
-          size="inline"
-          title="No backup taken yet"
-          action={
-            <Button variant="ghost" disabled={takeBackup.isPending} onClick={() => takeBackup.mutate()}>
-              Take a backup now
-            </Button>
-          }
-        />
-      )}
       {takeBackup.isError && (
         <ErrorNote>
           the backup was not taken: the {DAEMON_NAME} refused or is not responding
@@ -1481,14 +1418,20 @@ function BackupsPanel() {
       {!backups.isError && backups.data === undefined && (
         <BackupRowsSkeleton label="Reading the backups" />
       )}
-      {backups.data !== undefined && backups.data.length > 0 && (
-        <Rows label="Backups">
-          {backups.data.map((backup) => (
-            <BackupRow key={backup.name} backup={backup} />
-          ))}
-        </Rows>
+      {backups.data !== undefined && (
+        <SettingsCard>
+          {noBackups ? (
+            <p className="st-card-note st-quiet">No backup taken yet</p>
+          ) : (
+            <Rows label="Backups">
+              {backups.data.map((backup) => (
+                <BackupRow key={backup.name} backup={backup} />
+              ))}
+            </Rows>
+          )}
+        </SettingsCard>
       )}
-    </Panel>
+    </SettingsSection>
   );
 }
 
@@ -1497,25 +1440,24 @@ function BackupRow({ backup }: { backup: BackupInfo }) {
   const at = takenAt(backup.name);
 
   return (
-    <Row dense className="sy-backup-row">
-      <span className="sy-backup-when">
-        {at === null ? "—" : <RelativeTime at={at} />}
-      </span>
-      {/* The file name, faint: it is what the daemon calls it, and the date in front of it
-          is the same fact made readable. Clipped, with the whole of it as the tooltip. */}
-      <span className="sy-backup-name" title={backup.name}>
-        {backup.kind === "auto" && <span className="sy-backup-kind">automatic · </span>}
-        {backup.name}
-      </span>
+    <Row className="sy-backup-row">
+      <div className="sy-backup-what">
+        <span className="sy-backup-when">
+          {at === null ? "—" : <RelativeTime at={at} />}
+          {backup.kind === "auto" && <span className="sy-backup-kind">automatic</span>}
+        </span>
+        {/* What the daemon calls it, faint: the line above is the same fact made readable. */}
+        <span className="sy-backup-name" title={backup.name}>
+          <span>{backup.name}</span>
+          <span> · migration {backup.migration_version === null ? "unknown" : backup.migration_version}</span>
+        </span>
+      </div>
       <span className="sy-backup-meta">{formatBytes(backup.size_bytes)}</span>
-      <span className="sy-backup-meta">
-        migration {backup.migration_version === null ? "unknown" : backup.migration_version}
-      </span>
       <div className="sy-backup-action">
         <ConfirmButton
           label="Stage a restore"
           confirmLabel="Restore on next start"
-          variant="ghost"
+          variant="quiet"
           disabled={stageRestore.isPending}
           onConfirm={() => stageRestore.mutate(backup.name)}
         />
@@ -1568,11 +1510,14 @@ function PiiObservations() {
   const pii = usePiiTally();
 
   return (
-    <Panel title="PII observations">
+    <SettingsSection title="PII observations">
       {pii.isError && pii.data === undefined && <SystemListError error={pii.error} what="the PII tally" />}
       {!pii.isError && pii.data === undefined && <PiiTableSkeleton label="Reading the PII tally" />}
-      {pii.data !== undefined && pii.data.length === 0 && <Quiet says="nothing recorded." />}
+      {pii.data !== undefined && pii.data.length === 0 && (
+        <SettingsCard><p className="st-card-note st-quiet">Nothing recorded</p></SettingsCard>
+      )}
       {pii.data !== undefined && pii.data.length > 0 && (
+        <SettingsCard>
         <Table label="PII observations">
           <thead>
             <tr>
@@ -1587,8 +1532,9 @@ function PiiObservations() {
             ))}
           </tbody>
         </Table>
+        </SettingsCard>
       )}
-    </Panel>
+    </SettingsSection>
   );
 }
 
@@ -1616,12 +1562,8 @@ const TOKEN_LEVEL_HINT: Record<ApiTokenLevel, string> = {
 function TokensView() {
   return (
     <>
-      {/* Side by side when there is room: each is a short form over a short list, and stacked at
-          the page's full width they were mostly empty row. */}
-      <div className="sy-health-pair sy-access-pair">
-        <TokensPanel />
-        <RemoteDevices />
-      </div>
+      <TokensPanel />
+      <RemoteDevices />
     </>
   );
 }
@@ -1665,10 +1607,10 @@ function TokensPanel() {
   }
 
   return (
-    <Panel
+    <SettingsSection
       title="API tokens"
       tip={
-        <span id="sy-token-hint">
+        <span id="sy-token-hint" className="st-tip-slot">
           <Tip
             name="About token names and levels"
             persist
@@ -1685,6 +1627,7 @@ function TokensPanel() {
         />
       )}
 
+      <SettingsCard>
       {/* One line: name, level, mint. Enter in the name box mints, the way a one-field form
           is expected to. */}
       <form
@@ -1694,35 +1637,34 @@ function TokensPanel() {
           if (!mintToken.isPending) handleMint();
         }}
       >
-        <div className="sy-mint-name">
-          <Field label="Name">
-            <input
-              type="text"
-              placeholder="e.g. ci-runner"
-              maxLength={64}
-              aria-describedby="sy-token-hint"
-              value={name}
-              onChange={(event) => {
-                setName(event.target.value);
-                setAdminAsked(false);
-              }}
-            />
-          </Field>
-        </div>
-        <div className="sy-mint-level">
-          <span className="sy-mint-label" aria-hidden="true">
-            Level
-          </span>
-          <Segmented
-            label="Level"
-            value={level}
-            options={TOKEN_LEVELS.map((candidate) => ({ value: candidate, label: candidate }))}
-            onChange={(next) => {
-              setLevel(next);
+        <Field label="Name">
+          <input
+            type="text"
+            placeholder="e.g. ci-runner"
+            maxLength={64}
+            aria-describedby="sy-token-hint"
+            value={name}
+            onChange={(event) => {
+              setName(event.target.value);
               setAdminAsked(false);
             }}
           />
-        </div>
+        </Field>
+        <Field label="Level">
+          <Select
+            value={level}
+            onChange={(event) => {
+              setLevel(event.target.value as ApiTokenLevel);
+              setAdminAsked(false);
+            }}
+          >
+            {TOKEN_LEVELS.map((candidate) => (
+              <option key={candidate} value={candidate}>
+                {levelName(candidate)}
+              </option>
+            ))}
+          </Select>
+        </Field>
         <Button
           type="submit"
           variant="ghost"
@@ -1732,21 +1674,23 @@ function TokensPanel() {
         </Button>
       </form>
       {adminAsked && (
+        <div className="st-card-note">
         <Notice tone="pending" role="status">
           An admin token can do everything this machine can, including the budget and the kill
           switch. Press the button again to mint it, or pick another level.
         </Notice>
+        </div>
       )}
-      {mintToken.isError && <MintError error={mintToken.error} />}
+      {mintToken.isError && <div className="st-card-note"><MintError error={mintToken.error} /></div>}
 
       {tokens.isError && tokens.data === undefined && (
-        <SystemListError error={tokens.error} what="the API tokens" />
+        <div className="st-card-note"><SystemListError error={tokens.error} what="the API tokens" /></div>
       )}
       {!tokens.isError && tokens.data === undefined && (
         <TokenRowsSkeleton label="Reading the tokens" count={4} />
       )}
       {tokens.data !== undefined && tokens.data.length === 0 && (
-        <Quiet says="no token has been minted." />
+        <p className="st-card-note st-quiet">No token minted</p>
       )}
       {tokens.data !== undefined && tokens.data.length > 0 && (
         <div className="sy-list-scroll" tabIndex={0}>
@@ -1757,7 +1701,8 @@ function TokensPanel() {
           </Rows>
         </div>
       )}
-    </Panel>
+      </SettingsCard>
+    </SettingsSection>
   );
 }
 
@@ -1784,13 +1729,11 @@ function TokenRow({ token }: { token: ApiTokenSummary }) {
   const revokeToken = useRevokeToken();
 
   return (
-    <Row dense className="sy-token-row">
+    <Row className="sy-token-row">
       <span className="sy-token-name" title={token.name}>
         {token.name}
       </span>
-      <span>
-        <Badge tone="info" className="sy-level-badge" title={token.level}>{levelWord(token.level)}</Badge>
-      </span>
+      <span className="sy-token-meta">{levelName(token.level)}</span>
       <span className="sy-token-meta">
         minted <RelativeTime at={token.created_at} />
       </span>
@@ -1835,34 +1778,27 @@ function RevokeError({ error }: { error: unknown }) {
 /* ------------------------------------------------------------------- config -- */
 
 /**
- * The pillars Email, Voice and Calendar beside the channels: their state badges come from the daemon's
+ * The pillars Email, Voice and Calendar beside the channels: their states come from the daemon's
  * parsed, running view (`armed` is computed there and stays read-only), and the values are the machine
  * settings document, edited in place. A saved change applies when the daemon restarts.
  */
 const RUNNING_CONFIGS: ChannelConfigEntry[] = [
-  {
-    id: "email",
-    label: "Email",
-    badge: <EmailStateBadge />,
-    headerBadge: <EmailHeaderBadges />,
-    detail: <EmailConfigDetail />,
-    aside: <RestartTip />,
-  },
-  { id: "voice", label: "Voice", badge: <VoiceStateBadge />, detail: <VoiceConfigDetail />, aside: <RestartTip /> },
-  // Calendar has no state badge of its own: the header shows the name and the about mark only.
-  { id: "calendar", label: "Calendar", detail: <CalendarConfigDetail />, aside: <RestartTip /> },
+  { id: "email", label: "Email", mark: <EmailMark />, detail: <EmailConfigDetail /> },
+  { id: "voice", label: "Voice", mark: <VoiceMark />, detail: <VoiceConfigDetail /> },
+  { id: "calendar", label: "Calendar", detail: <CalendarConfigDetail /> },
 ];
 
-/** Beside each config title: what a saved change waits for. */
-function RestartTip() {
-  return <Tip name="When changes apply" tip="Applies when the daemon restarts." />;
+/** The list's reading of the mailbox: only what keeps it from working, and nothing until it is read. */
+function EmailMark() {
+  const email = useEmailConfig();
+  if (email.data === undefined || email.data.armed) return null;
+  return <span className="st-nav-mark">{email.data.enabled ? "Unarmed" : "Disabled"}</span>;
 }
 
-/** The list row's reading of the mailbox: armed beats enabled, and nothing is drawn until it is read. */
-function EmailStateBadge() {
-  const email = useEmailConfig();
-  if (email.data === undefined) return null;
-  return <StateBadge domain="setting" state={email.data.armed ? "armed" : email.data.enabled ? "enabled" : "disabled"} />;
+function VoiceMark() {
+  const voice = useVoiceConfig();
+  if (voice.data === undefined || voice.data.armed) return null;
+  return <span className="st-nav-mark">Unarmed</span>;
 }
 
 /** The header's two mailbox badges: `enabled` and `armed` are separate facts (see `EmailConfigDetail`). */
@@ -1878,28 +1814,37 @@ function EmailHeaderBadges() {
 }
 
 /**
- * The body of a running configuration inside the shared `ChannelDetail` frame (the frame, with the
- * state badges and the about mark, is drawn by `ChannelsView`): the editable
- * machine document as rows in cards. The form is the only place the values are edited: the header's
- * badges come from the daemon's parsed reading (`armed` is computed there), the fields from the file on
- * disk, which is what a save writes.
+ * A running configuration: its machine document, drawn as in System > Machine. The form is the only
+ * place the values are edited: the badges come from the daemon's parsed reading, the fields from the
+ * file on disk, which is what a save writes.
  */
 function ConfigDetail({
   name,
+  title,
+  state,
   notice,
   groups,
 }: {
   name: string;
+  title: string;
+  state?: ReactNode;
   /** A read error or a standing note, above the form. */
   notice?: ReactNode;
-  /** How the document's fields split into cards (`SettingsGroup`). */
   groups: readonly SettingsGroup[];
 }) {
   return (
-    <>
-      {notice}
-      <SettingsForm scope="machine" name={name} layout="rows" groups={groups} />
-    </>
+    <section className="st-document">
+      <SettingsForm
+        scope="machine"
+        name={name}
+        layout="list"
+        heading={title}
+        state={state}
+        note={notice}
+        groups={groups}
+        takesEffect="restart"
+      />
+    </section>
   );
 }
 
@@ -1920,28 +1865,39 @@ function EmailConfigDetail() {
   return (
     <ConfigDetail
       name="email"
+      title="Email"
+      state={<EmailHeaderBadges />}
       notice={
         config === undefined && email.isError ? (
           <SystemListError error={email.error} what="the e-mail configuration" />
         ) : (
-          <>
-            {config?.local_triage_disabled != null && (
-              <p className="sy-note">local triage disabled: {config.local_triage_disabled}</p>
-            )}
-            {sync != null && (
-              <p className="sy-note" title="Where the fetcher has read up to in the named mailbox">
-                sync position: UID validity {sync.uidvalidity}, last UID {sync.last_uid}
-              </p>
-            )}
-          </>
+          config?.local_triage_disabled != null && (
+            <Callout tone="pending">Local triage disabled: {config.local_triage_disabled}</Callout>
+          )
         )
       }
       groups={[
         {
           title: "Account",
           fields: ["host", "username", "mailbox", "sent_mailbox"],
-          // The password is not part of the document: it is one more row of this card.
-          extra: own.map((secret) => <SecretControl key={secret.key} secret={secret} compact />),
+          // Not part of the document: the password, and how far the fetcher has read.
+          extra: (
+            <>
+              {own.map((secret) => (
+                <SecretControl key={secret.key} secret={secret} compact />
+              ))}
+              {sync != null && (
+                <SettingsRow
+                  label="Sync position"
+                  tip={<Tip name="About the sync position" tip="Where the fetcher has read up to in the named mailbox." />}
+                >
+                  <span className="st-value">
+                    UID {sync.last_uid} · validity {sync.uidvalidity}
+                  </span>
+                </SettingsRow>
+              )}
+            </>
+          ),
         },
         {
           title: "Behaviour",
@@ -1964,6 +1920,8 @@ function VoiceConfigDetail() {
   return (
     <ConfigDetail
       name="voice"
+      title="Voice"
+      state={<VoiceStateBadge />}
       notice={
         config === undefined && voice.isError ? (
           <SystemListError error={voice.error} what="the voice configuration" />
@@ -1984,6 +1942,7 @@ function CalendarConfigDetail() {
   return (
     <ConfigDetail
       name="calendar"
+      title="Calendar"
       notice={
         calendar.isError && config === undefined ? (
           <SystemListError error={calendar.error} what="the calendar configuration" />
@@ -2063,17 +2022,17 @@ function SystemListError({ error, what }: { error: unknown; what: string }) {
 /** One ruled row of the loaded Limits form: a label bar and a control bar on its tracks. */
 function LimitsSkeletonRow() {
   return (
-    <Row dense className="sy-limit-row sy-skel-row">
+    <Row className="sy-limit-row sy-skel-row">
       <span className="ui-skeleton-bar sy-skel-label" />
       <span className="ui-skeleton-bar sy-skel-control" />
     </Row>
   );
 }
 
-/** A Limits panel with its real title and bars in the row slots, while its data is read. */
+/** A Limits section with its real title and bars in the row slots, while its data is read. */
 function LimitsSkeletonPanel({ title, rows }: { title: string; rows: number }) {
   return (
-    <Panel title={title}>
+    <SettingsSection title={title}>
       <div aria-hidden="true">
         <Rows label={title}>
           {Array.from({ length: rows }, (_, index) => (
@@ -2081,17 +2040,16 @@ function LimitsSkeletonPanel({ title, rows }: { title: string; rows: number }) {
           ))}
         </Rows>
       </div>
-    </Panel>
+    </SettingsSection>
   );
 }
 
-/** Spend limits and Run costs, while the budget is read. */
+/** Spend limits, while the budget is read. */
 function LimitsSkeletonSpend() {
   return (
     <>
       <span className="sr-only" role="status">Reading the budget</span>
-      <LimitsSkeletonPanel title="Spend limits" rows={3} />
-      <LimitsSkeletonPanel title="Run costs" rows={3} />
+      <LimitsSkeletonPanel title="Spend limits" rows={6} />
     </>
   );
 }

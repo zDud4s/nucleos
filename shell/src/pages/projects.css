@@ -566,9 +566,7 @@
 
 .pj-field-label {
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 
 /* Its own background, always. `base.css` resets only `font` and `color` on a

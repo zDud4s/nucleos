@@ -159,6 +159,7 @@ export { Checkbox, Radio, type CheckboxProps, type RadioProps } from "./Checkbox
 export { Callout, type CalloutProps } from "./Callout";
 export { ClampedText, type ClampedTextProps } from "./ClampedText";
 export { Drawer, type DrawerProps } from "./Drawer";
+export { Facts, SaveActions, SettingsCard, SettingsRow, SettingsSection, type Fact, type SaveActionsProps, type SettingsSectionProps } from "./Settings";
 export { SheetButton, type SheetButtonProps } from "./SheetButton";
 /**
  * A table and its two cells in one module — the exception to one primitive per file `Rows.tsx`

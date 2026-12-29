@@ -1,11 +1,11 @@
-import { useState, type ReactNode } from "react";
+import { Fragment, useId, useState, type ReactNode } from "react";
 import { ChannelCard } from "../channels/ChannelCard";
-import { ChannelDetail } from "../channels/ChannelDetail";
-import { useChannels, type RoutingState } from "../data/channels";
+import { useChannels, type ChannelState, type RoutingState } from "../data/channels";
 import { isApiRefusal } from "../data/client";
 import { DAEMON_NAME } from "../copy";
-import { Badge, ErrorNote, Panel, Quiet, RefusalNote, Row, Rows, Skeleton, StateBadge, Tip } from "../ui";
-import "./channels.css";
+import { ErrorNote, Quiet, RefusalNote, Skeleton, Tip } from "../ui";
+import { SlideMark } from "../ui/SlideMark";
+import "./settings.css";
 
 /** One sentence per routing problem; `ok` has none, so nothing is drawn for it. */
 const ROUTING: Record<Exclude<RoutingState, "ok">, string> = {
@@ -16,43 +16,50 @@ const ROUTING: Record<Exclude<RoutingState, "ok">, string> = {
 
 /**
  * A running configuration listed beside the channels (Email, Voice, Calendar): the page that owns
- * the readout hands over its row's badge and its detail, so this view never reads them itself.
+ * the readout hands over its row's mark and its detail, so this view never reads them itself.
  */
 export interface ChannelConfigEntry {
   id: string;
   label: string;
-  /** What the row shows after the name: a state badge, or nothing. */
-  badge?: ReactNode;
-  /** The state badges in the detail's header; the row's `badge` when omitted. */
-  headerBadge?: ReactNode;
-  /** The detail's body (tiles and cards), drawn inside the shared `ChannelDetail` frame. */
+  /** What the row shows after the name, when something keeps it from working. */
+  mark?: ReactNode;
   detail: ReactNode;
-  /** Drawn in the detail's header after the state, e.g. a `Tip`. */
-  aside?: ReactNode;
 }
 
 /** One selectable line of the list, whichever kind of entry it stands for. */
 interface ListEntry {
   id: string;
   label: string;
-  badge: ReactNode;
-  primary: boolean;
+  mark: ReactNode;
 }
 
+/** The row's word: a state that is not the normal one, else whether it is the primary. */
+function channelMark(state: ChannelState, primary: boolean): ReactNode {
+  if (state !== "online") {
+    return <span className="st-nav-mark st-nav-mark-missing">{STATE_WORD[state]}</span>;
+  }
+  return primary ? <span className="st-nav-mark">Primary</span> : null;
+}
+
+const STATE_WORD: Record<Exclude<ChannelState, "online">, string> = {
+  not_configured: "Not set up",
+  starting: "Starting",
+  offline: "Offline",
+  incompatible: "Incompatible",
+};
+
 /**
- * System > Channels: a list of every channel and running configuration on the left, the selected
- * one's detail on the right. The routing warning sits behind a tip beside the list's heading.
+ * System > Channels: a strip of every channel and running configuration, and the selected one's detail
+ * under it. The routing warning sits behind a tip at the strip's end.
  */
 export function ChannelsView({ configs = [] }: { configs?: ChannelConfigEntry[] }) {
   const channels = useChannels();
   const [picked, setPicked] = useState<string | null>(null);
+  const markId = useId();
 
   if (!channels.isError && !channels.data) {
     return (
-      <div className="ch-page">
-        {/* The list and the detail of the first channel, at their loaded heights. */}
-        <Skeleton label="Reading the channels" variant="cards" gridClassName="ch-layout" heights={["14rem", "30rem"]} />
-      </div>
+      <Skeleton label="Reading the channels" lines={10} />
     );
   }
 
@@ -75,64 +82,50 @@ export function ChannelsView({ configs = [] }: { configs?: ChannelConfigEntry[] 
     ...list.map((channel) => ({
       id: channel.id,
       label: channel.label,
-      badge: <StateBadge domain="channel" state={channel.state} />,
-      primary: channel.id === primary,
+      mark: channelMark(channel.state, channel.id === primary),
     })),
-    ...configs.map((config) => ({ id: config.id, label: config.label, badge: config.badge, primary: false })),
+    ...configs.map((config) => ({ id: config.id, label: config.label, mark: config.mark })),
   ];
   if (entries.length === 0) return note ?? <Quiet says="no channel adapters are built into this daemon" />;
 
   // The choice survives a refetch; a choice that no longer exists falls back to the default.
-  const fallback = entries.find((entry) => entry.primary) ?? entries[0]!;
+  const fallback = entries.find((entry) => entry.id === primary) ?? entries[0]!;
   const selected = entries.find((entry) => entry.id === picked) ?? fallback;
   const channel = list.find((c) => c.id === selected.id);
   const config = configs.find((c) => c.id === selected.id);
 
+  const items = (group: readonly { id: string }[]) =>
+    entries
+      .filter((entry) => group.some((member) => member.id === entry.id))
+      .map((entry) => (
+        <li key={entry.id}>
+          <button
+            type="button"
+            className="ui-tab ch-pick"
+            aria-current={entry.id === selected.id ? "true" : undefined}
+            data-state={entry.id === selected.id ? "active" : "inactive"}
+            onClick={() => setPicked(entry.id)}
+          >
+            <span>{entry.label}</span>
+            {entry.mark}
+            {entry.id === selected.id ? <SlideMark layoutId={markId} kind="rule" /> : null}
+          </button>
+        </li>
+      ));
+
   return (
-    <div className="ch-page">
+    <>
+      <nav className="ui-tab-list ch-strip" aria-label="Channel list">
+        {list.length > 0 && <ul aria-label="Messaging">{items(list)}</ul>}
+        {configs.length > 0 && <ul aria-label="Inputs">{items(configs)}</ul>}
+        {routing.state !== "ok" ? <Tip name="Routing problem" persist tip={ROUTING[routing.state]} /> : null}
+      </nav>
       {note}
-      <div className="ch-layout">
-        <Panel
-          title="Channels"
-          tip={
-            routing.state !== "ok" ? <Tip name="Routing problem" persist tip={ROUTING[routing.state]} /> : undefined
-          }
-        >
-          <Rows label="Channel list">
-            {entries.map((entry) => {
-              const current = entry.id === selected.id;
-              return (
-                <Row key={entry.id} dense current={current}>
-                  <button
-                    type="button"
-                    className="ch-pick"
-                    aria-current={current ? "true" : undefined}
-                    onClick={() => setPicked(entry.id)}
-                  >
-                    <span className="ch-pick-name">{entry.label}</span>
-                    {entry.badge}
-                    {entry.primary ? <Badge tone="info">primary</Badge> : null}
-                  </button>
-                </Row>
-              );
-            })}
-          </Rows>
-        </Panel>
-        <div className="ch-detail">
-          {channel !== undefined ? (
-            <ChannelCard key={channel.id} channel={channel} primary={primary} />
-          ) : config !== undefined ? (
-            <ChannelDetail
-              key={config.id}
-              title={config.label}
-              state={config.headerBadge ?? config.badge}
-              about={config.aside}
-            >
-              {config.detail}
-            </ChannelDetail>
-          ) : null}
-        </div>
-      </div>
-    </div>
+      {channel !== undefined ? (
+        <ChannelCard key={channel.id} channel={channel} primary={primary} />
+      ) : config !== undefined ? (
+        <Fragment key={config.id}>{config.detail}</Fragment>
+      ) : null}
+    </>
   );
 }

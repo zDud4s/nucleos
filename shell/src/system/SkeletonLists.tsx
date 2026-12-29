@@ -12,9 +12,6 @@ const bar = (width: string, style?: CSSProperties) => (
   <span className="ui-skeleton-bar" style={{ width, ...style }} />
 );
 
-/** A control's height (a ghost or danger `Button`), so a row is as tall as one with its button. */
-const BUTTON_HEIGHT = "2rem";
-
 function Shell({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div role="status" aria-busy="true">
@@ -24,20 +21,19 @@ function Shell({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-/** The backups list: when | file name | size | migration | restore, `count` rows. */
+/** The backups list: when over its file name | size | restore, `count` rows. */
 export function BackupRowsSkeleton({ label, count = 5 }: { label: string; count?: number }) {
   return (
     <Shell label={label}>
       <Rows label={label}>
         {Array.from({ length: count }, (_, i) => (
-          <Row key={i} dense className="sy-backup-row">
-            <span className="sy-backup-when">{bar("3.25rem")}</span>
-            <span className="sy-backup-name">{bar("70%")}</span>
-            <span className="sy-backup-meta" style={{ justifySelf: "end" }}>
-              {bar("3rem")}
-            </span>
-            <span className="sy-backup-meta">{bar("5.5rem")}</span>
-            <div className="sy-backup-action">{bar("9.5rem", { height: BUTTON_HEIGHT, borderRadius: "var(--radius-md)" })}</div>
+          <Row key={i} className="sy-backup-row">
+            <div className="sy-backup-what">
+              <span className="sy-backup-when">{bar("3.25rem")}</span>
+              <span className="sy-backup-name">{bar("60%")}</span>
+            </div>
+            <span className="sy-backup-meta">{bar("3rem")}</span>
+            <div className="sy-backup-action">{bar("6.5rem", { height: "1rem" })}</div>
           </Row>
         ))}
       </Rows>
@@ -52,13 +48,11 @@ export function TokenRowsSkeleton({ label, count = 3 }: { label: string; count?:
       <div className="sy-list-scroll">
         <Rows label={label}>
           {Array.from({ length: count }, (_, i) => (
-            <Row key={i} dense className="sy-token-row">
+            <Row key={i} className="sy-token-row">
               <span className="sy-token-name">{bar("40%")}</span>
-              <span>{bar("4rem")}</span>
+              <span className="sy-token-meta">{bar("4rem")}</span>
               <span className="sy-token-meta">{bar("6rem")}</span>
-              <div className="sy-token-action">
-                {bar("6.5rem", { height: BUTTON_HEIGHT, borderRadius: "var(--radius-md)" })}
-              </div>
+              <div className="sy-token-action">{bar("3.5rem", { height: "1rem" })}</div>
             </Row>
           ))}
         </Rows>

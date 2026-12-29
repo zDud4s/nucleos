@@ -184,12 +184,10 @@
   vertical-align: middle;
 }
 
-/* The row header is the department's name, not a column title: undo the head's small caps. */
+/* The row header is the department's name, not a column title. */
 .teams-table-scroller .ui-table .teams-row-name {
   font-size: var(--text-sm);
   font-weight: 400;
-  letter-spacing: normal;
-  text-transform: none;
   white-space: normal;
   color: var(--text);
 }
@@ -781,16 +779,12 @@
   gap: var(--space-1);
   min-width: 0;
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 
 .teams-label {
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 
 .teams-input,
@@ -1449,8 +1443,6 @@
 .teams-drift-field {
   flex: none;
   width: 8rem;
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
   color: var(--text-muted);
 }
 
@@ -2182,7 +2174,6 @@
 .teams-row-state .ui-badge {
   box-sizing: border-box;
   width: 100%;
-  justify-content: center;
   overflow: hidden;
   text-overflow: ellipsis;
 }

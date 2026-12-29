@@ -921,9 +921,7 @@
 .fi-sort-button {
   padding: 0;
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
-  color: var(--text-faint);
+  color: var(--text-muted);
   cursor: pointer;
 }
 

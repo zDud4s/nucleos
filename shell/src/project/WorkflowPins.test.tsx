@@ -77,7 +77,7 @@ describe("the pins document on the Workflows screen", () => {
 
     const panel = within(await screen.findByRole("region", { name: "Workflow pins" }));
     expect(await panel.findByText("Takes effect straight away.")).toBeTruthy();
-    expect(panel.getByRole("button", { name: "Save" })).toBeTruthy();
+    expect(panel.queryByRole("button", { name: "Save" })).toBeNull();
   });
 
   it("writes the pins to the project's document with the version it read", async () => {

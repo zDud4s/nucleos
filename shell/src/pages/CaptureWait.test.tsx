@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { ApiRefusal } from "../data/client";
-import { CaptureWait } from "./CaptureWait";
+import { CaptureWait, DistillerSources } from "./CaptureWait";
 import { renderWithQuery } from "../test/harness";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -82,7 +82,7 @@ describe("DistillerSources", () => {
 
   it("the source switches default on and post only the changed field", async () => {
     answer({ chat: true, calendar: true });
-    renderWithQuery(<CaptureWait />);
+    renderWithQuery(<DistillerSources />);
 
     const chat = (await screen.findByRole("switch", { name: "Ingest: Conversations" })) as HTMLInputElement;
     const calendar = screen.getByRole("switch", { name: "Ingest: Calendar" }) as HTMLInputElement;
@@ -100,7 +100,7 @@ describe("DistillerSources", () => {
 
   it("the ingest button posts all or one project and shows the counts", async () => {
     answer({ chat: true, calendar: true });
-    renderWithQuery(<CaptureWait />);
+    renderWithQuery(<DistillerSources />);
 
     const button = await screen.findByRole("button", { name: "Ingest past conversations" });
     fireEvent.click(button);
@@ -125,7 +125,7 @@ describe("DistillerSources", () => {
 
   it("the ingest button is disabled while conversations are off", async () => {
     answer({ chat: false, calendar: true });
-    renderWithQuery(<CaptureWait />);
+    renderWithQuery(<DistillerSources />);
 
     expect(await screen.findByText("Turn conversations on to ingest them")).toBeTruthy();
     const button = screen.getByRole("button", { name: "Ingest past conversations" }) as HTMLButtonElement;

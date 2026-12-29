@@ -1,7 +1,8 @@
-import { Panel, Quiet, Rows, Skeleton, Switch, Tip } from "../ui";
+import { Quiet, Rows, SettingsSection, Skeleton, Switch, Tip } from "../ui";
 import { PrefRow } from "./PrefRow";
 import { useHiddenProviders } from "../app/notch-providers";
 import { useQuota } from "../data/quota";
+import { fieldLabel } from "../settings/schema";
 
 /**
  * Which subscriptions the quota notch draws, one switch each, beside the quota brake.
@@ -20,7 +21,7 @@ export function NotchProviders() {
   const names = [...reported, ...hidden.filter((name) => !reported.includes(name))];
 
   return (
-    <Panel
+    <SettingsSection
       title="Quota notch"
       tip={
         <Tip
@@ -38,9 +39,9 @@ export function NotchProviders() {
       ) : (
         <Rows label="Subscriptions">
           {names.map((name) => (
-            <PrefRow key={name} label={`Show ${name}`}>
+            <PrefRow key={name} label={fieldLabel(name)}>
               <Switch
-                label={`Show ${name}`}
+                label={fieldLabel(name)}
                 labelHidden
                 checked={!hidden.includes(name)}
                 onChange={(next) => setShown(name, next)}
@@ -49,6 +50,6 @@ export function NotchProviders() {
           ))}
         </Rows>
       )}
-    </Panel>
+    </SettingsSection>
   );
 }

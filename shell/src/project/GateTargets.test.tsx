@@ -73,7 +73,7 @@ describe("GateTargets", () => {
     expect(screen.getAllByText("Not set").length).toBe(TARGETS.length);
     expect(pressed("core", "Local")).toBe("false");
     expect(pressed("core", "CI only")).toBe("false");
-    expect((screen.getByRole("button", { name: "Save targets" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: "Save targets" })).toBeNull();
   });
 
   it("choosing places and saving PUTs the whole autopilot document with gate_targets at the version read", async () => {

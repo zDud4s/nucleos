@@ -46,7 +46,7 @@ export function AreaPrinciples() {
         />
       </PrefRow>
       <PrefRow label="Exam">
-        <span title={current.study ? undefined : "Turn on Study first"}>
+        <span className="inline-flex" title={current.study ? undefined : "Turn on Study first"}>
           <Switch
             label="Exam"
             labelHidden

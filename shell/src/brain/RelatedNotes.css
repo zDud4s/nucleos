@@ -27,6 +27,7 @@
 }
 
 .related-notes-text .ui-button-quiet {
+  margin-inline-start: calc(-1 * var(--space-2));
   text-align: left;
 }
 

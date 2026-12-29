@@ -16,9 +16,7 @@ const feedControlHeight = "--feed-control-h";
 describe("two layout facts a stylesheet owns", () => {
   it("every control in the feed filter bar is one height, declared once", () => {
     expect(feed.match(new RegExp(`${feedControlHeight}:`, "g")) ?? []).toHaveLength(1);
-    expect(feed).toContain(
-      `${feedControlHeight}: calc(var(--text-sm) * var(--leading-normal) + 2 * var(--space-2) + 2px)`,
-    );
+    expect(feed).toContain(`${feedControlHeight}: var(--hit-min);`);
     for (const control of [/\.feed-filter input\s*\{([^}]*)\}/, /\.feed-filter \.ui-select\s*\{([^}]*)\}/]) {
       expect(body(feed, control)).toMatch(new RegExp(`height:\\s*var\\(${feedControlHeight}\\)`));
     }

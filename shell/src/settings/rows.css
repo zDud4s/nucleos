@@ -1,11 +1,4 @@
-/* SettingsForm `layout="rows"`: compact label-left, control-right rows inside the channel detail's cards.
-   The same shape as the Limits page's `.sy-limit-row`. Tokens only. */
-.set-rows {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  min-width: 0;
-}
+/* SettingsForm `layout="list"`: label left, control right, one field a row. Tokens only. */
 .set-row {
   display: flex;
   flex-direction: column;
@@ -27,39 +20,19 @@
   white-space: nowrap;
   font-size: var(--text-sm);
   font-weight: var(--weight-regular);
-  letter-spacing: normal;
-  text-transform: none;
   color: var(--text);
 }
 .set-row .ui-field input,
 .set-row .ui-field textarea,
-.set-row .ui-field select,
 .set-row .ui-field .ui-select {
   grid-column: 2;
   box-sizing: border-box;
   min-width: 0;
   width: 100%;
-  padding: var(--space-1) var(--space-2);
 }
 .set-row .ui-field input[type="number"] { text-align: right; font-variant-numeric: tabular-nums; }
 .set-row .ui-field .ui-field-helper { grid-column: 3; justify-self: end; }
 .set-row-switch > div { justify-content: space-between; }
-
-/* The cards as two stacks balanced by height: cards keep their own height and share the top edge.
-   One stack under two minimum widths (about 40rem). */
-.set-cols {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(20rem, 100%), 1fr));
-  gap: var(--space-4);
-  align-items: start;
-  min-width: 0;
-}
-.set-col {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-4);
-  min-width: 0;
-}
 
 /* A string array: the label with its Add on one line, the items as small wrapping inputs under it. */
 .set-array-head {
@@ -96,17 +69,206 @@
 .set-chip-remove:hover { color: var(--text); }
 .set-chip-remove:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 
-/* The e-mail password sits in its card as one more row: the name and state left, the box and buttons right. */
-.set-rows .sy-secret {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: center;
-  column-gap: var(--space-3);
-  margin: 0;
-  padding: 0;
-  border-top: none;
+/* -- `layout="list"`: the settings page -------------------------------------- */
+
+/* One column of titled groups, each a card of ruled rows, under a header that stays in reach. */
+.set-doc,
+.set-groups {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
-.set-rows .sy-secret > .sy-secret-head { grid-column: 1; flex-wrap: nowrap; }
-.set-rows .sy-secret .sy-secret-key { font-family: inherit; overflow-wrap: normal; white-space: nowrap; }
-.set-rows .sy-secret > .sy-setting-controls { grid-column: 2; margin-top: 0; justify-content: flex-end; flex-wrap: nowrap; gap: var(--space-2); }
-.set-rows .sy-secret .sy-secret-input { flex: 1 1 6rem; max-width: 13rem; }.set-rows .sy-secret > :not(.sy-secret-head):not(.sy-setting-controls) { grid-column: 1 / -1; }
+.set-doc { gap: var(--space-5); }
+.set-groups { gap: var(--space-6); }
+
+.set-doc-head {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-sticky);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+  margin-top: calc(-1 * var(--space-2));
+  padding-block: var(--space-2);
+  background: var(--bg);
+}
+.set-doc-name { display: flex; align-items: center; gap: var(--space-1); min-height: var(--hit-min); }
+.set-doc-name h2 { margin: 0; font-size: var(--text-lg); font-weight: var(--weight-semibold); }
+.set-doc-state { margin-left: var(--space-2); font-size: var(--text-xs); color: var(--text-muted); }
+.set-doc-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.set-doc-actions .ui-button { min-height: var(--hit-min); }
+.set-doc-actions > .sy-meta:not(:empty) { margin-right: var(--space-1); }
+
+.set-group { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
+.set-group-title { display: flex; align-items: center; gap: var(--space-1); min-height: 1.25rem; }
+.set-group-title h3 { margin: 0; font-size: var(--text-base); font-weight: var(--weight-semibold); }
+
+.set-list {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+.set-list > * {
+  min-height: 3.25rem;
+  padding: var(--space-2) var(--space-4);
+  justify-content: center;
+}
+.set-list > * + * { border-top: 1px solid var(--border-row); }
+
+/* Label, its about mark right after it, the control against the right edge. */
+.set-list .set-row .ui-field,
+.set-list .set-adder .ui-field {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: var(--space-1);
+}
+.set-list .ui-field-label { flex: 0 1 auto; order: 1; }
+.set-list .ui-field .ui-field-helper { flex: none; order: 2; }
+.set-list .ui-field input,
+.set-list .ui-field .ui-select {
+  order: 3;
+  flex: 0 1 17rem;
+  height: var(--hit-min);
+  min-width: 0;
+  margin-left: auto;
+  padding-block: 0;
+}
+.set-list .ui-field input[type="number"] { flex-basis: 6rem; text-align: right; font-variant-numeric: tabular-nums; }
+.set-list .set-row-long .ui-field { flex-wrap: wrap; row-gap: var(--space-2); }
+.set-list .set-row-long { padding-block: var(--space-3); }
+.set-list .ui-field textarea {
+  order: 3;
+  flex: 1 0 100%;
+  padding: var(--space-2) var(--space-3);
+  line-height: var(--leading-normal);
+  resize: vertical;
+}
+.set-row-name { display: inline-flex; align-items: center; gap: var(--space-1); font-size: var(--text-sm); }
+.set-list .set-row-switch > div:first-child { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
+
+/* Lists of words: each one a single box holding its text and its remove mark. */
+.set-list .set-array { gap: var(--space-2); }
+.set-list .set-array-head { gap: var(--space-1); }
+.set-list .set-chips { gap: var(--space-2); padding-bottom: var(--space-1); }
+.set-list .set-chip {
+  gap: 0;
+  height: 1.75rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+}
+.set-list .set-chip:focus-within { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.set-list .set-chip-input {
+  padding: 0 0 0 var(--space-2);
+  border: none;
+  background: none;
+  color: var(--text);
+  outline: none;
+  field-sizing: content;
+}
+.set-list .set-chip-remove { display: grid; place-items: center; width: 1.5rem; height: 100%; padding: 0; }
+
+/* One entry of a map or of a list of objects, ending in its remove mark. */
+.set-entry { display: flex; align-items: center; gap: var(--space-2); }
+.set-entry > .grow { min-width: 0; }
+.set-list .set-entry-remove { display: grid; flex: none; place-items: center; width: 1.75rem; height: 1.75rem; padding: 0; border-radius: var(--radius-md); }
+.set-list .set-entry-remove:hover { background: var(--surface-raised); }
+.set-list .set-entry:has(> .grow > .set-array) { align-items: flex-start; }
+.set-list .set-adder { display: flex; align-items: center; justify-content: flex-start; gap: var(--space-2); }
+.set-list .set-adder > input {
+  flex: 0 1 17rem;
+  height: var(--hit-min);
+  min-width: 0;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border-field);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--font-body);
+  font-size: var(--text-sm);
+}
+.set-list .set-adder > input::placeholder { color: var(--text-muted); }
+.set-list .set-adder > input:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+/* Add is a text button: its own padding would set it in from the row's edge. */
+.set-list .set-adder > button:first-child { margin-left: calc(-1 * var(--space-1)); }
+.set-list .set-array-head > button { margin-right: calc(-1 * var(--space-1)); }
+.set-list textarea.font-mono { font-family: var(--font-mono); }
+
+/* A group inside a group: one row that opens onto its fields, indented under its name. */
+.set-list .set-nested { padding-block: 0; }
+.set-nested-head { display: flex; align-items: center; gap: var(--space-1); min-height: 3.25rem; }
+.set-nested-head > .set-entry-remove { margin-left: auto; }
+.set-nested-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  min-height: var(--hit-min);
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text);
+  font-family: var(--font-body);
+  font-size: var(--text-sm);
+  text-align: left;
+  cursor: pointer;
+}
+.set-nested-toggle > svg { flex: none; color: var(--text-muted); transition: transform var(--dur-quick) var(--ease); }
+.set-nested-toggle[aria-expanded="true"] > svg { transform: rotate(90deg); }
+.set-nested-toggle:hover > svg { color: var(--text); }
+.set-nested-toggle:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.set-nested-body { padding: 0 0 var(--space-2) calc(14px + var(--space-2)); }
+.set-nested-body > * { display: flex; flex-direction: column; justify-content: center; min-height: 2.75rem; padding-block: var(--space-1); }
+.set-nested-body > .set-entry, .set-nested-body > .set-adder { flex-direction: row; justify-content: flex-start; }
+.set-nested-body > * + * { border-top: 1px solid var(--border-row); }
+
+/* A credential as one more row. */
+.set-list > .sy-secret {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  align-content: center;
+  gap: 0 var(--space-3);
+  margin: 0;
+  padding: var(--space-2) var(--space-4);
+  border-top: 1px solid var(--border-row);
+}
+.set-list > .sy-secret:first-child { border-top: none; }
+.set-list .sy-secret .sy-secret-head { gap: var(--space-1); }
+.set-list .sy-secret .sy-secret-key { font-family: inherit; }
+.set-list .sy-secret .sy-setting-controls { flex-wrap: nowrap; gap: var(--space-2); margin: 0; }
+.set-list .sy-secret .sy-secret-input {
+  flex: 0 1 13rem;
+  height: var(--hit-min);
+  padding-block: 0;
+  border-color: var(--border-field);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  font-family: var(--font-body);
+}
+.set-list .sy-secret .ui-button { min-height: var(--hit-min); }
+.set-list .sy-secret > :not(.sy-secret-head):not(.sy-setting-controls) { grid-column: 1 / -1; }
+.set-list .sy-secret > p { margin: 0; }
+
+/* A credential's state in a row: plain words after its name, amber only when something is owed. */
+.sy-secret-state { margin-left: var(--space-1); font-size: var(--text-xs); color: var(--text-muted); }
+.sy-secret-state-missing { color: var(--tone-pending-fg); }
+
+/* The figure sits against the box's edge: the arrows keep an empty gutter there otherwise. */
+.set-list input[type="number"] { appearance: textfield; }
+.set-list input[type="number"]::-webkit-inner-spin-button,
+.set-list input[type="number"]::-webkit-outer-spin-button { margin: 0; appearance: none; }
+
+@media (max-width: 40rem) {
+  .set-list .set-row:not(.set-row-switch) .ui-field:not(:has(input[type="number"])) { flex-wrap: wrap; row-gap: var(--space-2); }
+  .set-list .ui-field input:not([type="number"]),
+  .set-list .ui-field .ui-select { flex-basis: 100%; }
+  .set-list .sy-secret { grid-template-columns: minmax(0, 1fr); row-gap: var(--space-2); }
+  .set-list .sy-secret .sy-setting-controls { flex-wrap: wrap; }
+}

@@ -1,4 +1,4 @@
-import { Panel, Rows, Segmented, Tip } from "../ui";
+import { Rows, Segmented, SettingsSection, Tip } from "../ui";
 import { PrefRow } from "./PrefRow";
 import { useTheme, type ThemeChoice } from "../app/theme";
 
@@ -12,7 +12,7 @@ const OPTIONS: { value: ThemeChoice; label: string }[] = [
 export function AppearanceSettings() {
   const [theme, setTheme] = useTheme();
   return (
-    <Panel
+    <SettingsSection
       title="Appearance"
       tip={
         <Tip
@@ -26,6 +26,6 @@ export function AppearanceSettings() {
           <Segmented label="Theme" value={theme} options={OPTIONS} onChange={setTheme} />
         </PrefRow>
       </Rows>
-    </Panel>
+    </SettingsSection>
   );
 }

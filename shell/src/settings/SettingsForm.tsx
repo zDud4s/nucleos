@@ -1,6 +1,4 @@
-import { useCallback, useContext, useEffect, useState, type KeyboardEvent, type ReactNode } from "react";
-import { createPortal } from "react-dom";
-import { ActionsSlot } from "../channels/ChannelDetail";
+import { useCallback, useEffect, useState, type KeyboardEvent, type ReactNode } from "react";
 import { DAEMON_NAME } from "../copy";
 import { ApiRefusal } from "../data/client";
 import {
@@ -11,7 +9,7 @@ import {
   type SettingDoc,
   type WriteFailure,
 } from "../data/settings";
-import { Button, ErrorNote, Field, RefusalNote, Skeleton, Tip } from "../ui";
+import { Button, ErrorNote, Field, RefusalNote, SaveActions, Skeleton, Tip } from "../ui";
 import { FieldNode, type FieldLayout, type SettingsGroup } from "./FieldNode";
 import { SettingHistory } from "./SettingHistory";
 import { hasField, type SchemaNode } from "./schema";
@@ -26,13 +24,19 @@ export interface SettingsFormProps {
   /** JSON pointers (`"/gate_targets"`) of fields another editor owns; not drawn, but kept in the body. */
   hide?: readonly string[];
   /**
-   * `"stack"` (default) draws each field as a label over a full-width input. `"rows"` draws compact rows,
-   * label left and control right, in a grid of titled cards: see `SettingsGroup` for how fields split.
-   * In rows the schema's description moves behind an about mark by the controls.
+   * `"stack"` (default) draws each field as a label over a full-width input. `"list"` is one column of
+   * titled groups (see `SettingsGroup`) of label-left, control-right rows, under a header of its own
+   * (see `heading`).
    */
   layout?: FieldLayout;
-  /** Rows layout only: the cards. Without it a long root is split into two halves. */
+  /** List layout only: the titled groups the fields split into. */
   groups?: readonly SettingsGroup[];
+  /** List layout only: the document's title, drawn in one header with its buttons. */
+  heading?: string;
+  /** List layout only: what stands beside the title, e.g. a state badge. */
+  state?: ReactNode;
+  /** List layout only: a notice between the header and the fields. */
+  note?: ReactNode;
 }
 
 type Mode = "form" | "raw";
@@ -119,7 +123,7 @@ function noticeWords(notice: Notice | null, phrase: string | null): string | nul
  * document its draft started from, and the newer version waits until the save that would have clobbered
  * it answers 409.
  */
-export function SettingsForm({ scope, name, takesEffect, onDirty, hide, layout = "stack", groups }: SettingsFormProps) {
+export function SettingsForm({ scope, name, takesEffect, onDirty, hide, layout = "stack", groups, heading, state, note }: SettingsFormProps) {
   const doc = useSettingDoc(scope, name);
   const write = useWriteSetting(scope, name);
   const rollback = useRollbackSetting(scope, name);
@@ -143,27 +147,58 @@ export function SettingsForm({ scope, name, takesEffect, onDirty, hide, layout =
   };
 
   const shown = held ?? doc.data;
+  const title = heading ?? name;
 
   if (shown === undefined) {
-    if (doc.isPending) return <Skeleton label={`Reading ${name}`} lines={3} />;
+    // The title is drawn whatever the read did, so a failed document still says which one it is.
+    const framed = (body: ReactNode) =>
+      layout === "list" ? (
+        <div className="set-doc">
+          <DocumentHeader title={title} about={state} />
+          {note}
+          {body}
+        </div>
+      ) : (
+        <>{body}</>
+      );
+    if (doc.isPending) return framed(<Skeleton label={`Reading ${name}`} lines={layout === "list" ? 6 : 3} />);
     if (doc.error instanceof ApiRefusal) {
       if (doc.error.status === 422) {
-        return <ErrorNote>This document does not read: {doc.error.detail}</ErrorNote>;
+        return framed(<ErrorNote>This document does not read: {doc.error.detail}</ErrorNote>);
       }
-      return <RefusalNote refusal={doc.error} />;
+      return framed(<RefusalNote refusal={doc.error} />);
     }
-    return (
+    return framed(
       <ErrorNote onRetry={() => void doc.refetch()}>
         the {DAEMON_NAME} is not responding: nothing is known about this document
-      </ErrorNote>
+      </ErrorNote>,
     );
   }
 
   const blockedBecause =
-    held !== null ? "Save or revert your edit first" : write.isPending || rollback.isPending ? "Writing…" : null;
+    held !== null ? "Save or discard your edit first" : write.isPending || rollback.isPending ? "Writing…" : null;
+
+  const historyPanel = historyOpen && (
+    <SettingHistory
+      scope={scope}
+      name={name}
+      current={shown.version}
+      blockedBecause={blockedBecause}
+      onRestore={(target) => {
+        setNotice(null);
+        rollback.mutate(
+          { target, current: shown.version },
+          {
+            onSuccess: () => setNotice({ kind: "restored", target }),
+            onError: (error) => setNotice({ kind: "failed", failure: restoreFailure(error) }),
+          },
+        );
+      }}
+    />
+  );
 
   return (
-    <div className="flex flex-col gap-3">
+    <div className={layout === "list" ? "set-doc" : "flex flex-col gap-3"}>
       <Editor
         key={shown.version}
         doc={shown}
@@ -174,6 +209,17 @@ export function SettingsForm({ scope, name, takesEffect, onDirty, hide, layout =
         hide={hide}
         layout={layout}
         groups={groups}
+        title={title}
+        state={state}
+        /* The list layout opens the history under the header, beside the button that opened it. */
+        lead={
+          layout === "list" ? (
+            <>
+              {note}
+              {historyPanel}
+            </>
+          ) : null
+        }
         history={
           <Button variant="ghost" aria-expanded={historyOpen} onClick={() => setHistoryOpen((open) => !open)}>
             History
@@ -197,24 +243,20 @@ export function SettingsForm({ scope, name, takesEffect, onDirty, hide, layout =
           );
         }}
       />
-      {historyOpen && (
-        <SettingHistory
-          scope={scope}
-          name={name}
-          current={shown.version}
-          blockedBecause={blockedBecause}
-          onRestore={(target) => {
-            setNotice(null);
-            rollback.mutate(
-              { target, current: shown.version },
-              {
-                onSuccess: () => setNotice({ kind: "restored", target }),
-                onError: (error) => setNotice({ kind: "failed", failure: restoreFailure(error) }),
-              },
-            );
-          }}
-        />
-      )}
+      {layout === "list" ? null : historyPanel}
+    </div>
+  );
+}
+
+/** The list layout's header: the document's name on the left, whatever acts on it on the right. */
+function DocumentHeader({ title, about, children }: { title: string; about?: ReactNode; children?: ReactNode }) {
+  return (
+    <div className="set-doc-head">
+      <div className="set-doc-name">
+        <h2>{title}</h2>
+        {about}
+      </div>
+      {children}
     </div>
   );
 }
@@ -228,6 +270,11 @@ interface EditorProps {
   hide?: readonly string[];
   layout: FieldLayout;
   groups?: readonly SettingsGroup[];
+  title: string;
+  /** What stands beside the title. */
+  state: ReactNode;
+  /** Drawn between the header and the fields; list layout only. */
+  lead: ReactNode;
   /** The History toggle, drawn among the form's buttons. */
   history: ReactNode;
   saving: boolean;
@@ -246,6 +293,9 @@ function Editor({
   hide,
   layout,
   groups,
+  title,
+  state,
+  lead,
   history,
   saving,
   busy,
@@ -298,7 +348,7 @@ function Editor({
     }
   };
 
-  const revert = () => {
+  const discard = () => {
     setValue(initial);
     setRawText(pretty(initial));
     setRawProblem(false);
@@ -312,37 +362,63 @@ function Editor({
     }
   };
 
-  // Inside a `ChannelDetail` the buttons move up to its header; anywhere else they stay under the form.
-  const slot = useContext(ActionsSlot);
+  const saveActions = <SaveActions dirty={dirty} saving={saving} blocked={busy} onSave={save} onDiscard={discard} />;
+
   const controls = (
     <div className="sy-setting-controls">
-      <Button disabled={!dirty || busy} onClick={save}>
-        {saving ? "Saving…" : "Save"}
-      </Button>
-      {dirty && !saving && (
-        <Button variant="ghost" onClick={revert}>
-          Revert
-        </Button>
-      )}
       <Button variant="ghost" aria-pressed={mode === "raw"} onClick={toggleMode}>
         {mode === "raw" ? "Form" : "Raw JSON"}
       </Button>
       {history}
-      {dirty && !saving && <span className="sy-meta">unsaved changes</span>}
-      {layout === "rows" && doc.schema.description !== undefined ? (
-        <Tip name="About this document" persist tip={doc.schema.description} />
-      ) : null}
       <span className="sy-meta" role="status">
         {noticeWords(notice, phrase)}
       </span>
+      {saveActions}
     </div>
   );
 
+  const failed = failure !== null && !onField ? <ErrorNote>{failureWords(failure)}</ErrorNote> : null;
+
+  const header = (
+    <DocumentHeader
+      title={title}
+      about={
+        <>
+          {doc.schema.description === undefined && phrase === null ? null : (
+            <Tip
+              name="About this document"
+              persist
+              tip={[doc.schema.description, phrase === null ? null : `Takes effect ${phrase}.`].filter(Boolean).join(" ")}
+            />
+          )}
+          {doc.version === 0 && (
+            <span className="set-doc-state" title="Never written: these are the defaults">
+              Defaults
+            </span>
+          )}
+          {state}
+        </>
+      }
+    >
+      <div className="set-doc-actions">
+        <span className="sy-meta" role="status">
+          {noticeWords(notice, phrase)}
+        </span>
+        {history}
+        <Button variant="ghost" aria-pressed={mode === "raw"} onClick={toggleMode}>
+          {mode === "raw" ? "Form" : "Raw JSON"}
+        </Button>
+        {saveActions}
+      </div>
+    </DocumentHeader>
+  );
+
   return (
-    <div className="flex flex-col gap-3" onKeyDown={onKeyDown}>
-      {doc.schema.description !== undefined && layout !== "rows" && <p className="sy-note">{doc.schema.description}</p>}
-      {doc.version === 0 && <p className="sy-meta">Never written: these are the defaults.</p>}
-      {phrase !== null && <p className="sy-meta">Takes effect {phrase}.</p>}
+    <div className={layout === "list" ? "set-doc" : "flex flex-col gap-3"} onKeyDown={onKeyDown}>
+      {layout === "list" ? <>{header}{failed}{lead}</> : null}
+      {doc.schema.description !== undefined && layout === "stack" && <p className="sy-note">{doc.schema.description}</p>}
+      {layout !== "list" && doc.version === 0 && <p className="sy-meta">Never written: these are the defaults.</p>}
+      {layout !== "list" && phrase !== null && <p className="sy-meta">Takes effect {phrase}.</p>}
 
       {mode === "form" ? (
         <FieldNode
@@ -384,9 +460,12 @@ function Editor({
         </p>
       )}
 
-      {slot !== null ? createPortal(controls, slot) : controls}
-
-      {failure !== null && !onField && <ErrorNote>{failureWords(failure)}</ErrorNote>}
+      {layout === "list" ? null : (
+        <>
+          {controls}
+          {failed}
+        </>
+      )}
     </div>
   );
 }

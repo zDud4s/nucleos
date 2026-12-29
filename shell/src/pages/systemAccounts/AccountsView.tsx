@@ -13,7 +13,7 @@ import {
 import { isApiRefusal } from "../../data/client";
 import { resetsIn } from "../../chats/AccountChip";
 import { percentText } from "../../lib/format";
-import { Button, ErrorNote, Field, PlayerCard, ProviderMark, RefusalNote, Select, Skeleton, StateView, Tip } from "../../ui";
+import { Button, ErrorNote, Field, ProviderMark, RefusalNote, Row, Rows, Select, SettingsCard, SettingsRow, SettingsSection, Skeleton, StateView, Tip } from "../../ui";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -21,6 +21,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "../../ui/vendor/dropdown-menu";
+import { plural } from "../../lib/plural";
 import { AddAccountDialog } from "./AddAccount";
 import { engineName } from "./engines";
 import "./accounts.css";
@@ -35,24 +36,24 @@ export function defaultOptions(accounts: PoolAccount[]): { value: string; label:
   ];
 }
 
-/** One usage window as a gauge: its name over a bar. The figure itself is a stat of the card. */
-function Meter({ account, name }: { account: PoolAccount; name: string }) {
+/** One usage window: a gauge and its figure. */
+function Meter({ account, name, label }: { account: PoolAccount; name: string; label: string }) {
   const window = windowOf(account, name);
   const fraction = window?.used_fraction ?? null;
   return (
-    <div className="ac-meter" title={window?.resets_at ? `Resets ${window.resets_at}` : undefined}>
-      <span className="ac-meter-name">{name}</span>
-      <div
-        className={`ac-bar-track${window?.stale ? " ac-stale" : ""}`}
+    <span className="ac-meter ui-gauge-quantity" data-label={label} title={window?.resets_at ? `Resets ${window.resets_at}` : undefined}>
+      <span
+        className={`ui-gauge-track${window?.stale ? " ac-stale" : ""}`}
         role="progressbar"
         aria-label={`${account.label} ${name} usage`}
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={fraction === null ? undefined : Math.round(fraction * 100)}
       >
-        <div className="ac-bar-fill" style={{ width: `${Math.min(100, Math.round((fraction ?? 0) * 100))}%` }} />
-      </div>
-    </div>
+        <span className="ui-gauge-fill" style={{ width: `${Math.min(100, Math.round((fraction ?? 0) * 100))}%` }} />
+      </span>
+      <span className="ac-figure">{percentText(fraction)}</span>
+    </span>
   );
 }
 
@@ -65,10 +66,8 @@ export function readingText(account: PoolAccount, now: number = Date.now()): str
   return `${usage.source}, ${minutes < 1 ? "just now" : minutes < 60 ? `${minutes} min ago` : `${Math.round(minutes / 60)} h ago`}`;
 }
 
-const STATE_TONE = { active: "active", paused: "pending", needs_login: "danger" } as const;
-const STATE_TEXT = { active: "Active", paused: "Paused", needs_login: "Needs login" } as const;
-
-function AccountCard({ account, onLogin }: { account: PoolAccount; onLogin: (view: LoginView) => void }) {
+/** One account: its name, what is used of each window, and its menu. A state shows only when it is not active. */
+function AccountRow({ account, onLogin }: { account: PoolAccount; onLogin: (view: LoginView) => void }) {
   const { rename, pause, resume, remove, logout, setToken } = useAccountActions();
   const relogin = useReloginAccount();
   const [confirmLogout, setConfirmLogout] = useState(false);
@@ -133,33 +132,40 @@ function AccountCard({ account, onLogin }: { account: PoolAccount; onLogin: (vie
   );
 
   return (
-    <PlayerCard
-      as="article"
-      className="ac-card"
-      aria-label={`${account.label} account`}
-      tone={STATE_TONE[account.state]}
-      provider={account.engine}
-      figure={{ value: percentText(five), unit: "5h used" }}
-      art={<ProviderMark provider={account.engine} size={44} tone="brand" />}
-      corner={menu}
-      name={renaming === null ? <span className="ac-card-label">{account.label}</span> : <span aria-hidden="true">&nbsp;</span>}
-      sub={<span className="ac-engine-tag">{engineName(account.engine)}</span>}
-      stats={[
-        { label: "7 days", title: "Share of the seven-day window used", value: percentText(seven) },
-        { label: "Resets in", title: "Time until the five-hour window resets", value: reset ?? "—" },
-        { label: "Live sessions", title: "Live sessions on this account", value: account.live_sessions },
-        { label: "State", value: STATE_TEXT[account.state] },
-      ]}
-      foot={
-        account.state === "needs_login" ? (
-          <Button variant="primary" onClick={signIn} disabled={relogin.isPending}>
-            {isToken ? "Replace token" : "Sign in"}
-          </Button>
+    <Row className="ac-row">
+      <span className="ac-name">
+        <ProviderMark provider={account.engine} size={18} tone="brand" />
+        <span className="ac-label">{account.label}</span>
+        <span className="ac-engine-name">{engineName(account.engine)}</span>
+        {account.state === "needs_login" ? (
+          <>
+            <span className="ac-state ac-state-danger">Needs login</span>
+            <Button onClick={signIn} disabled={relogin.isPending}>{isToken ? "Replace token" : "Sign in"}</Button>
+          </>
         ) : account.state === "paused" ? (
-          <Button variant="primary" onClick={() => resume.mutate(account.id, { onError: fail })}>Resume</Button>
-        ) : undefined
-      }
-    >
+          <>
+            <span className="ac-state">Paused</span>
+            <Button onClick={() => resume.mutate(account.id, { onError: fail })}>Resume</Button>
+          </>
+        ) : null}
+      </span>
+      {measured ? (
+        <>
+          <Meter account={account} name="5h" label="5 hours" />
+          <Meter account={account} name="7d" label="7 days" />
+          <span className="ac-figure" data-label="Resets in">{reset ?? "—"}</span>
+        </>
+      ) : (
+        <span className="ac-unmeasured">No usage reading yet</span>
+      )}
+      <span className="ac-figure" data-label="Live">
+        <span aria-hidden="true">{account.live_sessions}</span>
+        {account.live_sessions > 0 ? (
+          <span className="sr-only">{plural(account.live_sessions, "live session")}</span>
+        ) : null}
+      </span>
+      <span className="ac-tools">{menu}</span>
+
       {renaming !== null ? (
         <form
           className="ac-rename"
@@ -198,21 +204,6 @@ function AccountCard({ account, onLogin }: { account: PoolAccount; onLogin: (vie
         </form>
       ) : null}
 
-      {measured ? (
-        <div className="ac-meters">
-          <Meter account={account} name="5h" />
-          <Meter account={account} name="7d" />
-        </div>
-      ) : (
-        <p className="ac-muted">No usage reading yet</p>
-      )}
-
-      {account.live_sessions > 0 ? (
-        <p className="sr-only">
-          {account.live_sessions} live session{account.live_sessions === 1 ? "" : "s"}
-        </p>
-      ) : null}
-
       {error !== null ? <div role="alert" className="ac-error">{error}</div> : null}
       {confirm !== null ? (
         <div role="alert" className="ac-confirm">
@@ -233,18 +224,17 @@ function AccountCard({ account, onLogin }: { account: PoolAccount; onLogin: (vie
           <Button onClick={() => setConfirmLogout(false)}>Keep</Button>
         </div>
       ) : null}
-    </PlayerCard>
+    </Row>
   );
 }
 
-/** Accounts grouped by engine, in the order each engine first appears. */
-function groupByEngine(accounts: PoolAccount[]): [string, PoolAccount[]][] {
-  const groups = new Map<string, PoolAccount[]>();
-  for (const account of accounts) groups.set(account.engine, [...(groups.get(account.engine) ?? []), account]);
-  return [...groups.entries()];
+/** The accounts with each engine's together, in the order each engine first appears. */
+function byEngine(accounts: PoolAccount[]): PoolAccount[] {
+  const engines = [...new Set(accounts.map((account) => account.engine))];
+  return engines.flatMap((engine) => accounts.filter((account) => account.engine === engine));
 }
 
-/** System > Accounts: the pool's default, its accounts as cards, and the way to add one. */
+/** System > Accounts: the pool's default, its accounts as rows, and the way to add one. */
 export function AccountsView() {
   const accounts = useAccounts();
   const chosen = useAccountDefault();
@@ -260,54 +250,56 @@ export function AccountsView() {
       </ErrorNote>
     );
   }
-  if (!accounts.data) return <Skeleton label="Reading the accounts" variant="cards" count={2} />;
+  if (!accounts.data) return <Skeleton label="Reading the accounts" variant="row" count={3} />;
 
   const list = accounts.data;
   const options = defaultOptions(list);
   const current = chosen.data ?? "auto";
 
   return (
-    <div className="ac-page">
-      <div className="ac-toolbar">
-        <div className="ac-default">
-          <span className="ac-default-label">
-            <span className="ui-field-label" aria-hidden="true">Default account</span>
-            <Tip name="About the default account" persist tip="Used when a chat's account chip is on Auto." />
-          </span>
-          <Field label="Default account" labelHidden>
-            <Select
-              value={options.some((o) => o.value === current) ? current : "auto"}
-              onChange={(event) => setDefault.mutate(event.target.value)}
-            >
-              {options.map((o) => (
-                <option key={o.value} value={o.value}>{o.label}</option>
+    <>
+      <SettingsSection
+        title="Accounts"
+        aside={<Button variant="primary" onClick={() => setAdding(true)}>Add account</Button>}
+      >
+        <SettingsCard>
+          {list.length === 0 ? (
+            <StateView kind="empty" size="inline" title="No accounts yet" />
+          ) : (
+            <Rows label="Accounts">
+              <Row className="ac-row ac-head">
+                <span>Account</span>
+                <span>5 hours</span>
+                <span>7 days</span>
+                <span className="ac-figure">Resets in</span>
+                <span className="ac-figure">Live</span>
+                <span />
+              </Row>
+              {byEngine(list).map((account) => (
+                <AccountRow key={account.id} account={account} onLogin={setLogin} />
               ))}
-            </Select>
-          </Field>
-        </div>
-        <Button variant="primary" onClick={() => setAdding(true)}>+ Add account</Button>
-      </div>
-      {setDefault.isError ? <div role="alert" className="ac-error">The default could not be saved.</div> : null}
-
-      {list.length === 0 ? (
-        <StateView kind="empty" size="inline" title="No accounts yet" />
-      ) : (
-        <div className="ac-groups">
-          {groupByEngine(list).map(([engine, members]) => (
-            <section key={engine} className="ac-group" aria-label={`${engineName(engine)} accounts`}>
-              <h3 className="ac-group-head">
-                <ProviderMark provider={engine} size={16} tone="brand" />
-                <span>{engineName(engine)}</span>
-              </h3>
-              <div className="ac-grid">
-                {members.map((account) => (
-                  <AccountCard key={account.id} account={account} onLogin={setLogin} />
+            </Rows>
+          )}
+        </SettingsCard>
+        <SettingsCard>
+          <SettingsRow
+            label="Default account"
+            tip={<Tip name="About the default account" persist tip="Used when a chat's account chip is on Auto." />}
+          >
+            <Field label="Default account" labelHidden>
+              <Select
+                value={options.some((o) => o.value === current) ? current : "auto"}
+                onChange={(event) => setDefault.mutate(event.target.value)}
+              >
+                {options.map((o) => (
+                  <option key={o.value} value={o.value}>{o.label}</option>
                 ))}
-              </div>
-            </section>
-          ))}
-        </div>
-      )}
+              </Select>
+            </Field>
+          </SettingsRow>
+        </SettingsCard>
+        {setDefault.isError ? <div role="alert" className="ac-error">The default could not be saved.</div> : null}
+      </SettingsSection>
 
       <AddAccountDialog
         open={adding || login !== null}
@@ -319,6 +311,6 @@ export function AccountsView() {
           setLogin(null);
         }}
       />
-    </div>
+    </>
   );
 }

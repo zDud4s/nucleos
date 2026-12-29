@@ -1,202 +1,121 @@
 import { useCallback, useState, type ReactNode } from "react";
 import { isApiRefusal } from "../data/client";
 import { useForgetSecret, useMachineSecrets, useStoreSecret, type MachineSecret } from "../data/secrets";
-import { useSettingsIndex, type SettingIndexRow } from "../data/settings";
+import type { SettingIndexRow } from "../data/settings";
 import { SettingsForm } from "../settings/SettingsForm";
-import { Button, ConfirmButton, ErrorNote, Panel, RefusalNote, Rows, Skeleton, StateBadge, Tip } from "../ui";
+import { DOCUMENT_GROUPS, documentLabel } from "../settings/documents";
+import { Button, ConfirmButton, ErrorNote, RefusalNote, Rows, SettingsSection, Skeleton, StateBadge, Tip } from "../ui";
+import { fieldLabel } from "../settings/schema";
 import { AreaPrinciples } from "./AreaPrinciples";
 import { EngineOptIn } from "./EngineOptIn";
 import { DistillerModel } from "./DistillerModel";
-import { CaptureWait } from "./CaptureWait";
+import { CaptureWait, DistillerSources } from "./CaptureWait";
 import { CapacityNumbers } from "./CapacityNumbers";
 import { EmbeddingModel } from "./EmbeddingModel";
 import { DAEMON_NAME } from "../copy";
-import { plural } from "../lib/plural";
+import type { MachineSectionState } from "./machineSections";
 
 /**
- * This machine's settings: the documents whose author is the daemon rather than any project.
+ * This machine's settings: the pane of the section or document that is open. The list that opens them is
+ * the System page's `SettingsNav`; both read `useMachineSections`.
  *
- * Each one is drawn by `SettingsForm` from the schema the núcleo serves with it, so nothing here knows what a
- * pillar contains. What this page owns is the list: which documents exist, which has an unsaved draft, and the
- * credentials that sit beside the document they belong with.
+ * General, Brain and Agents save as they are changed. Every other entry is a document whose author is the
+ * daemon, drawn by `SettingsForm` from the schema the núcleo serves with it, so nothing here knows what a
+ * pillar contains.
  *
  * # What is fetched, and when
  *
- * The index comes first and is enough to draw the list. A document's own `GET` waits until its panel is first
- * opened, so opening this screen does not cost a request per pillar. Once opened a panel stays mounted and is only
- * hidden, so a half-written document survives a look at another one.
+ * The index is enough to draw the list. A document's own `GET` waits until it is first opened, so opening
+ * this screen does not cost a request per pillar. Once opened a section stays mounted and is only hidden,
+ * so a half-written document survives a look at another one.
  */
-export function MachineSettings({ lead, trail }: { lead?: ReactNode; trail?: ReactNode } = {}) {
-  const index = useSettingsIndex();
+export function MachineSettings({
+  general,
+  machine,
+  onDirty,
+}: {
+  /** What the General section holds: the panels the screen owns (theme, daemon, quota notch). */
+  general?: ReactNode;
+  machine: MachineSectionState;
+  /** Told when a document gains or loses an unsaved draft. */
+  onDirty: (area: string, dirty: boolean) => void;
+}) {
   const secrets = useMachineSecrets();
-  const [chosen, setChosen] = useState<string | null>(null);
-  // Every panel opened so far. The first document is open without anyone choosing it, so `choose` records the one
-  // being left as well as the one being opened.
-  const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
-  // Which documents have an unsaved draft: without this a half-written one is invisible once another is chosen.
-  const [dirtyAreas, setDirtyAreas] = useState<ReadonlySet<string>>(new Set());
-  const markDirty = useCallback((areaName: string, dirty: boolean) => {
-    setDirtyAreas((previous) => {
-      if (previous.has(areaName) === dirty) return previous;
-      const next = new Set(previous);
-      if (dirty) next.add(areaName);
-      else next.delete(areaName);
-      return next;
-    });
-  }, []);
+  const { rows, current, waiting, error } = machine;
 
-  // agy's own panel below shows the daemon's warning before anything is turned on; the generic form would enable it
-  // without that. The daemon's acknowledgement check stays as the guard for scripted writes. `area` has its own
-  // panel too: its Exam switch depends on Study, which the generic form cannot express.
-  const rows = index.data === undefined ? [] : index.data.filter((row) => row.scope === "machine" && row.name !== "agy" && row.name !== "area");
-  const area = chosen ?? rows[0]?.name ?? null;
-  const choose = (name: string) => {
-    setOpened((previous) => {
-      const next = new Set(previous);
-      if (area !== null) next.add(area);
-      next.add(name);
-      return next;
-    });
-    setChosen(name);
-  };
+  // Every section opened so far, the current one included.
+  const [opened, setOpened] = useState<ReadonlySet<string>>(new Set([current]));
+  if (!opened.has(current)) setOpened(new Set([...opened, current]));
+
+  const ownSecrets = (name: string) => (secrets.data?.secrets ?? []).filter((secret) => secret.area === name);
+
+  const pane = (id: string, children: ReactNode) =>
+    opened.has(id) ? (
+      <div key={id} className="st-pane-body" hidden={id !== current}>
+        {children}
+      </div>
+    ) : null;
 
   return (
     <>
-      {/* Two balanced columns: Brain, the tall panel, on its own; the short ones stacked beside it. `lead`
-          and `trail` are the panels the screen owns (Daemon, Quota notch), which sit around Engines. */}
-      <div className="sy-machine-grid">
-        <Panel title="Brain">
-          <Rows label="Brain settings">
-            <DistillerModel />
-            <CaptureWait />
-            <EmbeddingModel />
-          </Rows>
-        </Panel>
-        <div className="sy-machine-side">
-          {lead}
-          <Panel title="Engines">
-            <Rows label="Engines">
-              <EngineOptIn engine="agy" label="Antigravity CLI (agy)" />
-            </Rows>
-          </Panel>
-          <Panel title="Capacity">
-            <Rows label="Capacity">
-              <CapacityNumbers />
-            </Rows>
-          </Panel>
-          <Panel title="Area principles">
-            <Rows label="Area principles">
-              <AreaPrinciples />
-            </Rows>
-          </Panel>
-          {trail}
-        </div>
-      </div>
-
-      {index.isPending && <Skeleton label="Reading this machine's settings" lines={6} />}
-      {index.error != null &&
-        (isApiRefusal(index.error) ? (
-          <RefusalNote refusal={index.error} />
+      {error != null &&
+        (isApiRefusal(error) ? (
+          <RefusalNote refusal={error} />
         ) : (
           <ErrorNote>the {DAEMON_NAME} is not responding: nothing is known about this machine's settings</ErrorNote>
         ))}
-
-      {/* A list of the documents and one of them open, rather than nine forms stacked. Drawn only when
-          there is a document to list: agy is left out above, so a machine with no other document had an
-          empty list, its legend and a lone tip floating on the page. */}
-      {rows.length > 0 && (
-      <div className="sy-settings">
-        <div className="sy-settings-nav">
-        <ul className="sy-settings-list" aria-label="Settings documents">
-          {rows.map((row) => {
-            const own = (secrets.data?.secrets ?? []).filter((secret) => secret.area === row.name);
-            const current = row.name === area;
-            return (
-              <li key={row.name}>
-                <button
-                  type="button"
-                  className={current ? "sy-settings-item sy-settings-item-current" : "sy-settings-item"}
-                  aria-current={current ? "true" : undefined}
-                  aria-describedby={`marks-${row.name}`}
-                  onClick={() => choose(row.name)}
-                >
-                  <span className="sy-settings-item-name">{row.name}</span>
-                  {dirtyAreas.has(row.name) && (
-                    <span className="sy-meta sy-settings-item-dirty" aria-hidden="true">
-                      unsaved
-                    </span>
-                  )}
-                  {/* The marks are drawn for the eye; this is what a screen reader gets, as the
-                      button's description so its NAME stays the visible area. */}
-                  <span className="sr-only" id={`marks-${row.name}`}>
-                    {markSummary(row, own, dirtyAreas.has(row.name))}
-                  </span>
-                  {/* Two dots, document and credential: filled when there is one, hollow when not. */}
-                  <span className="sy-settings-item-marks" aria-hidden="true">
-                    <span
-                      className={row.present ? "sy-mark sy-mark-on" : "sy-mark"}
-                      title={row.present ? "written" : "never written"}
-                    />
-                    {own.map((secret) => (
-                      <span
-                        key={secret.key}
-                        className={secret.present === true ? "sy-mark sy-mark-key sy-mark-on" : "sy-mark sy-mark-key"}
-                        title={`${secret.key}: ${secret.present === true ? "set" : secret.present === false ? "not set" : "unknown"}`}
-                      />
-                    ))}
-                  </span>
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-        {/* The marks are aria-hidden words-in-waiting; the legend says them to the eye. */}
-        <div className="sy-settings-legend-row">
-          <span className="sy-meta">Documents</span>
-          <Tip name="About machine settings" tip="These settings belong to the daemon rather than to any project. Each is checked before anything is written: a change that would not read is refused with the daemon's own words, and what is stored is left alone." />
-          <p className="sy-meta sy-settings-legend" aria-hidden="true">
-            <span className="sy-settings-legend-item">
-              <span className="sy-mark sy-mark-on" /> written
-            </span>
-            <span className="sy-settings-legend-item">
-              <span className="sy-mark sy-mark-key sy-mark-on" /> credential set
-            </span>
-          </p>
-        </div>
-        </div>
-
-        <div className="sy-settings-detail">
-          {rows
-            .filter((row) => row.name === area || opened.has(row.name))
-            .map((row) => (
-              <div key={row.name} hidden={row.name !== area}>
-                <SettingPanel
-                  row={row}
-                  onDirty={markDirty}
-                  secrets={(secrets.data?.secrets ?? []).filter((secret) => secret.area === row.name)}
-                />
-              </div>
-            ))}
-        </div>
-      </div>
+      {pane("general", general)}
+      {pane(
+        "brain",
+        <>
+          <SettingsSection title="Models">
+            <Rows label="Models">
+              <DistillerModel />
+              <EmbeddingModel />
+            </Rows>
+          </SettingsSection>
+          <SettingsSection title="Capture questions">
+            <Rows label="Capture questions">
+              <CaptureWait />
+            </Rows>
+          </SettingsSection>
+          <SettingsSection title="Ingest">
+            <Rows label="Ingest">
+              <DistillerSources />
+            </Rows>
+          </SettingsSection>
+        </>,
+      )}
+      {pane(
+        "agents",
+        <>
+          <SettingsSection title="Engines">
+            <Rows label="Engines">
+              <EngineOptIn engine="agy" label="Antigravity CLI (agy)" />
+            </Rows>
+          </SettingsSection>
+          <SettingsSection title="Capacity">
+            <Rows label="Capacity">
+              <CapacityNumbers />
+            </Rows>
+          </SettingsSection>
+          <SettingsSection title="Area principles">
+            <Rows label="Area principles">
+              <AreaPrinciples />
+            </Rows>
+          </SettingsSection>
+        </>,
+      )}
+      {waiting ? <Skeleton label={`Reading ${documentLabel(current)}`} lines={6} /> : null}
+      {rows.map((row) =>
+        pane(row.name, <DocumentPane row={row} onDirty={onDirty} secrets={ownSecrets(row.name)} />),
       )}
     </>
   );
 }
 
-/** The document and credential marks as words, for the row's accessible description. */
-function markSummary(row: SettingIndexRow, own: MachineSecret[], unsaved: boolean): string {
-  const missing = own.filter((secret) => secret.present !== true).length;
-  const parts = [row.present ? "written" : "never written"];
-  if (own.length > 0) {
-    parts.push(missing === 0 ? "credentials set" : `${plural(missing, "credential")} not set`);
-  }
-  if (unsaved) parts.push("unsaved changes");
-  return parts.join(", ");
-}
-
 /** One document and, after it, the credentials that are the second half of the same decision. */
-function SettingPanel({
+function DocumentPane({
   row,
   secrets,
   onDirty,
@@ -209,16 +128,29 @@ function SettingPanel({
   const onFormDirty = useCallback((dirty: boolean) => onDirty(name, dirty), [onDirty, name]);
 
   return (
-    <Panel
-      title={name}
-      aside={<StateBadge domain="machine_file" state={row.present ? "configured" : "unconfigured"} />}
-    >
-      <SettingsForm scope="machine" name={name} takesEffect={row.takes_effect} onDirty={onFormDirty} />
-
-      {secrets.map((secret) => (
-        <SecretControl key={secret.key} secret={secret} />
-      ))}
-    </Panel>
+    <section className="st-document">
+      <SettingsForm
+        scope="machine"
+        name={name}
+        layout="list"
+        heading={documentLabel(name)}
+        groups={DOCUMENT_GROUPS[name]}
+        takesEffect={row.takes_effect}
+        onDirty={onFormDirty}
+      />
+      {secrets.length > 0 && (
+        <div className="set-group">
+          <div className="set-group-title">
+            <h3>Credentials</h3>
+          </div>
+          <div className="set-list">
+            {secrets.map((secret) => (
+              <SecretControl key={secret.key} secret={secret} compact />
+            ))}
+          </div>
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -244,22 +176,27 @@ export function SecretControl({ secret, compact = false }: { secret: MachineSecr
 
   // "unknown" is not the same as "not set", and acting on the two differs: one wants a
   // credential pasted, the other wants somebody to look at the store.
-  const badge = (
+  const badge = compact ? (
+    <span className={secret.present === true ? "sy-secret-state" : "sy-secret-state sy-secret-state-missing"}>
+      {secret.present === true ? "Set" : secret.present === false ? "Not set" : "Unknown"}
+    </span>
+  ) : (
     <StateBadge
       domain="credential"
       state={secret.present === true ? "set" : secret.present === false ? "unset" : "unknown"}
     />
   );
-  // Compact (a row inside a card): the key without its area prefix, capitalised, and the badge after the buttons.
-  const bare = secret.key.startsWith(`${secret.area}-`) ? secret.key.slice(secret.area.length + 1) : secret.key;
-  const shownKey = compact ? bare.charAt(0).toUpperCase() + bare.slice(1) : secret.key;
+  // Compact (a row inside a card): the key without its area prefix, as a label, and its state as plain words.
+  const prefix = `${secret.area.slice(secret.area.lastIndexOf("/") + 1)}-`;
+  const bare = (secret.key.startsWith(prefix) ? secret.key.slice(prefix.length) : secret.key).replace(/-/g, "_");
+  const shownKey = compact ? fieldLabel(bare) : secret.key;
 
   return (
     <div className={compact ? "sy-secret sy-secret-compact" : "sy-secret"}>
       <div className="sy-secret-head">
         <span className="sy-secret-key">{shownKey}</span>
         <Tip tip={secret.what} name={`About ${secret.key}`} persist />
-        {compact ? null : badge}
+        {badge}
       </div>
       <div className="sy-setting-controls">
         <input
@@ -269,7 +206,7 @@ export function SecretControl({ secret, compact = false }: { secret: MachineSecr
           autoComplete="off"
           spellCheck={false}
           value={value}
-          placeholder={secret.present === true ? "replace it" : "paste it here"}
+          placeholder={secret.present === true ? "Replace" : "Paste here"}
           onChange={(event) => {
             setValue(event.target.value);
             setOutcome(null);
@@ -292,7 +229,7 @@ export function SecretControl({ secret, compact = false }: { secret: MachineSecr
           <ConfirmButton
             // Danger: forgetting a credential destroys the only copy the núcleo holds.
             variant="danger"
-            intent="stop"
+            intent={compact ? undefined : "stop"}
             label="Forget"
             confirmLabel="Forget it"
             /* Said, not drawn: the key is on the line above, and drawn into the armed
@@ -303,7 +240,6 @@ export function SecretControl({ secret, compact = false }: { secret: MachineSecr
             }}
           />
         )}
-        {compact ? badge : null}
       </div>
       <p className="sy-meta" role="status">
         {outcome === "stored" && "stored"}

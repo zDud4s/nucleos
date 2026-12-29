@@ -1,0 +1,372 @@
+/* The settings pattern (`Settings.tsx`, DESIGN.md section 11): a titled group on the page ground, one card,
+   label-left and control-right rows. Tokens only. */
+
+/* -------------------------------------------------------------------- row -- */
+
+/* A settings list line: the label (and its tip) on the left, the control flush right at its natural
+   width, so there is no gap to read across inside a half-width card. */
+.sy-prefrow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 1.75rem;
+}
+
+.sy-prefrow-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+
+/* A label stays on one line; a long one is cut with an ellipsis rather than wrapped. */
+.sy-prefrow-label > :first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Label on the first line; the control takes the whole second line, its field growing and any
+   button staying its natural size. */
+.sy-prefrow-stacked {
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+}
+
+.sy-prefrow-stacked > .sy-prefrow-control {
+  flex-wrap: nowrap;
+  justify-content: flex-start;
+}
+
+.sy-prefrow-stacked > .sy-prefrow-control > select,
+.sy-prefrow-stacked > .sy-prefrow-control > .sy-pref-input {
+  flex: 1 1 0;
+  width: auto;
+}
+
+.sy-prefrow-stacked > .sy-prefrow-control > .ui-button {
+  flex: 0 0 auto;
+}
+
+.sy-prefrow-control {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+/* The loading bar of a row whose control has not arrived yet. */
+.sy-pref-skeleton {
+  display: block;
+  width: 8rem;
+  height: 1.5rem;
+}
+
+/* A select or text box is capped, so it never stretches across the card; a Save or action button sits beside it. */
+.sy-prefrow-control > select,
+.sy-prefrow-control > .sy-pref-input {
+  flex: 0 1 auto;
+  width: 16rem;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.sy-pref-input {
+  width: 100%;
+  height: var(--hit-min);
+  padding: 0 var(--space-3);
+  font-family: var(--font-body);
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border-field);
+  border-radius: var(--radius-md);
+}
+
+.sy-pref-input:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+
+.sy-pref-input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.sy-pref-input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.sy-setting-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  margin-top: var(--space-2);
+}
+
+/* ------------------------------------------------------------------ group -- */
+
+.st-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.st-section-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  column-gap: var(--space-3);
+  min-width: 0;
+}
+
+.st-tip-slot {
+  display: inline-flex;
+}
+
+.st-section-name {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 1.5rem;
+}
+
+.st-section-meta {
+  margin: 0;
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.st-section-aside {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-left: auto;
+}
+
+.st-section-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.st-section-title {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: var(--weight-semibold);
+}
+
+/* The group's card, at the card radius, with hairlines between the rows. */
+.st-section-body > .ui-rows {
+  border-radius: var(--radius-lg);
+  background: var(--border-row);
+}
+
+.st-section-body > .ui-rows > .ui-rows-row {
+  justify-content: center;
+  min-height: 3.25rem;
+  padding: var(--space-2) var(--space-4);
+}
+
+/* A waiting or failed read stands where the rows would: it needs the same ground. */
+.st-section-body > .ui-rows > :not(.ui-rows-row) {
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface);
+}
+
+/* Every control on the page is one height and one width. */
+.st-section .sy-prefrow-control {
+  flex-wrap: nowrap;
+}
+
+.st-section .sy-prefrow-control > select,
+.st-section .sy-prefrow-control > .sy-pref-input {
+  width: 17rem;
+}
+
+.st-section .sy-prefrow-control > .sy-pref-input[type="number"] {
+  width: 6rem;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.st-section .sy-prefrow-control > input[type="number"] {
+  appearance: textfield;
+}
+
+.st-section .sy-prefrow-control > input[type="number"]::-webkit-inner-spin-button,
+.st-section .sy-prefrow-control > input[type="number"]::-webkit-outer-spin-button {
+  margin: 0;
+  appearance: none;
+}
+
+/* A read-only figure before its control, in a column so the rows line up. */
+.st-figure {
+  min-width: 3ch;
+  margin-right: var(--space-2);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.st-section .sy-prefrow-control .sy-setting-controls {
+  flex-wrap: nowrap;
+  margin: 0;
+}
+
+.st-section .sy-prefrow-control .ui-button {
+  flex: none;
+  min-height: var(--hit-min);
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------------------- card -- */
+
+.st-card {
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.st-card > * + * {
+  border-top: 1px solid var(--border-row);
+}
+
+.st-card .ui-rows {
+  border-width: 0;
+  border-radius: 0;
+  background: var(--border-row);
+}
+
+.st-card > .ui-rows:empty {
+  display: none;
+}
+
+.st-card > * + .ui-rows {
+  border-top-width: 1px;
+  border-top-color: var(--border-row);
+}
+
+.st-card .ui-rows > .ui-rows-row {
+  justify-content: center;
+  min-height: 3.25rem;
+  padding: var(--space-2) var(--space-4);
+}
+
+/* A waiting, empty or failed part, at the rows' inset. */
+.st-card > .st-card-note {
+  padding: var(--space-3) var(--space-4);
+}
+
+.st-quiet,
+.st-value {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.st-value {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.st-section-body .ui-table :is(th, td) {
+  padding: var(--space-2) var(--space-4);
+  border-bottom-color: var(--border-row);
+}
+
+.st-section-body .ui-table tbody td {
+  height: 2.75rem;
+  vertical-align: middle;
+}
+
+.st-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(6.5rem, 1fr));
+  gap: var(--space-3) var(--space-4);
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+}
+
+.st-fact {
+  min-width: 0;
+}
+
+.st-fact dt {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  height: 1.25rem;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.st-fact dd {
+  margin: 0;
+  font-size: var(--text-lg);
+  font-weight: var(--weight-medium);
+  font-variant-numeric: tabular-nums;
+}
+
+.st-fact dd.st-fact-warn {
+  color: var(--tone-pending-fg);
+}
+
+.st-fact dd.st-fact-danger {
+  color: var(--tone-danger-fg);
+}
+
+.st-fact dd.st-fact-detail {
+  font-size: var(--text-xs);
+  font-weight: var(--weight-regular);
+  color: var(--text-muted);
+}
+
+/* The one Save of a card of fields. */
+.st-unsaved {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.st-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-4);
+}
+
+.st-foot > :first-child:not(:last-child) {
+  margin-right: auto;
+}
+
+/* ----------------------------------------------------------------- narrow -- */
+
+@media (max-width: 40rem) {
+  .st-section .sy-prefrow:has(select, .sy-pref-input:not([type="number"]), .ui-button, .ui-switch) {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-2);
+  }
+
+  .st-section .sy-prefrow:has(select, .sy-pref-input:not([type="number"]), .ui-button, .ui-switch) .sy-prefrow-control {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+}

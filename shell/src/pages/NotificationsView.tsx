@@ -22,8 +22,9 @@ import {
   useSetChannelNotifyPolicy,
   useSetNotifyPolicy,
 } from "../data/system";
-import { Button, Callout, ErrorNote, Panel, Quiet, RefusalNote, Select, Skeleton, Switch, Tip } from "../ui";
+import { Button, Callout, ErrorNote, Quiet, RefusalNote, Select, SaveActions, SettingsCard, SettingsRow, SettingsSection, Skeleton, Switch, Tip } from "../ui";
 import { DAEMON_NAME } from "../copy";
+import { ChevronRight } from "lucide-react";
 import { plural } from "../lib/plural";
 
 /**
@@ -243,7 +244,7 @@ function PolicyEditor({
   return (
     <>
       <DesktopSwitch />
-      <Panel
+      <SettingsSection
         title="Notifications"
         tip={
           <Tip
@@ -259,26 +260,22 @@ function PolicyEditor({
             }
           />
         }
-        /* Save sits in the head, where it is on screen whatever is expanded below it. */
+        /* Save sits beside the list, where it stays reachable whatever is expanded in it. */
         aside={
           <div className="sy-notify-actions">
             {/* Drawn only when the parent can act on a choice; `System` passes it. */}
             {onChannelChange && (
               <ChannelScopeSelector channel={channel} onChannelChange={onChannelChange} />
             )}
-            {dirty && <span className="sy-meta">unsaved changes</span>}
             <span className="sy-meta" role="status">
-              {saved && !dirty ? "saved" : null}
+              {saved && !dirty ? "Saved" : null}
             </span>
-            <Button
-              variant="primary"
-              onClick={() => {
-                save.mutate(draft, { onSuccess: () => setSaved(true) });
-              }}
-              disabled={!dirty || save.isPending}
-            >
-              {save.isPending ? "Saving…" : "Save"}
-            </Button>
+            <SaveActions
+              dirty={dirty}
+              saving={save.isPending}
+              onSave={() => save.mutate(draft, { onSuccess: () => setSaved(true) })}
+              onDiscard={() => setDraft(stored)}
+            />
           </div>
         }
       >
@@ -303,27 +300,33 @@ function PolicyEditor({
             <ErrorNote>the {DAEMON_NAME} is not responding: nothing was saved</ErrorNote>
           ))}
 
-        <ul className="sy-notify-families">
-          {families.map((family) => (
-            <FamilyItem
-              key={family.selector}
-              family={family}
-              onFamily={setFamily}
-              onKind={setKind}
-              source={sourceOf(family.selector, "families")}
-              sourceOfKind={(kind) => sourceOf(kind, "kinds")}
-              onReset={base ? reset : undefined}
-            />
-          ))}
-        </ul>
+        <SettingsCard>
+          <ul className="sy-notify-list">
+            {families.map((family) => (
+              <FamilyItem
+                key={family.selector}
+                family={family}
+                onFamily={setFamily}
+                onKind={setKind}
+                source={sourceOf(family.selector, "families")}
+                sourceOfKind={(kind) => sourceOf(kind, "kinds")}
+                onReset={base ? reset : undefined}
+              />
+            ))}
+          </ul>
+        </SettingsCard>
+      </SettingsSection>
 
-        {loose.length > 0 && (
-          <section aria-label="On their own" className="ui-section">
-            <div className="sy-notify-heading">
-              <h3 className="ui-section-title">On their own</h3>
-              <Tip name="About loose kinds" tip="Kinds no family prefix claims. Each is silenced on its own; there is no group switch because there is no group: the grouping here is presentation, not a rule." />
-            </div>
-            <ul className="sy-notify-kinds sy-notify-loose">
+      {loose.length > 0 && (
+        <SettingsSection
+          title="On their own"
+          label="On their own"
+          tip={
+            <Tip name="About loose kinds" tip="Kinds no family prefix claims. Each is silenced on its own; there is no group switch because there is no group: the grouping here is presentation, not a rule." />
+          }
+        >
+          <SettingsCard>
+            <ul className="sy-notify-list">
               {loose.map((row) => (
                 <KindItem
                   key={row.kind}
@@ -335,9 +338,9 @@ function PolicyEditor({
                 />
               ))}
             </ul>
-          </section>
-        )}
-      </Panel>
+          </SettingsCard>
+        </SettingsSection>
+      )}
     </>
   );
 }
@@ -380,7 +383,7 @@ function ChannelScopeSelector({
           </option>
         ))}
       </Select>
-      {channels.isError && <span className="sy-notify-scope-label">the channel list did not load</span>}
+      {channels.isError && <span className="sy-notify-scope-label">The channel list did not load</span>}
     </>
   );
 }
@@ -395,42 +398,47 @@ function ChannelScopeSelector({
 function DesktopSwitch() {
   const [on, setOn] = useDesktopNotify();
   const [browser, setBrowser] = useState(browserNotificationState);
+  const switchId = useId();
   return (
-    <Panel
-      title="Desktop notifications"
-      tip={
-        <Tip
-          name="About desktop notices"
-          tip={`Waiting approvals, conversations that answered, and the feed lines the choices below allow (the same ones your channels get).${
-            browser === "unsupported"
-              ? ""
-              : " They appear only while this tab is open. With no tab open, your channels carry the notice."
-          }`}
-        />
-      }
-    >
-      <Switch
-        label="Also show these on this computer's desktop when the window is not in front"
-        checked={on}
-        onChange={setOn}
-      />
-      {browser === "default" && (
-        // Permission is asked here, from a click, and nowhere else: a browser ignores or punishes a
-        // prompt that nobody asked for.
-        <Button onClick={() => void askBrowserNotifications().then(setBrowser)}>
-          Allow notifications in this browser
-        </Button>
-      )}
-      {browser === "denied" && (
-        <p className="sy-note">
-          Blocked in this browser
-          <Tip
-            name="About blocked notifications"
-            tip="This browser blocks notifications for this site. The prompt on screen and your channels still tell you; allow them in the browser's site settings to get these too."
-          />
-        </p>
-      )}
-    </Panel>
+    <SettingsSection title="Desktop">
+      <SettingsCard>
+        <SettingsRow
+          label={<label htmlFor={switchId}>Desktop notifications</label>}
+          tip={
+            <Tip
+              name="About desktop notices"
+              tip={`Shown on this computer when the window is not in front: waiting approvals, conversations that answered, and the feed lines the choices below allow (the same ones your channels get).${
+                browser === "unsupported"
+                  ? ""
+                  : " They appear only while this tab is open. With no tab open, your channels carry the notice."
+              }`}
+            />
+          }
+        >
+          <Switch id={switchId} label="Desktop notifications" labelHidden checked={on} onChange={setOn} />
+        </SettingsRow>
+        {browser === "default" && (
+          // Permission is asked here, from a click, and nowhere else: a browser ignores or punishes a
+          // prompt that nobody asked for.
+          <SettingsRow label="This browser">
+            <Button onClick={() => void askBrowserNotifications().then(setBrowser)}>Allow notifications</Button>
+          </SettingsRow>
+        )}
+        {browser === "denied" && (
+          <SettingsRow
+            label="This browser"
+            tip={
+              <Tip
+                name="About blocked notifications"
+                tip="This browser blocks notifications for this site. The prompt on screen and your channels still tell you; allow them in the browser's site settings to get these too."
+              />
+            }
+          >
+            <span className="st-value">Blocked</span>
+          </SettingsRow>
+        )}
+      </SettingsCard>
+    </SettingsSection>
   );
 }
 
@@ -503,41 +511,24 @@ function FamilyItem({
   onReset?: (selector: string, scope: "families" | "kinds") => void;
 }) {
   const [open, setOpen] = useState(false);
-  const card = useRef<HTMLLIElement>(null);
-  const popId = useId();
-
-  /*
-    The kinds open OVER the page, not inside the card: grown in place, one open family pushed
-    every card below it down by its whole list. So it behaves like a menu — a click anywhere
-    outside the card, or Escape, closes it.
-  */
-  useEffect(() => {
-    if (!open) return undefined;
-    function onPointer(event: PointerEvent) {
-      if (card.current !== null && !card.current.contains(event.target as Node)) setOpen(false);
-    }
-    function onKey(event: KeyboardEvent) {
-      if (event.key === "Escape") {
-        setOpen(false);
-        // The kinds unmount with the popover; without this the focus falls to the body.
-        card.current?.querySelector<HTMLButtonElement>("button[aria-expanded]")?.focus();
-      }
-    }
-    document.addEventListener("pointerdown", onPointer);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("pointerdown", onPointer);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
+  const disclose = useRef<HTMLButtonElement>(null);
+  const listId = useId();
 
   // `null` — no stored rule — draws as ON, because that is what it does.
   const on = family.rule ?? true;
   const known = NOTIFY_FAMILIES.some((f) => f.selector === family.selector);
 
   return (
-    <li ref={card} className={open ? "sy-notify-family sy-notify-family-open" : "sy-notify-family"}>
-      <div className="sy-notify-family-row">
+    <li
+      className="sy-notify-item"
+      onKeyDown={(event) => {
+        if (!open || event.key !== "Escape") return;
+        setOpen(false);
+        // The kinds unmount with the list; without this the focus falls to the body.
+        disclose.current?.focus();
+      }}
+    >
+      <div className="sy-notify-row">
         <Switch
           label={family.label ?? family.selector}
           checked={on}
@@ -546,7 +537,7 @@ function FamilyItem({
         {/* A prefix somebody stored that this build has no name for. Shown as itself rather than
             hidden: the rule is in force either way, and a rule you cannot see is one you cannot
             undo. */}
-        {!known && <span className="sy-note">unknown family</span>}
+        {!known && <span className="sy-notify-aside">Unknown family</span>}
         {source && (
           <SourceMark
             source={source}
@@ -554,19 +545,20 @@ function FamilyItem({
             onReset={onReset && (() => onReset(family.selector, "families"))}
           />
         )}
-        <span className="sy-notify-disclose">
-          <Button
-            variant="quiet"
-            aria-expanded={open}
-            aria-controls={open ? popId : undefined}
-            onClick={() => setOpen(!open)}
-          >
-            {plural(family.kinds.length, "kind")} <span aria-hidden="true">{open ? "▾" : "▸"}</span>
-          </Button>
-        </span>
+        <button
+          ref={disclose}
+          type="button"
+          className="sy-notify-disclose"
+          aria-expanded={open}
+          aria-controls={open ? listId : undefined}
+          onClick={() => setOpen(!open)}
+        >
+          {plural(family.kinds.length, "kind")}
+          <ChevronRight size={14} strokeWidth={1.5} aria-hidden="true" />
+        </button>
       </div>
       {open && family.kinds.length > 0 && (
-        <ul id={popId} className="sy-notify-kinds sy-notify-pop">
+        <ul id={listId} className="sy-notify-kinds">
           {family.kinds.map((row) => (
             <KindItem
               key={row.kind}
@@ -579,7 +571,7 @@ function FamilyItem({
         </ul>
       )}
       {open && family.kinds.length === 0 && (
-        <p id={popId} className="sy-note sy-notify-pop">
+        <p id={listId} className="sy-notify-kinds sy-notify-none">
           None in 90 days
           <Tip
             name="About this switch"
@@ -620,7 +612,7 @@ function KindItem({
       {!row.recentlySeen && (
         // Kept on screen rather than hidden. It is a rule somebody wrote; hiding
         // it would leave it silencing with nowhere to undo it.
-        <span className="sy-note">not seen in the last 90 days</span>
+        <span className="sy-notify-aside">Not seen in the last 90 days</span>
       )}
       {source && (
         <SourceMark
@@ -636,9 +628,9 @@ function KindItem({
           value={row.verdict}
           onChange={(event) => onKind(row.kind, event.target.value as KindVerdict)}
         >
-          <option value="inherit">follows its family</option>
-          <option value="always">always</option>
-          <option value="never">never</option>
+          <option value="inherit">Follows its family</option>
+          <option value="always">Always</option>
+          <option value="never">Never</option>
         </Select>
       ) : (
         // A loose kind has no family to follow, so offering "follows its family"

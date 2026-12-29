@@ -21,7 +21,7 @@ describe("NotchProviders", () => {
   it("offers one switch per reported subscription and remembers an untick", async () => {
     daemon.apiFetch.mockResolvedValue({ providers: [provider("claude"), provider("codex")], source: "sidecar", cached: false });
     const { findByLabelText } = renderWithQuery(<NotchProviders />);
-    const codex = (await findByLabelText("Show codex")) as HTMLInputElement;
+    const codex = (await findByLabelText("Codex")) as HTMLInputElement;
     expect(codex.checked).toBe(true);
 
     fireEvent.click(codex);
@@ -34,7 +34,7 @@ describe("NotchProviders", () => {
     window.localStorage.setItem("nucleos.notch-hidden", JSON.stringify(["gemini"]));
     daemon.apiFetch.mockResolvedValue({ providers: [provider("claude")], source: "sidecar", cached: false });
     const { findByLabelText } = renderWithQuery(<NotchProviders />);
-    const gemini = (await findByLabelText("Show gemini")) as HTMLInputElement;
+    const gemini = (await findByLabelText("Gemini")) as HTMLInputElement;
     expect(gemini.checked).toBe(false);
 
     fireEvent.click(gemini);

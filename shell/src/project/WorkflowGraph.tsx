@@ -332,7 +332,7 @@ function Inspector({
       <dl className="flex flex-col gap-1.5">
         {node.fields.map((field) => (
           <div key={field.name} className="flex flex-col">
-            <dt className="text-xs uppercase tracking-wide text-text-faint">{field.name}</dt>
+            <dt className="text-xs text-text-muted first-letter:uppercase">{field.name}</dt>
             <dd className="font-mono text-xs break-words text-text">{field.value}</dd>
             {field.origin === undefined ? null : (
               <dd className="font-mono text-xs text-text-faint">

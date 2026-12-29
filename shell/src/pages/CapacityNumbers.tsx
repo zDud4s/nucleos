@@ -1,6 +1,6 @@
 import { isApiRefusal } from "../data/client";
 import { useCapacity, useSetCapacityMode, type CapacityMode, type CapacityNumber } from "../data/capacity";
-import { Button, ErrorNote, RefusalNote, Row, Skeleton } from "../ui";
+import { ErrorNote, RefusalNote, Row, Segmented, Skeleton } from "../ui";
 import { PrefRow } from "./PrefRow";
 import { DAEMON_NAME } from "../copy";
 
@@ -88,28 +88,24 @@ function CapacityRow({
 
   return (
     <PrefRow label={label} tip={why} tipName={`About ${label.toLowerCase()}`}>
-      <div role="group" aria-label={`${label} mode`} className="sy-setting-controls">
-        {(["fixed", "auto"] as const).map((mode) => (
-          <Button
-            key={mode}
-            variant={number.mode === mode ? "primary" : "ghost"}
-            aria-pressed={number.mode === mode}
-            disabled={busy}
-            onClick={() => {
-              if (number.mode !== mode) onChoose(mode);
-            }}
-          >
-            {mode === "fixed" ? "Fixed" : "Auto"}
-          </Button>
-        ))}
-        <span
-          className="tabular-nums"
-          aria-label={`${label}: effective value ${number.value}`}
-          data-testid={`capacity-value-${number.key}`}
-        >
-          {number.value}
-        </span>
-      </div>
+      <span
+        className="st-figure"
+        aria-label={`${label}: effective value ${number.value}`}
+        data-testid={`capacity-value-${number.key}`}
+      >
+        {number.value}
+      </span>
+      <Segmented<CapacityMode>
+        label={`${label} mode`}
+        value={number.mode}
+        options={[
+          { value: "fixed", label: "Fixed", disabled: busy },
+          { value: "auto", label: "Auto", disabled: busy },
+        ]}
+        onChange={(mode) => {
+          if (number.mode !== mode) onChoose(mode);
+        }}
+      />
     </PrefRow>
   );
 }

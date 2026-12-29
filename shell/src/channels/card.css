@@ -10,4 +10,24 @@
 }
 /* The answer to Make primary / Clear primary drops under the buttons, full width of the control. */
 .ch-primary-note { flex: 1 1 100%; }
-.ch-cap strong { color: var(--text); font-weight: var(--weight-semibold); }
+.ui-rows-row.ch-cap {
+  display: grid;
+  grid-template-columns: minmax(7rem, 10rem) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-4);
+  font-size: var(--text-sm);
+}
+.ch-cap-name::first-letter,
+.ch-cap-text::first-letter { text-transform: uppercase; }
+.ch-cap-text { color: var(--text-muted); }
+
+/* The channel picker over the detail: the shared tab strip, its tabs in two lists. */
+.ch-strip { align-items: center; }
+.ch-strip > ul {
+  display: flex;
+  flex-wrap: inherit;
+  gap: 0 var(--space-5);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}

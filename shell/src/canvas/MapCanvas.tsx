@@ -571,7 +571,7 @@ function Traffic({
   const { uses, usedBy } = trafficFor(matrix, title);
   const row = (label: string, traffic: ReturnType<typeof trafficFor>["uses"]) => (
     <div className="flex flex-wrap items-baseline gap-1">
-      <span className="w-16 text-xs uppercase tracking-wide text-text-faint">{label}</span>
+      <span className="w-16 text-xs text-text-muted first-letter:uppercase">{label}</span>
       {traffic.length === 0 ? (
         <span className="text-xs text-text-faint">nothing</span>
       ) : (

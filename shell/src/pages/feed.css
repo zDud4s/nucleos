@@ -115,7 +115,7 @@
  */
 .feed-tools {
   /* One height for every control in the filter panel, declared once and read three times. */
-  --feed-control-h: calc(var(--text-sm) * var(--leading-normal) + 2 * var(--space-2) + 2px);
+  --feed-control-h: var(--hit-min);
   /* The window switch's own vertical padding (`.ui-switch-seg`), so the search and "More" are its height. */
   --feed-box-pad-y: 0.34rem;
   display: flex;
@@ -211,8 +211,6 @@
   gap: var(--space-1);
   font-size: var(--text-xs);
   font-weight: var(--weight-medium);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
   color: var(--text-muted);
 }
 
@@ -224,7 +222,7 @@
 .feed-filter input {
   height: var(--feed-control-h);
   min-width: 9rem;
-  padding: var(--space-2);
+  padding: 0 var(--space-3);
   /* A field's edge is `--border-field`: `--border` is a hairline between rows and vanishes round a well in light. */
   border: 1px solid var(--border-field);
   border-radius: var(--radius-md);
@@ -1054,8 +1052,6 @@
   color: var(--text-muted);
   font-size: var(--text-xs);
   font-weight: var(--weight-medium);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
 }
 
 .feed-detail-facts dd {
@@ -1202,7 +1198,7 @@
  */
 .feed-line {
   display: grid;
-  grid-template-columns: 3rem 6.5rem minmax(0, 1fr);
+  grid-template-columns: 3rem 7.25rem minmax(0, 1fr);
   column-gap: var(--space-3);
   row-gap: var(--space-1);
   align-items: center;
@@ -1319,9 +1315,8 @@
 /* The kind pill: one equal-width track, ellipsis, the whole label in its title. */
 .feed-line-kind > .ui-badge:first-child {
   box-sizing: border-box;
-  width: 6.5rem;
+  width: 7.25rem;
   max-width: 100%;
-  justify-content: center;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

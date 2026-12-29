@@ -1,5 +1,5 @@
 import { useState, type ReactElement, type ReactNode } from "react";
-import { ChannelCardBox } from "../channels/ChannelDetail";
+import { ChevronRight, X } from "lucide-react";
 import { Button, ErrorNote, Field, Select, Switch, Tip, type FieldProps } from "../ui";
 import {
   defaultFor,
@@ -41,74 +41,75 @@ export interface FieldNodeProps {
   /** JSON pointers of fields not drawn. Their values stay in the body, so a save writes them back unchanged. */
   hide?: readonly string[];
   /**
-   * `"stack"` (default): each field is a label over a full-width input. `"rows"`: each field is one compact
-   * row, label on the left and control on the right, and the document root is drawn as a grid of cards.
+   * `"stack"` (default): each field is a label over a full-width input. `"list"`: each field is one row,
+   * label on the left and control on the right, in one column of titled groups; a nested object is a
+   * group of its own.
    */
   layout?: FieldLayout;
-  /** Rows layout only: how the root's fields split into cards (see `SettingsGroup`). */
+  /** List layout only: how the root's fields split into groups (see `SettingsGroup`). */
   groups?: readonly SettingsGroup[];
+  /** List layout only: what a nested group's heading says, when the item has a name of its own. */
+  heading?: string;
+  /** List layout only: the button that removes this entry, drawn in its heading. */
+  action?: ReactNode;
+  /** List layout only: a nested group starts open, for an entry that was just added. */
+  startOpen?: boolean;
 }
 
-export type FieldLayout = "stack" | "rows";
+export type FieldLayout = "stack" | "list";
 
 /**
- * One card of a rows-layout document. `fields` are top-level property names, in the order drawn. A property
- * no group names joins the LAST card, so an edit never loses a field it did not know to place; names the
- * schema does not have are skipped, and a card with nothing in it is not drawn. `extra` is drawn as a last
- * row of the card (the e-mail password, which is not part of the document).
- *
- * Without any group, a root of more than four fields is split into two untitled halves, otherwise one card.
+ * One titled group of a list-layout document. `fields` are top-level property names, in the order drawn.
+ * A property no group names joins the LAST group, so an edit never loses a field it did not know to
+ * place; names the schema does not have are skipped, and a group with nothing in it is not drawn.
+ * `extra` is drawn as the last row of the group (the e-mail password, which is not part of the document).
  */
 export interface SettingsGroup {
-  title: string;
+  /** Absent for a group that needs no name, such as a lone on/off switch at the top. */
+  title?: string;
   fields: readonly string[];
   extra?: ReactNode;
 }
 
 interface CardPlan {
   title: string | undefined;
-  keys: string[];
   nodes: ReactNode[];
   extra: ReactNode;
 }
 
-function planCards(keys: readonly string[], nodes: Map<string, ReactNode>, groups: readonly SettingsGroup[] | undefined): CardPlan[] {
-  if (groups === undefined || groups.length === 0) {
-    const split = keys.length > 4 ? Math.ceil(keys.length / 2) : keys.length;
-    const halves = split < keys.length ? [keys.slice(0, split), keys.slice(split)] : [keys];
-    return halves.map((half) => ({ title: undefined, keys: [...half], nodes: half.map((key) => nodes.get(key)), extra: null }));
-  }
+function planCards(keys: readonly string[], nodes: Map<string, ReactNode>, groups: readonly SettingsGroup[]): CardPlan[] {
   const placed = new Set<string>();
   const plans: CardPlan[] = groups.map((group) => {
     const mine = group.fields.filter((key) => nodes.has(key) && !placed.has(key));
     mine.forEach((key) => placed.add(key));
-    return { title: group.title, keys: mine, nodes: mine.map((key) => nodes.get(key)), extra: group.extra ?? null };
+    return { title: group.title, nodes: mine.map((key) => nodes.get(key)), extra: group.extra ?? null };
   });
   const rest = keys.filter((key) => !placed.has(key));
   if (rest.length > 0) {
-    plans[plans.length - 1].keys.push(...rest);
     plans[plans.length - 1].nodes.push(...rest.map((key) => nodes.get(key)));
   }
   return plans.filter((plan) => plan.nodes.length > 0 || plan.extra !== null);
 }
 
-/**
- * Splits the cards into two stacks by estimated height, each card going to the shorter stack so far
- * (ties to the first). Cards keep their own height: nothing stretches to match its neighbour.
- */
-function balanceColumns(plans: readonly CardPlan[], weigh: (plan: CardPlan) => number): CardPlan[][] {
-  const columns: CardPlan[][] = [[], []];
-  const heights = [0, 0];
-  for (const plan of plans) {
-    const at = heights[1] < heights[0] ? 1 : 0;
-    columns[at].push(plan);
-    heights[at] += weigh(plan);
-  }
-  return columns.filter((column) => column.length > 0);
-}
-
 /** A schema that refers to itself would otherwise draw forever; past this depth a node is a JSON box. */
 const MAX_FIELD_DEPTH = 8;
+
+/** List layout: past this many characters a text is edited in a full-width box rather than the row's field. */
+const LONG_TEXT = 44;
+
+/** Whether the list layout draws this field as a titled group of its own instead of one row. */
+function isGroup(schema: SchemaNode, root: SchemaNode): boolean {
+  const { node } = unwrapNullable(schema, root);
+  const kind = nodeKind(node);
+  if (kind === "array") return nodeKind(unwrapNullable(node.items as SchemaNode, root).node) !== "string";
+  return kind === "object" || kind === "map";
+}
+
+/** List layout: the on/off switch first, then the single rows, then the groups, each in schema order. */
+function listOrder(keys: readonly string[], properties: Record<string, SchemaNode>, root: SchemaNode): string[] {
+  const rank = (key: string): number => (key === "enabled" ? 0 : isGroup(properties[key], root) ? 2 : 1);
+  return [...keys].sort((a, b) => rank(a) - rank(b));
+}
 
 function withKey(record: Record<string, unknown>, key: string, next: unknown): Record<string, unknown> {
   const copy: Record<string, unknown> = { ...record };
@@ -160,18 +161,22 @@ function RawNode(props: {
   );
 }
 
-function MapAdder(props: { label: string; exists: (key: string) => boolean; onAdd: (key: string) => void }) {
+function MapAdder(props: { label: string; list: boolean; exists: (key: string) => boolean; onAdd: (key: string) => void }) {
   const [key, setKey] = useState("");
+  const name = `New key for ${props.label}`;
+  const box = (
+    <input
+      type="text"
+      className="sy-field-input"
+      aria-label={props.list ? name : undefined}
+      placeholder={props.list ? "New entry" : undefined}
+      value={key}
+      onChange={(event) => { setKey(event.target.value); }}
+    />
+  );
   return (
-    <div className="flex items-end gap-2">
-      <Field label={`New key for ${props.label}`}>
-        <input
-          type="text"
-          className="sy-field-input"
-          value={key}
-          onChange={(event) => { setKey(event.target.value); }}
-        />
-      </Field>
+    <div className={props.list ? "set-adder" : "flex items-end gap-2"}>
+      {props.list ? box : <Field label={name}>{box}</Field>}
       <Button
         variant="quiet"
         aria-label={`Add entry to ${props.label}`}
@@ -192,10 +197,62 @@ function aboutTip(description: string | undefined): ReactElement | undefined {
   return description === undefined ? undefined : <Tip tip={description} name="About" persist />;
 }
 
+/** Whether an error lies somewhere below this pointer. */
+function hasErrorBelow(errors: Record<string, string>, path: string): boolean {
+  return Object.keys(errors).some((pointer) => pointer.startsWith(`${path}/`));
+}
+
+/** What an entry calls itself, for its heading: the first of the usual naming fields that holds a text. */
+function entryName(item: unknown): string | undefined {
+  if (!isRecord(item)) return undefined;
+  for (const key of ["label", "name", "title", "id", "model", "ref", "agent"]) {
+    const text = item[key];
+    if (typeof text === "string" && text.trim() !== "") return text;
+  }
+  return undefined;
+}
+
+/**
+ * List layout, a group inside a group: one row that opens onto its fields, so a document of many entries
+ * stays short. A refused field below it opens it, whatever the owner chose.
+ */
+function NestedGroup(props: {
+  path: string;
+  label: string;
+  heading: string;
+  tip: ReactNode;
+  action: ReactNode;
+  startOpen: boolean;
+  hasError: boolean;
+  failure: ReactNode;
+  children: ReactNode;
+}) {
+  const [chosen, setChosen] = useState(props.startOpen);
+  const open = chosen || props.hasError;
+  return (
+    <div data-field={props.path} role="group" aria-label={props.label} className="set-nested">
+      <div className="set-nested-head">
+        <button type="button" className="set-nested-toggle" aria-expanded={open} onClick={() => { setChosen(!open); }}>
+          <ChevronRight aria-hidden="true" size={14} strokeWidth={2} />
+          <span>{props.heading}</span>
+        </button>
+        {props.tip}
+        {props.action}
+      </div>
+      {open ? <div className="set-nested-body">{props.children}</div> : null}
+      {props.failure}
+    </div>
+  );
+}
+
 export function FieldNode(props: FieldNodeProps): ReactElement {
   const { node, root, value, onChange, path, label, errors, required = false, bare = false, depth = 0, hide } = props;
   const { layout = "stack", groups } = props;
-  const rows = layout === "rows";
+  const list = layout === "list";
+  // List layout: the entry added last, which starts open.
+  const [added, setAdded] = useState<string | number | null>(null);
+  // List layout: a long text gets a full-width box. Decided once, so typing never swaps the control.
+  const [long] = useState(() => list && typeof value === "string" && value.length > LONG_TEXT);
   const { node: inner, nullable } = unwrapNullable(node, root);
   const optional = nullable || !required;
   const kind = depth > MAX_FIELD_DEPTH ? "raw" : nodeKind(inner);
@@ -204,7 +261,7 @@ export function FieldNode(props: FieldNodeProps): ReactElement {
   const failure = message !== undefined ? <ErrorNote>{message}</ErrorNote> : null;
 
   const leaf = (control: FieldProps["children"]): ReactElement => (
-    <div data-field={path} className={rows ? "set-row" : "flex flex-col gap-1"}>
+    <div data-field={path} className={list ? (long ? "set-row set-row-long" : "set-row") : "flex flex-col gap-1"}>
       <Field label={label} helper={aboutTip(inner.description)}>
         {control}
       </Field>
@@ -212,7 +269,29 @@ export function FieldNode(props: FieldNodeProps): ReactElement {
     </div>
   );
 
-  const group = (children: ReactNode): ReactElement => (
+  const group = (children: ReactNode): ReactElement => list && depth > 1 ? (
+    <NestedGroup
+      path={path}
+      label={label}
+      heading={props.heading ?? label}
+      tip={aboutTip(inner.description)}
+      action={props.action}
+      startOpen={props.startOpen ?? false}
+      hasError={hasErrorBelow(errors, path)}
+      failure={failure}
+    >
+      {children}
+    </NestedGroup>
+  ) : list ? (
+    <div data-field={path} role="group" aria-label={label} className="set-group">
+      <div className="set-group-title">
+        <h3>{label}</h3>
+        {aboutTip(inner.description)}
+      </div>
+      <div className="set-list">{children}</div>
+      {failure}
+    </div>
+  ) : (
     <div data-field={path}>
       <fieldset className="flex flex-col gap-3 rounded-lg border border-border-strong p-3">
         <legend className="px-1 text-sm">
@@ -232,6 +311,7 @@ export function FieldNode(props: FieldNodeProps): ReactElement {
     childLabel: string,
     setChild: (next: unknown) => void,
     childRequired: boolean,
+    entry?: Pick<FieldNodeProps, "heading" | "action" | "startOpen">,
   ): ReactElement => (
     <FieldNode
       key={String(key)}
@@ -246,15 +326,53 @@ export function FieldNode(props: FieldNodeProps): ReactElement {
       depth={depth + 1}
       hide={hide}
       layout={layout}
+      {...entry}
     />
   );
+
+  /** One removable entry of a map or an array. In a list its Remove sits in its heading, or ends its row. */
+  const entry = (
+    schema: SchemaNode,
+    key: string | number,
+    entryValue: unknown,
+    entryLabel: string,
+    setEntry: (next: unknown) => void,
+    remove: () => void,
+  ): ReactElement => {
+    if (list) {
+      const button = (
+        <button type="button" className="set-chip-remove set-entry-remove" aria-label={`Remove ${entryLabel}`} title="Remove" onClick={remove}>
+          <X aria-hidden="true" size={14} strokeWidth={2} />
+        </button>
+      );
+      if (isGroup(schema, root)) {
+        const heading = typeof key === "number" ? entryName(entryValue) : undefined;
+        return child(schema, key, entryValue, entryLabel, setEntry, true, { heading, action: button, startOpen: added === key });
+      }
+      return (
+        <div key={key} className="set-entry">
+          <div className="grow">{child(schema, key, entryValue, entryLabel, setEntry, true)}</div>
+          {button}
+        </div>
+      );
+    }
+    return (
+      <div key={key} className="flex items-end gap-2">
+        <div className="grow">{child(schema, key, entryValue, entryLabel, setEntry, true)}</div>
+        <Button variant="quiet" aria-label={`Remove ${entryLabel}`} onClick={remove}>
+          Remove
+        </Button>
+      </div>
+    );
+  };
 
   switch (kind) {
     case "object": {
       const properties = inner.properties ?? {};
       const record = isRecord(value) ? value : {};
       const requiredKeys = inner.required ?? [];
-      const drawn = Object.keys(properties).filter((key) => !(hide?.includes(pointerJoin(path, key)) ?? false));
+      const visible = Object.keys(properties).filter((key) => !(hide?.includes(pointerJoin(path, key)) ?? false));
+      const drawn = list ? listOrder(visible, properties, root) : visible;
       const fields = drawn.map((key) =>
         child(
           properties[key],
@@ -265,33 +383,30 @@ export function FieldNode(props: FieldNodeProps): ReactElement {
           requiredKeys.includes(key),
         ),
       );
-      if (bare && rows) {
+      if (bare && list) {
+        const single = drawn.filter((key) => !isGroup(properties[key], root));
         const byKey = new Map<string, ReactNode>(drawn.map((key, at) => [key, fields[at]]));
-        const plans = planCards(drawn, byKey, groups);
-        // One line per scalar, items + 1 per array; a card's title and its `extra` row count as one each.
-        const weigh = (plan: CardPlan): number =>
-          1 +
-          (plan.extra !== null ? 1 : 0) +
-          plan.keys.reduce((sum, key) => {
-            const { node: field } = unwrapNullable(properties[key], root);
-            const held = record[key];
-            return sum + (nodeKind(field) === "array" ? (Array.isArray(held) ? held.length : 0) + 1 : 1);
-          }, 0);
-        // The `extra` of a group is drawn even when the schema has no field for it.
+        const plans = groups === undefined
+          ? [single.filter((key) => key === "enabled"), single.filter((key) => key !== "enabled")].map((keys) => ({
+              title: undefined,
+              nodes: keys.map((key) => byKey.get(key)),
+              extra: null,
+            }))
+          : planCards(single, byKey, groups);
         return (
-          <div className="set-cols">
-            {balanceColumns(plans, weigh).map((column) => (
-              <div key={column[0].title ?? column[0].keys[0]} className="set-col">
-                {column.map((plan, at) => (
-                  <ChannelCardBox key={plan.title ?? at} title={plan.title}>
-                    <div className="set-rows">
-                      {plan.nodes}
-                      {plan.extra}
-                    </div>
-                  </ChannelCardBox>
-                ))}
+          <div className="set-groups">
+            {plans.filter((plan) => plan.nodes.length > 0 || plan.extra !== null).map((plan, at) => (
+              <div key={plan.title ?? at} className="set-group">
+                {plan.title === undefined ? null : (
+                  <div className="set-group-title"><h3>{plan.title}</h3></div>
+                )}
+                <div className="set-list">
+                  {plan.nodes}
+                  {plan.extra}
+                </div>
               </div>
             ))}
+            {drawn.filter((key) => !single.includes(key)).map((key) => byKey.get(key))}
           </div>
         );
       }
@@ -310,24 +425,21 @@ export function FieldNode(props: FieldNodeProps): ReactElement {
       const valueSchema = inner.additionalProperties as SchemaNode;
       return group(
         <>
-          {Object.keys(record).map((key) => (
-            <div key={key} className="flex items-end gap-2">
-              <div className="grow">
-                {child(valueSchema, key, record[key], key, (next) => { onChange(withKey(record, key, next)); }, true)}
-              </div>
-              <Button
-                variant="quiet"
-                aria-label={`Remove ${key}`}
-                onClick={() => { onChange(withKey(record, key, undefined)); }}
-              >
-                Remove
-              </Button>
-            </div>
-          ))}
+          {Object.keys(record).map((key) =>
+            entry(
+              valueSchema,
+              key,
+              record[key],
+              key,
+              (next) => { onChange(withKey(record, key, next)); },
+              () => { onChange(withKey(record, key, undefined)); },
+            ),
+          )}
           <MapAdder
             label={label}
+            list={list}
             exists={(key) => has(record, key)}
-            onAdd={(key) => { onChange(withKey(record, key, defaultFor(valueSchema, root))); }}
+            onAdd={(key) => { setAdded(key); onChange(withKey(record, key, defaultFor(valueSchema, root))); }}
           />
         </>,
       );
@@ -336,7 +448,7 @@ export function FieldNode(props: FieldNodeProps): ReactElement {
     case "array": {
       const items = Array.isArray(value) ? (value as unknown[]) : [];
       const itemSchema = inner.items as SchemaNode;
-      if (rows && nodeKind(unwrapNullable(itemSchema, root).node) === "string") {
+      if (list && nodeKind(unwrapNullable(itemSchema, root).node) === "string") {
         // Compact: small wrapping inputs with an × each, and one Add, in a single row named by the field.
         const texts = items.map((item) => (typeof item === "string" ? item : ""));
         const itemFailures = texts.map((_, index) => errors[pointerJoin(path, index)]);
@@ -374,7 +486,7 @@ export function FieldNode(props: FieldNodeProps): ReactElement {
                       aria-label={`Remove ${text === "" ? `${label} ${index + 1}` : text}`}
                       onClick={() => { onChange(items.filter((_, at) => at !== index)); }}
                     >
-                      ×
+                      <X aria-hidden="true" size={12} strokeWidth={2} />
                     </button>
                   </li>
                 ))}
@@ -389,32 +501,21 @@ export function FieldNode(props: FieldNodeProps): ReactElement {
       }
       return group(
         <>
-          {items.map((item, index) => (
-            <div key={index} className="flex items-end gap-2">
-              <div className="grow">
-                {child(
-                  itemSchema,
-                  index,
-                  item,
-                  `${label} ${index + 1}`,
-                  (next) => { onChange(items.map((old, at) => (at === index ? next : old))); },
-                  true,
-                )}
-              </div>
-              <Button
-                variant="quiet"
-                aria-label={`Remove ${label} ${index + 1}`}
-                onClick={() => { onChange(items.filter((_, at) => at !== index)); }}
-              >
-                Remove
-              </Button>
-            </div>
-          ))}
-          <div>
+          {items.map((item, index) =>
+            entry(
+              itemSchema,
+              index,
+              item,
+              `${label} ${index + 1}`,
+              (next) => { onChange(items.map((old, at) => (at === index ? next : old))); },
+              () => { onChange(items.filter((_, at) => at !== index)); },
+            ),
+          )}
+          <div className={list ? "set-adder" : undefined}>
             <Button
               variant="quiet"
               aria-label={`Add ${label}`}
-              onClick={() => { onChange([...items, defaultFor(itemSchema, root)]); }}
+              onClick={() => { setAdded(items.length); onChange([...items, defaultFor(itemSchema, root)]); }}
             >
               Add
             </Button>
@@ -427,6 +528,11 @@ export function FieldNode(props: FieldNodeProps): ReactElement {
       const text = typeof value === "string" ? value : "";
       const emit = (next: string) => { onChange(next === "" && optional ? undefined : next); };
       const widget = widgetFor(inner);
+      if (widget === null && long) {
+        return leaf(
+          <textarea rows={4} value={text} aria-invalid={invalid} onChange={(event) => { emit(event.target.value); }} />,
+        );
+      }
       if (widget !== null) {
         const Control = widget.Control;
         return leaf(<Control value={text} onChange={emit} nullable={optional} aria-invalid={invalid} />);
@@ -467,12 +573,27 @@ export function FieldNode(props: FieldNodeProps): ReactElement {
     }
 
     case "boolean": {
+      const checked = value === undefined || value === null ? inner.default === true : value === true;
+      if (list) {
+        return (
+          <div data-field={path} className="set-row set-row-switch">
+            <div>
+              <span className="set-row-name">
+                <span>{label}</span>
+                {aboutTip(inner.description)}
+              </span>
+              <Switch label={label} labelHidden checked={checked} onChange={(next) => { onChange(next); }} />
+            </div>
+            {failure}
+          </div>
+        );
+      }
       return (
-        <div data-field={path} className={rows ? "set-row set-row-switch" : "flex flex-col gap-1"}>
+        <div data-field={path} className={list ? "set-row set-row-switch" : "flex flex-col gap-1"}>
           <div className="flex items-center gap-2">
             <Switch
               label={label}
-              checked={value === undefined || value === null ? inner.default === true : value === true}
+              checked={checked}
               onChange={(next) => { onChange(next); }}
             />
             {aboutTip(inner.description)}
@@ -507,7 +628,7 @@ export function FieldNode(props: FieldNodeProps): ReactElement {
 
     case "raw":
       return (
-        <div data-field={path} className="flex flex-col gap-1">
+        <div data-field={path} className={list ? "set-row set-row-long" : "flex flex-col gap-1"}>
           <RawNode label={label} helper={aboutTip(inner.description)} value={value} invalid={invalid} onChange={onChange} />
           {failure}
         </div>

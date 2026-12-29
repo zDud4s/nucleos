@@ -3,7 +3,7 @@ import { isApiRefusal } from "../data/client";
 import { ingestChats, useDistillerSources, useSetDistillerSources } from "../data/knowledge";
 import { useProjects } from "../data/system";
 import { useCaptureConfig, useSetCaptureConfig, type CaptureConfigReading } from "../data/capture-config";
-import { Button, ErrorNote, RefusalNote, Row, Select, Switch } from "../ui";
+import { Button, ErrorNote, RefusalNote, Select, Switch } from "../ui";
 import { PrefRow } from "./PrefRow";
 import { DAEMON_NAME } from "../copy";
 
@@ -45,7 +45,6 @@ export function CaptureWait() {
         current={stored.data?.digest_hour}
         set={set}
       />
-      <DistillerSources />
     </>
   );
 }
@@ -55,7 +54,7 @@ export function CaptureWait() {
  * owner's one-time request to let it read the conversations from before it was switched on. Each
  * switch sends only the field that changed; the ingest button only marks chats, it asks no model.
  */
-function DistillerSources() {
+export function DistillerSources() {
   const sources = useDistillerSources();
   const set = useSetDistillerSources();
   const projects = useProjects();
@@ -84,10 +83,6 @@ function DistillerSources() {
 
   return (
     <>
-      {/* One small group label over the three ingest rows; each row's own label is the short noun. */}
-      <Row dense className="sy-pref-group">
-        <span>Ingest</span>
-      </Row>
       <PrefRow label="Conversations" note={refusal ? <RefusalNote refusal={refusal} /> : null}>
         <Switch
           label="Ingest: Conversations"
@@ -108,7 +103,6 @@ function DistillerSources() {
       </PrefRow>
       <PrefRow
         label="Past conversations"
-        controlClassName="sy-prefrow-ingest"
         tipName="About project to ingest"
         tip="Sends up to 40 exchanges per chat to the distiller model, a few chats a day."
         note={

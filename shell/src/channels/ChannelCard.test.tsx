@@ -71,8 +71,8 @@ const discord: Channel = {
   drops: { unknown_sender: 0, pairing_failures: 0, counted_since: "2026-10-18T10:00:00Z" },
 };
 
-/** The tile of the row whose term is `term`. */
-const fact = (term: string) => screen.getByText(term, { selector: "dt" }).closest(".chd-tile") as HTMLElement;
+/** The figure whose term is `term`. */
+const fact = (term: string) => screen.getByText(term, { selector: "dt" }).closest(".st-fact") as HTMLElement;
 
 const afterDwell = () => new Promise<void>((resolve) => setTimeout(resolve, 350));
 const restartCalls = () => daemon.apiFetch.mock.calls.filter(([p]) => String(p).includes("/restart"));
@@ -97,7 +97,7 @@ describe("ChannelCard", () => {
     expect(screen.getByRole("link", { name: "Edit in Machine", hidden: true }).getAttribute("title")).toBe("channels/telegram");
   });
 
-  it("puts the state, the age and the actions in the header and the outbox counts in tiles", async () => {
+  it("puts the state, the age and the actions in the header and the outbox counts in the facts", async () => {
     const { container } = await renderWithRouter(<ChannelCard channel={telegram} primary="discord" />);
     const head = container.querySelector(".chd-head") as HTMLElement;
     expect(within(head).getByRole("heading", { level: 2, name: "Telegram" })).toBeTruthy();
@@ -106,10 +106,10 @@ describe("ChannelCard", () => {
     for (const name of ["Pair", "Restart", "Make primary"]) {
       expect(within(head).getByRole("button", { name })).toBeTruthy();
     }
-    const terms = within(container.querySelector(".chd-tiles") as HTMLElement)
+    const terms = within(screen.getByLabelText("Channel facts"))
       .getAllByText(/.+/, { selector: "dt" })
       .map((dt) => dt.firstChild?.textContent);
-    expect(terms).toEqual(["Status", "Pending", "Leased", "Failed", "Unknown senders"]);
+    expect(terms).toEqual(["Pending", "Leased", "Failed", "Unknown senders"]);
   });
 
   it("shows stale acks, stale renews and rate-limited senders only when the daemon sends them", async () => {
@@ -137,7 +137,7 @@ describe("ChannelCard", () => {
     fireEvent.click(screen.getByRole("button", { name: "Restart" }));
     expect(restartCalls()).toHaveLength(0);
     await afterDwell();
-    fireEvent.click(await screen.findByRole("button", { name: "Start it again" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Restart it" }));
     await waitFor(() => expect(restartCalls()).toHaveLength(1));
     expect(restartCalls()[0]).toEqual(["/sidecars/telegram/restart", { method: "POST" }]);
   });
@@ -212,7 +212,7 @@ describe("ChannelCard", () => {
     expect(screen.getByText("not configured")).toBeTruthy();
     expect(screen.getByText("telegram-token")).toBeTruthy();
     const link = screen.getByRole("link", { name: /channels\/telegram/ });
-    expect(link.getAttribute("href")).toBe("/system/settings");
+    expect(link.getAttribute("href")).toBe("/system/settings?section=channels%2Ftelegram");
     expect(screen.queryByRole("button", { name: "Restart" })).toBeNull();
     expect(screen.queryByRole("button", { name: /pair/i })).toBeNull();
   });
@@ -283,10 +283,10 @@ describe("ChannelCard", () => {
   it("says a pairing code is waiting, without ever showing the code", async () => {
     const waiting = { ...telegram, pairing: { expires_at: inOneHour(), attempts_left: 4 } };
     const { container } = await renderWithRouter(<ChannelCard channel={waiting} primary={null} />);
-    expect(screen.getByText(/a pairing code is waiting/)).toBeTruthy();
+    expect(screen.getByText(/a pairing code is waiting/i)).toBeTruthy();
     expect(container.textContent).not.toMatch(/\d{6}/);
     const idle = await renderWithRouter(<ChannelCard channel={telegram} primary={null} />);
-    expect(idle.container.textContent).not.toMatch(/a pairing code is waiting/);
+    expect(idle.container.textContent).not.toMatch(/a pairing code is waiting/i);
   });
 
   it("does not break before the first hello (adapter and capabilities null)", async () => {

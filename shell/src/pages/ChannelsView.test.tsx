@@ -45,7 +45,7 @@ function serve(data: ChannelsReadout) {
 }
 
 const channelButtons = async () =>
-  within(await screen.findByRole("list", { name: "Channel list" })).getAllByRole("button");
+  within(await screen.findByRole("navigation", { name: "Channel list" })).getAllByRole("button");
 
 beforeEach(() => {
   daemon.apiFetch.mockReset();
@@ -56,8 +56,8 @@ describe("ChannelsView", () => {
     serve(readout());
     await renderWithRouter(<ChannelsView />);
     const buttons = await channelButtons();
-    expect(buttons.map((b) => b.textContent)).toEqual(["Telegramonlineprimary", "Discordoffline"]);
-    expect(screen.getAllByText("primary")).toHaveLength(1);
+    expect(buttons.map((b) => b.textContent)).toEqual(["TelegramPrimary", "DiscordOffline"]);
+    expect(screen.getAllByText("Primary")).toHaveLength(1);
   });
 
   it("opens the primary channel's detail first, and the first channel when there is no primary", async () => {
@@ -93,16 +93,16 @@ describe("ChannelsView", () => {
   it("lists the running configurations after the channels and shows their detail when selected", async () => {
     serve(readout());
     const configs = [
-      { id: "email", label: "Email", badge: <span>armed</span>, detail: <p>mailbox facts</p> },
+      { id: "email", label: "Email", mark: <span>Unarmed</span>, detail: <p>mailbox facts</p> },
       { id: "calendar", label: "Calendar", detail: <p>calendar facts</p> },
     ];
     await renderWithRouter(<ChannelsView configs={configs} />);
     const buttons = await channelButtons();
-    expect(buttons.map((b) => b.textContent)).toEqual(["Telegramonlineprimary", "Discordoffline", "Emailarmed", "Calendar"]);
+    expect(buttons.map((b) => b.textContent)).toEqual(["TelegramPrimary", "DiscordOffline", "EmailUnarmed", "Calendar"]);
     expect(screen.queryByText("mailbox facts")).toBeNull();
     fireEvent.click(buttons[2]!);
     expect(await screen.findByText("mailbox facts")).toBeTruthy();
-    expect(screen.getByRole("heading", { level: 2, name: "Email" })).toBeTruthy();
+    expect((await channelButtons())[2]!.getAttribute("aria-current")).toBe("true");
   });
 
   it.each<[RoutingState, RegExp]>([
@@ -147,7 +147,7 @@ describe("ChannelsView", () => {
     daemon.apiFetch.mockRejectedValue(new Error("down"));
     await renderWithRouter(<ChannelsView configs={[{ id: "email", label: "Email", detail: <p>mailbox facts</p> }]} />);
     expect(await screen.findByRole("button", { name: "Retry" })).toBeTruthy();
-    expect(screen.getByRole("heading", { level: 2, name: "Email" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Email" }).getAttribute("aria-current")).toBe("true");
     expect(screen.getByText("mailbox facts")).toBeTruthy();
   });
 

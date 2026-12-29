@@ -1234,7 +1234,7 @@ function ShadowReviewPanel({
               <div className="ap-card-head">
                 <span className="ap-card-id">decision #{decision.id}</span>
                 <span className="ap-card-title">{decision.tool_name}</span>
-                <Badge tone="info">{decision.action_class}</Badge>
+                <Badge tone="info" literal>{decision.action_class}</Badge>
                 <RelativeTime at={decision.created_at} />
               </div>
               <dl className="ap-decision-facts">

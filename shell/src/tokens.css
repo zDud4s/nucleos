@@ -58,7 +58,7 @@
      was on coming back from the left margin. */
   --leading-relaxed: 1.7;
 
-  /* Group labels and badges are set in small caps with air between letters;
+  /* Group labels are set in small caps with air between letters;
      at 11px an untracked uppercase run is a smear. */
   --tracking-wide: 0.08em;
   --tracking-wider: 0.14em;

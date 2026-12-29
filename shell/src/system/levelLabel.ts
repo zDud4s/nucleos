@@ -1,11 +1,4 @@
-const SHORT: Record<string, string> = {
-  "read-only": "Read",
-  "run-creating": "Runs",
-  admin: "Admin",
-  owner: "Owner",
-};
-
-/** The short word a level badge shows; the full level goes in the badge's `title`. */
-export function levelWord(level: string): string {
-  return SHORT[level] ?? level;
+/** An access level as the shell writes it: `run-creating` reads "Run-creating". */
+export function levelName(level: string): string {
+  return level.charAt(0).toUpperCase() + level.slice(1);
 }

@@ -1,0 +1,193 @@
+/* The System page: one list on the left, the open view on the right. A view is one column of titled
+   groups; each group is one card of label-left, control-right rows. */
+.st-page {
+  display: grid;
+  grid-template-columns: 12rem minmax(0, 50rem);
+  align-items: start;
+  gap: var(--space-7);
+}
+
+/* ------------------------------------------------------------------- list -- */
+
+.st-nav {
+  position: sticky;
+  top: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  max-height: calc(100vh - 2 * var(--space-6));
+  max-height: calc(100dvh - 2 * var(--space-6));
+  /* Room for the focus ring, which the scroll container would clip. */
+  margin: -2px;
+  padding: 2px;
+  overflow-y: auto;
+}
+
+.st-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.st-nav-title {
+  padding-inline: var(--space-3);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  color: var(--text-faint);
+}
+
+.st-nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.st-nav-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: var(--hit-min);
+  padding: 0 var(--space-3);
+  border: none;
+  border-radius: var(--radius-md);
+  background: none;
+  color: var(--text-muted);
+  font-family: var(--font-body);
+  font-size: var(--text-sm);
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-quick) var(--ease),
+    color var(--dur-quick) var(--ease);
+}
+
+.st-nav-item:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+
+.st-nav-item[aria-current="page"] {
+  background: var(--surface-raised);
+  color: var(--text);
+  font-weight: var(--weight-medium);
+}
+
+.st-nav-item:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.st-nav-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.st-nav-mark {
+  flex: none;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-regular);
+  color: var(--text-muted);
+}
+
+.st-nav-mark-missing {
+  color: var(--tone-pending-fg);
+}
+
+/* The heading of the folded group is its switch, in the group titles' own voice. */
+.st-nav-fold {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  width: 100%;
+  min-height: var(--hit-min);
+  padding: 0 var(--space-3);
+  border: none;
+  border-radius: var(--radius-md);
+  background: none;
+  color: var(--text-faint);
+  font-family: var(--font-body);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  text-align: left;
+  cursor: pointer;
+}
+
+.st-nav-fold:hover {
+  color: var(--text);
+}
+
+.st-nav-fold:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.st-nav-fold > .st-nav-mark {
+  margin-left: auto;
+}
+
+.st-nav-chevron {
+  flex: none;
+  transition: rotate var(--dur-quick) var(--ease);
+}
+
+.st-nav-fold[aria-expanded="true"] > .st-nav-chevron {
+  rotate: 90deg;
+}
+
+.st-nav-select {
+  display: none;
+}
+
+/* ------------------------------------------------------------------- pane -- */
+
+.st-pane {
+  min-width: 0;
+}
+
+.st-pane-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+}
+
+.st-pane-body[hidden] {
+  display: none;
+}
+
+.st-document {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  min-width: 0;
+}
+
+/* ----------------------------------------------------------------- narrow -- */
+
+/* One picker above the pane takes the list's place when both no longer fit. */
+@media (max-width: 60rem) {
+  .st-page {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-5);
+  }
+
+  .st-nav {
+    position: static;
+    max-height: none;
+  }
+
+  .st-nav > :not(.st-nav-select) {
+    display: none;
+  }
+
+  .st-nav-select {
+    display: block;
+  }
+}

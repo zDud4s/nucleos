@@ -2,25 +2,16 @@ import { useState } from "react";
 import { Link } from "@tanstack/react-router";
 import type { Channel, ChannelState } from "../data/channels";
 import { sidecarKeyOf } from "../data/system";
-import { Button, Callout, Quiet, StateBadge, Tip } from "../ui";
+import { Button, Callout, type Fact, Facts, Quiet, StateBadge, Tip } from "../ui";
 import { RelativeTime } from "../ui/readings";
 import { CapabilityList } from "./CapabilityList";
-import { ChannelCards, ChannelDetail, ChannelTiles, type ChannelTile } from "./ChannelDetail";
+import { ChannelDetail } from "./ChannelDetail";
 import { IdentitiesPanel } from "./IdentitiesPanel";
 import { PairingDialog } from "./PairingDialog";
 import { PrimaryChannelControl } from "./PrimaryChannelControl";
 import { RestartSidecar } from "./RestartSidecar";
 import { TopicsPanel } from "./TopicsPanel";
 import "./card.css";
-
-/** The word shown in the Status tile; the sentence below opens from its tip. */
-const LABEL: Record<ChannelState, string> = {
-  not_configured: "Not configured",
-  starting: "Starting",
-  online: "Connected",
-  offline: "Offline",
-  incompatible: "Incompatible",
-};
 
 /** What each state means in a sentence. Its tone and label are the state map's (`channel`). */
 const SENTENCE: Record<ChannelState, string> = {
@@ -34,7 +25,7 @@ const SENTENCE: Record<ChannelState, string> = {
 
 /**
  * One messaging channel's detail, in the shared `ChannelDetail` frame: a header with its state and its
- * actions, a row of tiles (status, outbox, drops), and cards for who is paired where, the projects
+ * actions, a strip of figures (outbox, drops), and groups for who is paired where, the projects
  * and the capabilities it lacks.
  */
 export function ChannelCard({ channel, primary }: { channel: Channel; primary: string | null }) {
@@ -43,22 +34,20 @@ export function ChannelCard({ channel, primary }: { channel: Channel; primary: s
   const configured = channel.state !== "not_configured";
   const [pairing, setPairing] = useState(false);
 
-  const tiles: ChannelTile[] = [
-    { term: "Status", value: LABEL[channel.state], tip: SENTENCE[channel.state] },
-  ];
+  const facts: Fact[] = [];
   if (configured) {
-    tiles.push(
-      { term: "Pending", value: outbox.pending },
-      { term: "Leased", value: outbox.leased },
-      { term: "Failed", value: outbox.failed > 0 ? <span className="chd-count-bad">{outbox.failed}</span> : outbox.failed },
+    facts.push(
+      { label: "Pending", value: outbox.pending },
+      { label: "Leased", value: outbox.leased },
+      { label: "Failed", value: outbox.failed > 0 ? <span className="chd-count-bad">{outbox.failed}</span> : outbox.failed },
     );
-    if (outbox.stale_acks !== undefined) tiles.push({ term: "Stale acks", value: outbox.stale_acks });
-    if (outbox.stale_renews !== undefined) tiles.push({ term: "Stale renews", value: outbox.stale_renews });
+    if (outbox.stale_acks !== undefined) facts.push({ label: "Stale acks", value: outbox.stale_acks });
+    if (outbox.stale_renews !== undefined) facts.push({ label: "Stale renews", value: outbox.stale_renews });
     if (outbox.pending > 0 && outbox.oldest_due_at !== null) {
-      tiles.push({ term: "Oldest waiting", value: <RelativeTime at={outbox.oldest_due_at} /> });
+      facts.push({ label: "Oldest waiting", value: <RelativeTime at={outbox.oldest_due_at} /> });
     }
-    tiles.push({
-      term: "Unknown senders",
+    facts.push({
+      label: "Unknown senders",
       value: drops.unknown_sender,
       tip: (
         <>
@@ -67,9 +56,9 @@ export function ChannelCard({ channel, primary }: { channel: Channel; primary: s
       ),
     });
     if (drops.unknown_sender_limited !== undefined) {
-      tiles.push({ term: "Rate-limited", value: drops.unknown_sender_limited });
+      facts.push({ label: "Rate-limited", value: drops.unknown_sender_limited });
     }
-    if (drops.pairing_failures > 0) tiles.push({ term: "Failed pairings", value: drops.pairing_failures });
+    if (drops.pairing_failures > 0) facts.push({ label: "Failed pairings", value: drops.pairing_failures });
   }
 
   return (
@@ -84,11 +73,12 @@ export function ChannelCard({ channel, primary }: { channel: Channel; primary: s
           persist
           tip={
             <span className="ch-about">
+              <span>{SENTENCE[channel.state]}</span>
               {channel.adapter !== null ? <span>contract {channel.adapter.contract_version}</span> : null}
               <Link to="/system/$view" params={{ view: "health" }} title={`${channel.health_row} in health`}>
                 Health
               </Link>
-              <Link to="/system/$view" params={{ view: "settings" }} title={`channels/${channel.id}`}>
+              <Link to="/system/$view" params={{ view: "settings" }} search={{ section: `channels/${channel.id}` } as never} title={`channels/${channel.id}`}>
                 Edit in Machine
               </Link>
             </span>
@@ -107,11 +97,15 @@ export function ChannelCard({ channel, primary }: { channel: Channel; primary: s
         ) : undefined
       }
     >
-      <ChannelTiles label="Channel facts" tiles={tiles} />
+      {facts.length > 0 && (
+        <div className="st-card">
+          <Facts label="Channel facts" items={facts} />
+        </div>
+      )}
 
       {configured && channel.pairing !== null ? (
         // Only the existence of the code is shown; the code itself lives in the dialog.
-        <Quiet compact says="a pairing code is waiting" />
+        <Quiet compact says="A pairing code is waiting" />
       ) : null}
 
       {!configured ? (
@@ -121,19 +115,17 @@ export function ChannelCard({ channel, primary }: { channel: Channel; primary: s
               <li key={s}>{s}</li>
             ))}
           </ul>
-          <Link to="/system/$view" params={{ view: "settings" }}>
-            Machine settings: {channel.settings_area}
+          <Link to="/system/$view" params={{ view: "settings" }} search={{ section: channel.settings_area } as never}>
+            Open {channel.settings_area}
           </Link>
         </Callout>
       ) : null}
 
       {configured ? (
         <>
-          <ChannelCards>
-            <IdentitiesPanel channel={channel} primary={channel.id === primary} />
-            <CapabilityList capabilities={channel.capabilities} />
-            <TopicsPanel channel={channel} />
-          </ChannelCards>
+          <IdentitiesPanel channel={channel} primary={channel.id === primary} />
+          <CapabilityList capabilities={channel.capabilities} />
+          <TopicsPanel channel={channel} />
           <PairingDialog channel={channel} open={pairing} onOpenChange={setPairing} />
         </>
       ) : null}

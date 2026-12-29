@@ -80,10 +80,8 @@
 }
 
 .mail-kv dt {
-  color: var(--text-faint);
+  color: var(--text-muted);
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
 }
 
 .mail-kv dd {
@@ -204,17 +202,12 @@
   gap: var(--space-3);
 }
 
-/* The buttons beside the input need the input's own height to centre on. Written as the
-   relationship rather than the number it evaluates to: the input is `.ui-field input` —
-   `font-size: var(--text-sm)`, `padding: var(--space-2)` on four sides, a 1px border — and its
-   line height is the body leading it inherits (`base.css` sets `line-height:
-   var(--leading-normal)` and gives controls `font: inherit`). A change to any one of those
-   tokens then moves the buttons with the input. */
+/* The buttons centre on the input beside them, so their box is the field's own height. */
 .mail-search-actions {
   display: flex;
   align-items: center;
   gap: var(--space-3);
-  min-height: calc(var(--text-sm) * var(--leading-normal) + 2 * var(--space-2) + 2px);
+  min-height: var(--hit-min);
 }
 
 /* ------------------------------------------------------------------ list -- */
@@ -240,7 +233,6 @@
 .mail-row-class .ui-badge {
   box-sizing: border-box;
   width: 100%;
-  justify-content: center;
 }
 
 .mail-row-from {
@@ -490,9 +482,7 @@
   flex-direction: column;
   gap: var(--space-1);
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 
 .mail-detail-reply-field textarea {

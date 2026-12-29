@@ -240,9 +240,28 @@ export function defaultFor(node: SchemaNode, root: SchemaNode, depth = 0): unkno
   }
 }
 
-/** `gate_command` becomes "Gate command". */
+/** Words a label writes differently from the key: initialisms, and names with their own capitals. */
+const WORDS: Readonly<Record<string, string>> = {
+  api: "API", cli: "CLI", id: "ID", json: "JSON", smtp: "SMTP", stt: "STT", tts: "TTS", url: "URL", utc: "UTC",
+  ttl: "TTL", tz: "time zone", searxng: "SearXNG",
+};
+
+/** A key's last word when it is the unit of the number: drawn in brackets, short. */
+const UNITS: Readonly<Record<string, string>> = {
+  ms: "ms", secs: "s", seconds: "s", mins: "min", minutes: "min", hours: "h", days: "days",
+  bytes: "bytes", mb: "MB", gb: "GB", percent: "%", pct: "%",
+};
+
+/** `gate_command` becomes "Gate command", `smtp_url` "SMTP URL" and `idle_minutes` "Idle (min)". */
 export function fieldLabel(key: string): string {
-  const spaced = key.replace(/_/g, " ").trim();
-  if (spaced === "") return key;
-  return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+  const words = key.split("_").filter((word) => word !== "");
+  if (words.length === 0) return key;
+  const last = words[words.length - 1];
+  const unit = words.length > 1 && has(UNITS, last) ? UNITS[last] : undefined;
+  const spaced = (unit === undefined ? words : words.slice(0, -1))
+    .map((word) => (has(WORDS, word) ? WORDS[word] : word))
+    .join(" ")
+    .trim();
+  const label = spaced.charAt(0).toUpperCase() + spaced.slice(1);
+  return unit === undefined ? label : `${label} (${unit})`;
 }

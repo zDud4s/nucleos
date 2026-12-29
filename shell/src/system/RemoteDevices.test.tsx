@@ -91,7 +91,7 @@ describe("RemoteDevices", () => {
     });
 
     renderPanel();
-    expect(await screen.findByText("no device has been paired.")).toBeDefined();
+    expect(await screen.findByText("No device paired")).toBeDefined();
 
     fireEvent.change(screen.getByLabelText("Device name"), { target: { value: "Phone" } });
     fireEvent.click(screen.getByRole("button", { name: "Create code" }));
@@ -219,7 +219,7 @@ describe("RemoteDevices", () => {
     });
     renderPanel();
     fireEvent.click(await screen.findByRole("button", { name: "Turn on remote access" }));
-    await screen.findByText(/Remote access is on at/);
+    await screen.findByText(/^On at /);
     expect(posts).toEqual([{}]);
 
     fireEvent.change(screen.getByLabelText("Device name"), { target: { value: "Phone" } });

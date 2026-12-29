@@ -11,14 +11,19 @@ const askStart = css.indexOf(".ui-quiet-ask {");
 const askBlock = css.slice(askStart, css.indexOf("}", askStart) + 1);
 
 describe("ui-button-quiet", () => {
-  it("one quiet treatment", () => {
+  it("both quiet treatments are muted ink, never the brand or a state", () => {
     for (const treatment of [block, askBlock]) {
-      expect(treatment).toContain("text-decoration: underline");
-      expect(treatment).toContain("var(--border-strong)");
       expect(treatment).toContain("var(--text-muted)");
       expect(treatment).not.toContain("var(--accent");
       expect(treatment).not.toContain("var(--tone-");
     }
+  });
+
+  it("the button is a word that gains a ground on hover; only the inline ask is underlined", () => {
+    expect(block).not.toContain("text-decoration: underline");
+    expect(css).toMatch(/\.ui-button-quiet:is\(:hover[^{]*\{[^}]*background:\s*var\(--surface-raised\)/);
+    expect(askBlock).toContain("text-decoration: underline");
+    expect(askBlock).toContain("var(--border-strong)");
   });
 
   it("keeps a 1.75rem target, the icon button is 1.75rem, and create draws a plus", () => {

@@ -228,7 +228,7 @@
 }
 
 /*
-  The same stack as Home's readings, so the four cells share one rhythm: a small-caps label on top,
+  The same stack as Home's readings, so the four cells share one rhythm: a label on top,
   the mono figure, then one muted detail line. Label and detail used to be the same size and weight,
   and a cell with a short detail left its text hanging at a different height from its neighbours.
 */
@@ -242,8 +242,6 @@
   order: -1;
   font-size: var(--text-xs);
   font-weight: var(--weight-medium);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
   color: var(--text-muted);
 }
 
@@ -334,11 +332,8 @@ a.ws-lead-door:hover {
   padding: 0 0 0 calc(var(--space-2) + var(--space-3));
 }
 
-/* Field labels in this page are sentence case, like every title above them. */
 .ws-page .ui-field-label {
   font-size: var(--text-sm);
-  letter-spacing: 0;
-  text-transform: none;
 }
 
 /* The leading line's reserved height was sized for the old band; a sentence needs only its own. */
@@ -361,7 +356,6 @@ a.ws-lead-door:hover {
   background: var(--bg);
   /* The gap to the first panel; the header above has no margin of its own (`ruled={false}`). */
   margin-bottom: var(--section-gap);
-  gap: var(--space-1);
 }
 
 .ws-tabs > .ws-tab-tip {
@@ -372,16 +366,9 @@ a.ws-lead-door:hover {
 
 .ws-tabs .ui-tab {
   min-height: 2.5rem;
-  padding-inline: var(--space-3);
-  border-start-start-radius: var(--radius-md);
-  border-start-end-radius: var(--radius-md);
   font-family: var(--font-body);
   font-weight: var(--weight-semibold);
-  transition: background var(--t3-fast), color var(--t3-fast);
-}
-
-.ws-tabs .ui-tab:hover {
-  background: var(--surface-raised);
+  transition: color var(--t3-fast);
 }
 
 /*
@@ -391,13 +378,6 @@ a.ws-lead-door:hover {
 */
 .ws-tabs .ui-tab[data-state="active"] {
   border-bottom-color: var(--text);
-}
-
-/* The first label starts on the title's left edge; its hover ground hangs out into the margin. */
-@media (min-width: 901px) {
-  .ws-tabs > .ws-tab-tip:first-child {
-    margin-inline-start: calc(-1 * var(--space-3));
-  }
 }
 
 /* A count is a small mono pill on the raised ground; the current tab's is the one in full ink. */

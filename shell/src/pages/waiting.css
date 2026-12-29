@@ -500,8 +500,6 @@
 .waiting-provenance-head,
 .waiting-approval-label {
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
   /* Muted and not faint: at 11px faint is under the 4.5:1 floor in light mode, and a label is read. */
   color: var(--text-muted);
 }
@@ -574,8 +572,6 @@
 .waiting-input-name {
   font-family: var(--font-mono);
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
   /* Muted and not faint: on the sunken well, light mode's faint measures 4.56:1 — close enough
      to the floor that a rounding or a theme tweak takes it under, and a label is read. */
   color: var(--text-muted);

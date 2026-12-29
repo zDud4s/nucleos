@@ -130,7 +130,7 @@ describe("the notifications view", () => {
     // different ORDER while saying the same thing. Comparing the two as JSON
     // would leave the button lit over nothing to save.
     expect(screen.queryByText(/unsaved changes/i)).toBeNull();
-    expect((screen.getByRole("button", { name: /save/i }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: /save/i })).toBeNull();
   });
 
   it("keeps an explicit `enabled: true` family rule through a flip and flip back", async () => {
@@ -420,19 +420,30 @@ describe("the notifications view", () => {
       serveChannels({ telegram: policyFor("telegram", { families: [], kinds: [] }) }, puts);
       renderWithQuery(<NotificationsView channel="telegram" onChannelChange={vi.fn()} />);
 
-      const save = (await screen.findByRole("button", { name: /^save$/i })) as HTMLButtonElement;
-      expect(save.disabled).toBe(true);
-
       // Turning the (default-off) worktrees family on must store an explicit `true`.
       const worktrees = await familyRow("worktrees");
+      expect(screen.queryByRole("button", { name: /^save$/i })).toBeNull();
       fireEvent.click(within(worktrees).getByRole("switch"));
-      expect(save.disabled).toBe(false);
-      fireEvent.click(save);
+      fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
 
       await waitFor(() => expect(puts).toHaveLength(1));
       expect(puts[0].path).toBe("/notifications/policy?channel=telegram");
       expect(puts[0].body).toEqual({ families: [rule("worktree_", true)], kinds: [] });
       expect(Object.keys(puts[0].body as object).sort()).toEqual(["families", "kinds"]);
+    });
+
+    it("Discard puts the stored policy back and takes the save actions away", async () => {
+      serveChannels({ telegram: policyFor("telegram", { families: [], kinds: [] }) });
+      renderWithQuery(<NotificationsView channel="telegram" onChannelChange={vi.fn()} />);
+
+      const box = within(await familyRow("worktrees")).getByRole("switch") as HTMLInputElement;
+      const before = box.checked;
+      fireEvent.click(box);
+      expect(box.checked).not.toBe(before);
+      fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+
+      expect(within(await familyRow("worktrees")).getByRole<HTMLInputElement>("switch").checked).toBe(before);
+      expect(screen.queryByRole("button", { name: /^save$/i })).toBeNull();
     });
 
     it("notes that a channel which is not the primary is dormant", async () => {
@@ -546,7 +557,7 @@ describe("the notifications view", () => {
     const first = renderWithQuery(<NotificationsView />);
 
     // On by default: a machine nobody has configured shows toasts, as the owner decided.
-    const label = /also show these on this computer's desktop/i;
+    const label = "Desktop notifications";
     const box = (await screen.findByLabelText(label)) as HTMLInputElement;
     expect(box.checked).toBe(true);
 

@@ -493,7 +493,7 @@ function Group({
             <span
               key={head}
               aria-hidden="true"
-              className="hidden text-xs font-medium tracking-wide text-text-faint uppercase @min-[52rem]:block"
+              className="hidden text-xs font-medium text-text-muted @min-[52rem]:block"
             >
               {head}
             </span>

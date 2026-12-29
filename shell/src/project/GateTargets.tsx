@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { classifyWriteFailure, useSettingDoc, useSettingsIndex, useWriteSetting } from "../data/settings";
-import { Button, ConflictNote, Segmented, Table, Td, Th, Tip } from "../ui";
+import { ConflictNote, SaveActions, Segmented, Table, Td, Th, Tip } from "../ui";
 
 const NAME = "autopilot";
 
@@ -71,8 +71,8 @@ function Editor({ scope }: { scope: string }) {
     else if (pick !== undefined) shown[target] = pick;
   }
   const mapped = Object.keys(shown).length > 0;
-  // A removal alone is a change too, so Save is enabled for it.
-  const dirty = Object.keys(picked).length > 0;
+  // A removal alone is a change too; picking the stored place back is not.
+  const dirty = GATE_TARGETS.some((target) => shown[target] !== stored[target]);
   const base: Record<string, unknown> =
     typeof doc.data.body === "object" && doc.data.body !== null ? { ...doc.data.body } : {};
   const version = doc.data.version;
@@ -145,11 +145,17 @@ function Editor({ scope }: { scope: string }) {
         </p>
       ) : null}
 
-      <div>
-        <Button variant="ghost" disabled={!dirty || write.isPending} onClick={save}>
-          Save targets
-        </Button>
-      </div>
+      <SaveActions
+        foot
+        dirty={dirty}
+        saving={write.isPending}
+        label="Save targets"
+        onSave={save}
+        onDiscard={() => {
+          setPicked({});
+          setNotice(null);
+        }}
+      />
     </div>
   );
 }

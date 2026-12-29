@@ -77,8 +77,6 @@
   padding: 0;
   font-size: var(--text-xs);
   font-weight: var(--weight-medium);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
   color: var(--text-muted);
 }
 
@@ -452,9 +450,7 @@
   gap: 0 var(--space-3);
   padding: var(--space-2) calc(var(--space-4) + var(--hairline));
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 
 .runs-head-end {
@@ -503,6 +499,11 @@
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   color: var(--text-faint);
+}
+
+/* Sentence case, like the badges in the same column. */
+.runs-row-settled::first-letter {
+  text-transform: uppercase;
 }
 
 .runs-row-main {
@@ -764,16 +765,12 @@
   gap: var(--space-1);
   min-width: 0;
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 
 .runs-field label {
   font-family: var(--font-body);
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
 }
 
 .runs-field input,
@@ -810,9 +807,7 @@
 
 .runs-fact dt {
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 
 .runs-fact dd {
@@ -1343,8 +1338,6 @@
 
 .runs-kv dt {
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
   color: var(--text-muted);
   align-self: center;
 }

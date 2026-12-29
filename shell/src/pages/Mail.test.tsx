@@ -408,21 +408,15 @@ describe("Mail search field", () => {
   });
 
   /**
-   * The buttons centre on the input by arithmetic, and the arithmetic is in tokens.
+   * The buttons centre on the input, whose height is `--hit-min` in `ui.css`.
    *
-   * jsdom lays nothing out, so the sheet is where this is checkable. The number that used to be
-   * typed out here was right — the input's font size times the inherited leading, plus its
-   * padding twice, plus two borders — but any one of those tokens changing moved the input and
-   * left the buttons where they were.
+   * jsdom lays nothing out, so the sheet is where this is checkable: a height of the row's own
+   * would leave the buttons behind when the field's changes.
    */
-  it("the search buttons take their height from the input's tokens", () => {
+  it("the search buttons stand as tall as the input", () => {
     const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "mail.css"), "utf8");
     const rule = /\.mail-search-actions\s*\{([^}]*)\}/.exec(css);
     expect(rule).not.toBeNull();
-    expect(rule?.[1]).toMatch(/min-height:\s*calc\(/);
-    expect(rule?.[1]).toContain("var(--text-sm)");
-    expect(rule?.[1]).toContain("var(--leading-normal)");
-    expect(rule?.[1]).toContain("var(--space-2)");
-    expect(css).not.toContain("2.384375");
+    expect(rule?.[1]).toMatch(/min-height:\s*var\(--hit-min\)/);
   });
 });

@@ -10,6 +10,8 @@ vi.mock("../data/client", async (original) => ({
 }));
 
 import { MachineSettings } from "./MachineSettings";
+import { SettingsNav } from "./SettingsNav";
+import { useMachineSections } from "./machineSections";
 import { daemonFetch, daemonState, renderWithRouter } from "../test/harness";
 import { isSettingsPath, settingsDouble, type SeedDoc } from "../test/settings-double";
 
@@ -36,6 +38,17 @@ function machineFetch(names: string[]): (path: string, init?: RequestInit) => Pr
   };
 }
 
+/** The list and the pane over one section state, as the System page composes them. */
+function Page({ section }: { section: string }) {
+  const machine = useMachineSections(section);
+  return (
+    <>
+      <SettingsNav views={[]} view="settings" machine={machine} unsaved={new Set()} />
+      <MachineSettings machine={machine} onDirty={() => {}} />
+    </>
+  );
+}
+
 beforeEach(() => {
   daemon.apiFetch.mockReset();
   daemon.apiText.mockReset();
@@ -44,16 +57,13 @@ beforeEach(() => {
 
 describe("MachineSettings - the agy document", () => {
   it("leaves the agy document out of the settings list, its own panel holds the warning", async () => {
-    // agy is served first on purpose: the first listed document is the one open from the start.
     daemon.apiFetch.mockImplementation(machineFetch(["agy", "email"]));
 
-    await renderWithRouter(<MachineSettings />);
+    await renderWithRouter(<Page section="agents" />);
 
-    const list = await screen.findByRole("list", { name: "Settings documents" });
-    expect(within(list).getByRole("button", { name: /^email\b/ })).toBeDefined();
-    expect(within(list).queryByRole("button", { name: /^agy\b/ })).toBeNull();
-    expect(await screen.findByRole("heading", { name: "email" })).toBeDefined();
-    expect(screen.queryByRole("heading", { name: "agy" })).toBeNull();
+    const nav = await screen.findByRole("navigation", { name: "System views" });
+    expect(await within(nav).findByRole("link", { name: "Email" })).toBeDefined();
+    expect(within(nav).queryByRole("link", { name: /^agy$/i })).toBeNull();
 
     // The one way left to enable it: the switch whose dialog shows the daemon's warning.
     const engines = screen.getByRole("heading", { name: "Engines" }).closest("section") as HTMLElement;

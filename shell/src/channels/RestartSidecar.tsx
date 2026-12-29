@@ -15,7 +15,7 @@ export function RestartSidecar({ name }: { name: string }) {
         label="Restart"
         /* No `subject`: the tile already names the sidecar, and the subject drawn into the
            armed label made the control wider than the tile it sits in. */
-        confirmLabel="Start it again"
+        confirmLabel="Restart it"
         variant="ghost"
         disabled={restart.isPending}
         onConfirm={() => {

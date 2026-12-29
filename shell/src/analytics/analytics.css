@@ -675,8 +675,6 @@
 .an-project .an-metric-label {
   font-size: var(--text-xs);
   font-weight: var(--weight-medium);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
 }
 
 /* "Show chart" only while the card is asked; the open card already says so with its edge. */
@@ -758,8 +756,6 @@
 }
 
 .an-project .an-stat dt {
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
 }
 
 /* ---- rows: the costliest sessions bleed to the card edge, like `.ws-list` ---- */

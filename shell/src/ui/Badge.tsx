@@ -16,6 +16,8 @@ export interface BadgeProps {
   children: ReactNode;
   /** Extra classes for the rare caller that needs to mark its badge; not a styling hook. */
   className?: string;
+  /** The word is an identifier (an action class, a method): draw it exactly as it is written. */
+  literal?: boolean;
   /** Hover text. Used by `StateBadge` to explain a state it has no reading for. */
   title?: string;
 }
@@ -28,9 +30,12 @@ export interface BadgeProps {
  * would use this app cannot separate the red from the green, and a status they
  * cannot read is worse than no status at all.
  */
-export function Badge({ tone, children, className, title }: BadgeProps) {
+export function Badge({ tone, children, className, literal = false, title }: BadgeProps) {
+  const classes = ["ui-badge", `ui-badge-${tone}`];
+  if (literal) classes.push("ui-badge-literal");
+  if (className !== undefined) classes.push(className);
   return (
-    <span className={`ui-badge ui-badge-${tone}${className === undefined ? "" : ` ${className}`}`} title={title}>
+    <span className={classes.join(" ")} title={title}>
       {children}
     </span>
   );

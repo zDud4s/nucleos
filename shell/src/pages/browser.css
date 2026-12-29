@@ -89,9 +89,7 @@
    `.ui-section-title`. */
 .browser-fact dt {
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 
 /**

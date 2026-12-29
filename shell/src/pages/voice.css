@@ -98,10 +98,8 @@
 }
 
 .voice-config-fact dt {
-  color: var(--text-faint);
+  color: var(--text-muted);
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
 }
 
 .voice-config-fact dd {
@@ -114,10 +112,8 @@
   align-items: center;
   gap: var(--space-1);
   margin: 0 0 var(--space-1);
-  color: var(--text-faint);
+  color: var(--text-muted);
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
 }
 
 /**
@@ -610,10 +606,8 @@
 }
 
 .voice-capture-label {
-  color: var(--text-faint);
+  color: var(--text-muted);
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
 }
 
 .voice-capture-hint {

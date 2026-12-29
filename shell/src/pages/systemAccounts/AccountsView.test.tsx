@@ -67,12 +67,11 @@ beforeEach(() => {
 });
 
 describe("the accounts view", () => {
-  it("shows a card per account with the engine name, meters and live sessions", async () => {
+  it("shows a row per account with the engine name, meters and live sessions", async () => {
     serve([account()]);
     renderWithQuery(<AccountsView />);
     expect(await screen.findByText("Work")).toBeTruthy();
-    // The group heading and the card's own engine tag.
-    expect(screen.getAllByText("Claude").length).toBeGreaterThan(0);
+    expect(screen.getByText("Claude")).toBeTruthy();
     expect(screen.getByText("42%")).toBeTruthy();
     expect(screen.getByText("10%")).toBeTruthy();
     expect(screen.getByText("2 live sessions")).toBeTruthy();
@@ -89,7 +88,7 @@ describe("the accounts view", () => {
     expect(screen.queryByText(/live session/)).toBeNull();
   });
 
-  it("offers a primary Sign in on a card that needs a login", async () => {
+  it("offers Sign in on an account that needs a login", async () => {
     serve([account({ state: "needs_login" })]);
     renderWithQuery(<AccountsView />);
     await screen.findByText("Work");
@@ -97,7 +96,7 @@ describe("the accounts view", () => {
     await waitFor(() => expect(calls.some((c) => c.path === "/accounts/claude%3Awork/login" && c.method === "POST")).toBe(true));
   });
 
-  it("offers a primary Resume on a paused card and none on an active one", async () => {
+  it("offers Resume on a paused account and none on an active one", async () => {
     serve([account({ state: "paused" })]);
     renderWithQuery(<AccountsView />);
     await screen.findByText("Work");
@@ -105,7 +104,7 @@ describe("the accounts view", () => {
     await waitFor(() => expect(calls.some((c) => c.path === "/accounts/claude%3Awork/resume" && c.method === "POST")).toBe(true));
   });
 
-  it("has no primary button on an active card", async () => {
+  it("offers neither on an active account", async () => {
     serve([account()]);
     renderWithQuery(<AccountsView />);
     await screen.findByText("Work");
@@ -175,7 +174,7 @@ describe("the accounts view", () => {
     serve([account()]);
     renderWithQuery(<AccountsView />);
     await screen.findByText("Work");
-    fireEvent.click(screen.getByRole("button", { name: "+ Add account" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add account" }));
     fireEvent.change(screen.getByLabelText("Account name"), { target: { value: "New" } });
     fireEvent.click(screen.getByRole("button", { name: "Start login" }));
     expect(await screen.findByText("https://auth.example/x")).toBeTruthy();
@@ -192,7 +191,7 @@ describe("the accounts view", () => {
     serve([account()], ["codex", "gemini"]);
     renderWithQuery(<AccountsView />);
     await screen.findByText("Work");
-    fireEvent.click(screen.getByRole("button", { name: "+ Add account" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add account" }));
     await waitFor(() => expect(screen.getAllByRole("radio").map((r) => r.textContent)).toEqual(["Codexcodex", "Geminigemini"]));
     expect(screen.getByRole("radio", { name: /Codex/ }).getAttribute("aria-checked")).toBe("true");
     fireEvent.change(screen.getByLabelText("Account name"), { target: { value: "New" } });
@@ -208,7 +207,7 @@ describe("the accounts view", () => {
     serve([account()]);
     renderWithQuery(<AccountsView />);
     await screen.findByText("Work");
-    fireEvent.click(screen.getByRole("button", { name: "+ Add account" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add account" }));
     expect(screen.getAllByRole("radio").map((r) => r.textContent)).toEqual(["Claudeclaude", "Codexcodex"]);
   });
 
@@ -216,7 +215,7 @@ describe("the accounts view", () => {
     serve([account({ label: "claude" })]);
     renderWithQuery(<AccountsView />);
     await screen.findByText("claude");
-    fireEvent.click(screen.getByRole("button", { name: "+ Add account" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add account" }));
     const name = screen.getByLabelText("Account name") as HTMLInputElement;
     expect(name.value).toBe("claude-2");
     const start = screen.getByRole("button", { name: "Start login" }) as HTMLButtonElement;
@@ -235,7 +234,7 @@ describe("token accounts", () => {
     serve([account()]);
     renderWithQuery(<AccountsView />);
     await screen.findByText("Work");
-    fireEvent.click(screen.getByRole("button", { name: "+ Add account" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add account" }));
     fireEvent.click(screen.getByRole("button", { name: "Paste token" }));
     const field = screen.getByLabelText("Token") as HTMLInputElement;
     expect(field.type).toBe("password");
@@ -261,7 +260,7 @@ describe("token accounts", () => {
     serve([account()]);
     renderWithQuery(<AccountsView />);
     await screen.findByText("Work");
-    fireEvent.click(screen.getByRole("button", { name: "+ Add account" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add account" }));
     fireEvent.click(screen.getByRole("radio", { name: /Codex/ }));
     expect((screen.getByRole("button", { name: "Paste token" }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByTitle("Only Claude accounts can use a token.")).toBeTruthy();

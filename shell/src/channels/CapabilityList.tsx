@@ -1,6 +1,6 @@
 import type { ChannelCapabilities } from "../data/channels";
-import { Quiet, Row, Rows } from "../ui";
-import { ChannelCardBox } from "./ChannelDetail";
+import { Quiet, Row, Rows, Tip } from "../ui";
+import { ChannelGroup } from "./ChannelDetail";
 
 type MediaKind = "image" | "file" | "audio";
 const MEDIA_OUT: MediaKind[] = ["image", "file", "audio"];
@@ -38,26 +38,31 @@ function missingOf(c: ChannelCapabilities): Missing[] {
 export function CapabilityList({ capabilities }: { capabilities: ChannelCapabilities | null }) {
   if (capabilities === null) {
     return (
-      <ChannelCardBox title="Capabilities" wide>
-        <Quiet
-          compact
-          says="Capabilities are not known yet: the adapter has not said hello since the daemon started."
-        />
-      </ChannelCardBox>
+      <ChannelGroup title="Capabilities">
+        <div className="chd-note">
+          <Quiet compact says="Not known yet">
+            <Tip
+              name="About unknown capabilities"
+              persist
+              tip="Capabilities are not known yet: the adapter has not said hello since the daemon started."
+            />
+          </Quiet>
+        </div>
+      </ChannelGroup>
     );
   }
   const missing = missingOf(capabilities);
   if (missing.length === 0) return null;
   return (
-    <ChannelCardBox title="Capability gaps" wide>
+    <ChannelGroup title="Capability gaps">
       <Rows label="Lacking capabilities">
         {missing.map((m) => (
-          <Row key={m.key} layout="line" dense className="ch-cap">
-            <strong>{m.label}</strong>
-            <span>{m.text}</span>
+          <Row key={m.key} className="ch-cap">
+            <span className="ch-cap-name">{m.label}</span>
+            <span className="ch-cap-text">{m.text}</span>
           </Row>
         ))}
       </Rows>
-    </ChannelCardBox>
+    </ChannelGroup>
   );
 }

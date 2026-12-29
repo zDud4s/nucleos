@@ -34,6 +34,7 @@
 /* A sheet trigger sits at the block's left edge, not stretched or centred. */
 .ap-block > .ui-button-quiet {
   align-self: flex-start;
+  margin-inline-start: calc(-1 * var(--space-2));
 }
 
 /* Panels inside a folded group keep the group's rhythm: without it the "Judge verdicts" label sat
@@ -173,9 +174,7 @@
 
 .ap-decision-fact dt {
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wider);
-  text-transform: uppercase;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 
 .ap-decision-fact dd {
@@ -248,9 +247,7 @@
 
 .ap-project-root-label {
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 
 .ap-project-root-input {
@@ -542,8 +539,6 @@
 .ap-fan-visor-label {
   font-size: var(--text-xs);
   font-weight: var(--weight-medium);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
   color: var(--text-muted);
 }
 
@@ -625,12 +620,15 @@
 
 .ap-fan-fact dt {
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.ap-fan-fact dt::first-letter,
+.ap-decision-fact dt::first-letter {
+  text-transform: uppercase;
 }
 
 .ap-fan-fact dd {
@@ -795,13 +793,11 @@
 
 /* ============================================================== scoreboard == */
 
-/* The row header is an action class, not a head: the shared `.ui-table th` small caps are undone here. */
+/* The row header is an action class, not a head. */
 .ui-table .ap-score-class {
   font-family: var(--font-mono);
   font-size: var(--text-sm);
   font-weight: var(--weight-medium);
-  letter-spacing: normal;
-  text-transform: none;
   white-space: normal;
   color: var(--text);
 }
@@ -959,9 +955,7 @@
 .ap-field-label {
   font-family: var(--font-body);
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 
 .ap-field-input {

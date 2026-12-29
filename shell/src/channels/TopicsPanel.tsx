@@ -10,8 +10,8 @@ import {
 import { isApiRefusal } from "../data/client";
 import { keys } from "../data/keys";
 import { useSettingDoc, useWriteSetting } from "../data/settings";
-import { Button, ErrorNote, RefusalNote, StateBadge, Switch, Tip } from "../ui";
-import { ChannelCardBox } from "./ChannelDetail";
+import { Button, ErrorNote, RefusalNote, SettingsRow, StateBadge, Switch, Tip } from "../ui";
+import { ChannelGroup } from "./ChannelDetail";
 import "./topics.css";
 
 const NAME: Record<TopicCategory, string> = {
@@ -55,29 +55,38 @@ function Topics({ channel, readout }: { channel: Channel; readout: ChannelTopics
   };
 
   return (
-    <ChannelCardBox title="Topics">
-      <Switch
-        label="Auto topics"
-        checked={readout.topics_auto}
-        disabled={doc.data === undefined || doc.isFetching || write.isPending}
-        onChange={setAuto}
-      />
-      {write.error ? <Failure error={write.error} fallback="Could not change auto topics" /> : null}
+    <ChannelGroup title="Topics">
+      <SettingsRow label="Auto topics">
+        <Switch
+          label="Auto topics"
+          labelHidden
+          checked={readout.topics_auto}
+          disabled={doc.data === undefined || doc.isFetching || write.isPending}
+          onChange={setAuto}
+        />
+      </SettingsRow>
+      {write.error ? (
+        <div className="chd-note"><Failure error={write.error} fallback="Could not change auto topics" /></div>
+      ) : null}
       <ul className="topics-rows">
         {readout.topics.map(({ category, state, reason }) => (
           <li key={category} className="topics-row" aria-label={NAME[category]}>
-            <span>{NAME[category]}</span>
+            <span className="topics-name">
+              {NAME[category]}
+              {reason === null ? null : <Tip name={`About ${NAME[category]}`} persist tip={REASON[reason]} />}
+            </span>
             <StateBadge domain="channel_topic" state={state} />
-            {reason === null ? null : <Tip name={`About ${NAME[category]}`} persist tip={REASON[reason]} />}
-            <span className="topics-action">
-              <Button variant="ghost" disabled={recreate.isPending} onClick={() => recreate.mutate(category)}>
+            <span>
+              <Button variant="quiet" disabled={recreate.isPending} onClick={() => recreate.mutate(category)}>
                 Recreate
               </Button>
             </span>
           </li>
         ))}
       </ul>
-      {recreate.error ? <Failure error={recreate.error} fallback="Could not recreate the topic" /> : null}
-    </ChannelCardBox>
+      {recreate.error ? (
+        <div className="chd-note"><Failure error={recreate.error} fallback="Could not recreate the topic" /></div>
+      ) : null}
+    </ChannelGroup>
   );
 }

@@ -159,4 +159,12 @@ describe("fieldLabel", () => {
     expect(fieldLabel("gate_command")).toBe("Gate command");
     expect(fieldLabel("hotkey")).toBe("Hotkey");
   });
+
+  it("writes initialisms in capitals and a trailing unit in brackets", () => {
+    expect(fieldLabel("smtp_host")).toBe("SMTP host");
+    expect(fieldLabel("searxng_url")).toBe("SearXNG URL");
+    expect(fieldLabel("poll_interval_secs")).toBe("Poll interval (s)");
+    expect(fieldLabel("disk_cap_gb")).toBe("Disk cap (GB)");
+    expect(fieldLabel("days")).toBe("Days");
+  });
 });

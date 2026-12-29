@@ -13,25 +13,25 @@ import {
   type RemoteSetup,
 } from "../data/remote";
 import { QrCode } from "./QrCode";
-import { levelWord } from "./levelLabel";
+import { levelName } from "./levelLabel";
 import { TokenRowsSkeleton } from "./SkeletonLists";
 import type { ApiTokenLevel } from "../data/system";
 import { DAEMON_NAME } from "../copy";
 import {
-  Badge,
   Button,
   ConfirmButton,
   CopyOnce,
   ErrorNote,
   Field,
-  Panel,
-  Quiet,
   RefusalNote,
   RelativeTime,
-  Tip,
   Row,
   Rows,
   Select,
+  SettingsCard,
+  SettingsRow,
+  SettingsSection,
+  Tip,
 } from "../ui";
 
 /**
@@ -83,7 +83,7 @@ export function RemoteDevices() {
   }
 
   return (
-    <Panel
+    <SettingsSection
       title="Remote devices"
       tip={
         <Tip
@@ -93,40 +93,41 @@ export function RemoteDevices() {
         />
       }
     >
-      {setup.data !== undefined && <SetupWizard setup={setup.data} />}
-      {setup.data === undefined && !setup.isError && (<div className="sy-note" aria-hidden="true">
-          <p style={{ display: "flex", alignItems: "center", minHeight: "1lh" }}>
-            <span className="ui-skeleton-bar" style={{ width: "60%", height: "1em" }} />
-          </p>
-          <span className="ui-skeleton-bar" style={{ display: "block", width: "10rem", height: "2rem" }} />
-        </div>)}
-
       {created !== null && (
-        <>
-          <CopyOnce
-            value={created.code}
-            label={`the pairing code for ${created.device_name}`}
-            onDismiss={() => setCreated(null)}
-          />
-          <p className="sy-note">
-            Expires in 5 minutes
-            <Tip
-              name="About this code"
-              persist
-              tip={`Valid 5 minutes, single use. On the device, open ${
-                setup.data?.public_origin ? setup.data.public_origin : "this machine's remote address"
-              } in the browser and enter this code.`}
+        <SettingsCard>
+          <div className="st-card-note sy-pairing">
+            <CopyOnce
+              value={created.code}
+              label={`the pairing code for ${created.device_name}`}
+              onDismiss={() => setCreated(null)}
             />
-          </p>
-          {setup.data?.enabled === true && setup.data.public_origin !== "" && (
-            <QrCode
-              value={setup.data.public_origin}
-              label={`QR code for ${setup.data.public_origin}`}
-            />
-          )}
-        </>
+            <p className="st-value">
+              Expires in 5 minutes
+              <Tip
+                name="About this code"
+                persist
+                tip={`Valid 5 minutes, single use. On the device, open ${
+                  setup.data?.public_origin ? setup.data.public_origin : "this machine's remote address"
+                } in the browser and enter this code.`}
+              />
+            </p>
+            {setup.data?.enabled === true && setup.data.public_origin !== "" && (
+              <QrCode
+                value={setup.data.public_origin}
+                label={`QR code for ${setup.data.public_origin}`}
+              />
+            )}
+          </div>
+        </SettingsCard>
       )}
 
+      <SettingsCard>
+      {setup.data !== undefined && <SetupWizard setup={setup.data} />}
+      {setup.data === undefined && !setup.isError && (
+        <div className="st-card-note" aria-hidden="true">
+          <span className="ui-skeleton-bar" style={{ display: "block", width: "60%", height: "1.75rem" }} />
+        </div>
+      )}
       <form
         className="sy-mint-form"
         onSubmit={(event) => {
@@ -134,22 +135,20 @@ export function RemoteDevices() {
           if (!createCode.isPending) handleCreate();
         }}
       >
-        <div className="sy-mint-name">
-          <Field label="Device name">
-            <input
-              type="text"
-              placeholder="e.g. Phone"
-              maxLength={64}
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-            />
-          </Field>
-        </div>
+        <Field label="Device name">
+          <input
+            type="text"
+            placeholder="e.g. Phone"
+            maxLength={64}
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+          />
+        </Field>
         <Field label="Access level">
           <Select value={level} onChange={(event) => setLevel(event.target.value as Choice)}>
             {LEVELS.map((candidate) => (
               <option key={candidate} value={candidate}>
-                {candidate === "owner" ? "Owner" : candidate}
+                {levelName(candidate)}
               </option>
             ))}
           </Select>
@@ -162,14 +161,16 @@ export function RemoteDevices() {
           Create code
         </Button>
       </form>
-      {createCode.isError && <CreateError error={createCode.error} />}
+      {createCode.isError && <div className="st-card-note"><CreateError error={createCode.error} /></div>}
 
       {devices.isError && devices.data === undefined && (
-        <ErrorNote>the paired devices could not be read: the {DAEMON_NAME} is not responding</ErrorNote>
+        <div className="st-card-note">
+          <ErrorNote>the paired devices could not be read: the {DAEMON_NAME} is not responding</ErrorNote>
+        </div>
       )}
       {!devices.isError && devices.data === undefined && <TokenRowsSkeleton label="Reading the devices" count={2} />}
       {devices.data !== undefined && devices.data.length === 0 && (
-        <Quiet says="no device has been paired." />
+        <p className="st-card-note st-quiet">No device paired</p>
       )}
       {devices.data !== undefined && devices.data.length > 0 && (
         <div className="sy-list-scroll" tabIndex={0}>
@@ -180,7 +181,8 @@ export function RemoteDevices() {
           </Rows>
         </div>
       )}
-    </Panel>
+      </SettingsCard>
+    </SettingsSection>
   );
 }
 
@@ -200,88 +202,103 @@ function SetupWizard({ setup }: { setup: RemoteSetup }) {
 
   // Funnel is the public internet: said whether or not remote access is on, and never offered.
   const exposed = setup.funnel && (
-    <ErrorNote>
-      Tailscale Funnel has this machine&apos;s HTTPS port open to the public internet. NucleOS does not
-      turn Funnel on and will not turn remote access on while it is. Turn Funnel off in Tailscale.
-    </ErrorNote>
+    <div className="st-card-note">
+      <ErrorNote>
+        Tailscale Funnel has this machine&apos;s HTTPS port open to the public internet. NucleOS does not
+        turn Funnel on and will not turn remote access on while it is. Turn Funnel off in Tailscale.
+      </ErrorNote>
+    </div>
   );
 
   if (setup.enabled) {
     return (
-      <div className="sy-note">
-        <div className="sy-remote-on">
-          <p title={setup.serving ? "Tailscale is publishing it." : undefined}>
-            Remote access is on at <strong>{setup.public_origin}</strong>
-          </p>
-          <Button
-            variant="ghost"
-            disabled={disable.isPending}
-            onClick={() => disable.mutate()}
-          >
-            Turn off remote access
-          </Button>
-        </div>
+      <>
+        <Rows label="Remote access">
+          <SettingsRow label="Remote access">
+            <span className="st-value" title={setup.serving ? "Tailscale is publishing it." : undefined}>
+              On at {setup.public_origin}
+            </span>
+            <Button variant="quiet" disabled={disable.isPending} onClick={() => disable.mutate()}>
+              Turn off remote access
+            </Button>
+          </SettingsRow>
+        </Rows>
         {exposed}
-        {disable.isError && <ErrorNote>remote access was not turned off</ErrorNote>}
-      </div>
+        {disable.isError && (
+          <div className="st-card-note"><ErrorNote>remote access was not turned off</ErrorNote></div>
+        )}
+      </>
     );
   }
 
   return (
-    <div className="sy-note">
-      {!ts.installed && (
-        <>
-          <p>Tailscale is not installed on this machine.</p>
-          <Button variant="ghost" onClick={() => void openUrl(TAILSCALE_DOWNLOAD)}>
-            Install Tailscale
-          </Button>
-        </>
-      )}
-      {ts.installed && !ts.signed_in && (
-        <p title="Tailscale is installed but not signed in. Open Tailscale, sign in, then reopen this page.">
-          Tailscale not signed in
-        </p>
-      )}
-      {ts.installed && ts.signed_in && !ts.https_ok && (
-        <>
-          <p>
-            Tailnet HTTPS is off
-            <Tip
-              name="About tailnet HTTPS"
-              tip="Your tailnet has HTTPS certificates switched off. Turn on MagicDNS and HTTPS certificates in the Tailscale admin console, then come back."
-            />
-          </p>
-          <Button variant="ghost" onClick={() => void openUrl(TAILSCALE_ADMIN_DNS)}>
-            Open the Tailscale admin console
-          </Button>
-        </>
-      )}
-      {exposed}
-      {setup.port_taken && !setup.funnel && (
-        <p>
-          Tailscale is serving on the HTTPS port
-          <Tip
-            name="About the HTTPS port"
-            persist
-            tip="Tailscale is already serving something else on this machine's HTTPS port. NucleOS leaves it alone, so it cannot publish the page there. Free that port, or use an address you already have."
-          />
-        </p>
-      )}
-      {ready && (
-        <>
-          <p>
-            Ready: {ts.dns_name}
-            <Tip name="About publishing" tip="Remote access is published on your tailnet only, never the public internet." />
-          </p>
-          <Button
-            variant="ghost"
-            disabled={enable.isPending || setup.funnel || setup.port_taken}
-            onClick={() => enable.mutate(null)}
+    <>
+      <Rows label="Remote access">
+        {!ts.installed && (
+          <SettingsRow label="Tailscale not installed">
+            <Button variant="ghost" onClick={() => void openUrl(TAILSCALE_DOWNLOAD)}>
+              Install Tailscale
+            </Button>
+          </SettingsRow>
+        )}
+        {ts.installed && !ts.signed_in && (
+          <SettingsRow
+            label="Tailscale not signed in"
+            tip={
+              <Tip
+                name="About signing in"
+                tip="Tailscale is installed but not signed in. Open Tailscale, sign in, then reopen this page."
+              />
+            }
           >
-            Turn on remote access
-          </Button>
-        </>
-      )}
+            {null}
+          </SettingsRow>
+        )}
+        {ts.installed && ts.signed_in && !ts.https_ok && (
+          <SettingsRow
+            label="Tailnet HTTPS is off"
+            tip={
+              <Tip
+                name="About tailnet HTTPS"
+                tip="Your tailnet has HTTPS certificates switched off. Turn on MagicDNS and HTTPS certificates in the Tailscale admin console, then come back."
+              />
+            }
+          >
+            <Button variant="ghost" onClick={() => void openUrl(TAILSCALE_ADMIN_DNS)}>
+              Open the Tailscale admin console
+            </Button>
+          </SettingsRow>
+        )}
+        {setup.port_taken && !setup.funnel && (
+          <SettingsRow
+            label="Tailscale is serving on the HTTPS port"
+            tip={
+              <Tip
+                name="About the HTTPS port"
+                persist
+                tip="Tailscale is already serving something else on this machine's HTTPS port. NucleOS leaves it alone, so it cannot publish the page there. Free that port, or use an address you already have."
+              />
+            }
+          >
+            {null}
+          </SettingsRow>
+        )}
+        {ready && (
+          <SettingsRow
+            label={<>Ready: {ts.dns_name}</>}
+            tip={<Tip name="About publishing" tip="Remote access is published on your tailnet only, never the public internet." />}
+          >
+            <Button
+              variant="ghost"
+              disabled={enable.isPending || setup.funnel || setup.port_taken}
+              onClick={() => enable.mutate(null)}
+            >
+              Turn on remote access
+            </Button>
+          </SettingsRow>
+        )}
+      </Rows>
+      {exposed}
       <form
         className="sy-mint-form"
         onSubmit={(event) => {
@@ -289,22 +306,20 @@ function SetupWizard({ setup }: { setup: RemoteSetup }) {
           if (!enable.isPending && own.trim() !== "") enable.mutate(own.trim());
         }}
       >
-        <div className="sy-mint-name">
-          <Field label="Or an HTTPS address you already have">
-            <input
-              type="text"
-              placeholder="https://nucleos.example.com"
-              value={own}
-              onChange={(event) => setOwn(event.target.value)}
-            />
-          </Field>
-        </div>
+        <Field label="Or an HTTPS address you already have">
+          <input
+            type="text"
+            placeholder="https://nucleos.example.com"
+            value={own}
+            onChange={(event) => setOwn(event.target.value)}
+          />
+        </Field>
         <Button type="submit" variant="ghost" disabled={enable.isPending || own.trim() === ""}>
           Use this address
         </Button>
       </form>
-      {enable.isError && <EnableError error={enable.error} />}
-    </div>
+      {enable.isError && <div className="st-card-note"><EnableError error={enable.error} /></div>}
+    </>
   );
 }
 
@@ -372,19 +387,11 @@ function DeviceRow({ device }: { device: RemoteDevice }) {
   const revoked = device.revoked_at !== null;
 
   return (
-    <Row dense className="sy-token-row">
+    <Row className="sy-token-row">
       <span className="sy-token-name" title={device.name}>
         {device.name}
       </span>
-      <span>
-        <Badge
-          tone="info"
-          className="sy-level-badge"
-          title={device.owner ? "Owner" : device.access_level}
-        >
-          {levelWord(device.owner ? "owner" : device.access_level)}
-        </Badge>
-      </span>
+      <span className="sy-token-meta">{levelName(device.owner ? "owner" : device.access_level)}</span>
       <span className="sy-token-meta">
         {device.revoked_at !== null ? (
           <>

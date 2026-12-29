@@ -370,9 +370,8 @@
 /* ----------------------------------------------------------------- badge -- */
 
 .ui-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
+  display: inline-block;
+  vertical-align: middle;
   padding: 0.1rem var(--space-2);
   border: 1px solid transparent;
   border-radius: var(--radius-pill);
@@ -380,8 +379,9 @@
   font-variant-numeric: tabular-nums;
   font-size: var(--text-xs);
   font-weight: var(--weight-medium);
-  letter-spacing: var(--tracking-wide);
+  letter-spacing: normal;
   line-height: 1.5;
+  text-align: center;
   white-space: nowrap;
   /* A status that changed should be seen changing: the tone swaps colours, and an
      instant swap reads as a different badge rather than the same one moving on.
@@ -390,6 +390,12 @@
     color var(--dur-quick) var(--ease),
     background-color var(--dur-quick) var(--ease),
     border-color var(--dur-quick) var(--ease);
+}
+
+/* A state is a word in sentence case, whatever case the table wrote it in. An identifier
+   (`literal`) and a state off the wire (`.ui-state-unmapped`) are shown exactly as they are. */
+.ui-badge:not(.ui-badge-literal, .ui-state-unmapped)::first-letter {
+  text-transform: uppercase;
 }
 
 .ui-badge-active {
@@ -629,41 +635,49 @@ a.ui-button:not(.ui-button-link):is(:hover, :focus-visible) {
   text-underline-offset: 0.2em;
 }
 
-/* A control that has to be on every row of a table and must not compete with
-   the readings in those rows. Borderless and muted at rest, underlined on
-   hover: findable by anybody looking for it, invisible to anybody scanning the
-   column beside it.
+/* A control that has to be on every row of a table and must not compete with the readings in
+   those rows: muted text at rest, a raised ground under the pointer or the focus.
 
-   Its own variant rather than `link`, and the difference is not decoration.
-   `link` spends the identity accent because what it does IS navigation — the
-   same colour as the wordmark and the focus ring, which the design gives to
-   nothing that is a state or an action. The roster's `remove` is an action, and
-   four of them in accent down the right edge were the loudest thing on a page
-   whose whole job is to say which project needs somebody.
-
-   A control needs an affordance at rest. Hue is not available: cyan is reserved
-   for links, and a tone would make an action look like a state. The affordance is
-   a hairline underline — and the underline is what lets the text stop at Muted
-   rather than Faint. Faint on Working Surface measures 3.8:1, under the 4.5:1
-   floor, which is a reading and not a taste on something that is now explicitly
-   a control label; Muted is 6.9:1 and still recedes, because the underline is
-   doing the finding. */
+   Its own variant rather than `link`: `link` spends the identity accent because what it does IS
+   navigation, and a row's `Remove` is an action. No tone either, which would make an action look
+   like a state. Muted and not Faint: Faint on Working Surface measures 3.8:1, under the 4.5:1
+   floor for a control label; Muted is 6.9:1. */
 .ui-button-quiet {
   min-height: 1.75rem;
-  padding: 0 var(--space-1);
+  padding: 0 var(--space-2);
+  background: none;
+  border-color: transparent;
+  border-radius: var(--radius-md);
+  color: var(--text-muted);
+  font-weight: var(--weight-medium);
+}
+
+.ui-button-quiet:is(:hover, :focus-visible):not(:disabled) {
+  background: var(--surface-raised);
+  border-color: transparent;
+  color: var(--text);
+}
+
+/* A destructive action on a row: a list of them would paint the page red, so the colour waits for
+   the pointer or the focus. */
+:is(.ui-rows-row, .st-card, .ui-table td) .ui-button-danger {
+  min-height: 1.75rem;
+}
+
+:is(.ui-rows-row, .st-card, .ui-table td) .ui-button-danger:not(:hover, :focus-visible, :active) {
   background: none;
   border-color: transparent;
   color: var(--text-muted);
-  font-weight: var(--weight-regular);
-  text-decoration: underline;
-  text-decoration-color: var(--border-strong);
-  text-underline-offset: 0.2em;
 }
 
-.ui-button-quiet:hover:not(:disabled) {
+:is(.ui-rows-row, .st-card, .ui-table td) .ui-button-danger:is(:hover, :focus-visible, :active):not(:disabled) {
+  background: var(--tone-danger-bg);
   border-color: transparent;
-  color: var(--text);
-  text-decoration-color: currentColor;
+}
+
+/* The button keeps the armed label's width, so its resting word stands on the row's right edge. */
+:is(.ui-rows-row, .st-card, .ui-table td) .ui-button-danger .ui-confirm-stack {
+  justify-items: end;
 }
 
 /* Direction, as a glyph rather than as a colour — it reads the same to someone
@@ -803,39 +817,6 @@ a.ui-button:not(.ui-button-link):is(:hover, :focus-visible) {
 }
 
 /**
- * Armed, on a control with no box.
- *
- * `.ui-button-quiet` is `padding: 0`, `background: none`, `border-color: transparent` — an
- * underlined run of `--text-muted` text, on purpose, because it has to sit on every row of a
- * table without competing with the readings in those rows. So the one ring above had nothing
- * to sit on: at the ten quiet interlocks it was a 3px opaque band hugging the content box of
- * 13px text with nothing between them, a slab around a word at the weight of the word's own
- * stems. No shot had ever photographed one.
- *
- * The ring is kept and the box is given, rather than the other way round. A quieter armed
- * state — the text to Primary and the underline doubled — is what `:hover` already draws, and
- * an armed control is under the pointer, so the one signal it could add would be a 1px change
- * in underline thickness: the same "nobody can see it" that took the 1.7:1 and 1.2:1 rings out
- * at 51 sites last round.
- *
- * The vertical is the primitive's own, so an armed quiet button is exactly as tall as a real
- * one. The horizontal is `--space-1` and NOT the primitive's `--space-3`, and that is measured
- * rather than chosen: every container that holds a quiet interlock gives it `gap:
- * var(--space-2)` — `.waiting-actions`, `.ui-panel-aside`, `.chats-archive`,
- * `.contacts-unmerge` — so 4px of padding plus a 3px ring leaves 1px of surface before the
- * neighbour, where 12px would paint 7px over it.
- *
- * The negative margin is the whole reason this is safe: it cancels the padding in the outer
- * box, so the ring grows outward from the word and the word does not move. Nothing here
- * transitions — `.ui-button` animates background, border and colour only — so the box appears
- * in the frame the click lands in.
- */
-.ui-confirm-armed > .ui-button-quiet {
-  padding: 0.34rem var(--space-1);
-  margin: -0.34rem calc(-1 * var(--space-1));
-}
-
-/**
  * Two rings, and they do not share a band.
  *
  * `base.css` draws focus as `outline: 2px solid var(--focus-ring)` at `outline-offset: 2px`,
@@ -899,12 +880,6 @@ a.ui-button:not(.ui-button-link):is(:hover, :focus-visible) {
   overflow: hidden;
 }
 
-/* A quiet button has no box for the fill to sweep across: give it the armed box, same maths. */
-.ui-confirm-holding > .ui-button-quiet {
-  padding: 0.34rem var(--space-1);
-  margin: -0.34rem calc(-1 * var(--space-1));
-}
-
 .ui-confirm-holding > .ui-button::after {
   content: "";
   position: absolute;
@@ -953,7 +928,7 @@ a.ui-button:not(.ui-button-link):is(:hover, :focus-visible) {
 }
 
 .ui-confirm-holding > .ui-button-quiet:active:not(:disabled) {
-  background: none;
+  background: var(--surface-raised);
   border-color: transparent;
 }
 
@@ -1255,8 +1230,23 @@ a.ui-button:not(.ui-button-link):is(:hover, :focus-visible) {
   color: var(--text);
 }
 
+/* The mark waits at reduced strength until its line is the one being read. */
+@media (hover: hover) {
+  .ui-tip-mark:not([aria-expanded="true"])::before {
+    opacity: 0.65;
+    transition: opacity var(--dur-quick) var(--ease);
+  }
+
+  :is(.ui-rows-row, .ui-field, .ui-panel-head, .ui-table th, .st-section-head, .st-fact, .set-doc-head, .set-row):hover .ui-tip-mark::before,
+  .ui-tip-mark:is(:hover, :focus-visible)::before {
+    opacity: 1;
+  }
+}
+
 :root {
   --icon-info: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cpath d='M12 16v-4'/%3E%3Cpath d='M12 8h.01'/%3E%3C/svg%3E");
+  /* A mid grey that reads on both themes: an image cannot take the text colour. */
+  --icon-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238690a0' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
 }
 
 .ui-tip-pop {
@@ -1848,13 +1838,10 @@ ol.ui-well {
 
 .ui-gauge-label {
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 
 .ui-gauge-value {
-  font-family: var(--font-mono);
   font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
   color: var(--text-muted);
@@ -1864,10 +1851,9 @@ ol.ui-well {
   position: relative;
   display: block;
   overflow: hidden;
-  height: 6px;
+  height: 4px;
   border-radius: var(--radius-pill);
-  background: var(--surface-sunken);
-  box-shadow: inset 0 0 0 1px var(--border-strong);
+  background: var(--border);
 }
 
 .ui-gauge-fill {
@@ -1927,7 +1913,7 @@ ol.ui-well {
 
 /* Full is worth seeing without reading: the ceiling itself takes the tone. */
 .ui-gauge-full .ui-gauge-track {
-  box-shadow: inset 0 0 0 1px var(--tone-paused-border);
+  background: var(--tone-paused-border);
 }
 
 /**
@@ -1937,9 +1923,11 @@ ol.ui-well {
  * of the other two shapes would read as a setting somebody chose.
  */
 .ui-gauge-open .ui-gauge-track {
+  height: 0;
+  margin-block: 1.5px;
+  border-top: 1px dashed var(--border-strong);
+  border-radius: 0;
   background: none;
-  border: 1px dashed var(--border-strong);
-  box-shadow: none;
 }
 
 .ui-gauge-note {
@@ -2702,15 +2690,17 @@ ol.ui-well {
 .ui-tab-list {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--space-1);
+  gap: 0 var(--space-5);
   border-bottom: 1px solid var(--border);
 }
 
+/* No side padding: the first label stands on the page's left edge and the mark is as wide as its
+   word. The strip's gap keeps the words apart. */
 .ui-tab {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
+  padding: var(--space-2) 0;
   /* Explicit, both of them. This is the bug above. */
   background: none;
   color: var(--text-muted);
@@ -2720,7 +2710,7 @@ ol.ui-well {
   margin-bottom: -1px;
   /* The anchor of the sliding mark (`.ui-slide-mark-rule`). */
   position: relative;
-  font-family: var(--font-display);
+  font-family: var(--font-body);
   font-size: var(--text-sm);
   font-weight: var(--weight-medium);
   white-space: nowrap;
@@ -2740,7 +2730,8 @@ ol.ui-well {
    slides from the tab that lost it to the tab that gained it. The border stays,
    transparent, so the reserved height is the same and nothing shifts. */
 .ui-tab[data-state="active"],
-.ui-tab[aria-current="page"] {
+.ui-tab[aria-current="page"],
+.ui-tab[aria-current="true"] {
   color: var(--text);
 }
 
@@ -3019,9 +3010,9 @@ ol.ui-well {
 /* ---------------------------------------------------------------- field -- */
 
 /*
-  One label rank for the whole app. Files labelled in sentence case while five pages labelled
-  uppercase-tracked, and neither was wrong on its own — what was wrong was that there was no
-  primitive, so every page decided again.
+  One label rank for the whole app: sentence case, untracked, muted. The same rank names a figure
+  (`.ui-gauge-label`), a column (`.ui-table th`) and a fact (a page's own `dt`). Tracked capitals are
+  only for the eyebrow over a group.
 */
 .ui-field {
   display: flex;
@@ -3034,9 +3025,11 @@ ol.ui-well {
 .ui-field-label {
   font-size: var(--text-xs);
   font-weight: var(--weight-medium);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
   color: var(--text-muted);
+}
+
+:is(.ui-field-label, .ui-gauge-label, .ui-table thead th)::first-letter {
+  text-transform: uppercase;
 }
 
 /* Present for a screen reader, absent from the page — see `labelHidden`. */
@@ -3053,8 +3046,7 @@ ol.ui-well {
 }
 
 .ui-field input,
-.ui-field textarea,
-.ui-field select {
+.ui-field textarea {
   min-width: 14rem;
   padding: var(--space-2);
   border: 1px solid var(--border-field);
@@ -3068,6 +3060,13 @@ ol.ui-well {
   letter-spacing: normal;
 }
 
+/* One height for every one-line control: an input, a select and a button on one row are one box.
+   `:where` keeps the exceptions out of the specificity, so a page's own rule still wins. */
+.ui-field input:where(:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"])) {
+  height: var(--hit-min);
+  padding: 0 var(--space-3);
+}
+
 /* `base.css` sets `color: inherit`, which reaches `::placeholder` — a hint that reads as
    text somebody already typed. Said once, here — and muted, because faint failed AA (3.8:1). */
 .ui-field ::placeholder {
@@ -3076,8 +3075,7 @@ ol.ui-well {
 }
 
 .ui-field input:focus-visible,
-.ui-field textarea:focus-visible,
-.ui-field select:focus-visible {
+.ui-field textarea:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
 }
@@ -3090,15 +3088,18 @@ ol.ui-well {
 /*
   The one select (`ui/Select.tsx`). Each page used to dress its own, a near copy of the field
   input with its own border token, radius and focus ring. It matches `.ui-field input`, so a
-  select beside an input in a form is the same box. `color-scheme` themes what the browser
-  draws itself: the popup list and the arrow.
+  select beside an input in a form is the same box. The chevron is ours, with room around it;
+  `color-scheme` themes what the browser still draws itself, the popup list.
 */
 .ui-select {
+  appearance: none;
   max-width: 100%;
-  padding: var(--space-2);
+  height: var(--hit-min);
+  padding: 0 2.25rem 0 var(--space-3);
+  text-overflow: ellipsis;
   border: 1px solid var(--border-field);
   border-radius: var(--radius-md);
-  background: var(--surface);
+  background: var(--surface) var(--icon-chevron) no-repeat right 0.75rem center / 0.875rem;
   color: var(--text);
   font-family: inherit;
   font-size: var(--text-sm);
@@ -3132,7 +3133,10 @@ ol.ui-well {
 
 /* A dense row: a table cell, a toolbar, a settings line. */
 .ui-select-sm {
-  padding: var(--space-1) var(--space-2);
+  height: auto;
+  padding: var(--space-1) 1.625rem var(--space-1) var(--space-2);
+  background-position: right 0.5rem center;
+  background-size: 0.75rem;
   font-size: var(--text-xs);
 }
 
@@ -5106,10 +5110,8 @@ table,
 .ui-table th {
   font-size: var(--text-xs);
   font-weight: var(--weight-medium);
-  letter-spacing: var(--tracking-wider);
-  text-transform: uppercase;
   white-space: nowrap;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 
 .ui-table tbody tr:last-child > :is(th, td) {

@@ -2657,10 +2657,8 @@
 }
 
 .chats-helper-field > span {
-  color: var(--text-faint);
+  color: var(--text-muted);
   font-size: var(--text-xs);
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
 }
 
 .chats-helper-field input,
