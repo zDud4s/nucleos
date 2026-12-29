@@ -340,8 +340,8 @@ func TestAKeyWithNoRefArmsNothing(t *testing.T) {
 
 // TestAnUngrantedOriginIsRefusedByNameWithTheWayForward.
 //
-// The refusal an agent can act on: it must say WHICH origin may not be written to, or the agent
-// cannot tell the person what to grant.
+// The refusal an agent can act on: it names browser_handoff as the way forward, and its detail
+// carries no address, which is the page's to write.
 func TestAnUngrantedOriginIsRefusedByNameWithTheWayForward(t *testing.T) {
 	place := newSite(t)
 	driver, _ := fenced(t, admitting(place))
@@ -366,8 +366,8 @@ func TestAnUngrantedOriginIsRefusedByNameWithTheWayForward(t *testing.T) {
 	if result.Outcome != browser.OutcomeRefused || result.Refusal == nil {
 		t.Fatalf("not refused: %+v", result)
 	}
-	if !strings.Contains(result.Refusal.Detail, place.origin()) {
-		t.Errorf("the refusal does not name the origin %q: %q", place.origin(), result.Refusal.Detail)
+	if strings.Contains(result.Refusal.Detail, place.origin()) {
+		t.Errorf("the refusal carries the origin %q in its detail: %q", place.origin(), result.Refusal.Detail)
 	}
 	if !strings.Contains(result.Refusal.Detail, "browser_handoff") {
 		t.Errorf("the refusal does not name browser_handoff: %q", result.Refusal.Detail)

@@ -153,7 +153,7 @@ pub async fn post_open(
                     }
                 }
             }
-            if row.visible {
+            if row.visible && row.closed_at.is_none() {
                 crate::browser::panel::open_on(&state, &row, &body.url).await;
             }
             axum::Json(row).into_response()
@@ -251,9 +251,11 @@ pub(super) fn not_the_agents(row: &SessionRow, what: &str) -> axum::response::Re
     };
     axum::Json(serde_json::json!({
         "outcome": "refused",
+        "performed": "no",
         "refusal": {
             "consequence": consequence,
             "detail": format!("this session is {}, so {what}", row.mode),
+            "next": "none",
         },
     }))
     .into_response()
@@ -272,9 +274,11 @@ pub(super) fn owner_has_control(
     Some(
         axum::Json(serde_json::json!({
             "outcome": "refused",
+            "performed": "no",
             "refusal": {
                 "consequence": "owner_has_control",
                 "detail": format!("the owner is using this session by hand, so {what}"),
+                "next": "none",
             },
         }))
         .into_response(),
@@ -332,15 +336,20 @@ pub async fn post_act(
                     "the fence refused an action"
                 );
                 // A loopback refusal for an origin the project has not allowed is the owner's call.
-                // The act carries the target in `url` (when the page moved) or `text` (a navigate).
+                // The refusal names the target in `origin`; an older sidecar leaves it in `url`
+                // (when the page moved) or `text` (a navigate). `stopped` never asks.
                 let loopback = result
                     .refusal
                     .as_ref()
-                    .is_some_and(|refusal| refusal.consequence == super::local_origins::LOOPBACK);
-                if loopback {
-                    let target = [result.url.as_str(), body.text.as_str()]
-                        .into_iter()
-                        .find(|candidate| super::local_origins::origin_of_url(candidate).is_some());
+                    .filter(|refusal| refusal.consequence == super::local_origins::LOOPBACK);
+                if let Some(refusal) = loopback {
+                    let target = [
+                        refusal.origin.as_str(),
+                        result.url.as_str(),
+                        body.text.as_str(),
+                    ]
+                    .into_iter()
+                    .find(|candidate| super::local_origins::origin_of_url(candidate).is_some());
                     if let Some(target) = target {
                         super::local_origins::ask_for_origin(
                             &state.pool,
@@ -367,7 +376,11 @@ pub async fn post_act(
                 )
                 .await;
             }
-            if row.visible && result.outcome == "done" {
+            // A refusal that came after the gesture happened (or may have) is still something the
+            // person watching should see.
+            let acted_then_refused =
+                result.refused() && !matches!(result.performed.as_str(), "" | "no");
+            if row.visible && (result.outcome == "done" || acted_then_refused) {
                 let target = if body.element_ref.is_empty() {
                     result.url.as_str()
                 } else {
@@ -380,7 +393,11 @@ pub async fn post_act(
                         "v": 1,
                         "kind": "message",
                         "role": "action",
-                        "text": format!("browser: {} {}", body.kind, target).trim_end(),
+                        "text": format!(
+                            "{}{}",
+                            format!("browser: {} {}", body.kind, target).trim_end(),
+                            if acted_then_refused { " (refused)" } else { "" },
+                        ),
                         "ts": chrono::Utc::now().to_rfc3339(),
                     }),
                 )

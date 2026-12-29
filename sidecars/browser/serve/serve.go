@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"nucleosbrowser/browser"
+	"nucleosbrowser/cdp"
 	"nucleosbrowser/config"
 	"nucleosbrowser/profile"
 )
@@ -554,8 +555,43 @@ func writeDriverError(w http.ResponseWriter, verb string, err error) {
 		http.Error(w, "the wheel is only handed over into a project profile", http.StatusBadRequest)
 	default:
 		log.Printf("%s failed: %v", verb, err)
-		http.Error(w, verb+" failed", http.StatusBadGateway)
+		http.Error(w, failureBody(verb, err), http.StatusBadGateway)
 	}
+}
+
+// failureBody is what a 502 says: a category and a next step. The error itself stays in the log,
+// because it can carry an address, typed text or our own internals.
+//
+// §spec browser-accoes-fiaveis
+func failureBody(verb string, err error) string {
+	category, name := browser.CategoryInternal, ""
+	var load *browser.DriverError
+	switch {
+	case errors.As(err, &load):
+		category, name = load.Category, load.Name
+	case errors.Is(err, cdp.ErrClosed):
+		category = browser.CategoryBrowserGone
+	case errors.Is(err, context.DeadlineExceeded):
+		category = browser.CategoryTimeout
+	}
+
+	body := verb + " failed (" + string(category) + "): "
+	if name != "" {
+		body += name + "; "
+	}
+	switch category {
+	case browser.CategoryDNS, browser.CategoryConnect, browser.CategoryTLS:
+		return body + "confirm the URL or give up"
+	case browser.CategoryTimeout:
+		return body + "try again once"
+	case browser.CategoryBrowserGone:
+		return body + "close this session and open a new one"
+	}
+	body += "take a snapshot"
+	if verb == "act" {
+		body += "; the gesture may have been done"
+	}
+	return body
 }
 
 // authorized wraps a handler with the bearer check. Constant-time, like the web sidecar's.

@@ -47,7 +47,7 @@ func TestTheOverlayIsTakenAwayEvenWhenThePictureFails(t *testing.T) {
 	drewOn(fake, "e1")
 	driver.mu.Lock()
 	entry := driver.sessions[session.ID]
-	entry.refs["e1"] = nodeKey{session: entry.cdp, backend: 42}
+	giveRef(fake, entry, nodeKey{session: entry.cdp, backend: 42})
 	driver.mu.Unlock()
 	fake.Handle("Page.captureScreenshot", func(cdptest.Call) (any, error) {
 		return nil, errors.New("the renderer went away")

@@ -233,6 +233,15 @@ func (p *Pool) Open(ctx context.Context, req browser.OpenRequest) (browser.Sessi
 		_ = holder.driver.Close(ctx, session.ID)
 		return browser.Session{}, fmt.Errorf("%w: %s", ErrForgotten, req.Placement.Profile)
 	}
+	if session.Closed {
+		// A refused open: the driver already closed it, so nothing is registered. The answer still
+		// gets an id of our own, since the driver's could collide with another browser's.
+		p.counter++
+		session.ID = browser.SessionID(fmt.Sprintf("s%d", p.counter))
+		p.mu.Unlock()
+		p.release(ctx, holder, "")
+		return session, nil
+	}
 	if holder.person {
 		// A person took the browser while this navigation was in flight, and the fence is down for
 		// as long as they drive: this session must not exist.

@@ -30,7 +30,7 @@ func withPanelWorld(t *testing.T) (*cdptest.Browser, *Driver, browser.SessionID)
 		return known
 	})
 	driver.mu.Lock()
-	driver.sessions[id].refs["e1"] = nodeKey{session: on, backend: 42}
+	giveRef(fake, driver.sessions[id], nodeKey{session: on, backend: 42})
 	driver.mu.Unlock()
 	fake.Handle("DOM.resolveNode", func(cdptest.Call) (any, error) {
 		return map[string]any{"object": map[string]any{"objectId": "O1"}}, nil
@@ -135,6 +135,10 @@ func isolatedGuard(fake *cdptest.Browser, focusIn, nodeIn string) {
 		f, _ := params["functionDeclaration"].(string)
 		if params["objectId"] == "ISO1" && strings.Contains(f, "getRootNode") {
 			return aimAnswer(nodeIn), nil
+		}
+		// The field itself is fine: these tests are about where focus and the node are.
+		if f == prepareTypingScript {
+			return aimAnswer("ready"), nil
 		}
 		return map[string]any{}, nil
 	})
@@ -252,7 +256,11 @@ func TestTheGuardAsksInAnIsolatedWorld(t *testing.T) {
 				}
 			}
 		case "Runtime.callFunctionOn":
-			if f, _ := p["functionDeclaration"].(string); strings.Contains(f, "getRootNode") && p["objectId"] != "ISO1" {
+			// The layer question also walks shadow roots, but it is about geometry, not about the panel,
+			// and the typing one asks where its own field's focus is.
+			if f, _ := p["functionDeclaration"].(string); strings.Contains(f, "getRootNode") &&
+				f != prepareTypingScript &&
+				!strings.Contains(f, "elementFromPoint") && p["objectId"] != "ISO1" {
 				t.Errorf("the node climb ran on a main-world object: %v", p["objectId"])
 			}
 		}

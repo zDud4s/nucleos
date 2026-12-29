@@ -28,6 +28,7 @@ import (
 func (d *Driver) Snapshot(ctx context.Context, id browser.SessionID, req browser.SnapshotRequest) (browser.Snapshot, error) {
 	d.gate.RLock()
 	defer d.gate.RUnlock()
+	defer d.verbRunning()()
 	entry, err := d.lookupAttached(id)
 	if err != nil {
 		return browser.Snapshot{}, err
@@ -58,9 +59,15 @@ func (d *Driver) Snapshot(ctx context.Context, id browser.SessionID, req browser
 	facts.Unread = mergeUnread(facts.Unread, d.unreadInFrames(ctx, entry))
 
 	read := collect(root, req, final)
+	layer, covering := d.overlayOf(ctx, entry, read.elements)
 	elements, gone := d.name(entry, read.elements, req.ChangesOnly)
+	var overlay *browser.Overlay
+	if covering {
+		overlay = d.overlayFor(entry, layer)
+	}
 
 	return browser.Snapshot{
+		Overlay:      overlay,
 		SessionID:    id,
 		URL:          final,
 		Title:        title,
@@ -90,6 +97,9 @@ func (d *Driver) name(entry *session, collected []found, changesOnly bool) ([]br
 	defer d.mu.Unlock()
 
 	previous := entry.lastReported
+	if entry.emitted == nil {
+		entry.emitted = map[string]browser.Element{}
+	}
 	elements := make([]browser.Element, 0, len(collected))
 	refs := make(map[string]nodeKey, len(collected))
 	reported := make(map[string]browser.Element, len(collected))
@@ -123,12 +133,19 @@ func (d *Driver) name(entry *session, collected []found, changesOnly bool) ([]br
 			continue
 		}
 
-		if changesOnly {
-			if before, seen := previous[ref]; seen && sameElement(before, element) {
+		if changesOnly && !one.forced {
+			if before, seen := entry.emitted[ref]; seen && sameElement(before, element) {
 				continue
 			}
 		}
 		elements = append(elements, element)
+		entry.emitted[ref] = element
+	}
+	// What left the page is forgotten, so that it is said again if it comes back.
+	for ref := range entry.emitted {
+		if _, still := reported[ref]; !still {
+			delete(entry.emitted, ref)
+		}
 	}
 
 	// What left the page: a partial snapshot cannot say it by omission.
@@ -143,6 +160,12 @@ func (d *Driver) name(entry *session, collected []found, changesOnly bool) ([]br
 	}
 
 	entry.refs = refs
+	entry.links = make(map[string]bool)
+	for ref, element := range reported {
+		if element.URL != "" {
+			entry.links[ref] = true
+		}
+	}
 	entry.lastReported = reported
 	return elements, gone
 }
@@ -261,6 +284,8 @@ type found struct {
 	// out is still collected, because refs are minted from this list: dropping it would make an act
 	// on an element an EARLIER snapshot showed come back as a stale ref, though it is on the page.
 	carried bool
+	// forced says it is carried even on a changes-only reading: a control of the covering layer.
+	forced bool
 }
 
 // collect walks the tree in document order and decides what earns a line.
@@ -604,7 +629,7 @@ func interesting(role, name string) bool {
 	}
 	switch role {
 	case "button", "link", "textbox", "searchbox", "checkbox", "radio", "combobox",
-		"listbox", "menuitem", "tab", "switch", "slider", "heading":
+		"listbox", "menuitem", "tab", "switch", "slider", "spinbutton", "heading":
 		return true
 	default:
 		return false

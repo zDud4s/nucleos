@@ -395,6 +395,7 @@ pub async fn embed_for_test(runtime: &crate::browser::BrowserRuntime, sidecar_id
                     refusal: None,
                     still_loading: false,
                     status: 200,
+                    closed: false,
                 })
             })
             .await

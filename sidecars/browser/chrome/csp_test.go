@@ -6,6 +6,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"nucleosbrowser/browser"
 	"nucleosbrowser/cdp/cdptest"
@@ -63,8 +64,8 @@ func TestAPageThatCouldNotFetchItsContentSaysSoOnTheReading(t *testing.T) {
 	if snapshot.Blocked.Consequence != browser.ConsequencePageRequest {
 		t.Errorf("named %q", snapshot.Blocked.Consequence)
 	}
-	if !strings.Contains(snapshot.Blocked.Detail, "api.example.org") {
-		t.Errorf("the detail does not say what the page was reaching for: %q", snapshot.Blocked.Detail)
+	if snapshot.Blocked.Detail == "" || strings.Contains(snapshot.Blocked.Detail, "api.example.org") {
+		t.Errorf("the detail must be said and carry nothing the page wrote: %q", snapshot.Blocked.Detail)
 	}
 }
 
@@ -121,12 +122,14 @@ func TestABlockedWebSocketKeepsItsOwnName(t *testing.T) {
 func TestAFormTheCSPStoppedReachesTheActThatCausedIt(t *testing.T) {
 	fake, driver := connected(t)
 	id := withRef(t, fake, driver)
-	fake.Handle("Runtime.callFunctionOn", func(cdptest.Call) (any, error) {
-		fake.Emit("S1", "Log.entryAdded",
-			refusedBy("send form data to", "blob:https://example.org/9f2c", formActionDirective()))
-		// reachable, not an empty result: the click asks the page where the element is before it
-		// presses, and a page that answers nothing fails the act before this test's subject runs.
-		return reachable(), nil
+	// Reported on the release, as in a browser. Sent any earlier it races the act's first gesture,
+	// and a block seen before that is not one the act can have caused.
+	fake.Handle("Input.dispatchMouseEvent", func(call cdptest.Call) (any, error) {
+		if strings.Contains(string(call.Params), "mouseReleased") {
+			fake.Emit("S1", "Log.entryAdded",
+				refusedBy("send form data to", "blob:https://example.org/9f2c", formActionDirective()))
+		}
+		return map[string]any{}, nil
 	})
 
 	result := act(t, driver, id, browser.Action{Kind: browser.ActionClick, Ref: "e1"})
@@ -137,9 +140,9 @@ func TestAFormTheCSPStoppedReachesTheActThatCausedIt(t *testing.T) {
 		t.Errorf("named %q rather than the consequence the fence already gave it", result.Refusal.Consequence)
 	}
 
-	// And not on the reading as well: one thing that happened, reported once.
-	if blocked := snapshotOf(t, driver, id).Blocked; blocked != nil {
-		t.Errorf("the form was also counted against the page: %+v", blocked)
+	// And on the reading too: everything stopped in this document counts there.
+	if blocked := snapshotOf(t, driver, id).Blocked; blocked == nil || blocked.Count == 0 {
+		t.Error("the form was not counted on the reading")
 	}
 }
 
@@ -151,11 +154,15 @@ func TestWhatTheLastPageBlockedIsNotCountedAgainstThisOne(t *testing.T) {
 
 	fake.Emit("S1", "Log.entryAdded",
 		refusedBy("connect to", "https://api.example.org/items", "connect-src 'none'"))
-	if snapshotOf(t, driver, id).Blocked == nil {
-		t.Fatal("nothing was recorded to begin with")
+	// Events are dispatched apart from replies, so a reading can come back before the entry is heard.
+	for deadline := time.Now().Add(5 * time.Second); snapshotOf(t, driver, id).Blocked == nil; {
+		if time.Now().After(deadline) {
+			t.Fatal("nothing was recorded to begin with")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	// Re-minted: the snapshot replaced the ref table, and the fake has no accessibility tree.
-	driver.sessions[id].refs["e1"] = nodeKey{session: "S1", backend: 42}
+	// Re-minted: the snapshot replaced the ref table.
+	giveRef(fake, driver.sessions[id], nodeKey{session: "S1", backend: 42})
 
 	fake.Handle("Runtime.callFunctionOn", func(cdptest.Call) (any, error) {
 		fake.Emit("S1", "Page.frameNavigated", map[string]any{"frame": map[string]any{"id": "F1"}})

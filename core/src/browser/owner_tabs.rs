@@ -131,9 +131,42 @@ pub struct TabsState {
     paused: HashSet<String>,
     /// Tabs with an attach in flight, so a second caller gets `tab_busy` instead of a second lease.
     attaching: HashSet<String>,
+    /// How many verbs are running on each tab. A lease does not go idle while this is non-zero.
+    running: HashMap<String, usize>,
+}
+
+/// Keeps a tab's lease from going idle while a verb runs on it; the idle clock restarts on drop.
+/// A guard, so that a request dropped mid-verb releases it too.
+#[must_use]
+pub struct RunningVerb<'a> {
+    registry: &'a Registry,
+    tab: String,
+}
+
+impl Drop for RunningVerb<'_> {
+    fn drop(&mut self) {
+        let now = self.registry.now();
+        let mut inner = self.registry.lock();
+        let tabs = &mut inner.tabs;
+        if let Some(count) = tabs.running.get_mut(&self.tab) {
+            *count -= 1;
+            if *count == 0 {
+                tabs.running.remove(&self.tab);
+            }
+        }
+        if let Some(lease) = tabs.leases.get_mut(&self.tab) {
+            lease.last_used = now;
+        }
+    }
 }
 
 impl TabsState {
+    /// Whether the lease of `tab` has sat unused for `LEASE_IDLE`, with no verb running on it.
+    fn lease_expired(&self, tab: &str, lease: &Lease, now: std::time::Instant) -> bool {
+        !self.running.contains_key(tab)
+            && now.saturating_duration_since(lease.last_used) >= LEASE_IDLE
+    }
+
     /// Drops every binding `gone` selects, with its lease, pause mark and attach guard.
     pub fn drop_where<F: Fn(&Binding) -> bool>(&mut self, gone: F) {
         let tabs: Vec<String> = self
@@ -304,10 +337,11 @@ impl Registry {
             .values()
             .filter(|binding| asker.is_none_or(|caller| binding.holder == caller.holder()))
             .map(|binding| {
-                let live =
-                    inner.tabs.leases.get(&binding.tab).filter(|lease| {
-                        now.saturating_duration_since(lease.last_used) < LEASE_IDLE
-                    });
+                let live = inner
+                    .tabs
+                    .leases
+                    .get(&binding.tab)
+                    .filter(|lease| !inner.tabs.lease_expired(&binding.tab, lease, now));
                 let state = if inner.tabs.paused.contains(&binding.tab) {
                     TabState::Human
                 } else if let Some(lease) = live {
@@ -384,9 +418,7 @@ impl Registry {
             return (Err(TabError::OwnerHasControl), None);
         }
         let expired = match tabs.leases.get(tab) {
-            Some(lease) if now.saturating_duration_since(lease.last_used) >= LEASE_IDLE => {
-                tabs.leases.remove(tab)
-            }
+            Some(lease) if tabs.lease_expired(tab, lease, now) => tabs.leases.remove(tab),
             _ => None,
         };
         if let Some(lease) = tabs.leases.get_mut(tab) {
@@ -445,6 +477,15 @@ impl Registry {
 
     pub fn fail_attach(&self, tab: &str) {
         self.lock().tabs.attaching.remove(tab);
+    }
+
+    /// Marks a verb as running on `tab`, for as long as the guard lives.
+    pub fn running_verb(&self, tab: &str) -> RunningVerb<'_> {
+        *self.lock().tabs.running.entry(tab.to_owned()).or_default() += 1;
+        RunningVerb {
+            registry: self,
+            tab: tab.to_owned(),
+        }
     }
 
     /// Refreshes the idle clock after a successful command.
@@ -864,6 +905,27 @@ mod tests {
 
     fn tick(clock: &Arc<Mutex<Instant>>, secs: u64) {
         *clock.lock().unwrap() += Duration::from_secs(secs);
+    }
+
+    #[test]
+    fn a_lease_does_not_expire_during_a_verb() {
+        let (registry, clock) = registry();
+        bind(&registry, "t1", Holder::Chat("c1".into()));
+        lease(&registry, "t1", &chat("c1"));
+        let verb = registry.running_verb("t1");
+        tick(&clock, 120);
+        let (claim, expired) = registry.claim_tab("t1", &chat("c1"));
+        assert!(matches!(claim, Ok(Claim::Ready { .. })));
+        assert!(expired.is_none());
+        tick(&clock, 120);
+        drop(verb);
+        // The idle clock restarts when the verb ends, and then runs as before.
+        tick(&clock, LEASE_IDLE.as_secs() - 1);
+        assert!(registry.claim_tab("t1", &chat("c1")).1.is_none());
+        tick(&clock, LEASE_IDLE.as_secs());
+        let (claim, expired) = registry.claim_tab("t1", &chat("c1"));
+        assert!(matches!(claim, Ok(Claim::NeedAttach { .. })));
+        assert!(expired.is_some());
     }
 
     #[test]

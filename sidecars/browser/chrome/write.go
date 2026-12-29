@@ -160,7 +160,7 @@ func (d *Driver) disarmWrite(entry *session) {
 //
 // A form inside an IFRAME produces a request on the subframe's id, matching no session, so the
 // second rule applies: the one session with a window armed for this exact origin. Same imprecision
-// as recordRefusal, bounded more tightly (window open only mid-act, origin and grant must match);
+// as a session-less block, bounded more tightly (window open only mid-act, origin and grant must match);
 // worst case, two simultaneous acts on the same granted origin credit each other's submission.
 // It is what makes forms in frames (most login forms) work at all.
 //

@@ -15,7 +15,7 @@ import (
 func withRef(t *testing.T, fake *cdptest.Browser, driver *Driver) browser.SessionID {
 	t.Helper()
 	session := opened(t, driver)
-	driver.sessions[session.ID].refs["e1"] = nodeKey{session: "S1", backend: 42}
+	giveRef(fake, driver.sessions[session.ID], nodeKey{session: "S1", backend: 42})
 	fake.Handle("DOM.resolveNode", func(cdptest.Call) (any, error) {
 		return map[string]any{"object": map[string]any{"objectId": "O1"}}, nil
 	})
@@ -114,8 +114,8 @@ func TestSelectingSomethingThatIsNotADropdownSaysWhatItIs(t *testing.T) {
 	if result.Outcome != browser.OutcomeRefused {
 		t.Fatal("selecting on a div was reported as done")
 	}
-	if !strings.Contains(result.Refusal.Detail, "div") {
-		t.Errorf("the refusal does not say what the element actually is: %q", result.Refusal.Detail)
+	if !strings.Contains(result.Refusal.Detail, "not a dropdown") {
+		t.Errorf("the refusal does not say what is wrong with the element: %q", result.Refusal.Detail)
 	}
 }
 
@@ -148,7 +148,20 @@ func TestSelectingAnOptionThatIsThereIsDone(t *testing.T) {
 	if result.Outcome != browser.OutcomeDone {
 		t.Fatalf("choosing an option that exists was refused: %+v", result.Refusal)
 	}
-	params := paramsOf(t, fake, "Runtime.callFunctionOn", 0)
+	// Not the first call to the page: the driver asks whether the node is still there before it.
+	var params map[string]any
+	for _, call := range fake.Calls() {
+		if call.Method != "Runtime.callFunctionOn" {
+			continue
+		}
+		var sent map[string]any
+		if err := json.Unmarshal(call.Params, &sent); err != nil {
+			t.Fatalf("params of %s: %v", call.Method, err)
+		}
+		if sent["functionDeclaration"] == chooseScript {
+			params = sent
+		}
+	}
 	arguments, _ := params["arguments"].([]any)
 	if len(arguments) != 1 {
 		t.Fatalf("the wanted option was not passed to the page: %+v", params)

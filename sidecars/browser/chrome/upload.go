@@ -59,7 +59,7 @@ func (d *Driver) attach(ctx context.Context, entry *session, on cdp.SessionID, o
 			// Named as a tag rather than with an article, because the tag can BE "a" ("that is a
 			// a, not a file input"). Angle brackets also pair it with `<input type=file>`.
 			Detail: fmt.Sprintf("that ref names <%s>, not a file input; upload attaches to <input type=file>",
-				strings.TrimPrefix(outcome, "not-a-file-input:")),
+				knownElement(strings.TrimPrefix(outcome, "not-a-file-input:"))),
 		}, nil
 	default:
 		return nil, fmt.Errorf("chrome: the page answered %q to an upload", outcome)
@@ -74,7 +74,7 @@ func (d *Driver) attach(ctx context.Context, entry *session, on cdp.SessionID, o
 		return nil, err
 	}
 
-	_, err = d.conn.Call(ctx, on, "DOM.setFileInputFiles", map[string]any{
+	_, err = d.gesture(ctx, on, "DOM.setFileInputFiles", map[string]any{
 		"objectId": objectID,
 		"files":    []string{path},
 	})
@@ -124,7 +124,21 @@ func isUnprintable(r rune) bool {
 }
 
 func notApplicable(detail string) *browser.Refusal {
-	return &browser.Refusal{Consequence: browser.ConsequenceNotApplicable, Detail: detail}
+	// The agent's own request is what is wrong, so there is nothing on the page to go and look at.
+	return &browser.Refusal{Consequence: browser.ConsequenceNotApplicable, Detail: detail, Next: browser.NextNone}
+}
+
+// knownElement is what a refusal may call an element. A tag name is the page's to invent, so only the
+// ordinary ones are repeated.
+func knownElement(answer string) string {
+	switch answer {
+	case "a", "button", "div", "span", "label", "img", "p", "li", "form", "select", "textarea",
+		"input type=text", "input type=password", "input type=email", "input type=number",
+		"input type=search", "input type=tel", "input type=url", "input type=submit",
+		"input type=button", "input type=checkbox", "input type=radio", "input type=date":
+		return answer
+	}
+	return "another element"
 }
 
 // writeAttachment puts the contents somewhere Chromium can read them.

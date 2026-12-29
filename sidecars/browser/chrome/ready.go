@@ -353,10 +353,16 @@ func (d *Driver) forgetRefs(entry *session) {
 	defer d.mu.Unlock()
 	entry.refs = map[string]nodeKey{}
 	entry.refByNode = map[nodeKey]string{}
+	entry.emitted = map[string]browser.Element{}
+	entry.covered = nodeKey{}
 	entry.frames = map[cdp.SessionID]frameRef{}
-	// What the CSP stopped belonged to the document that is gone.
-	entry.blocked = 0
-	entry.blockedLast = browser.Refusal{}
+	// What was stopped belonged to the document that is gone. A navigation that came with a response
+	// has already emptied the count there; one without (the back-forward cache, about:blank) is
+	// emptied here.
+	if !entry.countStarted {
+		entry.blocked, entry.blockedLast = 0, browser.Refusal{}
+	}
+	entry.countStarted = false
 	entry.ferried = 0
 	entry.carrying = 0
 	// What is still in flight belongs to the document that is gone; its count-downs must not land

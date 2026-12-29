@@ -5,7 +5,6 @@ package chrome
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"strings"
 
 	"nucleosbrowser/browser"
@@ -88,18 +87,16 @@ func (d *Driver) onLogEntry(event cdp.Event) {
 	}
 
 	if directive == "form-action" {
-		// A form submission is always caused by an act, so it goes where an act will find it: the
-		// refusal chain.
-		d.recordSessionRefusal(owner, browser.ConsequenceForm,
-			fmt.Sprintf("the fence stopped a form submission to %s", describe(blocked)))
+		// A form submission is always caused by an act, so it can refuse one.
+		d.record(blockRecord{Session: owner, Consequence: browser.ConsequenceForm, URL: blocked, Counts: true})
 		return
 	}
 
-	// Everything else is something the page did for itself, on its own schedule. It goes on the
-	// SNAPSHOT rather than into the refusal chain: a page that polls would otherwise poison the next
-	// acts with answers about requests none of them caused, and "what you are reading may be a
-	// shell" is a fact about the reading.
-	d.recordBlocked(owner, consequenceOf(blocked), directive, blocked)
+	// Everything else is something the page did for itself, on its own schedule. It never refuses an
+	// act: a page that polls would otherwise poison every act with answers about requests none of
+	// them caused. It is listed on the act it happened during and counted on the snapshot, because
+	// "what you are reading may be a shell" is a fact about the reading.
+	d.record(blockRecord{Session: owner, Consequence: consequenceOf(blocked), URL: blocked})
 }
 
 // violation reads a CSP log line, and says whether it was ours.
@@ -151,29 +148,6 @@ func consequenceOf(blocked string) browser.Consequence {
 		return browser.ConsequenceChannel
 	}
 	return browser.ConsequencePageRequest
-}
-
-func describe(blocked string) string {
-	if blocked == "" {
-		return "somewhere it did not name"
-	}
-	return blocked
-}
-
-// recordBlocked counts one thing the CSP stopped, against the document it happened in.
-func (d *Driver) recordBlocked(id browser.SessionID, consequence browser.Consequence, directive, blocked string) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	entry, live := d.sessions[id]
-	if !live {
-		return
-	}
-	entry.blocked++
-	entry.blockedLast = browser.Refusal{
-		Consequence: consequence,
-		Detail: fmt.Sprintf("the page tried to reach %s on its own; the fence allows no request a page makes for itself (%s)",
-			describe(blocked), directive),
-	}
 }
 
 // blockedSoFar is what to put on a snapshot, or nothing when the page has been left alone.

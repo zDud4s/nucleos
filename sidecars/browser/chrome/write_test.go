@@ -47,7 +47,7 @@ func connectedUnder(t *testing.T, policy fence.Policy) (*cdptest.Browser, *Drive
 	driver.readyWithin = 150 * time.Millisecond
 	driver.idleGrace = 30 * time.Millisecond
 	driver.settleWithin = 30 * time.Millisecond
-	fake.Handle("Runtime.callFunctionOn", func(cdptest.Call) (any, error) { return reachable(), nil })
+	fake.Handle("Runtime.callFunctionOn", pageAnswers)
 	return fake, driver
 }
 

@@ -135,8 +135,8 @@ func (d *Driver) sweepServiceWorkers(ctx context.Context) error {
 			// with a stranger's code running in the profile and reports success.
 			return fmt.Errorf("unregistering %s: %w", scope, err)
 		}
-		d.recordSessionRefusal("", browser.ConsequenceServiceWorker,
-			"a service worker left in this profile was unregistered before the agent started")
+		// Nobody's act caused it, so it never refuses one.
+		d.record(blockRecord{Consequence: browser.ConsequenceServiceWorker})
 	}
 	return nil
 }

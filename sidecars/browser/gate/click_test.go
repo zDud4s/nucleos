@@ -153,8 +153,11 @@ func TestABannerOverAButtonIsSaidRatherThanClickedThrough(t *testing.T) {
 	if result.Outcome != browser.OutcomeRefused {
 		t.Fatalf("a button under a full-page banner was reported as clicked: %+v", result)
 	}
-	if !strings.Contains(result.Refusal.Detail, "cookies") {
-		t.Errorf("the refusal does not name what is in the way, which is the only part the agent can"+
+	if !strings.Contains(result.Refusal.Detail, "something is on top of the page") {
+		t.Errorf("the refusal does not say something is in the way, which is the only part the agent can"+
 			" act on: %q", result.Refusal.Detail)
+	}
+	if strings.Contains(result.Refusal.Detail, "cookies") {
+		t.Errorf("the refusal carries page text: %q", result.Refusal.Detail)
 	}
 }

@@ -163,7 +163,7 @@ pub enum AckOutcome {
 
 /// How an open ended.
 pub(super) enum OpenEnd {
-    Opened(Session),
+    Opened(Box<Session>),
     /// No session: headless fallback.
     Nothing,
     /// The sidecar made this session but the ack gave up before it could be handed over.
@@ -441,7 +441,7 @@ impl Registry {
             })
             .await;
         match ended {
-            OpenEnd::Opened(session) => Some(session),
+            OpenEnd::Opened(session) => Some(*session),
             OpenEnd::Nothing => None,
             // The sidecar holds a slot for a session the shell was never told about.
             OpenEnd::Discarded(id) => {
@@ -463,7 +463,7 @@ impl Registry {
         Fut: Future<Output = Result<Session, String>>,
     {
         match self.open_ended(project, url, attach).await {
-            OpenEnd::Opened(session) => Some(session),
+            OpenEnd::Opened(session) => Some(*session),
             OpenEnd::Nothing | OpenEnd::Discarded(_) => None,
         }
     }
@@ -532,7 +532,7 @@ impl Registry {
                     self.session_closed(&session.id);
                     return OpenEnd::Discarded(session.id);
                 }
-                OpenEnd::Opened(session)
+                OpenEnd::Opened(Box::new(session))
             }
             Err(error) => {
                 // The shell is answered `Failed`; a close is keyed by a session id and none exists
@@ -936,6 +936,7 @@ mod tests {
             refusal: None,
             still_loading: false,
             status: 200,
+            closed: false,
         }
     }
 

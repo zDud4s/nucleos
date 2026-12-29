@@ -39,12 +39,16 @@ type ownerState struct {
 	mu      sync.Mutex
 	sites   map[string]bool
 	pending map[string]*pendingNav
-	queue   []browser.SuspendedNavigation
-	wake    chan struct{}
-	seq     int
-	timer   *time.Timer
-	done    chan struct{}
-	closed  bool
+	// released are the ids another wait's authorized sites let through; a late allow for one is fine.
+	released map[string]bool
+	queue    []browser.SuspendedNavigation
+	wake     chan struct{}
+	seq      int
+	timer    *time.Timer
+	// busy counts the verbs running now; the idle clock does not expire while it is above zero.
+	busy   int
+	done   chan struct{}
+	closed bool
 	// human is set once the owner took the tab back: every verb that starts later is refused, one
 	// already in flight completes, and the detach that follows is not a verb.
 	human   bool
@@ -63,6 +67,7 @@ func newOwnerState() *ownerState {
 		authorize: true,
 		sites:     map[string]bool{},
 		pending:   map[string]*pendingNav{},
+		released:  map[string]bool{},
 		wake:      make(chan struct{}),
 		done:      make(chan struct{}),
 	}
@@ -74,6 +79,26 @@ func (o *ownerState) touch() {
 	defer o.mu.Unlock()
 	if o.timer != nil && !o.closed {
 		o.timer.Reset(o.idle)
+	}
+}
+
+// verbRunning holds the owner-tab idle clock for as long as a verb runs: a long act is use, not
+// idleness. Call the returned func when the verb ends; the clock starts again from there.
+func (d *Driver) verbRunning() func() {
+	o := d.owner
+	if o == nil {
+		return func() {}
+	}
+	o.mu.Lock()
+	o.busy++
+	o.mu.Unlock()
+	return func() {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		o.busy--
+		if o.timer != nil && !o.closed {
+			o.timer.Reset(o.idle)
+		}
 	}
 }
 
@@ -125,6 +150,7 @@ func (d *Driver) ownerRefusal(kind browser.ActionKind) *browser.Refusal {
 	return &browser.Refusal{
 		Consequence: browser.ConsequenceNotApplicable,
 		Detail:      "this is the owner's own tab: files are not attached to it",
+		Next:        browser.NextNone,
 	}
 }
 
@@ -203,7 +229,7 @@ func (d *Driver) AttachOwner(ctx context.Context, targetID string) (browser.Sess
 		refByNode:    map[nodeKey]string{},
 		frames:       map[cdp.SessionID]frameRef{},
 		lastReported: map[string]browser.Element{},
-		reportedUpTo: d.refusalTotal,
+		reportedUpTo: d.blockSeq,
 	}
 	d.sessions[id] = entry
 	d.targets[targetID] = id
@@ -335,8 +361,17 @@ func (d *Driver) ownerPaused(on cdp.SessionID, paused fetchPaused) {
 		frameID = entry.frameID
 	}
 	d.mu.Unlock()
-	if !known || entry == nil {
+	// A navigation failed here without being held is one the owner's act has to hear about.
+	stopped := func(session browser.SessionID, counts bool) {
+		d.record(blockRecord{
+			Session: session, Consequence: browser.ConsequenceOffAllowlist,
+			Method: paused.Request.Method, URL: paused.Request.URL, Counts: counts,
+		})
 		d.failRequest(ctx, on, paused.RequestID)
+	}
+	if !known || entry == nil {
+		// Failed without being held: the block counts, so the act that caused it is told.
+		stopped("", true)
 		return
 	}
 
@@ -345,7 +380,7 @@ func (d *Driver) ownerPaused(on cdp.SessionID, paused fetchPaused) {
 		// owner's navigation and is left alone.
 		fresh := d.mainFrameOf(ctx, on)
 		if fresh == "" {
-			d.failRequest(ctx, on, paused.RequestID)
+			stopped(owner, true)
 			return
 		}
 		d.mu.Lock()
@@ -367,7 +402,7 @@ func (d *Driver) ownerPaused(on cdp.SessionID, paused fetchPaused) {
 	}
 	if !o.authorize || o.closed {
 		o.mu.Unlock()
-		d.failRequest(ctx, on, paused.RequestID)
+		stopped(owner, true)
 		return
 	}
 	o.seq++
@@ -520,7 +555,11 @@ func (d *Driver) AnswerOwnerNavigation(_ context.Context, id browser.SessionID, 
 	o.mu.Lock()
 	pending, ok := o.pending[navID]
 	if !ok {
+		late := allow && o.released[navID]
 		o.mu.Unlock()
+		if late {
+			return nil
+		}
 		return browser.ErrNoSuchNavigation
 	}
 	if allow {
@@ -555,6 +594,7 @@ func (d *Driver) AuthorizeOwnerSites(_ context.Context, id browser.SessionID, si
 	for navID, pending := range o.pending {
 		if o.sites[pending.site] {
 			released = append(released, pending)
+			o.released[navID] = true
 			o.dropLocked(navID)
 		}
 	}
@@ -629,7 +669,8 @@ func (d *Driver) idleExpired(id browser.SessionID) {
 		o.mu.Unlock()
 		return
 	}
-	if len(o.pending) > 0 {
+	// A running verb is not idleness either; verbRunning restarts the clock when it ends.
+	if len(o.pending) > 0 || o.busy > 0 {
 		o.timer.Reset(o.idle)
 		o.mu.Unlock()
 		return

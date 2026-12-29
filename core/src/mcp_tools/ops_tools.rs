@@ -13,8 +13,11 @@ impl NucleosTools {
                        conversation belongs to, or in no project. A page from a host that \
                        project (or, with no project, the browser) has not logged into opens \
                        in a throwaway profile that has no cookies and is deleted afterwards; that \
-                       is normal and not a failure. The session may come back carrying a refusal, \
-                       which means the page was not loaded at all. `still_loading` means the \
+                       is normal and not a failure. A refused open comes back with its session \
+                       already closed (`closed_at` set), with `refusal_detail` saying why and \
+                       `next: none`: the page was not loaded, so do not use that session id; open \
+                       another URL. Wait for the owner only when the detail says they were asked. \
+                       `still_loading` means the \
                        page had not finished arriving in the time it was given - a snapshot \
                        then may be short because the page is not all there yet, not because \
                        the page is empty. Pass `visible: true` only when the person will take \
@@ -88,6 +91,11 @@ impl NucleosTools {
                        behind that confirmation did not happen. The button is not broken: it \
                        wanted a decision nobody here can take. Read the `message`, and if the \
                        answer needed to be yes, ask a person with browser_handoff. \
+                       If `overlay` is there, a layer covers the page and `overlay.refs` are \
+                       the controls in it. When an act is refused because something covers \
+                       the element: take a snapshot, deal with what `overlay` lists, take a \
+                       new snapshot and repeat. The layer is never closed for you; press \
+                       Escape with no ref may close it. \
                        Cheap enough to call between actions, and you \
                        should: a ref only names something a snapshot actually showed you."
     )]
@@ -140,8 +148,16 @@ impl NucleosTools {
                        none to move the page; press sends one key to a ref or to whatever has \
                        focus; back returns to the previous page; goto follows a url you \
                        read, which is how you reach an address the page names in words \
-                       rather than as a link. type PASTES - it fires no keystroke - so a \
-                       box that submits on Enter needs a press after it. \
+                       rather than as a link. type REPLACES what the field holds - in a \
+                       large rich editor that can erase a draft - and empty text clears it. \
+                       It takes a textarea, contenteditable, or an input of type text (or \
+                       untyped), search, url, tel, email, password or number; anything else, \
+                       readonly or disabled is refused. `field_matches: false` is not a \
+                       refusal: the field did not end up holding your text, so take a \
+                       snapshot. type PASTES - it fires no keystroke - so a box that submits \
+                       on Enter needs a press after it, and a page that reacts only to \
+                       keydown needs press. A disabled element (or aria-disabled) is refused \
+                       for click, type, select, upload and press with a ref. \
                        upload attaches a file to a file input: `text` is the file's CONTENTS and \
                        `filename` is what it is called. You WRITE the file here - there is no way \
                        to attach one that is already on this machine, and asking for a path will \
@@ -170,9 +186,17 @@ impl NucleosTools {
                        exists you need ask nobody, and every submission is recorded and shown to \
                        the owner, so send what you would be willing to have read back. \
                        Two forms on one click is one form: the second is refused. \
-                       The refusal may also arrive \
-                       on the NEXT action rather than this one, because a click and the request \
-                       it causes are not simultaneous."
+                       `performed` says whether the gesture happened: no, yes or unknown. A \
+                       refusal can come after it did, so never repeat an action whose \
+                       `performed` is yes or unknown; `refusal.next` says what to do: \
+                       snapshot, goto, handoff or none. A blocked new window is refused as \
+                       new-target: for a link, goto the link's url from the snapshot. \
+                       act-timeout means the action passed 30 s: take a snapshot, and if \
+                       that fails open another session. `stopped` lists navigations or \
+                       requests that were stopped, during this action or a previous one - do \
+                       not ignore it. `dialogs` lists questions the page asked and how each \
+                       was answered. done does not guarantee that a request made by the \
+                       page's script, or a navigation inside an iframe, took effect."
     )]
     pub(super) async fn browser_act(
         &self,

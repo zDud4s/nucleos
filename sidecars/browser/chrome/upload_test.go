@@ -102,7 +102,7 @@ func TestUploadingToSomethingThatIsNotAFileInputSaysWhatItIs(t *testing.T) {
 	answersFileInput(fake, "not-a-file-input:input type=text")
 	driver.mu.Lock()
 	entry := driver.sessions[session.ID]
-	entry.refs["e1"] = nodeKey{session: entry.cdp, backend: 42}
+	giveRef(fake, entry, nodeKey{session: entry.cdp, backend: 42})
 	driver.mu.Unlock()
 
 	result, err := driver.Act(context.Background(), session.ID, uploading("report.txt", "hello"))
@@ -140,7 +140,7 @@ func TestTheRefusalReadsAsASentenceWhenTheTagIsOneLetter(t *testing.T) {
 	answersFileInput(fake, "not-a-file-input:a")
 	driver.mu.Lock()
 	entry := driver.sessions[session.ID]
-	entry.refs["e1"] = nodeKey{session: entry.cdp, backend: 42}
+	giveRef(fake, entry, nodeKey{session: entry.cdp, backend: 42})
 	driver.mu.Unlock()
 
 	result, err := driver.Act(context.Background(), session.ID, uploading("report.txt", "hello"))
@@ -169,7 +169,7 @@ func TestTheAttachmentGoesAwayWithTheSession(t *testing.T) {
 	answersFileInput(fake, "ok")
 	driver.mu.Lock()
 	entry := driver.sessions[session.ID]
-	entry.refs["e1"] = nodeKey{session: entry.cdp, backend: 42}
+	giveRef(fake, entry, nodeKey{session: entry.cdp, backend: 42})
 	driver.mu.Unlock()
 
 	result, err := driver.Act(context.Background(), session.ID, uploading("report.txt", "the body"))
@@ -238,7 +238,7 @@ func TestABadFilenameIsRefusedThroughTheVERB(t *testing.T) {
 	answersFileInput(fake, "ok")
 	driver.mu.Lock()
 	entry := driver.sessions[session.ID]
-	entry.refs["e1"] = nodeKey{session: entry.cdp, backend: 42}
+	giveRef(fake, entry, nodeKey{session: entry.cdp, backend: 42})
 	driver.mu.Unlock()
 
 	result, err := driver.Act(context.Background(), session.ID,

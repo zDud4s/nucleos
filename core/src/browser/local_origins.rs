@@ -167,23 +167,34 @@ fn decision_id(project_id: &str, origin: &str) -> String {
     format!("{DECISION_PREFIX}{project_id}:{origin}")
 }
 
+/// Where the owner decision for a refused loopback origin stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    /// Waiting for the owner: newly filed, or a repeat of one still open.
+    Open,
+    /// The owner already answered, and the origin is still not on the list.
+    Answered,
+    /// There is no decision: nothing was filed, or filing failed.
+    Nothing,
+}
+
 /// Files the owner decision "Allow <origin> in this project?" for a page the fence refused as loopback.
 ///
 /// Nothing is filed with no project, for a URL that is not an allowable origin, for an origin already
-/// on the list, or for a forbidden port: those are not the owner's to allow. Returns whether a decision
-/// is now open (a repeat of an open one counts).
-pub async fn ask_for_origin(pool: &SqlitePool, project_id: Option<&str>, url: &str) -> bool {
+/// on the list, or for a forbidden port: those are not the owner's to allow. Returns where the
+/// decision stands: asking again for an answered one files nothing new.
+pub async fn ask_for_origin(pool: &SqlitePool, project_id: Option<&str>, url: &str) -> Asked {
     let Some(project_id) = project_id else {
-        return false;
+        return Asked::Nothing;
     };
     let Some(origin) = origin_of_url(url) else {
-        return false;
+        return Asked::Nothing;
     };
     if port_of(&origin).is_none_or(|port| forbidden_ports().contains(&port)) {
-        return false;
+        return Asked::Nothing;
     }
     if origins_of(Some(project_id)).contains(&origin) {
-        return false;
+        return Asked::Nothing;
     }
     let question =
         format!("Allow {origin} in this project? [Allow {origin} in this project] [Refuse]");
@@ -194,10 +205,14 @@ pub async fn ask_for_origin(pool: &SqlitePool, project_id: Option<&str>, url: &s
     )
     .await
     {
-        Ok(_) => true,
+        Ok(decision) if decision.status == crate::tree_job::decisions::STATUS_OPEN => Asked::Open,
+        Ok(decision) if decision.status == crate::tree_job::decisions::STATUS_ANSWERED => {
+            Asked::Answered
+        }
+        Ok(_) => Asked::Nothing,
         Err(error) => {
             tracing::warn!(%error, origin, "browser: could not file the loopback decision");
-            false
+            Asked::Nothing
         }
     }
 }
@@ -373,8 +388,9 @@ mod tests {
         let _installed = testing::install(Settings::new());
         let pool = crate::testdb::fresh_pool().await;
 
-        assert!(ask_for_origin(&pool, Some("alpha"), "http://localhost:5173/page").await);
-        assert!(ask_for_origin(&pool, Some("alpha"), "http://localhost:5173/other").await);
+        for url in ["http://localhost:5173/page", "http://localhost:5173/other"] {
+            assert_eq!(ask_for_origin(&pool, Some("alpha"), url).await, Asked::Open);
+        }
 
         let open = open_decisions(&pool).await;
         assert_eq!(open.len(), 1, "asking twice is one decision: {open:?}");
@@ -397,12 +413,20 @@ mod tests {
         ));
         let pool = crate::testdb::fresh_pool().await;
 
-        assert!(!ask_for_origin(&pool, None, "http://localhost:5173").await);
-        assert!(!ask_for_origin(&pool, Some("alpha"), "http://localhost:5173").await);
-        assert!(!ask_for_origin(&pool, Some("alpha"), "http://localhost:8795").await);
         let daemon = format!("http://127.0.0.1:{}", crate::daemon_client::port());
-        assert!(!ask_for_origin(&pool, Some("alpha"), &daemon).await);
-        assert!(!ask_for_origin(&pool, Some("alpha"), "https://example.com").await);
+        for (project, url) in [
+            (None, "http://localhost:5173"),
+            (Some("alpha"), "http://localhost:5173"),
+            (Some("alpha"), "http://localhost:8795"),
+            (Some("alpha"), daemon.as_str()),
+            (Some("alpha"), "https://example.com"),
+        ] {
+            assert_eq!(
+                ask_for_origin(&pool, project, url).await,
+                Asked::Nothing,
+                "{url}"
+            );
+        }
 
         assert!(open_decisions(&pool).await.is_empty());
     }
@@ -426,6 +450,10 @@ mod tests {
         assert!(
             origins_of(Some("alpha")).is_empty(),
             "a refusal must change nothing"
+        );
+        assert_eq!(
+            ask_for_origin(&pool, Some("alpha"), "http://localhost:3000").await,
+            Asked::Answered
         );
 
         decisions::answer(

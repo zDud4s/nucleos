@@ -82,8 +82,8 @@ type OpenRequest struct {
 // decision is a conjunction over the two: a redirect that lands somewhere else is the case the
 // allowlist exists for.
 // Refusal is non-nil when the fence stopped the navigation this session was opened for. The session
-// still exists and is still addressable — it is simply empty. It is a value and not an error for
-// the same reason ActResult separates the two.
+// was then closed again (Closed) and holds no slot. It is a value and not an error for the same
+// reason ActResult separates the two.
 type Session struct {
 	ID           SessionID `json:"id"`
 	Mode         Mode      `json:"mode"`
@@ -102,6 +102,8 @@ type Session struct {
 	// restored from the back-forward cache, or an about: url, produces no response for the fence to
 	// see, and inventing a 200 for those would rebuild the same trap.
 	Status int `json:"status,omitempty"`
+	// Closed says the session named here was closed again before the answer: a refused open.
+	Closed bool `json:"closed,omitempty"`
 }
 
 // Element is one thing on the page the agent may refer to.
@@ -212,6 +214,13 @@ type Snapshot struct {
 	// Status has the same meaning as on Session; a click or a goto replaces the document without
 	// producing a new Session, so a reading is the only place it can arrive.
 	Status int `json:"status,omitempty"`
+	// Overlay names what lies over the page and can be dealt with first. Nil when nothing does.
+	Overlay *Overlay `json:"overlay,omitempty"`
+}
+
+// Overlay is the refs that belong to a layer drawn over the page.
+type Overlay struct {
+	Refs []string `json:"refs"`
 }
 
 // Unread is one kind of thing on the page that the accessibility tree does not carry: a kind and a
@@ -362,12 +371,62 @@ const (
 	// It arrives on a snapshot rather than on an act, because the failure is one of READING: a page
 	// that fills itself from an API reads as an empty shell.
 	ConsequencePageRequest Consequence = "page-request"
+	// ConsequenceActTimeout — the act ran past its deadline. It may or may not have happened; see
+	// ActResult.Performed.
+	ConsequenceActTimeout Consequence = "act-timeout"
+	// ConsequenceSiteDenied — the owner said no to a navigation from their tab. The núcleo's to raise.
+	ConsequenceSiteDenied Consequence = "site_denied"
 )
+
+// Performed says whether the gesture reached the browser.
+type Performed string
+
+const (
+	// PerformedNo — no gesture call was sent (a mouse move is not a gesture).
+	PerformedNo Performed = "no"
+	// PerformedYes — every gesture call was answered.
+	PerformedYes Performed = "yes"
+	// PerformedUnknown — some gesture call was sent and never answered.
+	PerformedUnknown Performed = "unknown"
+)
+
+// Next is what the agent should do after a refusal. A closed vocabulary.
+type Next string
+
+const (
+	NextSnapshot Next = "snapshot"
+	NextGoto     Next = "goto"
+	NextHandoff  Next = "handoff"
+	NextNone     Next = "none"
+)
+
+// NextFor is the next step of a consequence when the place refusing has nothing more precise to say.
+func NextFor(consequence Consequence) Next {
+	switch consequence {
+	case ConsequencePersonDriving, ConsequenceWheelRequested, ConsequenceSiteDenied:
+		return NextNone
+	case ConsequenceDownload:
+		return NextHandoff
+	default:
+		return NextSnapshot
+	}
+}
+
+// Stopped is something the fence stopped that is not the reason for the refusal.
+type Stopped struct {
+	Consequence Consequence `json:"consequence"`
+	Method      string      `json:"method,omitempty"`
+	URL         string      `json:"url,omitempty"`
+	// Attribution is "during" or "previous-act".
+	Attribution string `json:"attribution"`
+}
 
 // Refusal is a refusal by the fence: a named consequence, and a detail for the human reading a log.
 type Refusal struct {
 	Consequence Consequence `json:"consequence"`
 	Detail      string      `json:"detail,omitempty"`
+	// Next is what to do about it. On an act result it is always filled.
+	Next Next `json:"next,omitempty"`
 	// Origin is the loopback origin a ConsequenceLoopback refusal stopped ("http://localhost:5173"),
 	// structured so the núcleo can open a decision for exactly that origin without parsing Detail.
 	// Empty for every other consequence.
@@ -379,6 +438,15 @@ type Refusal struct {
 type ActResult struct {
 	Outcome Outcome  `json:"outcome"`
 	Refusal *Refusal `json:"refusal,omitempty"`
+	// Performed is always sent: whether the gesture reached the browser.
+	Performed Performed `json:"performed"`
+	// Stopped is what the fence stopped that is not the refusal's reason; at most five.
+	Stopped []Stopped `json:"stopped,omitempty"`
+	// Dialogs are the questions the page asked during this act and the driver answered.
+	Dialogs []Dialog `json:"dialogs,omitempty"`
+	// FieldMatches says, on a done type or select, whether the field holds what was asked for. The
+	// value itself is never sent.
+	FieldMatches *bool `json:"field_matches,omitempty"`
 	// Navigated says the act replaced the document, so every ref the agent is holding names
 	// something that is gone; without it the next act resolves against a document that no longer
 	// exists.
@@ -444,16 +512,18 @@ func (r ActResult) Valid() bool {
 	}
 }
 
-// Refused builds a refusal result.
+// Refused builds a refusal result for a refusal that came before any gesture, with the next step the
+// consequence implies.
 func Refused(consequence Consequence, detail string) ActResult {
 	return ActResult{
-		Outcome: OutcomeRefused,
-		Refusal: &Refusal{Consequence: consequence, Detail: detail},
+		Outcome:   OutcomeRefused,
+		Performed: PerformedNo,
+		Refusal:   &Refusal{Consequence: consequence, Detail: detail, Next: NextFor(consequence)},
 	}
 }
 
 // Done builds a successful result.
-func Done() ActResult { return ActResult{Outcome: OutcomeDone} }
+func Done() ActResult { return ActResult{Outcome: OutcomeDone, Performed: PerformedYes} }
 
 // HandoffTicket is the driver's half of passing the wheel: the session is ready to be shown to a
 // person. The núcleo turns this into a proposal; the driver does not decide that a human's

@@ -2,6 +2,7 @@ package chrome
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -32,8 +33,27 @@ func connected(t *testing.T) (*cdptest.Browser, *Driver) {
 	driver.readyWithin = 150 * time.Millisecond
 	driver.idleGrace = 30 * time.Millisecond
 	driver.settleWithin = 30 * time.Millisecond
-	fake.Handle("Runtime.callFunctionOn", func(cdptest.Call) (any, error) { return reachable(), nil })
+	fake.Handle("Runtime.callFunctionOn", pageAnswers)
 	return fake, driver
+}
+
+// pageAnswers is a page on which every verb finds what it needs: the element is reachable, a field
+// takes focus and afterwards holds what was written. A test that overrides Runtime.callFunctionOn
+// falls back to this for the questions it is not about.
+func pageAnswers(call cdptest.Call) (any, error) {
+	var params struct {
+		Function string `json:"functionDeclaration"`
+	}
+	if err := json.Unmarshal(call.Params, &params); err != nil {
+		return nil, err
+	}
+	switch params.Function {
+	case prepareTypingScript:
+		return aimAnswer("ready"), nil
+	case heldScript:
+		return aimAnswer("match"), nil
+	}
+	return reachable(), nil
 }
 
 // reachable is the fake's answer to "where is this element, and what is on top of it".
@@ -111,7 +131,7 @@ func TestAnActThatMovesThePageSaysSo(t *testing.T) {
 	fake, driver := connected(t)
 	session := opened(t, driver)
 
-	driver.sessions[session.ID].refs["e1"] = nodeKey{session: "S1", backend: 42}
+	giveRef(fake, driver.sessions[session.ID], nodeKey{session: "S1", backend: 42})
 	fake.Handle("DOM.resolveNode", func(cdptest.Call) (any, error) {
 		return map[string]any{"object": map[string]any{"objectId": "O1"}}, nil
 	})
@@ -162,7 +182,7 @@ func TestAnActThatDoesNotMoveThePageSaysNothingAboutIt(t *testing.T) {
 	fake, driver := connected(t)
 	session := opened(t, driver)
 
-	driver.sessions[session.ID].refs["e1"] = nodeKey{session: "S1", backend: 42}
+	giveRef(fake, driver.sessions[session.ID], nodeKey{session: "S1", backend: 42})
 	fake.Handle("DOM.resolveNode", func(cdptest.Call) (any, error) {
 		return map[string]any{"object": map[string]any{"objectId": "O1"}}, nil
 	})

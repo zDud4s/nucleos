@@ -143,6 +143,12 @@ pub struct Refusal {
     pub consequence: String,
     #[serde(default)]
     pub detail: String,
+    /// What the agent can do about it: `snapshot`, `goto`, `handoff` or `none`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub next: String,
+    /// The origin the refusal is about, when the sidecar names one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub origin: String,
 }
 
 /// The reply of `/owner/attach`: the session (driven through the ordinary session routes) and the
@@ -197,6 +203,9 @@ pub struct Session {
     /// never "fine".
     #[serde(default, skip_serializing_if = "is_zero")]
     pub status: i64,
+    /// The open was refused and the sidecar already closed the session: the id names nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
 }
 
 /// The sidecar's answer to `/embedded/prepare`.
@@ -289,6 +298,17 @@ pub struct Snapshot {
     /// here because a click or goto replaces the document without a new session.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub status: i64,
+    /// A layer covering the page, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay: Option<Overlay>,
+}
+
+/// The layer covering the page: the refs of the controls inside it, buttons first. Empty when none
+/// of them could be read.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Overlay {
+    #[serde(default)]
+    pub refs: Vec<String>,
 }
 
 /// One question the page asked a person, and the answer given on their behalf.
@@ -334,6 +354,33 @@ pub struct ActResult {
     /// `browser::post_act` files these in `browser_writes` before answering the caller.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub writes: Vec<Write>,
+    /// Whether the gesture reached the page: `no`, `yes` or `unknown`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub performed: String,
+    /// What the fence stopped around this act, whatever the outcome.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped: Vec<Stopped>,
+    /// Questions the page asked while the act ran, answered automatically.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dialogs: Vec<Dialog>,
+    /// On a `type` or `select` that was done: whether the field holds what was asked. The value
+    /// itself is never sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_matches: Option<bool>,
+}
+
+/// One thing the fence stopped around an act.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Stopped {
+    pub consequence: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub method: String,
+    /// `scheme://host[:port]/path`, without query or fragment.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    /// `during` this act, or left over from the `previous-act`.
+    #[serde(default)]
+    pub attribution: String,
 }
 
 /// One annotated picture of a page: what a person would see, with the agent's own refs drawn on it.
@@ -1111,6 +1158,47 @@ mod tests {
 
     /// A refusal is a value on a 200, so it must survive a round trip as data rather than as an
     /// error. This is the shape `browser.rs` reads to decide what to tell the agent.
+    #[test]
+    fn act_result_keeps_the_new_fields() {
+        let sent = serde_json::json!({
+            "outcome": "refused",
+            "performed": "yes",
+            "refusal": {
+                "consequence": "loopback",
+                "detail": "d",
+                "next": "snapshot",
+                "origin": "http://localhost:3000"
+            },
+            "stopped": [{
+                "consequence": "download",
+                "method": "GET",
+                "url": "https://example.com/a",
+                "attribution": "previous-act"
+            }],
+            "dialogs": [{"kind": "confirm", "message": "sure?", "answer": "dismissed"}],
+            "field_matches": false
+        });
+        let result: ActResult = serde_json::from_value(sent.clone()).unwrap();
+        assert_eq!(serde_json::to_value(result).unwrap(), sent);
+
+        let bare = serde_json::json!({"outcome": "done", "refusal": null});
+        let result: ActResult = serde_json::from_value(bare.clone()).unwrap();
+        assert_eq!(serde_json::to_value(result).unwrap(), bare);
+    }
+
+    #[test]
+    fn snapshot_keeps_the_overlay() {
+        let sent = serde_json::json!({
+            "session_id": "s1",
+            "url": "https://example.com/",
+            "title": "",
+            "elements": [],
+            "overlay": {"refs": ["e3", "e4"]}
+        });
+        let snapshot: Snapshot = serde_json::from_value(sent.clone()).unwrap();
+        assert_eq!(serde_json::to_value(snapshot).unwrap(), sent);
+    }
+
     #[test]
     fn a_refusal_arrives_as_a_value() {
         let result: ActResult = serde_json::from_str(

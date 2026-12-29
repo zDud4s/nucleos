@@ -74,9 +74,10 @@ func TestSomethingOnTopOfAnElementIsSaidRatherThanClickedThrough(t *testing.T) {
 	if result.Outcome != browser.OutcomeRefused {
 		t.Fatalf("a click through a banner came back as %q", result.Outcome)
 	}
-	if !strings.Contains(result.Refusal.Detail, "We use cookies") {
-		t.Errorf("the refusal does not name what is in the way, which is the only part the agent can"+
-			" act on: %q", result.Refusal.Detail)
+	if !strings.Contains(result.Refusal.Detail, "something is on top of the page") ||
+		strings.Contains(result.Refusal.Detail, "We use cookies") {
+		t.Errorf("the refusal must say something is in the way, without quoting the page: %q",
+			result.Refusal.Detail)
 	}
 	if sent := mouseEvents(fake); len(sent) != 0 {
 		t.Errorf("%d mouse events were sent at a point that is not the element", len(sent))
@@ -112,7 +113,7 @@ func TestActRefusesAClickInThePanelStrip(t *testing.T) {
 	id := opened(t, driver).ID
 	driver.mu.Lock()
 	entry := driver.sessions[id]
-	entry.refs["e1"] = nodeKey{session: entry.cdp, backend: 42}
+	giveRef(fake, entry, nodeKey{session: entry.cdp, backend: 42})
 	panel := entry.panel
 	driver.mu.Unlock()
 	if panel == nil {

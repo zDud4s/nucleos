@@ -352,7 +352,10 @@ func (d *Driver) serveFerry(on cdp.SessionID, contextID int64, payload string) {
 
 	refuse := func(detail string) {
 		if known {
-			d.recordBlocked(owner, browser.ConsequencePageRequest, "connect-src 'none'", ask.URL)
+			d.record(blockRecord{
+				Session: owner, Consequence: browser.ConsequencePageRequest,
+				Method: ask.Method, URL: ask.URL, Ferry: true,
+			})
 		}
 		d.answerFerry(on, contextID, ferryAnswer{ID: ask.ID, OK: false, Detail: detail})
 	}

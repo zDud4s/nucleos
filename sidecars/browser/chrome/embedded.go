@@ -299,6 +299,8 @@ func (d *Driver) ReattachEmbedded(ctx context.Context, id browser.SessionID) (br
 		entry.refs = map[string]nodeKey{}
 		entry.refByNode = map[nodeKey]string{}
 		entry.lastReported = map[string]browser.Element{}
+		entry.emitted = map[string]browser.Element{}
+		entry.covered = nodeKey{}
 		if visible && entry.panel == nil {
 			entry.panel = newPanelState()
 		}

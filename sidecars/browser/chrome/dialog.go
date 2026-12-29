@@ -125,10 +125,28 @@ func (d *Driver) recordDialog(on cdp.SessionID, asked browser.Dialog) {
 	if !live {
 		return
 	}
+	// The acts keep their own tail: the document's list stops at its cap and is cleared with the
+	// document, and an act has to report what it provoked either way.
+	entry.answeredTotal++
+	entry.answered = append(entry.answered, asked)
+	if len(entry.answered) > dialogsRemembered {
+		entry.answered = entry.answered[len(entry.answered)-dialogsRemembered:]
+	}
 	if len(entry.dialogs) >= dialogsRemembered {
 		return
 	}
 	entry.dialogs = append(entry.dialogs, asked)
+}
+
+// answeredSince is the dialogs answered after the first `asked` of them, newest last.
+func (d *Driver) answeredSince(entry *session, asked int) []browser.Dialog {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	fresh := min(entry.answeredTotal-asked, len(entry.answered))
+	if fresh <= 0 {
+		return nil
+	}
+	return append([]browser.Dialog(nil), entry.answered[len(entry.answered)-fresh:]...)
 }
 
 // dialogsSoFar is what to put on a snapshot, or nothing when the page has asked nothing.

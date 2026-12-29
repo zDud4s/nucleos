@@ -229,7 +229,7 @@ func (d *Driver) EndPerson(ctx context.Context, id browser.SessionID) (browser.R
 	for _, entry := range d.sessions {
 		// Whatever the fence refused while the person drove, or while the reloads ran, was not the
 		// agent's doing and is not news for its next act.
-		entry.reportedUpTo = d.refusalTotal
+		entry.reportedUpTo = d.blockSeq
 	}
 	if entry, live := d.sessions[id]; live {
 		entry.mode = browser.ModeAgent

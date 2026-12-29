@@ -141,6 +141,7 @@ mod tests {
             refusal: None,
             still_loading: false,
             status: 200,
+            closed: false,
         }
     }
 

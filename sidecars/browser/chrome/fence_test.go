@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -354,11 +356,15 @@ func TestActReportsWhatTheFenceStopped(t *testing.T) {
 	fake.Handle("DOM.resolveNode", func(cdptest.Call) (any, error) {
 		return map[string]any{"object": map[string]any{"objectId": "O1"}}, nil
 	})
-	fake.Handle("Runtime.callFunctionOn", func(cdptest.Call) (any, error) {
-		// The click causes the request, exactly as a real one would.
-		go pauseRequest(fake, "S1", requestStage("https://example.org/delete", "DELETE", "XHR", nil))
-		return reachable(), nil
+	fake.Handle("Runtime.callFunctionOn", func(cdptest.Call) (any, error) { return reachable(), nil })
+	fake.Handle("Input.dispatchMouseEvent", func(call cdptest.Call) (any, error) {
+		// The click causes the request, exactly as a real one would: not before the release.
+		if strings.Contains(string(call.Params), "mouseReleased") {
+			go pauseRequest(fake, "S1", requestStage("https://example.org/delete", "DELETE", "Document", nil))
+		}
+		return map[string]any{}, nil
 	})
+	mainFrameIsF1(fake)
 
 	driver, err := Connect(context.Background(), conn, projectPolicy())
 	if err != nil {
@@ -369,7 +375,7 @@ func TestActReportsWhatTheFenceStopped(t *testing.T) {
 		t.Fatalf("open: %v", err)
 	}
 	driver.mu.Lock()
-	driver.sessions[session.ID].refs["e1"] = nodeKey{backend: 42}
+	giveRef(fake, driver.sessions[session.ID], nodeKey{session: "S1", backend: 42})
 	driver.mu.Unlock()
 
 	result, err := driver.Act(context.Background(), session.ID, browser.Action{
@@ -382,8 +388,8 @@ func TestActReportsWhatTheFenceStopped(t *testing.T) {
 	if result.Outcome != browser.OutcomeRefused || !result.Valid() {
 		t.Fatalf("got %+v, want a refusal", result)
 	}
-	if result.Refusal.Consequence != browser.ConsequenceMethod {
-		t.Errorf("reported as %q, want the method", result.Refusal.Consequence)
+	if result.Refusal.Consequence != browser.ConsequenceForm {
+		t.Errorf("reported as %q, want a submission", result.Refusal.Consequence)
 	}
 }
 
@@ -408,7 +414,7 @@ func TestAnActThatCausesNothingIsDone(t *testing.T) {
 		t.Fatalf("open: %v", err)
 	}
 	driver.mu.Lock()
-	driver.sessions[session.ID].refs["e1"] = nodeKey{backend: 42}
+	giveRef(fake, driver.sessions[session.ID], nodeKey{session: "S1", backend: 42})
 	driver.mu.Unlock()
 
 	result, err := driver.Act(context.Background(), session.ID, browser.Action{
@@ -456,6 +462,7 @@ func TestOpenReportsARefusedNavigationAsAValue(t *testing.T) {
 		pauseRequest(fake, "S1", requestStage("https://evil.example.net/", "GET", "Document", nil))
 		return map[string]any{"frameId": "F1", "errorText": "net::ERR_BLOCKED_BY_CLIENT"}, nil
 	})
+	mainFrameIsF1(fake)
 	driver, err := Connect(context.Background(), conn, projectPolicy())
 	if err != nil {
 		t.Fatalf("connect: %v", err)
@@ -530,4 +537,236 @@ func TestVisibleAgentModePopupIsClosedPausedAndNeverResumed(t *testing.T) {
 	if refusal := driver.refusalFor(context.Background(), session.ID, before); refusal == nil {
 		t.Error("the popup was closed without telling the session that opened it")
 	}
+}
+
+// mainFrameIsF1 answers the frame tree, so the frame requestStage names is the session main frame.
+func mainFrameIsF1(fake *cdptest.Browser) {
+	fake.Handle("Page.getFrameTree", func(cdptest.Call) (any, error) {
+		return map[string]any{"frameTree": map[string]any{"frame": map[string]any{"id": "F1"}}}, nil
+	})
+}
+
+// inFrame is a request stage raised by another frame than the main one.
+func inFrame(frame string, stage map[string]any) map[string]any {
+	stage["frameId"] = frame
+	return stage
+}
+
+// stopped raises the requests and returns once the driver has recorded every one.
+func stopped(fake *cdptest.Browser, driver *Driver, stages ...map[string]any) {
+	want := driver.refusalCount() + len(stages)
+	for _, stage := range stages {
+		pauseRequest(fake, "S1", stage)
+	}
+	for deadline := time.Now().Add(3 * time.Second); driver.refusalCount() < want && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// onGesture runs then once, when the first input of a kind reaches the browser. The pointer move
+// that hovers before a press is not one.
+func onGesture(fake *cdptest.Browser, method string, then func()) {
+	var once sync.Once
+	fake.Handle(method, func(call cdptest.Call) (any, error) {
+		if !strings.Contains(string(call.Params), "mouseMoved") {
+			once.Do(then)
+		}
+		return map[string]any{}, nil
+	})
+}
+
+// attributed is a session on the page, with the ref e1, whose main frame is F1.
+func attributed(t *testing.T) (*cdptest.Browser, *Driver, browser.SessionID) {
+	t.Helper()
+	fake, driver := connected(t)
+	mainFrameIsF1(fake)
+	return fake, driver, withRef(t, fake, driver)
+}
+
+var click = browser.Action{Kind: browser.ActionClick, Ref: "e1"}
+
+// TestABackgroundPostDoesNotRefuseTheAct. A page script request is background traffic.
+func TestABackgroundPostDoesNotRefuseTheAct(t *testing.T) {
+	fake, driver, id := attributed(t)
+	post := func() map[string]any { return requestStage("https://example.org/beacon", "POST", "XHR", nil) }
+	stopped(fake, driver, post())
+	onGesture(fake, "Input.dispatchMouseEvent", func() {
+		stopped(fake, driver, post())
+		fake.Emit("S1", "Page.frameNavigated", map[string]any{"frame": map[string]any{"id": "F1"}})
+		fake.Emit("S1", "Page.lifecycleEvent", map[string]any{"name": "networkAlmostIdle"})
+	})
+
+	result := act(t, driver, id, click)
+
+	if result.Outcome != browser.OutcomeDone {
+		t.Fatalf("a background request refused the act: %+v", result.Refusal)
+	}
+	if len(result.Stopped) != 1 || result.Stopped[0].Attribution != "during" {
+		t.Errorf("stopped = %+v, want the one stopped during the act", result.Stopped)
+	}
+}
+
+// TestAnotherSessionsBlockIsNeverReported.
+func TestAnotherSessionsBlockIsNeverReported(t *testing.T) {
+	fake, driver, id := attributed(t)
+	driver.mu.Lock()
+	driver.sessions["s99"] = &session{id: "s99", frameID: "F9"}
+	driver.mu.Unlock()
+	theirs := func() map[string]any {
+		return inFrame("F9", requestStage("https://other.example.net/send", "POST", "Document", nil))
+	}
+	onGesture(fake, "Input.dispatchMouseEvent", func() { stopped(fake, driver, theirs()) })
+
+	result := act(t, driver, id, click)
+	if result.Outcome != browser.OutcomeDone || len(result.Stopped) != 0 {
+		t.Errorf("another session block reached this act: %+v", result)
+	}
+
+	fake.Handle("Page.navigate", func(cdptest.Call) (any, error) {
+		stopped(fake, driver, theirs())
+		return map[string]any{"errorText": "net::ERR_NAME_NOT_RESOLVED"}, nil
+	})
+	result = act(t, driver, id, browser.Action{Kind: browser.ActionGoto, Text: "https://nowhere.example/"})
+	if result.Refusal == nil || !strings.Contains(result.Refusal.Detail, "net::ERR_NAME_NOT_RESOLVED") {
+		t.Errorf("the goto lost its own reason: %+v", result)
+	}
+}
+
+// TestASubmissionSeenWhileTypingIsReported.
+func TestASubmissionSeenWhileTypingIsReported(t *testing.T) {
+	fake, driver, id := attributed(t)
+	onGesture(fake, "Input.insertText", func() {
+		stopped(fake, driver, requestStage("https://example.org/send", "POST", "Document", nil))
+	})
+
+	result := act(t, driver, id, browser.Action{Kind: browser.ActionType, Ref: "e1", Text: "hello"})
+
+	if result.Outcome != browser.OutcomeRefused || result.Performed != browser.PerformedYes {
+		t.Fatalf("got %+v, want a performed refusal", result)
+	}
+	if result.Refusal.Consequence != browser.ConsequenceForm {
+		t.Errorf("consequence = %q", result.Refusal.Consequence)
+	}
+}
+
+// TestAnUnattributedDocumentFailsClosed. A frame nobody can place may be this act own.
+func TestAnUnattributedDocumentFailsClosed(t *testing.T) {
+	for _, method := range []string{"POST", "GET"} {
+		t.Run(method, func(t *testing.T) {
+			fake, driver, id := attributed(t)
+			onGesture(fake, "Input.dispatchMouseEvent", func() {
+				stopped(fake, driver, inFrame("CHILD",
+					requestStage("https://evil.example.net/send", method, "Document", nil)))
+			})
+
+			result := act(t, driver, id, click)
+
+			if len(result.Stopped) != 0 {
+				t.Errorf("stopped = %+v", result.Stopped)
+			}
+			if method == "GET" {
+				if result.Outcome != browser.OutcomeDone {
+					t.Fatalf("a frame GET refused the act: %+v", result.Refusal)
+				}
+				return
+			}
+			if result.Outcome != browser.OutcomeRefused {
+				t.Fatalf("got %+v, want a refusal", result)
+			}
+			if result.Refusal.Origin != "" || strings.Contains(result.Refusal.Detail, "evil.example") {
+				t.Errorf("the refusal names an address: %+v", result.Refusal)
+			}
+		})
+	}
+}
+
+// TestALateRefusalIsCarriedAsStopped.
+func TestALateRefusalIsCarriedAsStopped(t *testing.T) {
+	fake, driver, id := attributed(t)
+	stopped(fake, driver, requestStage("https://example.org/late", "POST", "Document", nil))
+
+	result := act(t, driver, id, click)
+	if result.Outcome != browser.OutcomeDone {
+		t.Fatalf("an earlier block refused this act: %+v", result.Refusal)
+	}
+	if len(result.Stopped) != 1 || result.Stopped[0].Attribution != "previous-act" {
+		t.Fatalf("stopped = %+v, want one previous-act", result.Stopped)
+	}
+	if again := act(t, driver, id, click); len(again.Stopped) != 0 {
+		t.Errorf("reported twice: %+v", again.Stopped)
+	}
+}
+
+// TestAPopupFromAFrameBelongsToItsSession.
+func TestAPopupFromAFrameBelongsToItsSession(t *testing.T) {
+	fake, driver, id := attributed(t)
+	fake.Emit("S1", "Target.attachedToTarget", map[string]any{
+		"sessionId":  "S3",
+		"targetInfo": map[string]any{"targetId": "TF", "type": "iframe"},
+	})
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		driver.mu.Lock()
+		owner := driver.targets["TF"]
+		driver.mu.Unlock()
+		if owner == id {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the frame was never registered")
+		}
+	}
+	onGesture(fake, "Input.dispatchMouseEvent", func() {
+		want := driver.refusalCount() + 1
+		fake.Emit("", "Target.attachedToTarget", map[string]any{
+			"sessionId":          "S2",
+			"targetInfo":         map[string]any{"targetId": "T2", "type": "page", "openerId": "TF"},
+			"waitingForDebugger": true,
+		})
+		for deadline := time.Now().Add(3 * time.Second); driver.refusalCount() < want && time.Now().Before(deadline); {
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
+
+	result := act(t, driver, id, click)
+
+	if result.Outcome != browser.OutcomeRefused || result.Refusal.Consequence != browser.ConsequenceNewTarget {
+		t.Fatalf("got %+v, want new-target", result)
+	}
+}
+
+// TestStoppedIsBoundedAndClean.
+func TestStoppedIsBoundedAndClean(t *testing.T) {
+	submit := func() map[string]any {
+		return requestStage("https://user:pw@example.org/send?token=1#frag", "POST", "Document", nil)
+	}
+	odd := func() map[string]any {
+		return requestStage("https://user:pw@example.org/a?token=1#frag", "PROPFIND", "XHR", nil)
+	}
+	run := func(t *testing.T, stages ...map[string]any) browser.ActResult {
+		fake, driver, id := attributed(t)
+		onGesture(fake, "Input.dispatchMouseEvent", func() {
+			driver.record(blockRecord{Session: id, Consequence: browser.ConsequencePageRequest,
+				Method: "POST", URL: "https://example.org/ferried", Ferry: true})
+			stopped(fake, driver, stages...)
+		})
+		return act(t, driver, id, click)
+	}
+
+	t.Run("order", func(t *testing.T) {
+		result := run(t, odd(), submit(), submit())
+		got := result.Stopped
+		if len(got) != 3 || got[0].Method != "POST" || got[1].Method != "OTHER" ||
+			got[2].URL != "https://example.org/ferried" {
+			t.Fatalf("stopped = %+v, want counting, then the rest, ferry last", got)
+		}
+		if got[0].URL != "https://example.org/send" || got[1].URL != "https://example.org/a" {
+			t.Errorf("urls not cleaned: %+v", got)
+		}
+	})
+	t.Run("bound", func(t *testing.T) {
+		result := run(t, odd(), odd(), odd(), odd(), odd(), odd(), submit(), submit())
+		if len(result.Stopped) != 5 || result.Stopped[0].Method != "POST" {
+			t.Errorf("stopped = %+v, want five with the counting one first", result.Stopped)
+		}
+	})
 }

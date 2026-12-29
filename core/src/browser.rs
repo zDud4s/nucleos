@@ -30,6 +30,7 @@ pub mod live;
 pub mod local_origins;
 pub mod owner_tabs;
 pub mod owner_tabs_routes;
+mod owner_verdicts;
 pub mod panel;
 pub mod seat;
 pub mod wheel;
@@ -142,6 +143,13 @@ pub struct SessionRow {
     pub shell_eligible: bool,
     pub opened_at: String,
     pub closed_at: Option<String>,
+    /// Why an open came back already closed, for whoever asked. Not stored: only the open's own
+    /// answer carries it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refusal_detail: Option<String>,
+    /// What the requester can do with this session: `none` for a refused open. Not stored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }
 
 /// The session mode states, spelled once.
@@ -623,7 +631,9 @@ pub async fn open_with(
         let after =
             browser_policy::decide(url, &session.final_url, surface, requester, &sites.read);
         if matches!(after.outcome, Outcome::Open(Profile::Ephemeral)) {
-            let _ = runtime.client.close(&session.id).await;
+            if !session.closed {
+                let _ = runtime.client.close(&session.id).await;
+            }
             let _ = close_row(pool, row_id, after.rule, now).await;
             return reopen_ephemeral(pool, runtime, ask, after.rule).await;
         }
@@ -634,7 +644,7 @@ pub async fn open_with(
             .await
             .map_err(|error| BrowserError::Failed(error.to_string()))?;
     }
-    let row = finish_session(pool, row_id, &placement, &session)
+    let row = finish_session(pool, row_id, &placement, &session, now)
         .await
         .map_err(|error| BrowserError::Failed(error.to_string()))?;
     Ok(Opened::Session(Box::new(row)))
@@ -701,7 +711,7 @@ async fn reopen_ephemeral(
             return Err(error);
         }
     };
-    let row = finish_session(pool, row_id, &placement, &session)
+    let row = finish_session(pool, row_id, &placement, &session, ask.now)
         .await
         .map_err(|error| BrowserError::Failed(error.to_string()))?;
     Ok(Opened::Session(Box::new(row)))
@@ -795,36 +805,67 @@ pub async fn project_placement(
 /// The profile id comes from the PLACEMENT, not from the session: the núcleo decided where this
 /// runs, so the núcleo records it. A sidecar that answered with a different profile than the one it
 /// was sent is one to stop trusting, not a source to read from.
+///
+/// A session the sidecar reports `closed` (its open was refused) is stored closed, so it takes no
+/// slot, and the answer says why.
 async fn finish_session(
     pool: &SqlitePool,
     row_id: i64,
     placement: &Placement,
     session: &Session,
+    now: &str,
 ) -> sqlx::Result<SessionRow> {
     sqlx::query(
         "UPDATE browser_sessions SET sidecar_id = ?, final_url = ?, profile_id = ?, refusal = ?, \
-         mode = ? WHERE id = ?",
+         mode = ?, closed_at = COALESCE(?, closed_at), \
+         closed_reason = COALESCE(?, closed_reason) WHERE id = ?",
     )
     .bind(&session.id)
     .bind(&session.final_url)
     .bind(&placement.profile.id)
     .bind(session.refusal.as_ref().map(|refusal| &refusal.consequence))
     .bind(&session.mode)
+    .bind(session.closed.then_some(now))
+    .bind(session.closed.then_some("open-refused"))
     .bind(row_id)
     .execute(pool)
     .await?;
-    let row = session_row(pool, row_id)
+    let mut row = session_row(pool, row_id)
         .await?
         .ok_or(sqlx::Error::RowNotFound)?;
     // A loopback refusal for an origin the project has not allowed becomes an owner decision; the
     // agent never lifts it itself.
-    if session
+    let mut asked = local_origins::Asked::Nothing;
+    if let Some(refusal) = session
         .refusal
         .as_ref()
-        .is_some_and(|refusal| refusal.consequence == local_origins::LOOPBACK)
+        .filter(|refusal| refusal.consequence == local_origins::LOOPBACK)
     {
-        local_origins::ask_for_origin(pool, row.project_id.as_deref(), &session.requested_url)
-            .await;
+        // A redirect is refused at the origin it led to, which is not the one that was asked for.
+        let refused = match local_origins::origin_of_url(&refusal.origin) {
+            Some(_) => &refusal.origin,
+            None => &session.requested_url,
+        };
+        asked = local_origins::ask_for_origin(pool, row.project_id.as_deref(), refused).await;
+    }
+    if session.closed {
+        let detail = session
+            .refusal
+            .as_ref()
+            .map_or("", |refusal| refusal.detail.as_str());
+        let wording = match asked {
+            local_origins::Asked::Open => {
+                " The owner has been asked to allow this origin: wait for their answer, then open \
+                 it again."
+            }
+            local_origins::Asked::Answered => {
+                " This origin is not authorised, and only the owner can add it to the project's \
+                 local origins."
+            }
+            local_origins::Asked::Nothing => "",
+        };
+        row.refusal_detail = Some(format!("{detail}{wording}"));
+        row.next = Some("none".to_owned());
     }
     Ok(row)
 }
@@ -866,6 +907,8 @@ pub async fn session_row(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<Sess
         shell_eligible: row.get::<i64, _>("shell_eligible") != 0,
         opened_at: row.get("opened_at"),
         closed_at: row.get("closed_at"),
+        refusal_detail: None,
+        next: None,
     }))
 }
 
@@ -1338,6 +1381,119 @@ mod tests {
             },
             seen,
         )
+    }
+
+    /// A sidecar whose every `open` is refused as loopback, at `refused`, and already closed.
+    async fn refusing_sidecar(refused: &'static str) -> BrowserRuntime {
+        let app = axum::Router::new().route(
+            "/open",
+            axum::routing::post(
+                move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    let requested = body["url"].as_str().unwrap_or_default().to_string();
+                    axum::Json(serde_json::json!({
+                        "id": "s1",
+                        "mode": "agent",
+                        "requested_url": requested,
+                        "final_url": requested,
+                        "title": "",
+                        "closed": true,
+                        "refusal": {
+                            "consequence": local_origins::LOOPBACK,
+                            "detail": "The navigation led to a loopback address.",
+                            "next": "none",
+                            "origin": refused,
+                        },
+                    }))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        BrowserRuntime {
+            enabled: true,
+            client: BrowserClient::new(&address.to_string(), "tok".into()),
+            modes: Default::default(),
+            seats: Default::default(),
+            embedded: Default::default(),
+            embedded_forced: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_open_is_stored_closed() {
+        let _installed = crate::settings::testing::install(crate::settings::Settings::new());
+        let db = TempDb::new().await;
+        let runtime = refusing_sidecar("http://localhost:5173").await;
+        grant(
+            &db.pool,
+            "acme",
+            &["https://jira.example.org/".into()],
+            false,
+            NOW,
+        )
+        .await
+        .unwrap();
+        let refused_open = async |project_id: Option<&str>| {
+            let opened = open(
+                &db.pool,
+                &runtime,
+                Ask {
+                    project_id,
+                    run_id: Some(7),
+                    url: "https://jira.example.org/login",
+                    surface: Surface::Assistant,
+                    requester: Requester::Owner,
+                    now: NOW,
+                },
+            )
+            .await
+            .expect("open");
+            let Opened::Session(row) = opened else {
+                panic!("a refused open still answers with its session");
+            };
+            assert_eq!(row.closed_at.as_deref(), Some(NOW));
+            assert_eq!(row.next.as_deref(), Some("none"));
+            let stored = session_row(&db.pool, row.id).await.unwrap().unwrap();
+            assert_eq!(stored.closed_at.as_deref(), Some(NOW));
+            assert_eq!(stored.refusal.as_deref(), Some(local_origins::LOOPBACK));
+            row.refusal_detail.expect("the answer says why")
+        };
+        let decisions = async || -> Vec<String> {
+            sqlx::query_scalar("SELECT id FROM decisions ORDER BY id")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap()
+        };
+
+        // No project: nothing to ask the owner, so nothing to wait for.
+        let detail = refused_open(None).await;
+        assert!(!detail.contains("wait"), "{detail}");
+        assert!(decisions().await.is_empty());
+
+        // A project: the decision is for the origin the redirect led to.
+        let detail = refused_open(Some("acme")).await;
+        assert!(detail.contains("wait for their answer"), "{detail}");
+        assert_eq!(
+            decisions().await,
+            vec!["loopback:acme:http://localhost:5173".to_owned()]
+        );
+
+        crate::tree_job::decisions::answer(
+            &db.pool,
+            "loopback:acme:http://localhost:5173",
+            "Refuse",
+            "owner",
+        )
+        .await
+        .unwrap();
+        let detail = refused_open(Some("acme")).await;
+        assert!(!detail.contains("wait"), "{detail}");
+        assert!(detail.contains("only the owner can add it"), "{detail}");
+
+        db.close().await;
     }
 
     fn placements(

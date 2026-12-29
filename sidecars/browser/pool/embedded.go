@@ -229,6 +229,12 @@ func (p *Pool) AttachEmbedded(ctx context.Context, req browser.AttachRequest) (b
 	}
 	p.counter++
 	outer := browser.SessionID(fmt.Sprintf("s%d", p.counter))
+	if session.Closed {
+		// A refused adopt: the driver detached from the shell's tab, so nothing is registered.
+		p.mu.Unlock()
+		session.ID = outer
+		return session, nil
+	}
 	holder.sessions[outer] = struct{}{}
 	p.sessions[outer] = placed{holder: holder, inner: session.ID}
 	p.mu.Unlock()

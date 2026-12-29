@@ -10,6 +10,35 @@ import (
 	"nucleosbrowser/browser"
 )
 
+// TestADialogIsReportedOnTheAct: the question behind a click is named on that click's result, however
+// many the document has asked before.
+func TestADialogIsReportedOnTheAct(t *testing.T) {
+	site := pagesSite(t, map[string]string{
+		"/asks": `<!doctype html><title>asks</title>
+			<button onclick="for (let i = 0; i < 5; i++) alert('note ' + i)">Warn</button>
+			<button onclick="document.title = confirm('Remove it?') ? 'accepted' : 'dismissed'">Remove</button>`,
+	})
+	driver, _ := fenced(t, admitting(site))
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	id, _ := clickOn(t, ctx, driver, site.origin()+"/asks", "Warn")
+	snapshot, err := driver.Snapshot(ctx, id, browser.SnapshotRequest{})
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	result, err := driver.Act(ctx, id, browser.Action{Kind: browser.ActionClick, Ref: findRef(t, snapshot, "Remove")})
+	if err != nil {
+		t.Fatalf("act: %v", err)
+	}
+	if result.Outcome != browser.OutcomeDone {
+		t.Fatalf("a dialog refused the click: %+v", result.Refusal)
+	}
+	if len(result.Dialogs) != 1 || result.Dialogs[0].Kind != "confirm" || result.Dialogs[0].Answer != "dismissed" {
+		t.Errorf("dialogs %+v, want the one confirm, dismissed", result.Dialogs)
+	}
+}
+
 // TestAPageThatAsksAQuestionDoesNotFreezeTheSession.
 //
 // A page calls confirm(). Chromium hands the dialog to the attached CDP client and BLOCKS the

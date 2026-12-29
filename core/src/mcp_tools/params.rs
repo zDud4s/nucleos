@@ -500,7 +500,8 @@ pub(super) struct BrowserActParams {
     /// because that name is what gets written down.
     #[serde(default)]
     pub(super) filename: Option<String>,
-    /// The verb's argument: the characters for "type", the option's visible label for "select",
+    /// The verb's argument: the characters for "type" (they REPLACE what the field holds, and empty
+    /// text clears it), the option's visible label for "select",
     /// the key's name for "press" (Enter, Tab, Escape, Backspace, Delete, Home, End, PageUp,
     /// PageDown, ArrowUp/Down/Left/Right - no modifiers), the direction for a page "scroll"
     /// (down, up, top, bottom; down if you say nothing), the url for "goto" - absolute, or

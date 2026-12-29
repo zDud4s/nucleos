@@ -223,6 +223,14 @@ pub async fn open_window_with_agent(
         }
         Err(error) => return Err(WheelError::Sidecar(error)),
     };
+    // A refused open is already closed: there is no window to put a panel on, so the person gets
+    // the reason instead of a session.
+    if row.closed_at.is_some() {
+        return Err(WheelError::WrongState(format!(
+            "the browser refused to open this address: {}",
+            row.refusal_detail.as_deref().unwrap_or("no reason given")
+        )));
+    }
     browser::set_owner_chat(&state.pool, row.id, &chat_id).await?;
     let session = browser::session_row(&state.pool, row.id)
         .await?

@@ -5,7 +5,11 @@ package chrome
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"nucleosbrowser/browser"
@@ -28,12 +32,13 @@ import (
 //
 // A click and the request it causes are not synchronous, so the only thing available is a window,
 // and a form submission can miss even a 1.5s one under load. The guarantee is elsewhere: a refusal
-// past the window is carried on the session's cursor and reported by the following act (see
-// session.reportedUpTo). The agent learns late rather than never, and "never" would leave it
-// reasoning about a page that never changed.
+// past the window is carried on the session's cursor and listed by the following act as
+// `previous-act` (see session.reportedUpTo), without changing its outcome. The agent learns late
+// rather than never, and "never" would leave it reasoning about a page that never changed.
 func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.Action) (browser.ActResult, error) {
 	d.gate.RLock()
 	defer d.gate.RUnlock()
+	defer d.verbRunning()()
 	entry, lookupErr := d.lookupAttached(id)
 	if lookupErr != nil {
 		return browser.ActResult{}, lookupErr
@@ -42,8 +47,24 @@ func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.A
 	d.mu.Lock()
 	mode := entry.mode
 	key, known := entry.refs[action.Ref]
+	linked := entry.links[action.Ref]
 	pageSession, frameID := entry.cdp, entry.frameID
+	asked := entry.answeredTotal
 	d.mu.Unlock()
+
+	count := &gestures{}
+	ctx, cancel := context.WithTimeout(withGestures(ctx, count), d.actLimit())
+	defer cancel()
+	// expired is the answer for any browser call of this act that ran out of time: never an error.
+	expired := func() bool { return errors.Is(ctx.Err(), context.DeadlineExceeded) }
+	timedOut := func(result browser.ActResult) browser.ActResult {
+		late := browser.Refused(browser.ConsequenceActTimeout, actTimeoutDetail)
+		late.Performed = count.performed()
+		late.Navigated, late.URL, late.StillLoading = result.Navigated, result.URL, result.StillLoading
+		late.Writes, late.Stopped = result.Writes, result.Stopped
+		late.Dialogs = d.answeredSince(entry, asked)
+		return late
+	}
 
 	// Refused and not queued, and refused from the moment the wheel was ASKED for rather than from
 	// the window opening — the two are separated by a process swap, and an act that landed in
@@ -67,7 +88,7 @@ func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.A
 
 	// An owner tab never takes a file: the agent's disk is not the owner's page's business.
 	if refusal := d.ownerRefusal(action.Kind); refusal != nil {
-		return browser.Refused(refusal.Consequence, refusal.Detail), nil
+		return declinedBy(refusal), nil
 	}
 
 	if needsRef(action.Kind) && action.Ref == "" {
@@ -90,7 +111,18 @@ func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.A
 			), nil
 		}
 		resolved, err := d.resolve(ctx, key)
-		if err != nil {
+		if err == nil {
+			err = d.stillConnected(ctx, key.session, resolved)
+		}
+		switch {
+		case expired():
+			return timedOut(browser.ActResult{}), nil
+		case errors.Is(err, errNodeGone):
+			return browser.Refused(
+				browser.ConsequenceStaleRef,
+				fmt.Sprintf("ref %q is no longer on the page; take a new snapshot", action.Ref),
+			), nil
+		case err != nil:
 			return browser.ActResult{}, err
 		}
 		objectID = resolved
@@ -101,13 +133,78 @@ func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.A
 	// their focus step: see panelFocusGuard.
 	if action.Ref != "" {
 		if refusal := d.panelNodeGuard(ctx, entry, action.Kind, pageSession, key); refusal != nil {
-			return browser.Refused(refusal.Consequence, refusal.Detail), nil
+			if expired() {
+				return timedOut(browser.ActResult{}), nil
+			}
+			return declinedBy(refusal), nil
 		}
 	}
 
-	d.mu.Lock()
-	before := entry.reportedUpTo
-	d.mu.Unlock()
+	// Both asked before anything touches the page and before the write window can open.
+	if action.Ref != "" {
+		refusal, err := d.unchanged(ctx, entry, key, action.Ref)
+		if refusal == nil && err == nil && takesInput(action.Kind) {
+			var answer string
+			answer, err = d.callOnValue(ctx, key.session, objectID, disabledQuestion, "")
+			if answer == "disabled" {
+				refusal = disabledRefusal()
+			}
+		}
+		switch {
+		case expired():
+			return timedOut(browser.ActResult{}), nil
+		case err != nil:
+			return browser.ActResult{}, err
+		case refusal != nil:
+			// Behind a modal dialog the page is inert and can be missing from the accessibility tree,
+			// which reads as a stale ref. The layer is the truer answer, and it refuses just the same.
+			if refusal.Consequence == browser.ConsequenceStaleRef &&
+				(action.Kind == browser.ActionClick || underLayers(action.Kind)) {
+				covered, err := d.underLayer(ctx, entry, key.session, objectID, key)
+				switch {
+				case expired():
+					return timedOut(browser.ActResult{}), nil
+				case err != nil:
+					return browser.ActResult{}, err
+				case covered != nil:
+					refusal = covered
+				}
+			}
+			return declinedBy(refusal), nil
+		}
+	}
+
+	// Where the act lands. An element carries its own document with it, because a cross-site frame
+	// is a separate target and a key dispatched at the page would arrive in the wrong one.
+	on := pageSession
+	if action.Ref != "" {
+		on = key.session
+	}
+
+	// A click looks for itself, at the point it is about to press. These three would reach the node
+	// through anything, so a layer over it is asked about before it is focused.
+	if action.Ref != "" && underLayers(action.Kind) {
+		refusal, err := d.underLayer(ctx, entry, on, objectID, key)
+		switch {
+		case expired():
+			return timedOut(browser.ActResult{}), nil
+		case err != nil:
+			return browser.ActResult{}, err
+		case refusal != nil:
+			return declinedBy(refusal), nil
+		}
+	}
+
+	// What is stopped from here on happened during this act, and from the first gesture on it can
+	// have been caused by it (see collectBlocks).
+	started := d.refusalCount()
+	gestureAt := started
+	var firstGesture atomic.Int64
+	firstGesture.Store(-1)
+	count.begin = func() {
+		gestureAt = d.refusalCount()
+		firstGesture.Store(int64(gestureAt))
+	}
 
 	// Watched from before the action: a click and the navigation it causes are not synchronous
 	// either.
@@ -117,84 +214,181 @@ func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.A
 	// what the page was already doing.
 	began := time.Now()
 
-	// Where the act lands. An element carries its own document with it, because a cross-site frame
-	// is a separate target and a key dispatched at the page would arrive in the wrong one.
-	on := pageSession
-	if action.Ref != "" {
-		on = key.session
-	}
-
 	// The write window (see chrome/write.go). Armed before the verb and shut when this function
 	// returns, so "this act caused it" is literal rather than a guessed duration. The defer covers
 	// every path out, including a declining verb: a window left open would be a permission
 	// outliving the act it belonged to.
-	if opensAForm(action.Kind) {
-		d.armWrite(ctx, entry, on, objectID, action)
+	// A click opens it itself, after its last look at what is under the pointer.
+	arm := func() { d.armWrite(ctx, entry, on, objectID, action) }
+	if opensAForm(action.Kind) && action.Kind != browser.ActionClick {
+		arm()
 	}
 	defer d.disarmWrite(entry)
 
+	// The verb has a context of its own, so it can be given up on while the act goes on (see
+	// giveUpOnStall).
+	verb, abandon := context.WithCancel(ctx)
+	defer abandon()
+	var stalled atomic.Bool
+	finished := make(chan struct{})
+	switch action.Kind {
+	case browser.ActionClick, browser.ActionPress, browser.ActionType, browser.ActionSelect:
+		go d.giveUpOnStall(id, &firstGesture, finished, func() {
+			stalled.Store(true)
+			abandon()
+		})
+	}
+
 	var refusal *browser.Refusal
+	var matches *bool
 	var err error
 	switch action.Kind {
 	case browser.ActionClick:
-		refusal, err = d.click(ctx, entry, on, objectID)
+		refusal, err = d.click(verb, entry, on, objectID, key, arm)
 	case browser.ActionScroll:
 		if objectID == "" {
-			refusal, err = d.scrollPage(ctx, on, action.Text)
+			refusal, err = d.scrollPage(verb, on, action.Text)
 		} else {
-			err = d.callOn(ctx, on, objectID, "function() { this.scrollIntoView({block: 'center'}); }")
+			err = d.callOnGesture(verb, on, objectID, "function() { this.scrollIntoView({block: 'center'}); }")
 		}
 	case browser.ActionType:
-		refusal, err = d.typeInto(ctx, entry, on, objectID, action.Text)
+		refusal, matches, err = d.typeInto(verb, entry, on, objectID, action.Text)
 	case browser.ActionSelect:
-		refusal, err = d.choose(ctx, on, objectID, action.Text)
+		refusal, matches, err = d.choose(verb, on, objectID, action.Text)
 	case browser.ActionUpload:
-		refusal, err = d.attach(ctx, entry, on, objectID, action)
+		refusal, err = d.attach(verb, entry, on, objectID, action)
 	case browser.ActionPress:
-		refusal, err = d.press(ctx, entry, on, objectID, action.Text)
+		refusal, err = d.press(verb, entry, on, objectID, action.Text)
 	case browser.ActionBack:
-		refusal, err = d.goBack(ctx, entry)
+		refusal, err = d.goBack(verb, entry)
 	case browser.ActionGoto:
-		refusal, err = d.goTo(ctx, entry, action.Text)
+		refusal, err = d.goTo(verb, entry, action.Text)
 	default:
-		return browser.Refused(
+		unknown := browser.Refused(
 			browser.ConsequenceNotApplicable,
 			fmt.Sprintf("unknown action kind %q", action.Kind),
-		), nil
+		)
+		unknown.Refusal.Next = browser.NextNone
+		return unknown, nil
 	}
-	if err != nil {
+	close(finished)
+	// Once given up on, what the verb says is about its cancelled calls and not about the page.
+	if err != nil && !expired() && !stalled.Load() {
 		return browser.ActResult{}, err
 	}
-	if refusal != nil {
+	if refusal != nil && !expired() && !stalled.Load() {
 		// Still through afterAct: a page can have moved for its own reasons while the act was in
 		// flight, and the agent's refs are stale either way.
-		declined := d.afterAct(ctx, entry, moved, false, began,
-			browser.Refused(refusal.Consequence, refusal.Detail))
+		declined := declinedBy(refusal)
+		declined.Performed = count.performed()
+		declined = d.afterAct(ctx, entry, moved, false, began, declined)
 		// Drained here too: a session carries writes that landed after the PREVIOUS act's window
 		// closed, and dropping them here would lose a record on the one path where nothing else
 		// reports anything.
 		declined.Writes = d.drainWrites(entry)
+		declined.Dialogs = d.answeredSince(entry, asked)
+		// The verb's own refusal stands; what was stopped meanwhile is only listed.
+		_, declined.Stopped = d.collectBlocks(entry, started, gestureAt, false)
 		return declined, nil
 	}
 
-	refused, consumed := d.refusalForAt(ctx, id, before)
-	d.mu.Lock()
-	entry.reportedUpTo = consumed
-	d.mu.Unlock()
+	// Waits for the fence to have its say. Only a block that counts ends the wait early.
+	d.refusalFor(ctx, id, gestureAt)
 
 	result := browser.Done()
-	if refused != nil {
-		result = browser.Refused(refused.Consequence, refused.Detail)
-		result.Refusal.Origin = refused.Origin
-	}
-	// Both, and in this order: an act can be refused AND move the page, and reporting only the first
-	// would leave the agent holding refs to a document that is gone.
+	result.Performed = count.performed()
 	result = d.afterAct(ctx, entry, moved, ranPageCode(action.Kind), began, result)
+	// Read once, after the last wait. With the deadline passed this still reports a block already
+	// observed, which prevails. An act can be refused AND move the page, and both are reported.
+	refused, stopped := d.collectBlocks(entry, started, gestureAt, true)
+	if refused != nil {
+		blocked := browser.Refused(refused.Consequence, blockDetail(refused.Consequence, refused.Detail))
+		blocked.Refusal.Origin = refused.Origin
+		if refused.Consequence == browser.ConsequenceNewTarget && linked {
+			blocked.Refusal.Next = browser.NextGoto
+			blocked.Refusal.Detail += linkWindowAdvice
+		}
+		result.Outcome, result.Refusal = blocked.Outcome, blocked.Refusal
+	}
+	result.Stopped = stopped
 	// After afterAct and never before it. A form submission IS a navigation, so the record of it is
 	// written while the wait for the new document is still running; draining first would hand the
 	// write to whatever act came next.
 	result.Writes = d.drainWrites(entry)
+	if refused == nil && expired() {
+		return timedOut(result), nil
+	}
+	if refused == nil {
+		result.FieldMatches = matches
+	}
+	result.Dialogs = d.answeredSince(entry, asked)
 	return result, nil
+}
+
+// linkWindowAdvice is added to a link's new-target refusal. The URL is not repeated: the page wrote
+// it.
+const linkWindowAdvice = "; use goto with the URL shown for this link in the snapshot"
+
+// windowStallGrace is how long a verb may go on once its gesture has tried to open a window.
+const windowStallGrace = 2 * time.Second
+
+// giveUpOnStall abandons a verb still unfinished windowStallGrace after its gesture tried to open a
+// window. Closing that window while it is paused can leave the gesture that opened it unanswered for
+// good (the opener shares its renderer), and the answer is already known: new-target.
+func (d *Driver) giveUpOnStall(id browser.SessionID, firstGesture *atomic.Int64, finished <-chan struct{}, give func()) {
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-finished:
+			return
+		case <-tick.C:
+		}
+		if since := int(firstGesture.Load()); since >= 0 && d.windowBlocked(id, since) {
+			break
+		}
+	}
+	select {
+	case <-finished:
+	case <-time.After(windowStallGrace):
+		give()
+	}
+}
+
+// windowBlocked reports a new window stopped after since, of this session or of no session.
+func (d *Driver) windowBlocked(id browser.SessionID, since int) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.ContainsFunc(d.counted, func(block blockRecord) bool {
+		return block.Seq > since && block.Consequence == browser.ConsequenceNewTarget &&
+			(block.Session == id || block.Session == "")
+	})
+}
+
+// declinedBy turns a verb's own refusal into a result, keeping the next step it named.
+func declinedBy(refusal *browser.Refusal) browser.ActResult {
+	result := browser.Refused(refusal.Consequence, refusal.Detail)
+	if refusal.Next != "" {
+		result.Refusal.Next = refusal.Next
+	}
+	return result
+}
+
+// errNodeGone says the node behind a ref has left the page.
+var errNodeGone = errors.New("chrome: the node behind the ref is gone")
+
+// stillConnected refuses a node that was removed from the document and not yet collected: it still
+// resolves, and every geometry question about it answers as if it were merely invisible.
+func (d *Driver) stillConnected(ctx context.Context, on cdp.SessionID, objectID string) error {
+	answer, err := d.callOnValue(ctx, on, objectID,
+		"function() { return this.isConnected === false ? 'detached' : 'connected'; }", "")
+	if err != nil {
+		return err
+	}
+	if answer == "detached" {
+		return errNodeGone
+	}
+	return nil
 }
 
 // opensAForm says which verbs may arm the write window.
@@ -220,6 +414,17 @@ func ranPageCode(kind browser.ActionKind) bool {
 	switch kind {
 	case browser.ActionClick, browser.ActionType, browser.ActionSelect,
 		browser.ActionPress, browser.ActionScroll, browser.ActionUpload:
+		return true
+	default:
+		return false
+	}
+}
+
+// underLayers says which verbs refuse a ref under a layer before doing anything. Upload is not one:
+// a file input is commonly hidden behind a drawn button.
+func underLayers(kind browser.ActionKind) bool {
+	switch kind {
+	case browser.ActionType, browser.ActionSelect, browser.ActionPress:
 		return true
 	default:
 		return false
@@ -262,24 +467,14 @@ func (d *Driver) afterAct(ctx context.Context, entry *session, moved *watcher, r
 	return result
 }
 
-func (d *Driver) typeInto(ctx context.Context, entry *session, on cdp.SessionID, objectID, text string) (*browser.Refusal, error) {
-	if err := d.callOn(ctx, on, objectID, "function() { this.focus(); }"); err != nil {
-		return nil, err
-	}
-	// The text lands where focus is now, which is not the ref's node when that cannot take focus.
-	if refusal := d.panelFocusGuard(ctx, entry, browser.ActionType, on); refusal != nil {
-		return refusal, nil
-	}
-	// Input.insertText rather than synthesising key events: it is what a paste does, it does not
-	// need a keymap, and it cannot accidentally send a modifier combination.
-	_, err := d.conn.Call(ctx, on, "Input.insertText", map[string]any{"text": text})
-	return nil, err
-}
-
 func (d *Driver) resolve(ctx context.Context, key nodeKey) (string, error) {
 	result, err := d.conn.Call(ctx, key.session, "DOM.resolveNode", map[string]any{
 		"backendNodeId": key.backend,
 	})
+	var protocol *cdp.ProtocolError
+	if errors.As(err, &protocol) && strings.Contains(protocol.Message, "No node with given id") {
+		return "", errNodeGone
+	}
 	if err != nil {
 		return "", fmt.Errorf("resolving the node behind the ref: %w", err)
 	}
@@ -292,16 +487,50 @@ func (d *Driver) resolve(ctx context.Context, key nodeKey) (string, error) {
 		return "", err
 	}
 	if payload.Object.ObjectID == "" {
-		return "", fmt.Errorf("chrome: the node behind the ref is gone")
+		return "", errNodeGone
 	}
 	return payload.Object.ObjectID, nil
 }
 
-func (d *Driver) callOn(ctx context.Context, on cdp.SessionID, objectID, function string) error {
-	_, err := d.conn.Call(ctx, on, "Runtime.callFunctionOn", map[string]any{
+// errPageThrew is a page script that threw inside a call of ours. The exception is not carried: it is
+// the page's text.
+var errPageThrew = errors.New("chrome: the page threw while the browser was acting on it")
+
+// threw reads a Runtime answer for an exception, which arrives as a successful call.
+func threw(result json.RawMessage) error {
+	var payload struct {
+		ExceptionDetails json.RawMessage `json:"exceptionDetails"`
+	}
+	if err := json.Unmarshal(result, &payload); err != nil {
+		return err
+	}
+	if len(payload.ExceptionDetails) > 0 && string(payload.ExceptionDetails) != "null" {
+		return errPageThrew
+	}
+	return nil
+}
+
+func callOnParams(objectID, function string) map[string]any {
+	return map[string]any{
 		"objectId":            objectID,
 		"functionDeclaration": function,
 		"awaitPromise":        true,
-	})
-	return err
+	}
+}
+
+func (d *Driver) callOn(ctx context.Context, on cdp.SessionID, objectID, function string) error {
+	result, err := d.conn.Call(ctx, on, "Runtime.callFunctionOn", callOnParams(objectID, function))
+	if err != nil {
+		return err
+	}
+	return threw(result)
+}
+
+// callOnGesture is callOn for a function that is itself the act.
+func (d *Driver) callOnGesture(ctx context.Context, on cdp.SessionID, objectID, function string) error {
+	result, err := d.gesture(ctx, on, "Runtime.callFunctionOn", callOnParams(objectID, function))
+	if err != nil {
+		return err
+	}
+	return threw(result)
 }

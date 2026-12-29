@@ -33,16 +33,20 @@
 //!
 //! # Sites
 //!
-//! A binding starts authorized for the tab's own eTLD+1. After each verb the daemon asks the sidecar
-//! for the cross-site top-level navigations it suspended:
+//! A binding starts authorized for the tab's own eTLD+1. The daemon asks the sidecar for the
+//! cross-site top-level navigations it suspended, before each verb (those are an earlier act's) and
+//! after it, and decides both lists after the verb:
 //!
 //! - **tab visible** (the shell named it in `visible=` within the last 10 s): the verb waits up to 2
 //!   minutes for the owner. The 200 answer then carries `navigation: {site, allowed}`. Silence denies.
-//! - **tab hidden or shell absent**: the navigation is denied at once and the verb answers 200
-//!   `{"outcome":"refused","refusal":{"consequence":"site_pending","detail","site","decision_id"}}`.
-//!   The question "Permitir <site> na aba <tab>?" is an open row of the decision inbox
-//!   (`decision_list` / `decision_answer`, origin `browser`); an answer starting with "permitir"
-//!   authorizes the site on the agent's next verb, any other answer refuses it.
+//! - **tab hidden or shell absent**: the navigation is denied at once. The question
+//!   "Permitir <site> na aba <tab>?" is an open row of the decision inbox (`decision_list` /
+//!   `decision_answer`, origin `browser`); an answer starting with "permitir" authorizes the site on
+//!   the agent's next verb, any other answer refuses it. The 200 answer carries
+//!   `navigation: {site, allowed: false, decision_id, detail}`.
+//!
+//! What a denial does to the answer of an act (`site_denied`, `site_pending`, `stopped`) is
+//! [`super::owner_verdicts`].
 //!
 //! An approved site joins the binding until the binding ends. Shell routes for the AgentPanel:
 //!
@@ -63,8 +67,9 @@ use sqlx::SqlitePool;
 
 use super::embedded::{bad_request, pillar_off, sidecar_error};
 use super::owner_tabs::{Caller, Claim, Holder, Lease, TabError, valid_tab};
+use super::owner_verdicts::{self, Decided, Verdict};
 use crate::auth::Scope;
-use crate::browser_client::{BrowserError, is_tab_busy};
+use crate::browser_client::{BrowserError, SuspendedNavigation, is_tab_busy};
 use crate::state::AppState;
 
 /// How long the project lookup of a conversation's folder may run (it shells out to git).
@@ -180,9 +185,11 @@ async fn project_of(pool: &SqlitePool, holder: &Holder) -> Option<String> {
 fn owner_has_control() -> Response {
     Json(json!({
         "outcome": "refused",
+        "performed": "no",
         "refusal": {
             "consequence": "owner_has_control",
             "detail": "the owner took this tab back, so it is not the agent's to use until they hand it back",
+            "next": "none",
         },
     }))
     .into_response()
@@ -191,9 +198,11 @@ fn owner_has_control() -> Response {
 fn upload_refused() -> Response {
     Json(json!({
         "outcome": "refused",
+        "performed": "no",
         "refusal": {
             "consequence": "upload_refused",
             "detail": "a lent tab does not take uploads",
+            "next": "none",
         },
     }))
     .into_response()
@@ -298,19 +307,6 @@ const APPROVAL_POLL: Duration = Duration::from_millis(100);
 
 /// The inbox `origin` of a decision a lent tab opened.
 const ORIGIN_BROWSER: &str = "browser";
-
-fn site_pending(site: &str, decision_id: &str) -> Response {
-    Json(json!({
-        "outcome": "refused",
-        "refusal": {
-            "consequence": "site_pending",
-            "detail": "the owner has not allowed this site yet; the question is in their decision inbox. Retry after they answer",
-            "site": site,
-            "decision_id": decision_id,
-        },
-    }))
-    .into_response()
-}
 
 /// Whether an inbox answer reads as a yes to "Permitir <site>".
 fn answer_allows(answer: &str) -> bool {
@@ -430,59 +426,73 @@ async fn await_approval(
     let allow = verdict == ApprovalState::Allowed
         || (verdict == ApprovalState::Gone && registry.authorized_sites(tab).contains(&nav.site));
     // A 404 is the sidecar's own two-minute hold running out first: the navigation is denied already.
-    let _ = client.owner_answer(session, &nav.id, allow).await;
+    let accepted = client.owner_answer(session, &nav.id, allow).await.is_ok();
     if allow {
         let _ = client
             .owner_sites(session, &registry.authorized_sites(tab))
             .await;
     }
-    allow
+    Verdict::answered(allow, accepted) == Verdict::Allowed
 }
 
-/// Looks at the navigations the sidecar suspended on the lease. An authorized site goes through; a
-/// visible tab asks the owner and waits; a hidden one is refused at once and opens an inbox decision.
-/// `Ok` carries a note per decided navigation, `Err` the `site_pending` refusal.
-async fn drain_navigations(
+/// The navigations the sidecar is holding on the lease. Listing takes them off its queue, so
+/// whoever lists them must decide them.
+async fn held_navigations(state: &AppState, session: &str) -> Vec<SuspendedNavigation> {
+    state
+        .browser
+        .client
+        .owner_navigations(session, 0)
+        .await
+        .unwrap_or_default()
+}
+
+/// Decides held navigations. An authorized site goes through; a visible tab asks the owner and
+/// waits; a hidden one is refused at once and opens an inbox decision.
+async fn decide_navigations(
     state: &AppState,
     tab: &str,
     session: &str,
-) -> Result<Vec<serde_json::Value>, Response> {
+    navigations: Vec<SuspendedNavigation>,
+    earlier: bool,
+) -> Vec<Decided> {
     let registry = &state.browser.embedded;
     let client = &state.browser.client;
-    let Ok(navigations) = client.owner_navigations(session, 0).await else {
-        return Ok(Vec::new());
-    };
     let holder = registry.binding_of(tab).map(|binding| binding.holder);
-    let mut notes = Vec::new();
-    let mut pending: Option<Response> = None;
+    let mut decided = Vec::new();
     for nav in navigations {
-        if registry.authorized_sites(tab).contains(&nav.site) {
-            let _ = client.owner_answer(session, &nav.id, true).await;
-            continue;
-        }
-        let Some(holder) = holder.as_ref() else {
-            let _ = client.owner_answer(session, &nav.id, false).await;
-            continue;
-        };
-        if registry.tab_watched(tab) {
-            let allowed = await_approval(state, tab, session, &nav).await;
-            // The audit line: tab, holder and site. Never page, cookie or storage content.
-            tracing::info!(tab, holder = %holder_text(holder), site = %nav.site, allowed, "owner tab: cross-site navigation decided by the owner");
-            notes.push(json!({ "site": nav.site, "allowed": allowed }));
+        let mut asked = false;
+        let verdict = if registry.authorized_sites(tab).contains(&nav.site) {
+            let accepted = client.owner_answer(session, &nav.id, true).await.is_ok();
+            Verdict::answered(true, accepted)
+        } else if let Some(holder) = holder.as_ref() {
+            if registry.tab_watched(tab) {
+                asked = true;
+                let allowed = await_approval(state, tab, session, &nav).await;
+                // The audit line: tab, holder and site. Never page, cookie or storage content.
+                tracing::info!(tab, holder = %holder_text(holder), site = %nav.site, allowed, "owner tab: cross-site navigation decided by the owner");
+                Verdict::answered(allowed, true)
+            } else {
+                let _ = client.owner_answer(session, &nav.id, false).await;
+                let decision =
+                    open_site_decision(&state.pool, registry, tab, holder, &nav.site).await;
+                if let Some(decision_id) = decision.as_deref() {
+                    tracing::info!(tab, holder = %holder_text(holder), site = %nav.site, decision = %decision_id, "owner tab: cross-site navigation refused, decision opened");
+                }
+                Verdict::hidden(decision)
+            }
         } else {
             let _ = client.owner_answer(session, &nav.id, false).await;
-            if let Some(decision_id) =
-                open_site_decision(&state.pool, registry, tab, holder, &nav.site).await
-            {
-                tracing::info!(tab, holder = %holder_text(holder), site = %nav.site, decision = %decision_id, "owner tab: cross-site navigation refused, decision opened");
-                pending.get_or_insert_with(|| site_pending(&nav.site, &decision_id));
-            }
-        }
+            Verdict::Denied
+        };
+        decided.push(Decided {
+            site: nav.site,
+            url: nav.url,
+            verdict,
+            earlier,
+            asked,
+        });
     }
-    match pending {
-        Some(response) => Err(response),
-        None => Ok(notes),
-    }
+    decided
 }
 
 enum Verb {
@@ -500,7 +510,11 @@ async fn run_verb(state: &AppState, tab: &str, caller: &Caller, verb: Verb) -> R
             Ok(session) => session,
             Err(response) => return response,
         };
+        // Held by the lease from here on, however long the verb and the owner take.
+        let _running = state.browser.embedded.running_verb(tab);
         settle_pending(state, tab, &session).await;
+        // Held before this verb: an earlier act's doing. Decided after it, not answered now.
+        let earlier = held_navigations(state, &session).await;
         let outcome: Result<serde_json::Value, BrowserError> = match &verb {
             Verb::Snapshot(body) => client
                 .snapshot(
@@ -534,17 +548,11 @@ async fn run_verb(state: &AppState, tab: &str, caller: &Caller, verb: Verb) -> R
         match outcome {
             Ok(mut value) => {
                 state.browser.embedded.touch_lease(tab);
-                return match drain_navigations(state, tab, &session).await {
-                    Err(refusal) => refusal,
-                    Ok(notes) => {
-                        if let (Some(note), Some(object)) =
-                            (notes.into_iter().next(), value.as_object_mut())
-                        {
-                            object.insert("navigation".to_owned(), note);
-                        }
-                        Json(value).into_response()
-                    }
-                };
+                let during = held_navigations(state, &session).await;
+                let mut decided = decide_navigations(state, tab, &session, earlier, true).await;
+                decided.extend(decide_navigations(state, tab, &session, during, false).await);
+                owner_verdicts::apply(&mut value, &decided, matches!(verb, Verb::Act(_)));
+                return Json(value).into_response();
             }
             Err(BrowserError::NoSuchSession(_)) => {
                 state.browser.embedded.drop_lease(tab, &session);
@@ -552,7 +560,11 @@ async fn run_verb(state: &AppState, tab: &str, caller: &Caller, verb: Verb) -> R
                     return tab_error(TabError::TabGone);
                 }
             }
-            Err(error) => return sidecar_error(error),
+            Err(error) => {
+                // Listed, so only this verb can still answer them; a failed verb reports none.
+                decide_navigations(state, tab, &session, earlier, true).await;
+                return sidecar_error(error);
+            }
         }
     }
     tab_error(TabError::TabGone)
@@ -1338,13 +1350,105 @@ mod tests {
         assert_eq!(body["refusal"]["consequence"], "upload_refused");
     }
 
-    #[tokio::test]
-    async fn a_pending_site_answers_site_pending_with_its_decision() {
-        let body = body_of(site_pending("other.org", "d-1")).await;
-        assert_eq!(body["outcome"], "refused");
-        assert_eq!(body["refusal"]["consequence"], "site_pending");
-        assert_eq!(body["refusal"]["site"], "other.org");
-        assert_eq!(body["refusal"]["decision_id"], "d-1");
+    fn held(verdict: Verdict, earlier: bool) -> Decided {
+        Decided {
+            site: "other.org".into(),
+            url: "https://user:pw@other.org:8443/a/b?token=secret#frag".into(),
+            verdict,
+            earlier,
+            asked: false,
+        }
+    }
+
+    fn clicked() -> serde_json::Value {
+        json!({
+            "outcome": "done",
+            "performed": "yes",
+            "writes": [{"origin": "https://example.com"}],
+            "dialogs": [{"kind": "alert", "answer": "dismissed"}],
+            "field_matches": true,
+        })
+    }
+
+    #[test]
+    fn site_pending_keeps_what_the_act_did() {
+        let mut value = clicked();
+        owner_verdicts::apply(
+            &mut value,
+            &[held(Verdict::hidden(Some("d-1".into())), false)],
+            true,
+        );
+        assert_eq!(value["outcome"], "refused");
+        assert_eq!(value["refusal"]["consequence"], "site_pending");
+        assert_eq!(value["refusal"]["next"], "none");
+        assert_eq!(value["refusal"]["site"], "other.org");
+        assert_eq!(value["refusal"]["decision_id"], "d-1");
+        assert_eq!(value["performed"], "yes");
+        assert_eq!(value["writes"], clicked()["writes"]);
+        assert_eq!(value["dialogs"], clicked()["dialogs"]);
+        let detail = value["refusal"]["detail"].as_str().unwrap();
+        assert!(!detail.to_lowercase().contains("retry"));
+
+        // Another verb keeps its result and only gains the note.
+        let mut snapshot = json!({"url": "https://example.com/"});
+        owner_verdicts::apply(
+            &mut snapshot,
+            &[held(Verdict::Pending("d-1".into()), false)],
+            false,
+        );
+        assert!(snapshot.get("outcome").is_none());
+        assert_eq!(snapshot["url"], "https://example.com/");
+        assert_eq!(snapshot["navigation"]["decision_id"], "d-1");
+    }
+
+    #[test]
+    fn a_denied_navigation_is_never_done() {
+        // The owner says no, no decision can be opened, the approval arrives too late.
+        for verdict in [
+            Verdict::answered(false, true),
+            Verdict::hidden(None),
+            Verdict::answered(true, false),
+            Verdict::Denied,
+        ] {
+            let mut value = clicked();
+            owner_verdicts::apply(&mut value, &[held(verdict, false)], true);
+            assert_eq!(value["outcome"], "refused");
+            assert_eq!(value["refusal"]["consequence"], "site_denied");
+            assert_eq!(value["refusal"]["next"], "none");
+            assert_eq!(value["performed"], "yes");
+            assert_eq!(value["writes"], clicked()["writes"]);
+            assert!(value.get("field_matches").is_none());
+        }
+
+        // A deadline refusal gives way to the denial.
+        let mut value = json!({"outcome": "refused", "refusal": {"consequence": "act-timeout"}});
+        owner_verdicts::apply(&mut value, &[held(Verdict::Denied, false)], true);
+        assert_eq!(value["refusal"]["consequence"], "site_denied");
+
+        let mut value = clicked();
+        owner_verdicts::apply(&mut value, &[held(Verdict::Allowed, false)], true);
+        assert_eq!(value, clicked());
+    }
+
+    #[test]
+    fn an_earlier_navigation_is_not_this_acts() {
+        for (verdict, consequence) in [
+            (Verdict::Denied, "site_denied"),
+            (Verdict::Pending("d-1".into()), "site_pending"),
+        ] {
+            let mut value = clicked();
+            owner_verdicts::apply(&mut value, &[held(verdict, true)], true);
+            assert_eq!(value["outcome"], "done");
+            assert!(value.get("refusal").is_none());
+            assert_eq!(
+                value["stopped"],
+                json!([{
+                    "consequence": consequence,
+                    "url": "https://other.org:8443/a/b",
+                    "attribution": "previous-act",
+                }])
+            );
+        }
     }
 
     #[test]

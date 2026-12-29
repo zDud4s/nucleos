@@ -35,6 +35,8 @@ type Fake struct {
 	Snap Snapshot
 	// Refuse, if set, makes every Act return a refusal carrying it.
 	Refuse *Refusal
+	// OpenRefusal, if set, makes every Open answer a refused, already closed session.
+	OpenRefusal *Refusal
 	// ActErr, if set, makes Act fail outright — a broken browser, not a fenced one.
 	ActErr error
 	// Shot is what Screenshot returns.
@@ -114,6 +116,11 @@ func (f *Fake) Open(_ context.Context, req OpenRequest) (Session, error) {
 		return Session{}, ErrFenceNotAttached
 	}
 	f.counter++
+	if f.OpenRefusal != nil {
+		// A refused open is closed before it is answered, so it is not registered.
+		return Session{ID: SessionID(fmt.Sprintf("s%d", f.counter)), Mode: ModeAgent,
+			RequestedURL: req.URL, Closed: true, Refusal: f.OpenRefusal}, nil
+	}
 	final := req.URL
 	if f.FinalURL != "" {
 		final = f.FinalURL

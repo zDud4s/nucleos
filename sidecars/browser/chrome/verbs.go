@@ -72,6 +72,7 @@ func (d *Driver) press(ctx context.Context, entry *session, on cdp.SessionID, ob
 		return &browser.Refusal{
 			Consequence: browser.ConsequenceNotApplicable,
 			Detail:      fmt.Sprintf("no key called %q; this browser presses one of: %s", name, pressableNames()),
+			Next:        browser.NextNone,
 		}, nil
 	}
 
@@ -85,7 +86,11 @@ func (d *Driver) press(ctx context.Context, entry *session, on cdp.SessionID, ob
 	if refusal := d.panelFocusGuard(ctx, entry, browser.ActionPress, on); refusal != nil {
 		return refusal, nil
 	}
+	return nil, d.keyStroke(ctx, on, stroke)
+}
 
+// keyStroke sends one key down and up to whatever has focus. Its caller has already asked the guards.
+func (d *Driver) keyStroke(ctx context.Context, on cdp.SessionID, stroke keystroke) error {
 	down := map[string]any{
 		"type":                  "keyDown",
 		"key":                   stroke.key,
@@ -100,17 +105,17 @@ func (d *Driver) press(ctx context.Context, entry *session, on cdp.SessionID, ob
 		// synthesised by some builds, which is a character a page did not receive from a person.
 		down["type"] = "rawKeyDown"
 	}
-	if _, err := d.conn.Call(ctx, on, "Input.dispatchKeyEvent", down); err != nil {
-		return nil, err
+	if _, err := d.gesture(ctx, on, "Input.dispatchKeyEvent", down); err != nil {
+		return err
 	}
-	_, err := d.conn.Call(ctx, on, "Input.dispatchKeyEvent", map[string]any{
+	_, err := d.gesture(ctx, on, "Input.dispatchKeyEvent", map[string]any{
 		"type":                  "keyUp",
 		"key":                   stroke.key,
 		"code":                  stroke.code,
 		"windowsVirtualKeyCode": stroke.vk,
 		"nativeVirtualKeyCode":  stroke.vk,
 	})
-	return nil, err
+	return err
 }
 
 // chooseScript picks an option by what a person would call it, and tells the caller what happened.
@@ -128,7 +133,9 @@ const chooseScript = `function(want) {
 	this.value = found.value;
 	this.dispatchEvent(new Event('input', {bubbles: true}));
 	this.dispatchEvent(new Event('change', {bubbles: true}));
-	return 'ok';
+	const now = this.selectedOptions[0];
+	const held = now && (now.label === want || now.text.trim() === want || now.value === want);
+	return held ? 'ok' : 'ok-differs';
 }`
 
 // choose sets a dropdown to one of its options.
@@ -136,28 +143,40 @@ const chooseScript = `function(want) {
 // It sets the value and fires input and change rather than clicking the control open: a native
 // dropdown's list is drawn by the OS and there is nothing in a headless page to click. An ARIA
 // dropdown built out of divs is not a SELECT and is refused as such; the click verb handles those.
-func (d *Driver) choose(ctx context.Context, on cdp.SessionID, objectID, want string) (*browser.Refusal, error) {
-	outcome, err := d.callOnValue(ctx, on, objectID, chooseScript, want)
+//
+// The second return says whether the option that was asked for is still the selected one after the
+// page's handlers ran.
+func (d *Driver) choose(ctx context.Context, on cdp.SessionID, objectID, want string) (*browser.Refusal, *bool, error) {
+	count := gesturesOf(ctx)
+	before := *count
+	outcome, err := readReturned(d.gesture(ctx, on, "Runtime.callFunctionOn",
+		callValueParams(objectID, chooseScript, want)))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	chose := outcome == "ok" || outcome == "ok-differs"
+	if !chose {
+		// The script looked and chose nothing, so nothing was done to the page.
+		*count = before
 	}
 	switch {
-	case outcome == "ok":
-		return nil, nil
+	case chose:
+		matches := outcome == "ok"
+		return nil, &matches, nil
 	case strings.HasPrefix(outcome, "not-a-select:"):
+		// The tag is the page's to choose, so it is not repeated.
 		return &browser.Refusal{
 			Consequence: browser.ConsequenceNotApplicable,
-			Detail: fmt.Sprintf("that is a <%s>, not a dropdown; open it with a click and pick from what appears",
-				strings.TrimPrefix(outcome, "not-a-select:")),
-		}, nil
+			Detail:      "that is not a dropdown; open it with a click and pick from what appears",
+		}, nil, nil
 	case strings.HasPrefix(outcome, "no-such-option:"):
 		return &browser.Refusal{
 			Consequence: browser.ConsequenceNotApplicable,
 			Detail: fmt.Sprintf("no option called %q; it offers: %s",
 				want, strings.TrimPrefix(outcome, "no-such-option:")),
-		}, nil
+		}, nil, nil
 	default:
-		return nil, fmt.Errorf("chrome: the page answered %q to a select", outcome)
+		return nil, nil, fmt.Errorf("chrome: the page answered %q to a select", outcome)
 	}
 }
 
@@ -180,9 +199,10 @@ func (d *Driver) scrollPage(ctx context.Context, on cdp.SessionID, direction str
 		return &browser.Refusal{
 			Consequence: browser.ConsequenceNotApplicable,
 			Detail:      fmt.Sprintf("no direction called %q; a page scrolls down, up, top or bottom", direction),
+			Next:        browser.NextNone,
 		}, nil
 	}
-	_, err := d.conn.Call(ctx, on, "Runtime.evaluate", map[string]any{
+	_, err := d.gesture(ctx, on, "Runtime.evaluate", map[string]any{
 		"expression":    expression,
 		"returnByValue": true,
 	})
@@ -215,9 +235,10 @@ func (d *Driver) goBack(ctx context.Context, entry *session) (*browser.Refusal, 
 		return &browser.Refusal{
 			Consequence: browser.ConsequenceNotApplicable,
 			Detail:      "there is nowhere to go back to; this is the first page of this session",
+			Next:        browser.NextNone,
 		}, nil
 	}
-	_, err = d.conn.Call(ctx, on, "Page.navigateToHistoryEntry", map[string]any{
+	_, err = d.gesture(ctx, on, "Page.navigateToHistoryEntry", map[string]any{
 		"entryId": history.Entries[history.CurrentIndex-1].ID,
 	})
 	return nil, err
@@ -225,14 +246,26 @@ func (d *Driver) goBack(ctx context.Context, entry *session) (*browser.Refusal, 
 
 // callOnValue runs a function on an element and reads back what it returned.
 func (d *Driver) callOnValue(ctx context.Context, on cdp.SessionID, objectID, function, argument string) (string, error) {
-	result, err := d.conn.Call(ctx, on, "Runtime.callFunctionOn", map[string]any{
+	return readReturned(d.conn.Call(ctx, on, "Runtime.callFunctionOn",
+		callValueParams(objectID, function, argument)))
+}
+
+func callValueParams(objectID, function, argument string) map[string]any {
+	return map[string]any{
 		"objectId":            objectID,
 		"functionDeclaration": function,
 		"arguments":           []map[string]any{{"value": argument}},
 		"returnByValue":       true,
 		"awaitPromise":        true,
-	})
+	}
+}
+
+// readReturned is the string a Runtime call returned; an exception is an error, not an empty answer.
+func readReturned(result json.RawMessage, err error) (string, error) {
 	if err != nil {
+		return "", err
+	}
+	if err := threw(result); err != nil {
 		return "", err
 	}
 	var payload struct {
@@ -261,6 +294,7 @@ func (d *Driver) goTo(ctx context.Context, entry *session, raw string) (*browser
 		return &browser.Refusal{
 			Consequence: browser.ConsequenceNotApplicable,
 			Detail:      "goto needs a url to go to",
+			Next:        browser.NextNone,
 		}, nil
 	}
 
@@ -273,6 +307,7 @@ func (d *Driver) goTo(ctx context.Context, entry *session, raw string) (*browser
 		return &browser.Refusal{
 			Consequence: browser.ConsequenceScheme,
 			Detail:      fmt.Sprintf("%q is not a url", wanted),
+			Next:        browser.NextNone,
 		}, nil
 	}
 	if !parsed.IsAbs() {
@@ -281,6 +316,7 @@ func (d *Driver) goTo(ctx context.Context, entry *session, raw string) (*browser
 			return &browser.Refusal{
 				Consequence: browser.ConsequenceNotApplicable,
 				Detail:      fmt.Sprintf("%q is relative and this session has no page to resolve it against", wanted),
+				Next:        browser.NextNone,
 			}, nil
 		}
 		parsed = base.ResolveReference(parsed)
@@ -289,6 +325,7 @@ func (d *Driver) goTo(ctx context.Context, entry *session, raw string) (*browser
 		return &browser.Refusal{
 			Consequence: browser.ConsequenceScheme,
 			Detail:      fmt.Sprintf("%s: is not a scheme this browser follows; http and https are", scheme),
+			Next:        browser.NextNone,
 		}, nil
 	}
 
@@ -296,7 +333,7 @@ func (d *Driver) goTo(ctx context.Context, entry *session, raw string) (*browser
 	// this act and not to the next one.
 	before := d.refusalCount()
 
-	result, err := d.conn.Call(ctx, on, "Page.navigate", map[string]any{"url": parsed.String()})
+	result, err := d.gesture(ctx, on, "Page.navigate", map[string]any{"url": parsed.String()})
 	if err != nil {
 		return nil, fmt.Errorf("navigating: %w", err)
 	}
@@ -314,8 +351,17 @@ func (d *Driver) goTo(ctx context.Context, entry *session, raw string) (*browser
 		}
 		return &browser.Refusal{
 			Consequence: browser.ConsequenceNotApplicable,
-			Detail:      fmt.Sprintf("%s did not load: %s", parsed.String(), outcome.ErrorText),
+			Detail:      loadFailure(outcome.ErrorText),
+			Next:        browser.NextSnapshot,
 		}, nil
 	}
 	return nil, nil
+}
+
+// loadFailure says why an address did not load, with Chromium's own name for it and nothing else.
+func loadFailure(errorText string) string {
+	if name := browser.LoadFailed(errorText).Name; name != "" {
+		return "the address did not load: " + name
+	}
+	return "the address did not load"
 }

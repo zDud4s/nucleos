@@ -55,15 +55,24 @@ pub(super) async fn try_open(
     );
     if ask.project_id.is_some() && matches!(after.outcome, Outcome::Open(Profile::Ephemeral)) {
         runtime.embedded.queue_close(&session.id);
-        close_attached_target(runtime, &session.id).await;
+        if !session.closed {
+            close_attached_target(runtime, &session.id).await;
+        }
         return None;
     }
-    match finish_session(pool, row_id, placement, &session).await {
+    // A refused adoption: the sidecar holds no session and leaves the target alone, since the tab is
+    // the shell's. So the shell is asked to close it.
+    if session.closed {
+        runtime.embedded.queue_close(&session.id);
+    }
+    match finish_session(pool, row_id, placement, &session, ask.now).await {
         Ok(row) => Some(row),
         Err(error) => {
             tracing::warn!(%error, "could not record an embedded browser session");
-            runtime.embedded.queue_close(&session.id);
-            close_attached_target(runtime, &session.id).await;
+            if !session.closed {
+                runtime.embedded.queue_close(&session.id);
+                close_attached_target(runtime, &session.id).await;
+            }
             None
         }
     }

@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,6 +36,8 @@ import (
 type Driver struct {
 	conn   *cdp.Conn
 	policy fence.Policy
+	// actWithin is the deadline of one act; zero means actDeadline. Only tests shorten it.
+	actWithin time.Duration
 
 	mu       sync.Mutex
 	sessions map[browser.SessionID]*session
@@ -43,8 +46,8 @@ type Driver struct {
 	// session whose page opened it.
 	targets map[string]browser.SessionID
 	// cdpToSession maps an attached CDP session to ours, so a refusal raised by the fence can be
-	// reported against the act that caused it. Not every CDP session has an entry — see
-	// recordedRefusal.
+	// reported against the act that caused it. Not every CDP session has an entry: a block with
+	// none belongs to no session (see record).
 	cdpToSession map[cdp.SessionID]browser.SessionID
 	// contexts is where each of a page's worlds is, by the origin Chromium reports for it. The
 	// ferry's same-origin rule reads it from here and never from the page — a restriction the
@@ -56,8 +59,9 @@ type Driver struct {
 	casts   map[cdp.SessionID]*screencast
 	castCtl sync.Mutex
 
-	refusals     []recordedRefusal
-	refusalTotal int
+	counted  []blockRecord
+	noise    []blockRecord
+	blockSeq int
 
 	// gate is what makes the person's turn a swap and not a race. Every exported agent verb holds it
 	// for READING for as long as it runs; BeginPerson and EndPerson hold it for WRITING, so a verb in
@@ -110,7 +114,27 @@ type Driver struct {
 	// owner is set on a driver that works in a tab of the OWNER's browser (see ConnectOwner), and
 	// nil on every other driver. It is read-only after construction.
 	owner *ownerState
+
+	// What tells a window the driver made from one a page made, guarded by mu. firstPage is the first
+	// page that reported its state, which is the browser's startup page; askedForPage is set when the
+	// first Target.createTarget is about to be sent; creating holds the creations still unanswered
+	// (each closes its channel when answered) and created the targets they returned.
+	firstPage    string
+	askedForPage bool
+	creating     map[chan struct{}]bool
+	created      map[string]bool
+	// announced is the windows Page.windowOpen already recorded, so their attach is not recorded
+	// again. Guarded by mu.
+	announced []announcedWindow
 }
+
+type announcedWindow struct {
+	owner browser.SessionID
+	at    time.Time
+}
+
+// windowPairing is how long after Page.windowOpen an attach is still taken to be that same window.
+const windowPairing = 2 * time.Second
 
 type session struct {
 	id        browser.SessionID
@@ -133,6 +157,13 @@ type session struct {
 	// refs maps a snapshot ref ("e5") to the node it named. The agent may only act on something a
 	// snapshot actually showed it — see Act.
 	refs map[string]nodeKey
+	// links says which of those refs were links whose URL the snapshot showed, so a refused new window
+	// can say the agent may simply go there.
+	links map[string]bool
+	// answered is the latest dialogs and answeredTotal how many there have been, for the act that
+	// provoked them. Neither is reset with the document.
+	answered      []browser.Dialog
+	answeredTotal int
 	// refByNode is what makes a ref MEAN the same thing twice. Keying on the backend node id, which
 	// Chromium keeps stable for the life of the node, makes a ref a handle on an ELEMENT rather than
 	// on a position: minted by position, a snapshot after a click would renumber the page.
@@ -144,15 +175,22 @@ type session struct {
 	// mintedRefs counts how many have ever been handed out for this session, so a ref is never
 	// reused for a different node after the first one leaves the page.
 	mintedRefs int
-	// lastReported is the previous snapshot by ref, kept so the next one can say what changed. Only
-	// what was actually sent: comparing against something the agent never saw would report changes
-	// it cannot reconcile.
+	// lastReported is every control of the previous snapshot by ref, carried or cut, kept so the next
+	// one can say what left the page.
 	lastReported map[string]browser.Element
+	// emitted is what the agent was actually SHOWN under each ref, which is what a changes-only read
+	// compares against and what an act checks the node still is.
+	emitted map[string]browser.Element
+	// covered is what the last covering refusal in this document was about. Zero when there was none.
+	covered nodeKey
 	// blocked counts what the injected CSP stopped in THIS document, and blockedLast is the most
 	// recent one. Per document, and reset when it changes: the count answers "is what I am reading
 	// the whole page".
 	blocked     int
 	blockedLast browser.Refusal
+	// countStarted says the response of a new document already emptied the count, so forgetting that
+	// navigation's refs must not empty what the new document has had stopped since.
+	countStarted bool
 	// ferried counts the requests this document has asked us to carry, so a page that polls cannot
 	// have us carrying its traffic forever. carrying is how many are in flight right now, which is
 	// what a wait for "the page is ready" has to include: a ferried request does not go through the
@@ -265,6 +303,9 @@ func armBrowserFence(ctx context.Context, conn *cdp.Conn, autoAttach bool) error
 	// Downloads. Fatal rather than best-effort, deliberately: the response-stage Content-Disposition
 	// check would still catch most of them, so refusing to start costs availability on a Chrome that
 	// renamed this method, but a fence that is not fully there must not look like one.
+	//
+	// A download denied here alone (a[download], a blob:) is denied silently: no act reports it.
+	// Only a response the fence stops itself is recorded.
 	if _, err := conn.Call(ctx, cdp.BrowserSession, "Browser.setDownloadBehavior", map[string]any{
 		"behavior": "deny",
 	}); err != nil {
@@ -285,6 +326,8 @@ func newDriver(conn *cdp.Conn, policy fence.Policy) *Driver {
 		cdpToSession: map[cdp.SessionID]browser.SessionID{},
 		contexts:     map[contextKey]executionContext{},
 		casts:        map[cdp.SessionID]*screencast{},
+		creating:     map[chan struct{}]bool{},
+		created:      map[string]bool{},
 		swept:        make(chan struct{}),
 		tabs:         newTabWatch(),
 		readyWithin:  readyDeadline,
@@ -324,6 +367,14 @@ func (d *Driver) onEvent(event cdp.Event) {
 		d.onDetached(event)
 		return
 	}
+	switch event.Method {
+	case "Page.windowOpen":
+		d.onWindowOpen(event)
+		return
+	case "Target.targetInfoChanged":
+		d.noteFirstPage(event)
+		return
+	}
 	if event.Method != "Target.attachedToTarget" {
 		return
 	}
@@ -334,11 +385,20 @@ func (d *Driver) onEvent(event cdp.Event) {
 			Type     string `json:"type"`
 			OpenerID string `json:"openerId"`
 			URL      string `json:"url"`
+			Subtype  string `json:"subtype"`
 		} `json:"targetInfo"`
 		WaitingForDebugger bool `json:"waitingForDebugger"`
 	}
 	if err := json.Unmarshal(event.Params, &params); err != nil {
 		return
+	}
+
+	// A page with no opener is judged here, on arrival and before any call: what the driver had asked
+	// for at this moment is what decides it. A prerender is a page target and not a window.
+	ours, pending := true, []chan struct{}(nil)
+	if params.TargetInfo.Type == "page" && params.TargetInfo.OpenerID == "" &&
+		params.TargetInfo.Subtype == "" && !d.embedded {
+		ours, pending = d.judgePage(params.TargetInfo.TargetID)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -374,6 +434,9 @@ func (d *Driver) onEvent(event cdp.Event) {
 		d.mu.Lock()
 		if known, ok := d.cdpToSession[event.Session]; ok {
 			d.cdpToSession[params.SessionID] = known
+			// An out-of-process frame's id is its target id, which is how a paused request from it,
+			// and a window it opens, are traced to this session.
+			d.targets[params.TargetInfo.TargetID] = known
 			if entry, live := d.sessions[known]; live {
 				entry.frames[params.SessionID] = frameRef{
 					target: params.TargetInfo.TargetID,
@@ -389,8 +452,8 @@ func (d *Driver) onEvent(event cdp.Event) {
 	}
 
 	// In agent mode a new target is BLOCKED, not opened and then watched: a headless popup is
-	// invisible by construction. --block-new-web-contents already makes window.open return null;
-	// this is the second mechanism, the one a test can assert without trusting a command-line flag.
+	// invisible by construction. This close, of a target still paused, is what keeps the request from
+	// going out: in the new headless mode --block-new-web-contents does not.
 	//
 	// In a visible window the person's own popup is the exception: it is let through and resumed, and
 	// EndPerson closes it. The agent's popup stays closed while PAUSED (a resumed page has already
@@ -409,17 +472,141 @@ func (d *Driver) onEvent(event cdp.Event) {
 			}
 			return
 		}
-		d.recordSessionRefusal(owner, browser.ConsequenceNewTarget,
-			"a page tried to open a new window; agent mode does not have one to show")
-		_, _ = d.conn.Call(ctx, cdp.BrowserSession, "Target.closeTarget", map[string]any{
-			"targetId": params.TargetInfo.TargetID,
-		})
+		d.closeWindow(ctx, owner, params.TargetInfo.TargetID)
 		return
 	}
 
-	if params.WaitingForDebugger {
-		_, _ = d.conn.Call(ctx, params.SessionID, "Runtime.runIfWaitingForDebugger", nil)
+	resume := func(ctx context.Context) {
+		if params.WaitingForDebugger {
+			_, _ = d.conn.Call(ctx, params.SessionID, "Runtime.runIfWaitingForDebugger", nil)
+		}
 	}
+	switch {
+	case ours:
+		resume(ctx)
+	case len(pending) == 0:
+		d.closeWindow(ctx, "", params.TargetInfo.TargetID)
+	default:
+		// The attach can arrive before Target.createTarget answers. The target stays paused while
+		// that is waited for, off the event loop.
+		go func() {
+			for _, answered := range pending {
+				<-answered
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			d.mu.Lock()
+			made := d.created[params.TargetInfo.TargetID]
+			d.mu.Unlock()
+			if made {
+				resume(ctx)
+				return
+			}
+			d.closeWindow(ctx, "", params.TargetInfo.TargetID)
+		}()
+	}
+}
+
+// noteFirstPage remembers the first page that ever reports its state: the browser's own startup page,
+// which nobody asked for and which stays.
+func (d *Driver) noteFirstPage(event cdp.Event) {
+	var params struct {
+		TargetInfo struct {
+			TargetID string `json:"targetId"`
+			Type     string `json:"type"`
+		} `json:"targetInfo"`
+	}
+	if err := json.Unmarshal(event.Params, &params); err != nil || params.TargetInfo.Type != "page" {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.firstPage == "" {
+		d.firstPage = params.TargetInfo.TargetID
+	}
+}
+
+// judgePage says whether a page with no opener stays: the browser's startup page (the first to
+// report, or one attached before the driver asked for any page), a page the driver made, or any page
+// of a visible window. pending is the creations still unanswered, one of which may turn out to be
+// this target's.
+func (d *Driver) judgePage(target string) (ours bool, pending []chan struct{}) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.visible || !d.askedForPage || d.created[target] || target == d.firstPage {
+		return true, nil
+	}
+	for answered := range d.creating {
+		pending = append(pending, answered)
+	}
+	return false, pending
+}
+
+// creatingPage is told that a Target.createTarget is about to be sent. The returned function takes
+// its answer: the new target's id, or "" when there is none.
+func (d *Driver) creatingPage() func(target string) {
+	answered := make(chan struct{})
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.askedForPage = true
+	d.creating[answered] = true
+	return func(target string) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if target != "" {
+			d.created[target] = true
+		}
+		delete(d.creating, answered)
+		close(answered)
+	}
+}
+
+const newWindowDetail = "a page tried to open a new window; agent mode does not have one to show"
+
+// onWindowOpen records that a page tried to open a window. It arrives on the opener's session and
+// before the new target attaches, so the act that caused it hears of it whatever happens to the
+// target. An embedded driver blocks no windows, and the person's own popup is theirs.
+func (d *Driver) onWindowOpen(event cdp.Event) {
+	if d.embedded {
+		return
+	}
+	d.mu.Lock()
+	owner, visible := d.cdpToSession[event.Session], d.visible
+	d.mu.Unlock()
+	if visible && owner != "" && d.personHolds(owner) {
+		return
+	}
+	d.mu.Lock()
+	d.announced = append(d.announced, announcedWindow{owner: owner, at: time.Now()})
+	d.mu.Unlock()
+	d.recordSessionRefusal(owner, browser.ConsequenceNewTarget, newWindowDetail)
+}
+
+// takeAnnounced reports whether this window was already recorded, and forgets it. An owner of "" is a
+// window nobody can name, which matches any.
+func (d *Driver) takeAnnounced(owner browser.SessionID) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.announced = slices.DeleteFunc(d.announced, func(window announcedWindow) bool {
+		return time.Since(window.at) > windowPairing
+	})
+	for i, window := range d.announced {
+		if owner == "" || window.owner == owner {
+			d.announced = slices.Delete(d.announced, i, i+1)
+			return true
+		}
+	}
+	return false
+}
+
+// closeWindow records a new window, unless its announcement already did, and closes it.
+func (d *Driver) closeWindow(ctx context.Context, owner browser.SessionID, target string) {
+	if !d.takeAnnounced(owner) {
+		d.recordSessionRefusal(owner, browser.ConsequenceNewTarget, newWindowDetail)
+	}
+	_, _ = d.conn.Call(ctx, cdp.BrowserSession, "Target.closeTarget", map[string]any{
+		"targetId": target,
+	})
 }
 
 // onDetached forgets a frame that went away.
@@ -439,6 +626,9 @@ func (d *Driver) onDetached(event cdp.Event) {
 	var goneID browser.SessionID
 	if owner, ok := d.cdpToSession[params.SessionID]; ok {
 		if entry, live := d.sessions[owner]; live {
+			if frame, framed := entry.frames[params.SessionID]; framed {
+				delete(d.targets, frame.target)
+			}
 			delete(entry.frames, params.SessionID)
 			// An attached embedded tab whose own CDP session was detached by the browser: the person
 			// closed it. Our DetachEmbedded sets entry.detached first, so it never lands here.
@@ -499,7 +689,11 @@ func (d *Driver) arm(ctx context.Context, targetID string, cdpSession cdp.Sessio
 		closing, cancel := context.WithTimeout(context.Background(), fenceCallTimeout)
 		defer cancel()
 		if registered != "" {
-			_ = d.Close(closing, registered)
+			if d.embedded {
+				d.dropEmbedded(closing, registered)
+			} else {
+				_ = d.Close(closing, registered)
+			}
 			return
 		}
 		release(closing)
@@ -539,7 +733,7 @@ func (d *Driver) arm(ctx context.Context, targetID string, cdpSession cdp.Sessio
 		frames:       map[cdp.SessionID]frameRef{},
 		lastReported: map[string]browser.Element{},
 		// Anything refused before this session existed belongs to the sweep or to another session.
-		reportedUpTo: d.refusalTotal,
+		reportedUpTo: d.blockSeq,
 	}
 	if visible {
 		entry.panel = newPanelState()
@@ -580,19 +774,24 @@ func (d *Driver) arm(ctx context.Context, targetID string, cdpSession cdp.Sessio
 	}
 
 	if outcome.ErrorText != "" {
-		if refused := d.refusalFor(ctx, id, before); refused != nil {
-			// The session exists and is empty. Reported as a value rather than an error because it
-			// is an ANSWER: the agent asked for a url this profile does not admit, and the useful
-			// next move is to ask for it in an ephemeral one — not to retry.
-			keep = true
+		if refused := d.openRefusal(ctx, id, mainFrame, url, before); refused != nil {
+			// An ANSWER rather than an error: the agent asked for a url this profile does not admit.
+			// The session is closed again before answering (keep stays false) and holds no slot.
 			return browser.Session{
 				ID:           id,
 				Mode:         entry.mode,
 				RequestedURL: entry.requested,
-				Refusal:      &browser.Refusal{Consequence: refused.Consequence, Detail: refused.Detail, Origin: refused.Origin},
+				Closed:       true,
+				Refusal: &browser.Refusal{
+					Consequence: refused.Consequence,
+					Detail: blockDetail(refused.Consequence, refused.Detail) +
+						"; the session was closed, open another URL",
+					Origin: refused.Origin,
+					Next:   browser.NextNone,
+				},
 			}, nil
 		}
-		return browser.Session{}, fmt.Errorf("navigating to %s: %s", url, outcome.ErrorText)
+		return browser.Session{}, fmt.Errorf("navigating to %s: %w", url, browser.LoadFailed(outcome.ErrorText))
 	}
 
 	stillLoading := d.awaitReady(ctx, ready, entry)
@@ -707,17 +906,23 @@ func (d *Driver) createPage(ctx context.Context) (string, cdp.SessionID, error) 
 	// own window exists never loads. See tabWatch.
 	var session cdp.SessionID
 	targetID, err := d.tabs.makeLive(ctx, func(ctx context.Context) (string, error) {
-		created, err := d.conn.Call(ctx, cdp.BrowserSession, "Target.createTarget", map[string]any{
-			"url": "about:blank",
-		})
-		if err != nil {
-			return "", fmt.Errorf("creating target: %w", err)
-		}
 		var target struct {
 			TargetID string `json:"targetId"`
 		}
-		if err := json.Unmarshal(created, &target); err != nil {
-			return "", err
+		answered := d.creatingPage()
+		created, err := d.conn.Call(ctx, cdp.BrowserSession, "Target.createTarget", map[string]any{
+			"url": "about:blank",
+		})
+		var unreadable error
+		if err == nil {
+			unreadable = json.Unmarshal(created, &target)
+		}
+		answered(target.TargetID)
+		if err != nil {
+			return "", fmt.Errorf("creating target: %w", err)
+		}
+		if unreadable != nil {
+			return "", unreadable
 		}
 		session, err = d.sessionFor(ctx, target.TargetID, attached)
 		return target.TargetID, err
@@ -766,6 +971,7 @@ func (d *Driver) lookup(id browser.SessionID) (*session, error) {
 func (d *Driver) Screenshot(ctx context.Context, id browser.SessionID) ([]byte, error) {
 	d.gate.RLock()
 	defer d.gate.RUnlock()
+	defer d.verbRunning()()
 	entry, err := d.lookupAttached(id)
 	if err != nil {
 		return nil, err
@@ -811,6 +1017,27 @@ func (d *Driver) Handoff(ctx context.Context, id browser.SessionID, reason strin
 		URL:       final,
 		Reason:    reason,
 	}, nil
+}
+
+// dropEmbedded forgets a session whose Adopt was refused or failed. The tab is the shell's, so it
+// is detached from and never closed.
+func (d *Driver) dropEmbedded(ctx context.Context, id browser.SessionID) {
+	entry, err := d.lookup(id)
+	if err != nil {
+		return
+	}
+	if entry.panel != nil {
+		d.endPanel(entry.panel, browser.PanelSessionClosed)
+	}
+	_ = d.DetachEmbedded(ctx, id)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.sessions, id)
+	for target, owner := range d.targets {
+		if owner == id {
+			delete(d.targets, target)
+		}
+	}
 }
 
 // Close ends one session's target.
