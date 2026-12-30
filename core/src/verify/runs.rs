@@ -520,6 +520,21 @@ pub async fn tag_task(pool: &SqlitePool, request_id: i64, task_id: &str) -> sqlx
     .rows_affected())
 }
 
+/// Stamps `sha` on the units a verify request queued: `enqueue` records none, and a caller that
+/// reads its evidence back by commit (the merge-base proof) would otherwise never find them. Only
+/// for a request whose tree is known to stand at `sha`.
+pub async fn stamp_sha(pool: &SqlitePool, request_id: i64, sha: &str) -> sqlx::Result<u64> {
+    Ok(sqlx::query(
+        "UPDATE verify_runs SET sha = ? WHERE origin = ? AND origin_id = ? AND sha IS NULL",
+    )
+    .bind(sha)
+    .bind(ORIGIN_VERIFY)
+    .bind(request_id)
+    .execute(pool)
+    .await?
+    .rows_affected())
+}
+
 /// Every queued row, oldest first, for the scheduler to choose from. A paused project's rows stay
 /// queued and are left out.
 pub async fn queued(pool: &SqlitePool) -> sqlx::Result<Vec<Queued>> {

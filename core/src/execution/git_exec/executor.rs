@@ -1063,6 +1063,7 @@ pub(super) async fn gate_the_merge_into(
     if !required {
         return Ok(MergeGate::Skipped);
     }
+    let release = rules.release_branch().map(str::to_owned);
     let Some(command) = rules.gate_command else {
         return Err(refuse(format!(
             "{rules_path} asks for merges to be gated (or declares an integration step, which \
@@ -1132,6 +1133,28 @@ pub(super) async fn gate_the_merge_into(
                             crate::tree_job::merge_red_proof(pool, source, target, ticket).await
                     {
                         tracing::info!(vcs_request_id = request_id, %note, "merge gate red as declared");
+                        return Ok(MergeGate::Scope);
+                    }
+                    // The land rule: reds the integration branch already has do not hold a merge
+                    // into it. Never into the release branch, and never `FullCovering`: the landed
+                    // commit is not green, so nothing may record it as such or promote it.
+                    if let (Some(ticket), Some(target)) = (ticket, land_target)
+                        && !crate::project::policy::is_release_branch(release.as_deref(), target)
+                        && crate::verify::merge_base_proof::prove_landing(
+                            executor,
+                            ticket,
+                            project_root,
+                            integration,
+                            target,
+                            scope_wait,
+                        )
+                        .await
+                    {
+                        tracing::info!(
+                            vcs_request_id = request_id,
+                            ticket,
+                            "merge gate red only on reds the integration branch already has; landing"
+                        );
                         return Ok(MergeGate::Scope);
                     }
                     return Err(merge_gate_failed(exit_code, output));

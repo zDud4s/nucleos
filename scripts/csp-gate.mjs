@@ -326,8 +326,24 @@ async function evaluate(expression) {
   return result.result.value;
 }
 
-/** Load a page and wait for the surface on it to say it has finished exercising itself. */
+/**
+ * Load a page, and load it once more if it never finished: a loaded machine can stall one
+ * navigation past the deadline. Only an unfinished load is retried; a refusal is read off a page
+ * that finished, and is never asked about twice.
+ */
 async function load(path) {
+  try {
+    await loadOnce(path);
+  } catch (error) {
+    console.log(`retry ${path} — ${error.message}`);
+    await loadOnce(path);
+  }
+}
+
+/** Load a page and wait for the surface on it to say it has finished exercising itself. */
+async function loadOnce(path) {
+  // Away first: a retry of the same URL must not read `ready` off the document it is replacing.
+  await send("Page.navigate", { url: "about:blank" }, sessionId);
   pageErrors.length = 0;
   await send("Page.navigate", { url: origin + path }, sessionId);
   const deadline = Date.now() + SURFACE_TIMEOUT;
@@ -403,6 +419,8 @@ for (const surface of surfaces) {
   either — an app whose popovers are refused while its stylesheets are fine is precisely the
   half-failure a single probe would miss.
 */
+// Loaded here, not inherited from the loop: a last surface that never finished leaves no page.
+await load("/");
 const control = await evaluate(`
   new Promise((ok) => {
     const before = window.__cspGate.violations.length;

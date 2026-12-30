@@ -18,12 +18,16 @@ use crate::test_select;
 use crate::tests_map::{self, MapState};
 use crate::verify::exec::Executor;
 use crate::verify::failures::Failures;
+use crate::verify::merge_base_proof::{self, BaseProof};
 use crate::verify::plan::{Ticket, UnitReport};
 use crate::verify::postgate_worker::GATE_UNIT;
 use crate::verify::runs as verify_runs;
 use crate::verify::store as verify_store;
 use crate::verify::store::RequestRow;
 use crate::verify::{probe, resolve};
+
+mod split;
+use split::{add_note, failed_unit_ids, gate_view, split_units, stale_note};
 
 /// The live `master-red` row, as the decision needs it.
 #[derive(Debug, Clone, PartialEq)]
@@ -113,6 +117,41 @@ fn short(sha: &str) -> String {
     sha.chars().take(10).collect()
 }
 
+/// A placeholder a capped or truncated red set carries instead of a test name.
+pub(super) fn is_capped(id: &str) -> bool {
+    crate::verify::failures::is_unnamed(id)
+        || id == "unnamed failed tests"
+        || id.starts_with("... and ")
+        || id.starts_with('\u{2026}')
+}
+
+/// `(inherited, own)`: the ids of one failed unit that `incident` does and does not already hold.
+/// Both are empty when nothing can be compared id by id: no live incident, a branch without the
+/// break, no ids, or a capped set on either side (which only ever blocks).
+pub fn split_ids(
+    failed: Option<&Failures>,
+    incident: Option<&Incident>,
+    branch_has_red_since: Option<bool>,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let none = (BTreeSet::new(), BTreeSet::new());
+    let (Some(failed), Some(incident)) = (failed, incident) else {
+        return none;
+    };
+    if !matches!(incident.status, Status::Open | Status::Claimed)
+        || branch_has_red_since == Some(false)
+        || failed.tests.is_empty()
+        || failed.tests.iter().any(|id| is_capped(id))
+        || incident.red_tests.iter().any(|id| is_capped(id))
+    {
+        return none;
+    }
+    failed
+        .tests
+        .iter()
+        .cloned()
+        .partition(|id| incident.red_tests.contains(id))
+}
+
 /// `branch_has_red_since`: `Some(bool)` is the ancestry test ("the verified HEAD contains the
 /// incident's `red_since_sha`"); `None` when it was not made (the incident has no such key) and
 /// counts as satisfied.
@@ -146,7 +185,14 @@ pub fn decide(
         .filter(|tests| !tests.is_empty());
     let by_group = ids.is_none();
     let matches = match ids {
-        Some(ids) => !incident.red_tests.is_empty() && ids.is_subset(&incident.red_tests),
+        Some(ids) => {
+            !incident.red_tests.is_empty()
+                && ids.is_subset(&incident.red_tests)
+                && !ids
+                    .iter()
+                    .chain(&incident.red_tests)
+                    .any(|id| is_capped(id))
+        }
         None => facts.suspect && incident.red_groups.iter().any(|group| group == facts.group),
     };
     if !matches {
@@ -201,6 +247,27 @@ pub struct UnitClass {
     /// Index in `ticket.units`.
     pub index: usize,
     pub class: Class,
+    /// The unit's ids the live master incident already holds.
+    #[serde(default)]
+    pub inherited_ids: BTreeSet<String>,
+    /// The unit's ids it does not: they stay the branch's own and keep the ticket blocking.
+    #[serde(default)]
+    pub own_ids: BTreeSet<String>,
+}
+
+/// The per-unit split recorded for ticket `ticket_id`, read from
+/// `verify_requests.classification`; only units that were compared id by id are listed.
+pub async fn unit_split(pool: &SqlitePool, ticket_id: i64) -> sqlx::Result<Vec<UnitClass>> {
+    let stored: Classification = verify_store::get_request(pool, ticket_id)
+        .await?
+        .and_then(|request| request.classification)
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    Ok(stored
+        .classes
+        .into_iter()
+        .filter(|entry| !entry.inherited_ids.is_empty() || !entry.own_ids.is_empty())
+        .collect())
 }
 
 /// Stored in `verify_requests.classification`. A draft (`done == false`) caches what git said so a
@@ -217,6 +284,9 @@ pub struct Classification {
     pub reprobes: u8,
     /// Final per-unit classes (empty until `done`; the draft carries the pending ones too).
     pub classes: Vec<UnitClass>,
+    /// The merge-base proof of a tree gate's own reds (`merge_base_proof`).
+    #[serde(default)]
+    pub base_proof: Option<BaseProof>,
 }
 
 impl Classification {
@@ -238,7 +308,13 @@ impl Classification {
                     unit.pending = Some(format!("{what} #{task_id}"));
                     waiting.push(format!("{what} #{task_id}"));
                 }
-                Class::Task { note } => unit.not_inherited = note.clone(),
+                Class::Task { note } => {
+                    unit.not_inherited = note.clone();
+                    // The stale base is said on the ticket too: it is what the asker reads first.
+                    if let Some(text) = note.as_ref().filter(|n| n.starts_with("fixed on ")) {
+                        add_note(ticket, text);
+                    }
+                }
                 Class::NeedsProbe => {}
             }
         }
@@ -297,7 +373,14 @@ pub async fn apply(
     ticket: &mut Ticket,
     now: DateTime<Utc>,
 ) {
-    if let Err(error) = try_apply(pool, executor, request, ticket, now).await {
+    // The tree's leaf gate is a job's scope ticket with an explicit base. The landing gate submits
+    // without one and is left alone.
+    let result = if request.caller.starts_with("job:") && request.base.is_some() {
+        gate_view(pool, executor, request, ticket, now).await
+    } else {
+        try_apply(pool, executor, request, ticket, now).await
+    };
+    if let Err(error) = result {
         tracing::warn!(%error, ticket = ticket.ticket, "verify: cannot classify the red units; they stay failed");
     }
 }
@@ -382,6 +465,8 @@ async fn try_apply(
             .map(|&index| UnitClass {
                 index,
                 class: class.clone(),
+                inherited_ids: BTreeSet::new(),
+                own_ids: BTreeSet::new(),
             })
             .collect();
         persist(pool, request.id, &stored).await;
@@ -491,12 +576,23 @@ async fn try_apply(
         && !classes
             .iter()
             .any(|class| matches!(class, Class::Pending { .. }));
-    stored.classes = failed
-        .iter()
-        .copied()
-        .zip(classes)
-        .map(|(index, class)| UnitClass { index, class })
-        .collect();
+    // Read again: a proof above may have opened the incident.
+    let live = store::live_by_key(pool, project_id, &TaskKey::master_red(), now)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut entries = split_units(&mut stored, ticket, &failed, live.as_ref(), worktree).await;
+    for (entry, class) in entries.iter_mut().zip(classes) {
+        entry.class = class;
+        if matches!(entry.class, Class::Task { .. }) {
+            let ids = failed_unit_ids(ticket, entry);
+            if let Some(note) =
+                stale_note(pool, &mut stored, project_id, &project_root, worktree, ids).await
+            {
+                entry.class = Class::Task { note: Some(note) };
+            }
+        }
+    }
+    stored.classes = entries;
     persist(pool, request.id, &stored).await;
     stored.apply_to(ticket);
     Ok(())
@@ -691,6 +787,12 @@ pub async fn master_red_note(
         })
     {
         return None;
+    }
+    if let Some(sha) = merge_base_proof::excused_at(pool, ticket.ticket).await {
+        return Some(format!(
+            "every failed test is also red at the branch's merge-base {}",
+            short(&sha)
+        ));
     }
     let failed: Vec<&UnitReport> = units
         .iter()
@@ -1207,6 +1309,35 @@ mod pure_tests {
             decide(&facts("core", &empty, true), Some(&inc), Some(true)),
             Class::Inherited { .. }
         ));
+    }
+
+    #[test]
+    fn the_split_separates_inherited_ids_from_own_ids_and_any_own_id_blocks() {
+        let row = incident(Status::Open, &["a::boom"], &["core"], None);
+        let ids = failed(&["a::boom", "a::mine"]);
+
+        let (inherited, own) = split_ids(ids.as_ref(), Some(&row), None);
+
+        assert!(inherited.iter().eq(["a::boom"]));
+        assert!(own.iter().eq(["a::mine"]));
+        let class = decide(&facts("core", &ids, true), Some(&row), None);
+        assert!(matches!(class, Class::Task { .. }), "{class:?}");
+    }
+
+    #[test]
+    fn a_capped_or_truncated_set_is_never_a_match() {
+        for cap in ["unnamed failed tests", "... and 3 more"] {
+            let whole = incident(Status::Open, &["a::boom"], &["core"], None);
+            let cut = incident(Status::Open, &["a::boom", cap], &["core"], None);
+            let named = failed(&["a::boom"]);
+            let short = failed(&["a::boom", cap]);
+            for (row, ids) in [(&cut, &named), (&whole, &short), (&cut, &short)] {
+                let split = split_ids(ids.as_ref(), Some(row), None);
+                assert!(split.0.is_empty() && split.1.is_empty(), "{split:?}");
+                let class = decide(&facts("core", ids, true), Some(row), None);
+                assert!(matches!(class, Class::Task { .. }), "{class:?}");
+            }
+        }
     }
 
     #[test]

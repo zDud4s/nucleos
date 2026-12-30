@@ -24,6 +24,7 @@ pub mod gate_tier;
 pub mod guard;
 pub mod ide_box;
 pub mod inherit;
+pub mod merge_base_proof;
 pub mod no_fail_fast;
 pub mod observe;
 pub mod plan;
@@ -3951,6 +3952,84 @@ tests:
             inherit::inherited_red(&f.pool, &ticket, chrono::Utc::now()).await,
             None
         );
+    }
+
+    #[tokio::test]
+    async fn a_split_tree_gate_red_hands_the_fix_round_only_the_own_ids() {
+        let f = fixture(Some(&red_map("core", &["a::boom", "a::mine"])), None, true).await;
+        seed_incident(
+            &f.pool,
+            SeedIncident {
+                red_tests: &["a::boom"],
+                since: Some(&f.c1),
+                checked: Some(&f.c2),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let ticket = tree_gate_ticket(&f).await;
+
+        assert_eq!(
+            ticket.units[0].failed_tests,
+            Some(vec!["a::mine".to_owned()])
+        );
+        let tail = ticket.units[0].output_tail.clone().unwrap_or_default();
+        assert!(!tail.contains("a::boom"), "{tail}");
+        let notice = ticket.units.last().unwrap();
+        assert_eq!(notice.failed_tests, None);
+        assert!(
+            notice
+                .output_tail
+                .as_deref()
+                .is_some_and(|t| t.contains("1 inherited failed test(s) left out")),
+            "{notice:?}"
+        );
+        let now = chrono::Utc::now();
+        assert_eq!(inherit::inherited_red(&f.pool, &ticket, now).await, None);
+        assert_eq!(inherit::master_red_note(&f.pool, &ticket, now).await, None);
+        let split = inherit::unit_split(&f.pool, ticket.ticket).await.unwrap();
+        assert_eq!(split.len(), 1, "{split:?}");
+        assert!(split[0].inherited_ids.iter().eq(["a::boom"]));
+        assert!(split[0].own_ids.iter().eq(["a::mine"]));
+    }
+
+    #[tokio::test]
+    async fn a_red_fixed_after_the_branch_s_base_says_merge_it_and_stays_blocking() {
+        let f = fixture(Some(&red_map("core", &["a::boom"])), None, true).await;
+        // A fix on top of HEAD that the verified branch does not contain.
+        let fix = git_in(
+            f.repo.path(),
+            &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "fix"],
+        );
+        let incident = seed_incident(
+            &f.pool,
+            SeedIncident {
+                red_tests: &["a::boom"],
+                ..Default::default()
+            },
+        )
+        .await;
+        sqlx::query(
+            "UPDATE task_claims SET status = 'done', close_note = ?, closed_at = ? WHERE id = ?",
+        )
+        .bind(format!("green {fix}"))
+        .bind(crate::execution::wave::stamp(chrono::Utc::now()))
+        .bind(incident)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+        let ticket = tree_gate_ticket(&f).await;
+
+        let note = ticket.note.clone().unwrap_or_default();
+        assert!(
+            note.contains("fixed on ") && note.contains("merge it"),
+            "{note}"
+        );
+        assert_eq!(ticket.verdict.as_deref(), Some("failed"));
+        let now = chrono::Utc::now();
+        assert_eq!(inherit::inherited_red(&f.pool, &ticket, now).await, None);
     }
 
     // ---- a tree branch's gate: narrowed by the group's filters ----------------------------------

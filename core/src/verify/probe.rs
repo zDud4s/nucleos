@@ -218,7 +218,7 @@ impl Drop for ActiveGuard {
 static TREES: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(Default::default);
 
-fn tree_lock(project_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+pub(super) fn tree_lock(project_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     TREES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -524,7 +524,10 @@ pub(super) async fn prove(
 /// the ones running are awaited (the executor cuts them off at `UNIT_TIMEOUT`); a proof that had to
 /// cancel is an `Err`. The tree is never handed back while a unit still runs in it. One budget covers
 /// all the tickets, so the proof as a whole stays inside the probe lease.
-async fn settle_units(executor: &Arc<Executor>, ticket_ids: &[i64]) -> Result<Vec<Ticket>, String> {
+pub(super) async fn settle_units(
+    executor: &Arc<Executor>,
+    ticket_ids: &[i64],
+) -> Result<Vec<Ticket>, String> {
     let started = Instant::now();
     let mut cancelled = false;
     loop {

@@ -337,6 +337,11 @@ async fn pass(
     }
 
     super::park_heal::sweep(state, &mut job).await;
+    // Parks that skip `decisions::park` (sibling waits, the branch route, a late gate submit).
+    super::park_withdraw::sweep(pool, job_id).await;
+    let Some(mut job) = store::load(pool, job_id).await.map_err(|e| e.to_string())? else {
+        return Ok(());
+    };
     let names: Vec<String> = job.manifest.branches.keys().cloned().collect();
     for name in &names {
         if let Err(error) = branch_step(state, &mut job, name, gate.as_ref(), parks).await {

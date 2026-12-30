@@ -1,6 +1,8 @@
 //! `NUCLEOS_GATE_NO_FAIL_FAST=1` for the units of a tree branch gate and its fix-loop re-gates, so
-//! one red gate names every failing test and one fix round can address them together. Never for the
-//! post-merge gate, a probe, a flake check, a bisection, an interactive or a non-tree job verify.
+//! one red gate names every failing test and one fix round can address them together, and for the
+//! post-merge gate and probe units, so their red rows can be compared with an inherited red. The
+//! post-merge gate also gets `NUCLEOS_GATE_KEEP_GOING=1`, so the steps after a red one are recorded.
+//! Never for a flake check, a bisection, an interactive or a non-tree job verify.
 
 use sqlx::SqlitePool;
 
@@ -9,30 +11,44 @@ use super::runs;
 /// Read by `scripts/gates.sh`.
 pub const NO_FAIL_FAST_ENV: &str = "NUCLEOS_GATE_NO_FAIL_FAST";
 
-/// The variable when `unit_id` was queued by a request a tree job's gate filed; empty on any doubt.
+/// Read by `scripts/gates.sh`.
+pub const KEEP_GOING_ENV: &str = "NUCLEOS_GATE_KEEP_GOING";
+
+/// The variables for `unit_id`, by who asked for it; empty on any doubt. The post-merge gate and the
+/// probe are told apart by the unit's `requested_by`, a tree gate by the caller of its request.
 pub async fn env(pool: &SqlitePool, unit_id: i64) -> Vec<(String, String)> {
-    let caller: Result<Option<String>, sqlx::Error> = sqlx::query_scalar(
-        "SELECT r.caller FROM verify_runs u JOIN verify_requests r ON r.id = u.origin_id
-         WHERE u.id = ? AND u.origin = ? AND u.requested_by NOT IN (?, ?, ?, ?)",
+    let unit: Result<Option<(String, Option<String>)>, sqlx::Error> = sqlx::query_as(
+        "SELECT u.requested_by, r.caller FROM verify_runs u
+         LEFT JOIN verify_requests r ON r.id = u.origin_id AND u.origin = ?
+         WHERE u.id = ?",
     )
-    .bind(unit_id)
     .bind(runs::ORIGIN_VERIFY)
-    .bind(runs::REQUESTED_BY_POSTGATE)
-    .bind(runs::REQUESTED_BY_PROBE)
-    .bind(runs::REQUESTED_BY_FLAKE_CHECK)
-    .bind(runs::REQUESTED_BY_BISECT)
+    .bind(unit_id)
     .fetch_optional(pool)
     .await;
-    match caller {
-        Ok(Some(caller)) if super::read_access::is_tree_gate(pool, &caller).await => {
-            vec![(NO_FAIL_FAST_ENV.to_owned(), "1".to_owned())]
-        }
-        Ok(_) => Vec::new(),
+    let (requested_by, caller) = match unit {
+        Ok(Some(unit)) => unit,
+        Ok(None) => return Vec::new(),
         Err(error) => {
             tracing::warn!(%error, unit_id, "verify: cannot tell who asked for a unit");
-            Vec::new()
+            return Vec::new();
         }
-    }
+    };
+    let names: &[&str] = match requested_by.as_str() {
+        runs::REQUESTED_BY_POSTGATE => &[NO_FAIL_FAST_ENV, KEEP_GOING_ENV],
+        runs::REQUESTED_BY_PROBE => &[NO_FAIL_FAST_ENV],
+        runs::REQUESTED_BY_FLAKE_CHECK | runs::REQUESTED_BY_BISECT => &[],
+        _ => match caller {
+            Some(caller) if super::read_access::is_tree_gate(pool, &caller).await => {
+                &[NO_FAIL_FAST_ENV]
+            }
+            _ => &[],
+        },
+    };
+    names
+        .iter()
+        .map(|name| ((*name).to_owned(), "1".to_owned()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -92,27 +108,45 @@ mod tests {
         pool
     }
 
+    fn set(names: &[&str]) -> Vec<(String, String)> {
+        names
+            .iter()
+            .map(|name| ((*name).to_owned(), "1".to_owned()))
+            .collect()
+    }
+
     #[tokio::test]
     async fn a_tree_gate_unit_runs_without_fail_fast() {
         let pool = tree_pool().await;
         let gate = Caller::Job(scope_caller_id(TREE)).label();
         let id = unit_of(&pool, &gate, "scope").await;
+        assert_eq!(env(&pool, id).await, set(&[NO_FAIL_FAST_ENV]));
+    }
+
+    #[tokio::test]
+    async fn a_postgate_unit_runs_without_fail_fast_and_keeps_going() {
+        let pool = tree_pool().await;
+        let caller = Caller::Postgate.label();
+        let id = unit_of(&pool, &caller, runs::REQUESTED_BY_POSTGATE).await;
         assert_eq!(
             env(&pool, id).await,
-            vec![(NO_FAIL_FAST_ENV.to_owned(), "1".to_owned())]
+            set(&[NO_FAIL_FAST_ENV, KEEP_GOING_ENV])
         );
+    }
+
+    #[tokio::test]
+    async fn a_probe_unit_runs_without_fail_fast() {
+        let pool = tree_pool().await;
+        let caller = Caller::Probe.label();
+        let id = unit_of(&pool, &caller, runs::REQUESTED_BY_PROBE).await;
+        assert_eq!(env(&pool, id).await, set(&[NO_FAIL_FAST_ENV]));
     }
 
     #[tokio::test]
     async fn no_other_unit_gets_it() {
         let pool = tree_pool().await;
         let gate = Caller::Job(scope_caller_id(TREE)).label();
-        for requested_by in [
-            runs::REQUESTED_BY_POSTGATE,
-            runs::REQUESTED_BY_PROBE,
-            runs::REQUESTED_BY_FLAKE_CHECK,
-            runs::REQUESTED_BY_BISECT,
-        ] {
+        for requested_by in [runs::REQUESTED_BY_FLAKE_CHECK, runs::REQUESTED_BY_BISECT] {
             let id = unit_of(&pool, &gate, requested_by).await;
             assert!(env(&pool, id).await.is_empty(), "{requested_by}");
         }

@@ -181,6 +181,8 @@ pub mod tests {
     // NUCLEOS_WORKTREE_ROOT override, and there is no multi-thread runtime here to starve.
     #![allow(clippy::await_holding_lock)]
 
+    mod land_rule;
+
     pub use super::testkit::*;
     use super::*;
     use std::ffi::{OsStr, OsString};

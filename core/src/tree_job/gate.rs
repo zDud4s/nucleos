@@ -64,6 +64,11 @@ pub(super) trait GateIo {
     async fn read(&self, id: i64) -> Result<Option<Ticket>, String>;
     /// The ticket after waiting up to `wait` for it to finish.
     async fn wait(&self, id: i64, wait: Duration) -> Result<Option<Ticket>, String>;
+    /// The note of a red whose every test the merge-base proof found red at the base, which passes:
+    /// such a branch may land on the integration branch.
+    async fn proven_at_base(&self, _ticket: &Ticket) -> Option<String> {
+        None
+    }
     /// The base's incident, when every failure of the red `ticket` is already red there.
     async fn inherited(&self, ticket: &Ticket) -> Option<String>;
     /// The note of a red on quarantined flakes, which passes.
@@ -202,6 +207,10 @@ async fn verdict_from(io: &impl GateIo, ticket: &Ticket) -> Result<GateVerdict, 
     if let Ok(GateVerdict::Red { summary }) = &mut verdict {
         // A success with a note: no fix is spent on tests that are meant to fail.
         if let Some(note) = red_proof(ticket, &io.red_expected().await) {
+            io.record_failures(ticket, false).await;
+            return Ok(GateVerdict::Inherited { note });
+        }
+        if let Some(note) = io.proven_at_base(ticket).await {
             io.record_failures(ticket, false).await;
             return Ok(GateVerdict::Inherited { note });
         }
@@ -706,6 +715,16 @@ impl GateIo for VerifyIo<'_> {
             .map_err(|e| e.to_string())
     }
 
+    async fn proven_at_base(&self, ticket: &Ticket) -> Option<String> {
+        crate::verify::merge_base_proof::all_red_proven_inherited(self.pool, ticket.ticket)
+            .await
+            .inspect_err(
+                |error| tracing::warn!(%error, "tree gate: cannot read the merge-base proof"),
+            )
+            .unwrap_or(false)
+            .then(|| "every red is inherited, proven at the merge-base".to_owned())
+    }
+
     async fn inherited(&self, ticket: &Ticket) -> Option<String> {
         let diff = self.branch_diff().await;
         if super::inherited_wait::own_red(ticket, diff.as_ref()) {
@@ -1167,6 +1186,11 @@ mod red_proof_tests {
         async fn red_expected(&self) -> Vec<String> {
             self.0.clone()
         }
+        /// The name `proven-at-base` stands for a finished merge-base proof of every red.
+        async fn proven_at_base(&self, _ticket: &Ticket) -> Option<String> {
+            let proven = self.0.iter().any(|name| name == "proven-at-base");
+            proven.then(|| "proven".to_owned())
+        }
     }
 
     async fn verdict(declared: &[&str], ticket: &Ticket) -> Result<GateVerdict, NotMeasured> {
@@ -1209,6 +1233,15 @@ mod red_proof_tests {
                 "{declared:?}: {found:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_red_proven_at_the_base_does_not_hold_the_branch() {
+        let found = verdict(&["proven-at-base"], &red(Some(&["a::tests::one"]))).await;
+        assert!(
+            matches!(found, Ok(GateVerdict::Inherited { .. })),
+            "{found:?}"
+        );
     }
 
     #[tokio::test]
