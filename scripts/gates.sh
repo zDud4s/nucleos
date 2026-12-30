@@ -232,6 +232,18 @@ run() {
     skipped="$skipped  $label"$'\n'
     return 0
   fi
+  # The trusted gates.sh (see `gate_trusted_root`) may name a script this branch predates. One the
+  # branch's own gates.sh never mentions is not there to run; one it does mention stays red.
+  if [ -n "${gate_trusted_root:-}" ]; then
+    local arg
+    for arg in "$@"; do
+      case "$arg" in scripts/*) ;; *) continue ;; esac
+      if [ ! -e "$dir/$arg" ] && ! grep -qF -- "$arg" "$repo_root/scripts/gates.sh"; then
+        printf 'not in this branch, step not run: %s\n' "$arg"
+        return 0
+      fi
+    done
+  fi
   # stderr joins stdout on its way into `tee`, because the kept lines need both in the order they
   # were printed: rustfmt's diff goes to one and cargo's `error:` to the other. The daemon already
   # reads the two as one stream. The cost: a step that leaves a background process holding its
@@ -399,7 +411,9 @@ gate_seed_target() {
   [ "${NUCLEOS_GATE_SEED:-}" != 0 ] || return 0
   local seed_py
   if [ "${OS:-}" = Windows_NT ]; then seed_py="${NUCLEOS_HEAVY_PYTHON:-python}"; else seed_py="${NUCLEOS_HEAVY_PYTHON:-python3}"; fi
-  "$seed_py" "$repo_root/scripts/gate_seed.py" "$NUCLEOS_TARGET_DIR" "${1:-check}" || true
+  local seed="$repo_root/scripts/gate_seed.py"
+  [ -z "${gate_trusted_root:-}" ] || seed="$gates_dir/gate_seed.py"
+  "$seed_py" "$seed" "$NUCLEOS_TARGET_DIR" "${1:-check}" || true
   return 0
 }
 
@@ -449,10 +463,10 @@ gate_pick_tier() {
 # never a replayed exit code.
 filter_only_slow() {
   [ "${gate_tier:-}" = fast ] && [ -n "${gate_filter:-}" ] || return 1
-  local td=() i fast whole line='^nucleos-[^ ]+ [^ ]+$'
+  local td=(${gate_config[@]+"${gate_config[@]}"}) i fast whole line='^nucleos-[^ ]+ [^ ]+$'
   # `list` takes the target dir of the run but not its `-j`.
   for ((i = 0; i < ${#gate_args[@]}; i++)); do
-    [ "${gate_args[i]}" = --target-dir ] && td=(--target-dir "${gate_args[i+1]}")
+    [ "${gate_args[i]}" = --target-dir ] && td+=(--target-dir "${gate_args[i+1]}")
   done
   fast="$(NUCLEOS_HEAVY_FULL=1; export NUCLEOS_HEAVY_FULL; heavy_run cargo nextest list ${td[@]+"${td[@]}"} ${gate_pkgs[@]+"${gate_pkgs[@]}"} -Pfast -E "$gate_filter" --message-format oneline 2>/dev/null)" || return 1
   if printf '%s\n' "$fast" | tr -d '\r' | grep -qE "$line"; then return 1; fi
@@ -551,8 +565,8 @@ gate_core_tests() {
     fi
     # The fast tier is a nextest profile, spelled `-Pfast`: it is in the argv, so the broker's result
     # cache keys the tiers apart, and heavy.py does not take it for a cargo `--profile`.
-    gate_prof=()
-    [ "${gate_tier:-}" = fast ] && gate_prof=(-Pfast)
+    gate_prof=(${gate_config[@]+"${gate_config[@]}"})
+    [ "${gate_tier:-}" = fast ] && gate_prof+=(-Pfast)
     [ "$inline" = 1 ] || run "core: invariants" . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} ${gate_prof[@]+"${gate_prof[@]}"} -p nucleos-daemon "$gate_ff" -E 'test(/^test_wiring::/)' ${gate_tt[@]+"${gate_tt[@]}"}
     # A filter that matches no test in the selected crates leaves nextest with "no tests to run" and a
     # non-zero exit, on purpose: a filtered gate must not pass by running nothing.
@@ -1149,7 +1163,21 @@ elif [ $# -gt 1 ]; then
   echo "usage: $0 [core|sidecars|shell|tauri|hooks|security|broker|sandbox|all] [--filter <nextest expr>]" >&2; exit 2
 fi
 
-repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+# NUCLEOS_GATE_REPO_ROOT (gate_trusted_env.sh): this is the project root's gates.sh, gating a
+# branch's worktree. Unset at once, so no test and no nested gate inherits it. The nextest config
+# comes from beside this script too: a branch may predate a profile.
+gate_trusted_root="${NUCLEOS_GATE_REPO_ROOT:-}"
+unset NUCLEOS_GATE_REPO_ROOT
+gate_config=()
+if [ -n "$gate_trusted_root" ]; then
+  repo_root="$(cd "$gate_trusted_root" && pwd)" || exit 2
+  if [ -f "${gates_dir%/scripts}/.config/nextest.toml" ]; then
+    # One word with `=`: heavy_failfirst.py would take a separate path for a test name filter.
+    gate_config=(--config-file="${gates_dir%/scripts}/.config/nextest.toml")
+  fi
+else
+  repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+fi
 cd "$repo_root"
 
 # The whole gate is one broker session (`heavy.py hold-worktree`), so the cargo target slot its
@@ -1166,7 +1194,12 @@ if [ -z "${NUCLEOS_HEAVY_HELD:-}" ] && [ "${NUCLEOS_HEAVY:-}" != 0 ] && gate_hol
     # The broker is a native program: under Git bash `$BASH` is `/usr/bin/bash`, which it cannot open.
     heavy_bash="$BASH"
     command -v cygpath >/dev/null 2>&1 && heavy_bash="$(cygpath -m "$BASH")"
-    exec "$heavy_py" "$(heavy_entry "$heavy_main")" hold-worktree -- "$heavy_bash" "$repo_root/scripts/gates.sh" "$target" ${gate_filter:+--filter "$gate_filter"}
+    gate_self="$repo_root/scripts/gates.sh"
+    if [ -n "$gate_trusted_root" ]; then
+      gate_self="$gates_dir/gates.sh"
+      export NUCLEOS_GATE_REPO_ROOT="$repo_root"
+    fi
+    exec "$heavy_py" "$(heavy_entry "$heavy_main")" hold-worktree -- "$heavy_bash" "$gate_self" "$target" ${gate_filter:+--filter "$gate_filter"}
   fi
 fi
 
@@ -1212,7 +1245,10 @@ if [ "$target" = core ] || [ "$target" = all ]; then
   # A name outside the four is a caller's mistake, and the safe answer to it is the whole set.
   gate_crates_all="nucleos-base nucleos-core nucleos-app nucleos-http nucleos-daemon"
   gate_crates="$gate_crates_all"
-  if [ -n "${NUCLEOS_GATE_CRATES:-}" ]; then
+  # `none` is gate-diff.sh's docs-only diff: the cheap repo checks, no cargo step.
+  if [ "${NUCLEOS_GATE_CRATES:-}" = none ]; then
+    gate_crates=none
+  elif [ -n "${NUCLEOS_GATE_CRATES:-}" ]; then
     gate_bad=""
     for c in $NUCLEOS_GATE_CRATES; do
       case " $gate_crates_all " in *" $c "*) ;; *) gate_bad="$gate_bad $c" ;; esac
@@ -1267,6 +1303,10 @@ if [ "$target" = core ] || [ "$target" = all ]; then
     fi
   fi
 
+  # Closed after the test step. Without python no check ran, so a docs-only gate is red, not empty.
+  if [ "$gate_crates" = none ]; then
+    [ -n "$cheap_py" ] || run "core: cheap checks need python" . false
+  else
   run "core: fmt"    . cargo fmt --all -- --check
   # `cargo fmt` compiles nothing and takes no --target-dir, so it needs no flag.
   gate_build_args check,test
@@ -1323,6 +1363,7 @@ if [ "$target" = core ] || [ "$target" = all ]; then
     gate_threads libtest
     gate_core_tests libtest
   fi
+  fi # gate_crates != none
 fi
 
 if [ "$target" = sidecars ] || [ "$target" = all ]; then
@@ -1503,6 +1544,8 @@ if [ "$target" = hooks ] || [ "$target" = all ]; then
     run "gates: build slot" . "$py" scripts/test-build-slot.py
     run "gates: sandbox group" . "$py" scripts/tests/test_gates_sandbox_group.py
     run "gates: test tiers" . "$py" scripts/tests/test_test_tiers.py
+    run "gates: diff scope" . "$py" scripts/tests/test_gate_diff_scope.py
+    run "gates: trusted scripts" . "$py" scripts/tests/test_gate_trusted.py
     run "daemon: from copy" . "$py" scripts/test-run-daemon.py
     # Hermetic like its neighbours: the network is behind one seam the test swaps out, so this
     # runs green on a machine with no route to OpenRouter at all.

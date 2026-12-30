@@ -57,6 +57,14 @@ tests:
       - scripts/context_fit_measure.py
       - scripts/tests/test_devtime_tick_bench.py
       command: python scripts/tests/test_devtime_tick_bench.py
+    gate-diff-scope:
+      paths:
+      - scripts/tests/test_gate_diff_scope.py
+      reads:
+      - scripts/gate-diff.sh
+      - scripts/gates.sh
+      - scripts/tests/test_gate_diff_scope.py
+      command: python scripts/tests/test_gate_diff_scope.py
     gate-impact:
       paths:
       - scripts/gate-impact.py
@@ -69,6 +77,24 @@ tests:
       - scripts/gate-diff.sh
       - nucleos.tests.yaml
       command: python scripts/test-gate-impact.py
+    gate-trusted:
+      paths:
+      - scripts/tests/test_gate_trusted.py
+      reads:
+      - scripts/gate_trusted_env.sh
+      - scripts/gates.sh
+      - scripts/gate-diff.sh
+      - scripts/tests/test_gate_trusted.py
+      command: python scripts/tests/test_gate_trusted.py
+    gate-trusted-hook:
+      paths:
+      - scripts/gate_trusted_env.sh
+      reads:
+      - scripts/gate_trusted_env.sh
+      - scripts/gates.sh
+      - scripts/gate-diff.sh
+      - scripts/tests/test_gate_trusted.py
+      command: python scripts/tests/test_gate_trusted.py
     new-migration:
       paths:
       - scripts/new-migration.py
@@ -351,6 +377,7 @@ tests:
       - scripts/heavy_loadtest_fastlane.py
       - scripts/heavy_dedup.py
       - scripts/heavy_logs.py
+      - scripts/heavy_lineage.py
       - scripts/tests/test_heavy_logs.py
       - scripts/tests/test_heavy_loadtest.py
       - scripts/tree_view.py
@@ -379,6 +406,7 @@ tests:
       - scripts/heavy_loadtest_fastlane.py
       - scripts/heavy_dedup.py
       - scripts/heavy_logs.py
+      - scripts/heavy_lineage.py
       - scripts/tests/test_heavy_logs.py
       - scripts/tests/test_heavy_loadtest.py
       - scripts/tree_view.py

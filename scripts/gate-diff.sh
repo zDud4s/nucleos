@@ -42,7 +42,17 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-cd "$(cd "$(dirname "$0")/.." && pwd)" || exit 2
+# NUCLEOS_GATE_REPO_ROOT (gate_trusted_env.sh): this is the project root's script, run over a
+# branch's worktree, and the gates.sh it runs is the root's too. Unset at once: nothing inherits it.
+trusted_root="${NUCLEOS_GATE_REPO_ROOT:-}"
+unset NUCLEOS_GATE_REPO_ROOT
+if [ -n "$trusted_root" ]; then
+  [ "$gates" != scripts/gates.sh ] || gates="$(cd "$(dirname "$0")" && pwd)/gates.sh"
+  cd "$trusted_root" || exit 2
+  trusted_root="$(pwd)"
+else
+  cd "$(cd "$(dirname "$0")/.." && pwd)" || exit 2
+fi
 
 base="${NUCLEOS_GATE_BASE:-$(git config --get nucleos.integrationBranch 2>/dev/null)}"
 base="${base:-master}"
@@ -90,7 +100,7 @@ if [ -n "${NUCLEOS_GATE_PATHS_FILE:-}" ] || { mb="$(git merge-base HEAD "$base" 
       scripts/comment_history.py|scripts/comment-history-baseline.json) add hooks "$p" ;;
       .claude/hooks/*|scripts/test-*.py|scripts/refresh-models.py|scripts/run-daemon.ps1|VERSION|scripts/bump-version.py|scripts/release-manifest.py|scripts/install.ps1|scripts/install.sh)
         add hooks "$p" ;;
-      scripts/heavy.py|scripts/heavy_classify.py|scripts/heavy_guard.py|scripts/heavy_cost.py|scripts/heavy_watch.py|scripts/heavy_wait.py|scripts/heavy_cache.py|scripts/heavy_failfirst.py|scripts/heavy_tests/*)
+      scripts/heavy.py|scripts/heavy_classify.py|scripts/heavy_guard.py|scripts/heavy_cost.py|scripts/heavy_watch.py|scripts/heavy_wait.py|scripts/heavy_cache.py|scripts/heavy_failfirst.py|scripts/heavy_lineage.py|scripts/heavy_tests/*)
         add broker "$p" ;;
     esac
   done <<< "$paths"
@@ -121,6 +131,8 @@ fi
 # Whatever is not confidently one crate (a root itself, a manifest, the lockfile, toolchain,
 # .config/, core/hooks, core/assets, a core/tests file no `#[path]` names, migrations, any unknown
 # path, the no-merge-base fallback, an `all` trigger) gates all four.
+# The docs under core/ are no crate's: a change to nothing else prints `core crates: none`, and
+# gates.sh then runs its cheap repo checks and no cargo step.
 gate_crates_all="nucleos-base nucleos-core nucleos-app nucleos-http nucleos-daemon"
 declare -A mod_owner=()   # module key under core/src (e.g. `fleet`, `map/intent`) -> crate names
 declare -A path_owner=()  # exact file a `#[path]` names -> crate names
@@ -229,6 +241,9 @@ if [ -n "${why[core]:-}" ] && [ -z "${crates_all_reason:-}" ]; then
   sel=""
   for p in ${why[core]}; do
     case "$p" in
+      # Docs only: no crate compiles them, so they take no part in the narrowing. They still select
+      # core (scripts/check_invariants.py reads the module map there), shell and hooks above.
+      core/MODULE_MAP.md|core/MODULE_MAP_SUMMARY.md|core/AGENTS.md) continue ;;
       core/src/lib.rs|core/src/app.rs|core/src/http_lib.rs|core/src/main.rs|*Cargo.toml|Cargo.lock) crates_all_reason="$p is not one crate's"; break ;;
     esac
     owners_of "$p"
@@ -245,6 +260,8 @@ if [ -n "${why[core]:-}" ] && [ -z "${crates_all_reason:-}" ]; then
       *" nucleos-core "*) gate_crates="nucleos-core nucleos-app nucleos-http nucleos-daemon" ;;
       *" nucleos-app "*) gate_crates="nucleos-app nucleos-http nucleos-daemon" ;;
       *" nucleos-http "*) gate_crates="nucleos-http nucleos-daemon" ;;
+      # Nothing but docs: said as `none`, because an empty NUCLEOS_GATE_CRATES means all.
+      "  ") gate_crates="none" ;;
       *) gate_crates="nucleos-daemon" ;;
     esac
   fi
@@ -308,6 +325,7 @@ fi
 
 for t in $run_list; do
   echo "gate-diff: running $t"
+  [ -z "$trusted_root" ] || export NUCLEOS_GATE_REPO_ROOT="$trusted_root"
   if [ "$t" = core ]; then
     NUCLEOS_GATE_CRATES="$gate_crates" bash "$gates" "$t" || exit $?
   else

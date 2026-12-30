@@ -1,4 +1,12 @@
-//! Narrows a branch's `core` gate to the workspace crates its diff reaches.
+//! The environment of a branch's gate unit: whose gate scripts run, and over which crates.
+//!
+//! A branch is gated by the PROJECT ROOT's gate scripts: `BASH_ENV` names the root's
+//! `scripts/gate_trusted_env.sh`, which swaps the worktree's `gates.sh` / `gate-diff.sh` for the
+//! root's and runs it over the worktree. Nothing is copied into the branch, a branch from before a
+//! gate rule still gets it, and a branch's edits to the gate take effect only once merged. It does
+//! not depend on the narrowing below.
+//!
+//! The `core` gate is also narrowed to the workspace crates its diff reaches.
 //!
 //! `scripts/gates.sh core` tests all four crates unless `NUCLEOS_GATE_CRATES` names fewer.
 //! `scripts/gate-diff.sh` already knows the closure (a changed crate plus every crate above it), so
@@ -10,9 +18,12 @@
 //! `NUCLEOS_HEAVY_FULL=1`). They exist to doubt an earlier green, so they measure all four crates.
 //! Any doubt (no project root, a script that differs from the root's, a failure, a timeout, an
 //! unreadable line, a name outside the known set) sets nothing, and `gates.sh` gates all four.
+//! A docs-only diff reads `none`, which is passed on: `gates.sh` runs its repo checks and no cargo.
 //!
 //! The daemon runs this outside the unit's sandbox, so the script it executes must not be one the
-//! branch rewrote: the worktree's `gate-diff.sh` runs only when its bytes equal the project root's.
+//! branch rewrote: it is the root's `gate-diff.sh`, run over the worktree. A root script from before
+//! `NUCLEOS_GATE_REPO_ROOT` cannot do that, and then the worktree's runs only when its bytes equal
+//! the root's.
 //!
 //! A crate-narrowed green is a part of the group: the argv is the same as a whole run's, so it is
 //! remembered here by run id and neither `settle` (the cache) nor `confirm_measured_tree` (land
@@ -32,6 +43,9 @@ use crate::verify::runs::{
 pub const GATE_CRATES_ENV: &str = "NUCLEOS_GATE_CRATES";
 
 const SCRIPT: &str = "scripts/gate-diff.sh";
+const TRUSTED_HOOK: &str = "scripts/gate_trusted_env.sh";
+/// What a root script that can gate another tree reads.
+const REPO_ROOT_ENV: &str = "NUCLEOS_GATE_REPO_ROOT";
 const CRATES_PREFIX: &str = "gate-diff: core crates: ";
 const KNOWN: [&str; 5] = [
     "nucleos-base",
@@ -64,26 +78,60 @@ fn remember(id: i64) {
     ids.push_back(id);
 }
 
-/// `[(NUCLEOS_GATE_CRATES, "<crates>")]` for a branch unit running the core gate script, when the
-/// diff reaches fewer than all four crates; empty otherwise and on any doubt.
+/// For a branch unit running a gate script: `BASH_ENV` naming the root's trusted hook, and, for the
+/// core gate, `NUCLEOS_GATE_CRATES` when the diff reaches fewer than all four crates. Empty for any
+/// other unit; each half is left out on any doubt about it.
 pub async fn env(project_root: Option<&str>, claimed: &Claimed) -> Vec<(String, String)> {
     let worktree = Path::new(&claimed.worktree);
-    if !is_branch_unit(&claimed.requested_by, worktree) || !is_core_gate(&claimed.argv) {
-        return Vec::new();
+    let mut env = Vec::new();
+    if !is_branch_unit(&claimed.requested_by, worktree) {
+        return env;
     }
     let Some(root) = project_root.map(Path::new) else {
-        return Vec::new();
+        return env;
     };
-    let Some(output) = dry_run(root, worktree).await else {
-        return Vec::new();
-    };
-    match parse_crates(&output) {
-        Some(crates) => {
-            remember(claimed.id);
-            vec![(GATE_CRATES_ENV.to_owned(), crates)]
-        }
-        None => Vec::new(),
+    if runs_a_gate_script(&claimed.argv)
+        && let Some(hook) = trusted_hook(root)
+    {
+        env.push(("BASH_ENV".to_owned(), hook));
     }
+    if is_core_gate(&claimed.argv)
+        && let Some(crates) = dry_run(root, worktree)
+            .await
+            .as_deref()
+            .and_then(parse_crates)
+    {
+        remember(claimed.id);
+        env.push((GATE_CRATES_ENV.to_owned(), crates));
+    }
+    env
+}
+
+fn runs_a_gate_script(argv: &[String]) -> bool {
+    argv.iter().any(|word| {
+        let word = word.replace('\\', "/");
+        word.ends_with("scripts/gates.sh") || word.ends_with(SCRIPT)
+    })
+}
+
+/// A path as Git's bash reads it.
+fn bash_path(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    match path.strip_prefix("//?/") {
+        Some(plain) => plain.to_owned(),
+        None => path,
+    }
+}
+
+/// The root's hook, if it is there. Bash expands `BASH_ENV`'s value, so a path it would rewrite is
+/// left out.
+fn trusted_hook(root: &Path) -> Option<String> {
+    let hook = root.join(TRUSTED_HOOK);
+    if !hook.is_file() {
+        return None;
+    }
+    let hook = bash_path(&hook);
+    (!hook.contains(['$', '`'])).then_some(hook)
 }
 
 /// A unit of a branch's own worktree, requested by someone who does not exist to doubt a green.
@@ -115,13 +163,17 @@ fn is_core_gate(argv: &[String]) -> bool {
     )
 }
 
-/// The crates of a `gate-diff.sh --dry-run` output, space separated; `None` for "all four", for no
-/// core line, and for anything that is not a non-empty set of the four known names.
+/// The crates of a `gate-diff.sh --dry-run` output, space separated, or `none` for a docs-only diff
+/// (no cargo step); `None` for "all four", for no core line, and for anything else that is not a
+/// non-empty set of the four known names.
 fn parse_crates(output: &str) -> Option<String> {
     let rest = output
         .lines()
         .find_map(|line| line.trim().strip_prefix(CRATES_PREFIX))?
         .trim();
+    if rest == "none" {
+        return Some(rest.to_owned());
+    }
     let names: Vec<&str> = rest.split_whitespace().collect();
     if names.is_empty() || !names.iter().all(|name| KNOWN.contains(name)) {
         return None;
@@ -132,18 +184,29 @@ fn parse_crates(output: &str) -> Option<String> {
     Some(names.join(" "))
 }
 
-/// Runs the worktree's `gate-diff.sh --dry-run`, but only when it is the project root's own copy.
+/// Runs `gate-diff.sh --dry-run` over the worktree: the root's copy when it can gate another tree,
+/// else the worktree's, and only when it is byte for byte the root's.
 async fn dry_run(root: &Path, worktree: &Path) -> Option<String> {
     let trusted = tokio::fs::read(root.join(SCRIPT)).await.ok()?;
-    let theirs = tokio::fs::read(worktree.join(SCRIPT)).await.ok()?;
-    if trusted.is_empty() || trusted != theirs {
-        return None;
+    let reads_override = String::from_utf8_lossy(&trusted).contains(REPO_ROOT_ENV);
+    if !reads_override {
+        let theirs = tokio::fs::read(worktree.join(SCRIPT)).await.ok()?;
+        if trusted.is_empty() || trusted != theirs {
+            return None;
+        }
     }
     // A bare `bash` is not on the daemon's PATH on Windows (and may be WSL's), so resolve Git's.
     let program = crate::git_bash::program();
     let mut command = tokio::process::Command::new(&program);
+    if reads_override {
+        command
+            .arg(bash_path(&root.join(SCRIPT)))
+            .env(REPO_ROOT_ENV, bash_path(worktree));
+    } else {
+        command.arg(SCRIPT);
+    }
     command
-        .arg(SCRIPT)
+        .env_remove("BASH_ENV")
         .arg("--dry-run")
         .current_dir(worktree)
         .stdin(std::process::Stdio::null())
@@ -247,6 +310,16 @@ mod tests {
     }
 
     #[test]
+    fn a_docs_only_diff_is_read_as_none_and_not_as_all_four() {
+        let out = "gate-diff: core <- core/MODULE_MAP.md\ngate-diff: core crates: none\n";
+        assert_eq!(parse_crates(out).as_deref(), Some("none"));
+        assert_eq!(
+            parse_crates("gate-diff: core crates: none nucleos-app\n"),
+            None
+        );
+    }
+
+    #[test]
     fn an_unknown_path_or_any_doubt_widens_to_all_four() {
         let all = "gate-diff: core crates: all four (a core/Cargo.toml change)\n";
         assert_eq!(parse_crates(all), None);
@@ -290,6 +363,49 @@ mod tests {
         std::fs::write(root.path().join(SCRIPT), "echo trusted\n").unwrap();
         std::fs::write(tree.path().join(SCRIPT), "echo rewritten\n").unwrap();
         assert_eq!(dry_run(root.path(), tree.path()).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_root_script_that_reads_the_override_is_the_one_run() {
+        let root = tempfile::tempdir().unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        for dir in [root.path(), tree.path()] {
+            std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        }
+        std::fs::write(
+            root.path().join(SCRIPT),
+            "# NUCLEOS_GATE_REPO_ROOT\necho trusted\n",
+        )
+        .unwrap();
+        std::fs::write(tree.path().join(SCRIPT), "echo rewritten\n").unwrap();
+        let output = dry_run(root.path(), tree.path()).await.unwrap();
+        assert_eq!(output.trim(), "trusted");
+    }
+
+    #[tokio::test]
+    async fn every_branch_gate_unit_gets_the_roots_hook_and_nothing_else_does() {
+        let root = tempfile::tempdir().unwrap();
+        let root_text = root.path().to_string_lossy().into_owned();
+        let branch = "/repo/.nucleos/worktrees/feat-1";
+        let shell = claimed("job", branch, &["bash", "scripts/gates.sh", "shell"]);
+        assert!(
+            env(Some(&root_text), &shell).await.is_empty(),
+            "no hook file"
+        );
+
+        std::fs::create_dir_all(root.path().join("scripts")).unwrap();
+        std::fs::write(root.path().join(TRUSTED_HOOK), "").unwrap();
+        let hook = bash_path(&root.path().join(TRUSTED_HOOK));
+        let expected = vec![("BASH_ENV".to_owned(), hook)];
+        assert_eq!(env(Some(&root_text), &shell).await, expected);
+        // No gate-diff in this root, so the core gate is not narrowed and still gets the hook.
+        let core = claimed("job", branch, &GATE);
+        assert_eq!(env(Some(&root_text), &core).await, expected);
+
+        let post = claimed(REQUESTED_BY_POSTGATE, branch, &GATE);
+        assert!(env(Some(&root_text), &post).await.is_empty());
+        let other = claimed("job", branch, &["cargo", "nextest", "run"]);
+        assert!(env(Some(&root_text), &other).await.is_empty());
     }
 
     #[test]

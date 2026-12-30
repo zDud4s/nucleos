@@ -4871,14 +4871,20 @@ def affinity_slot(directory: Path, worktree: str) -> int | None:
 def try_lease_slot(directory: Path, worktree: str, only: int | None = None,
                    session: int | None = None):
     """Lease a free slot (a dead holder's lease counts as free). Affinity: this worktree's
-    last slot, else a never-used one, else the least recently used. Returns
-    (k, path, previous last_worktree) or None when every candidate is busy.
+    last slot, else the one that built its base (heavy_lineage), else a never-used one, else
+    the least recently used. Returns (k, path, previous last_worktree) or None when every
+    candidate is busy.
 
     Under a hold-worktree `session` the first lease pins the slot to that session, and every
     later call of the session gets the same slot back, even while a sibling call of the same
     session still builds in it (cargo's own lock on the target dir serialises the two)."""
     me = os.getpid()
     _, ctime = proc_identity(me)
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import heavy_lineage  # type: ignore  # here, not at the top: a staged broker loads its own
+    lineage = heavy_lineage.of(worktree)  # runs git, so before the Mutex
     with Mutex(directory):
         (directory / "target-slots").mkdir(parents=True, exist_ok=True)
         if session:
@@ -4901,19 +4907,12 @@ def try_lease_slot(directory: Path, worktree: str, only: int | None = None,
         if not free:
             return None
 
-        def rank(item):
-            k, rec = item
-            if _same_wt(rec.get("last_worktree"), worktree):
-                return (0, -float(rec.get("acquired") or 0), k)
-            if not rec.get("last_worktree"):
-                return (1, 0.0, k)
-            return (2, float(rec.get("acquired") or 0), k)
-
-        k, old = min(free, key=rank)
+        k, old = min(free, key=heavy_lineage.ranker(lineage, lambda w: _same_wt(w, worktree)))
         prev = old.get("last_worktree")
         new = {
             "pid": me, "ctime": ctime, "worktree": worktree, "acquired": time.time(),
             "last_worktree": worktree, "prev_worktree": prev,
+            "lineage": heavy_lineage.record(lineage),
         }
         if session:
             new["session"] = session
@@ -4981,6 +4980,7 @@ def release_slot(directory: Path, lease) -> None:
             new = {
                 "pid": None, "last_worktree": rec.get("last_worktree"),
                 "acquired": rec.get("acquired"), "released": time.time(),
+                "lineage": rec.get("lineage"),
             }
             if _session_alive(rec):  # the pin outlives each call of its session
                 new["session"] = rec["session"]

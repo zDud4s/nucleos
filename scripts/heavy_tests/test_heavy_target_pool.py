@@ -394,6 +394,37 @@ class PoolTests(base.TargetDirTests):
         self.assertTrue([c for c in self.calls() if self.is_member_clean(c) and c["tag"] == "B"],
                         "a `cargo test` taking A's slot must still clean it first")
 
+    # 11 -------------------------------------------------------------------------------
+    def test_a_unit_is_routed_to_the_slot_that_built_its_base(self) -> None:
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("heavy_lineage_probe", HEAVY)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        def lease(wt: Path):
+            got = mod.try_lease_slot(self.state, str(wt))
+            mod.release_slot(self.state, got)
+            # Every real run is its own process; this one must forget what git told it.
+            sys.modules["heavy_lineage"].of.cache_clear()
+            return got
+
+        unit = self.tmp / "wt-unit"
+        with mock.patch.dict(os.environ, self.pool_env("L", 3, False), clear=True):
+            self.assertEqual(lease(self.repo_b)[0], 1)
+            self.assertEqual(lease(self.repo)[0], 2)
+            base.git(self.repo, "worktree", "add", "-q", "-b", "tree/unit", str(unit))
+            # The base moves on and builds again before the unit's first build.
+            base.git(self.repo, "commit", "-q", "--allow-empty", "-m", "base moves on")
+            self.assertEqual(lease(self.repo)[0], 2)
+            base.git(unit, "commit", "-q", "--allow-empty", "-m", "unit work")
+            # A record written before lineage existed is still a usable slot.
+            old = self.slot_rec(1)
+            old.pop("lineage", None)
+            mod._write_slot(self.state, 1, old)
+            k, _, prev = lease(unit)
+        self.assertEqual(k, 2, "not the never-used slot 3: slot 2 built the unit's base")
+        self.assertEqual(real(prev), real(self.repo), "the owner change must still be cleaned")
+
     def test_only_subcommands_without_a_target_dir_skip_the_pool(self) -> None:
         from unittest import mock
         spec = importlib.util.spec_from_file_location("heavy_no_td_probe", HEAVY)
