@@ -10,6 +10,7 @@ pub mod api;
 mod context_given;
 mod create;
 mod disk_room;
+mod entry_points;
 mod handoff;
 mod launch_route;
 mod lifecycle;
@@ -30,6 +31,7 @@ pub mod verify_wake;
 
 pub use self::api::*;
 pub use self::create::*;
+pub use self::entry_points::*;
 pub use self::handoff::*;
 pub use self::launch_route::*;
 pub use self::lifecycle::*;
