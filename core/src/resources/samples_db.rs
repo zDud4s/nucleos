@@ -1,6 +1,7 @@
 //! The separate `resources.db` that holds size samples; losing it loses no ledger state.
 //!
-//! It is not part of `core/migrations`: `open` creates its one table with `IF NOT EXISTS`.
+//! It is not part of `core/migrations`: `open` creates its tables with `IF NOT EXISTS`. The
+//! telemetry table `resource_samples` is read and written by [`super::telemetry`].
 
 use std::path::Path;
 use std::time::Duration;
@@ -15,7 +16,7 @@ const FINE_FOR: i64 = 14 * DAY;
 /// Samples older than this are dropped; between the two, one per site and day is kept.
 const KEEP_FOR: i64 = 180 * DAY;
 
-/// Opens (creating if missing) `<data_dir>/resources.db` and its `write_site_samples` table.
+/// Opens (creating if missing) `<data_dir>/resources.db` and its tables.
 /// The data directory itself must already exist.
 pub async fn open(data_dir: &Path) -> sqlx::Result<SqlitePool> {
     let options = SqliteConnectOptions::new()
@@ -31,6 +32,16 @@ pub async fn open(data_dir: &Path) -> sqlx::Result<SqlitePool> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS write_site_samples (site_id INTEGER, at INTEGER, \
          bytes INTEGER, files INTEGER, PRIMARY KEY (site_id, at))",
+    )
+    .execute(&pool)
+    .await?;
+    // `value` is the average of `n` readings; `layer` is the bucket width in seconds. The primary
+    // key is the (series, scope, at) index, without storing those columns a second time.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS resource_samples (at INTEGER NOT NULL, \
+         series TEXT NOT NULL, scope TEXT NOT NULL, layer INTEGER NOT NULL, value REAL NOT NULL, \
+         min_value REAL NOT NULL, max_value REAL NOT NULL, n INTEGER NOT NULL, \
+         PRIMARY KEY (series, scope, at, layer)) WITHOUT ROWID",
     )
     .execute(&pool)
     .await?;

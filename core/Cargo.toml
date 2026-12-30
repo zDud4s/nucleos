@@ -129,6 +129,16 @@ windows-sys = { version = "0.61.2", features = [
     # gigabytes proving it won't. A feature on a crate already here, not a new tree.
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    # `resources::probe` (resource manager F1): `GetPerformanceInfo` (commit charge/limit),
+    # `GetSystemPowerStatus` (battery), `GetDiskFreeSpaceExW` and `IOCTL_DISK_PERFORMANCE` (disk
+    # space and I/O per volume), `GetIfTable2` (network counters).
+    "Win32_System_ProcessStatus",
+    "Win32_System_Power",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Ioctl",
+    "Win32_System_IO",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
 ] }
 
 # `process_tree.rs` only, for `killpg(2)`: signalling a process group without a `kill` program whose

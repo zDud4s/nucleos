@@ -110,6 +110,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "GET",
+        path: "/resources/series",
+        purpose: "`GET /resources/series?series=&from=&to=&res=` (plus an optional `scope`).",
+        body: Body::None,
+        handler: "get_series",
+    },
+    RouteEntry {
+        method: "GET",
         path: "/resources/sites",
         purpose: "List sites.",
         body: Body::None,
@@ -128,6 +135,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Get site.",
         body: Body::None,
         handler: "get_site",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/resources/status",
+        purpose: "`GET /resources/status`: latest values, each probe's health and the sampler's own cost.",
+        body: Body::None,
+        handler: "get_status",
     },
     RouteEntry {
         method: "GET",

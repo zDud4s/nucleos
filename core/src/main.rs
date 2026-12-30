@@ -1149,6 +1149,13 @@ async fn daemon_main() -> std::process::ExitCode {
             resources::service::dev_home(),
             resources::config::ResourceConfig::from_env(),
         ));
+        // Telemetry has its own flag: it samples whether or not the ledger or the manager is on.
+        tokio::spawn(resources::sampler::run(
+            state.pool.clone(),
+            data_dir.clone(),
+            resources::service::dev_home(),
+            resources::config::ResourceConfig::from_env(),
+        ));
     }
     // Every session in a rostered project gets the `verify` box, the main checkout's and a
     // worktree added by hand included, unless the owner switched it off.

@@ -1,4 +1,4 @@
-//! Resource manager settings: spec defaults, environment overrides and the F0 flags.
+//! Resource manager settings: spec defaults, environment overrides and the F0 and F1 flags.
 
 use std::time::Duration;
 
@@ -6,11 +6,13 @@ const GIB: u64 = 1 << 30;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ResourceConfig {
-    /// Governs distribution and pressure actions only; it gates none of the three F0 flags below.
+    /// Governs distribution and pressure actions only; it gates none of the flags below.
     pub enabled: bool,
     pub ledger: bool,
     pub retention: bool,
     pub caches_relocate: bool,
+    /// Probes, time series and their routes (F1); independent of `enabled` and `ledger`.
+    pub telemetry: bool,
     pub run_floor_gb: u64,
     pub floor_gb: u64,
     pub reclaim_min_age: Duration,
@@ -27,6 +29,7 @@ impl ResourceConfig {
             ledger: true,
             retention: true,
             caches_relocate: true,
+            telemetry: true,
             run_floor_gb: 5,
             floor_gb: 15,
             reclaim_min_age: Duration::from_secs(10 * 60),
@@ -55,6 +58,7 @@ impl ResourceConfig {
         cfg.ledger = on("NUCLEOS_RESOURCES_LEDGER");
         cfg.retention = on("NUCLEOS_RESOURCES_RETENTION");
         cfg.caches_relocate = on("NUCLEOS_RESOURCES_CACHES_RELOCATE");
+        cfg.telemetry = on("NUCLEOS_RESOURCES_TELEMETRY");
         cfg
     }
 
@@ -68,6 +72,10 @@ impl ResourceConfig {
 
     pub fn relocate_on(&self) -> bool {
         self.caches_relocate
+    }
+
+    pub fn telemetry_on(&self) -> bool {
+        self.telemetry
     }
 
     /// Free bytes a volume must keep before a run starts; zero means no floor.
@@ -99,6 +107,24 @@ mod tests {
             enabled: false,
             ..ResourceConfig::defaults()
         };
+        assert!(cfg.ledger_on() && cfg.retention_on() && cfg.relocate_on());
+    }
+
+    #[test]
+    fn telemetry_is_on_by_default_and_needs_neither_enabled_nor_ledger() {
+        assert!(ResourceConfig::defaults().telemetry_on());
+        let cfg = ResourceConfig::from_lookup(|name| {
+            (name == "NUCLEOS_RESOURCES_LEDGER").then(|| "0".to_string())
+        });
+        assert!(!cfg.enabled && !cfg.ledger_on() && cfg.telemetry_on());
+    }
+
+    #[test]
+    fn env_zero_turns_only_telemetry_off() {
+        let cfg = ResourceConfig::from_lookup(|name| {
+            (name == "NUCLEOS_RESOURCES_TELEMETRY").then(|| "0".to_string())
+        });
+        assert!(!cfg.telemetry_on());
         assert!(cfg.ledger_on() && cfg.retention_on() && cfg.relocate_on());
     }
 

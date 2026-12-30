@@ -1000,13 +1000,20 @@ the contract, not a snapshot.
 | `resolver/refusal_store.rs` | The (request, head) pairs the resolver refused, kept in `backoff_store` (kind `resolver`, key `<request_id>/<head>`) so a restart does not forget them. |
 | `resolver/skips.rs` | Rows the resolver loop sets aside for an hour (in memory) so a head refused without spending an attempt does not hide younger escalated merges: `refuse_row` skips and tells the owner once, `active` feeds `next_conflict_except`. `Busy` is per project; `NoRoomOnDisk` and `AccountLimit` end the pass. |
 | `resources/caches.rs` | Relocation of tool caches into managed directories through the child environment (`RELOCATED_KEYS`, `relocation_env`, per-project opt-out). |
-| `resources/config.rs` | `ResourceConfig`: spec defaults, environment overrides and the ledger, retention and relocation flags, which `enabled` does not gate. |
+| `resources/config.rs` | `ResourceConfig`: spec defaults, environment overrides and the ledger, retention, relocation and telemetry flags, which `enabled` does not gate. |
 | `resources/http.rs` | Request handling behind the `/resources` routes. |
 | `resources/kinds.rs` | Shared vocabulary of the resource manager: `SiteKind` with its default retention and cap, `Retention`, `Owner`, `Creator`, `SiteState`, `SiteSpec`. |
 | `resources/ledger.rs` | The write-site ledger in `nucleos.db`: `SiteRow`, `SiteFilter` and the queries over them. |
-| `resources/mod.rs` | Parent of `resources/`: the resource manager's ledger, retention and reclaim (functions over `&SqlitePool`, not part of `AppState`). |
+| `resources/mod.rs` | Parent of `resources/`: the resource manager's ledger, retention, reclaim, probes and telemetry (not part of `AppState`). |
 | `resources/owners.rs` | Looks up whether a site's owner is still alive. |
 | `resources/pool_config.rs` | The pool limits the daemon writes for `scripts/heavy.py` to enforce. |
+| `resources/probe/cpu.rs` | Probe of the machine-wide CPU load. |
+| `resources/probe/disk.rs` | Probe of free space per volume and of disk I/O. |
+| `resources/probe/fake.rs` | `FakeProbe`, the scriptable `Probe` for tests. |
+| `resources/probe/mem.rs` | Probe of free RAM and commit charge and limit. |
+| `resources/probe/mod.rs` | The `Probe` trait, `Sample`, `SeriesId`, the series names, `ProbeClass` and `system_probes`; parent of `probe/`. |
+| `resources/probe/net.rs` | Probe of aggregate network throughput. |
+| `resources/probe/power.rs` | Probe of the battery. |
 | `resources/prune.rs` | Prunes the contents of system sites: logs, backups, staged binaries and scratch. |
 | `resources/reclaim.rs` | The reclaim loop by retention; parent of `reclaim/`. |
 | `resources/reclaim/caps.rs` | The one cap table: `CapTable`, `cap_table`, `enforce_caps`, `CapAction`. |
@@ -1015,10 +1022,12 @@ the contract, not a snapshot.
 | `resources/reclaim/rules.rs` | The safety checks a site must pass before it may be reclaimed. |
 | `resources/reconcile.rs` | Compares the managed roots on disk with the ledger. |
 | `resources/retention.rs` | Decides when each site becomes due, from its policy and its owner's state. |
+| `resources/sampler.rs` | The task that reads the probes at their class cadence and feeds the telemetry store. |
 | `resources/samples_db.rs` | The separate `resources.db` that holds size samples; losing it loses no ledger state. |
 | `resources/service.rs` | The daemon task that runs the resource manager's periodic passes. |
 | `resources/sites.rs` | The one point through which persistent directories are created and registered (`ensure_dir`, `register_path`, the pending queue and its `flush`). |
 | `resources/sizer.rs` | Measures how much each write site occupies. |
+| `resources/telemetry.rs` | The telemetry store: the in-memory ring of samples and its downsampled, capped persistence. |
 | `restart_cli.rs` | `nucleos-core --restart [--force] [--timeout-secs N]`: calls `POST /system/restart`, follows `GET /system/update-readiness` and exits 0 (restart under way), 4 (limit passed, `waiting_on` on stderr), 1 (no daemon) or 2 (usage). `requester_run` comes from `NUCLEOS_RUN_ID`. |
 | `retention.rs` | Age-based retention in small batches through `storage::retry_write` for settled `vcs_requests`, devtime findings/feedback, `task_claim_events`, resolved `tree_transitions` and `verify_runs.output_tail`. The windows are constants. |
 | `role_policy.rs` | The role policy table: `Role` (root, orchestrator, leaf, reviewer), `policy(role)` with the conductor fence, node fence, git queue and open-children flags, and `resolve`, which takes the role from the `work_nodes` row. A call with no usable `agent_id` gets the most restricted role. |

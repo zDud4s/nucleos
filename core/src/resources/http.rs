@@ -6,19 +6,22 @@
 //! registering a row is harmless even while the manager is switched off.
 
 use std::path::{Component, Path as FsPath, PathBuf};
+use std::sync::Arc;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::resources::kinds::{Creator, Owner, OwnerKind, Retention, SiteKind, SiteSpec};
 use crate::resources::ledger::{self, SiteFilter};
 use crate::resources::reconcile;
+use crate::resources::sampler::{self, Sampler};
+use crate::resources::telemetry::{Resolution, SeriesQuery};
 use crate::state::AppState;
 
 /// The listing size when the query names none, and the most it may ask for.
@@ -29,6 +32,78 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/resources/sites", get(list_sites).post(post_site))
         .route("/resources/sites/{id}", get(get_site))
+        .route("/resources/status", get(get_status))
+        .route("/resources/series", get(get_series))
+}
+
+/// The sampler a request reads: the one layered on the router, else the process's own.
+fn telemetry_of(layered: Option<Extension<Arc<Sampler>>>) -> Option<Arc<Sampler>> {
+    layered.map(|Extension(s)| s).or_else(sampler::current)
+}
+
+/// `GET /resources/status`: latest values, each probe's health and the sampler's own cost.
+async fn get_status(layered: Option<Extension<Arc<Sampler>>>) -> Response {
+    let body = match telemetry_of(layered) {
+        Some(sampler) => sampler.status(),
+        None => json!({ "telemetry": "off", "values": [], "probes": [], "overhead": null }),
+    };
+    Json(body).into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SeriesParams {
+    series: Option<String>,
+    scope: Option<String>,
+    from: Option<i64>,
+    to: Option<i64>,
+    res: Option<String>,
+}
+
+/// `GET /resources/series?series=&from=&to=&res=` (plus an optional `scope`).
+async fn get_series(
+    layered: Option<Extension<Arc<Sampler>>>,
+    params: Result<Query<SeriesParams>, QueryRejection>,
+) -> Response {
+    let Some(sampler) = telemetry_of(layered) else {
+        return Json(json!({ "telemetry": "off", "points": [], "truncated": false }))
+            .into_response();
+    };
+    let params = match params {
+        Ok(Query(params)) => params,
+        Err(rejection) => return bad_request(rejection.body_text()),
+    };
+    let Some(series) = params.series.filter(|s| !s.is_empty()) else {
+        return bad_request("`series` is required");
+    };
+    let resolution = match params.res.map(|res| {
+        serde_json::from_value::<Resolution>(Value::String(res.clone())).map_err(|_| res)
+    }) {
+        None => None,
+        Some(Ok(resolution)) => Some(resolution),
+        Some(Err(res)) => return bad_request(format!("unknown res `{res}`: ring, m1, m15 or d1")),
+    };
+    let query = SeriesQuery {
+        series,
+        scope: params.scope,
+        from: params.from,
+        to: params.to,
+        resolution,
+    };
+    match sampler.series(&query, chrono::Utc::now().timestamp()).await {
+        Ok(Some(result)) => {
+            let mut body = json!(result);
+            body["telemetry"] = json!("on");
+            Json(body).into_response()
+        }
+        Ok(None) => Json(json!({
+            "telemetry": "on",
+            "points": [],
+            "truncated": false,
+            "reason": "resources.db is not open",
+        }))
+        .into_response(),
+        Err(err) => internal(err),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -478,5 +553,78 @@ mod tests {
         assert!(path_rejection(&roots, &base.join("dev-home").join("scratch")).is_none());
         // A sibling sharing a name prefix is not inside the root.
         assert!(path_rejection(&roots, &base.join("dev-home-2").join("x")).is_some());
+    }
+
+    async fn get_with_sampler(
+        state: &AppState,
+        sampler: Arc<Sampler>,
+        uri: &str,
+    ) -> (StatusCode, Value) {
+        let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let response = routes()
+            .layer(Extension(sampler))
+            .with_state(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn telemetry_routes_answer_and_say_so_when_telemetry_is_off() {
+        let state = test_state().await;
+        let (status, body) = get(&state, "/resources/status").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["telemetry"], "off");
+        assert_eq!(body["probes"], json!([]));
+        let (status, body) = get(&state, "/resources/series?series=cpu_pct").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["telemetry"], "off");
+        assert_eq!(body["points"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn status_and_series_answer_from_the_sampler() {
+        let state = test_state().await;
+        let dir = tempfile::tempdir().unwrap();
+        let sampler = Arc::new(Sampler::new(&[]));
+        sampler.attach_db(
+            crate::resources::samples_db::open(dir.path())
+                .await
+                .unwrap(),
+        );
+
+        let (status, body) = get_with_sampler(&state, sampler.clone(), "/resources/status").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["telemetry"], "on");
+        assert_eq!(body["overhead"]["cpu_limit_pct"], sampler::CPU_LIMIT_PCT);
+        for later in ["budget", "grants", "queue", "ladder"] {
+            assert!(
+                body.get(later).is_none(),
+                "{later} belongs to a later phase"
+            );
+        }
+
+        let uri = "/resources/series?series=cpu_pct&from=0&to=100&res=m1";
+        let (status, body) = get_with_sampler(&state, sampler.clone(), uri).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["resolution"], "m1");
+        assert_eq!(body["points"], json!([]));
+
+        for uri in [
+            "/resources/series",
+            "/resources/series?series=cpu_pct&res=hourly",
+            "/resources/series?series=cpu_pct&from=yesterday",
+        ] {
+            let (status, _) = get_with_sampler(&state, sampler.clone(), uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        }
     }
 }
