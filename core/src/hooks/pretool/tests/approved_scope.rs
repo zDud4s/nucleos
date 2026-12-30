@@ -61,6 +61,53 @@ async fn an_approved_path_in_scope_is_allowed() {
 }
 
 #[tokio::test]
+async fn a_resolver_run_edits_what_was_approved_for_its_governed_conflict() {
+    let state = test_state().await;
+    // The conflict's approval ticket: held by somebody else, bound only through the ask.
+    let ticket = seed_ticket(&state, "somebody-else").await;
+    let resolver = seed_run(&state, "worktree", None).await;
+    make_resolver(&state, resolver).await;
+    // The gate reads the merge it resolves, so the stored request must be a parseable one.
+    let branch = |name| crate::execution::vcs::Branch::new(name).unwrap();
+    let merge = crate::execution::vcs::Op::Merge {
+        source: branch("feature/docs"),
+        target: branch("master"),
+    };
+    sqlx::query("UPDATE vcs_requests SET args = ? WHERE resolution_run_id = ?")
+        .bind(serde_json::to_string(&merge).unwrap())
+        .bind(resolver)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    approve(&state, ticket, &["nucleos.tests.yaml"]).await;
+    let write = || skill_write("nucleos.tests.yaml");
+
+    let decision = decide(&state, resolver, "Write", write()).await;
+    assert_eq!(decision.decision, "deny", "got {:?}", decision.reason);
+    assert!(
+        decision
+            .reason
+            .contains(node_context::RESOLVER_RUN_CANNOT_WAIT_FOR_APPROVAL),
+        "got {:?}",
+        decision.reason
+    );
+
+    sqlx::query(
+        "INSERT INTO vcs_governed_asks (request_id, ticket_id, paths, created_at)
+         SELECT id, ?, '[\"nucleos.tests.yaml\"]', created_at
+           FROM vcs_requests WHERE resolution_run_id = ?",
+    )
+    .bind(ticket)
+    .bind(resolver)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let decision = decide(&state, resolver, "Write", write()).await;
+    assert_eq!(decision.decision, "allow", "got {:?}", decision.reason);
+}
+
+#[tokio::test]
 async fn a_refusal_names_the_condition_that_failed() {
     let state = test_state().await;
     let (run_id, ticket) = tree_run(&state, &[".claude/**", "nucleos.tests.yaml"]).await;

@@ -25,6 +25,7 @@ use super::retry::{
 use super::store::TreeJob;
 use super::ticket_end::landed_target;
 use crate::execution::concurrency;
+use crate::resolver::governance::Standing;
 use crate::state::AppState;
 
 /// The key of `Manifest.extra` naming the landing request the grace stamp belongs to.
@@ -224,6 +225,21 @@ pub(super) async fn on_overdue(
     if super::land_resolver::resolver_owns(pool, request).await {
         tracing::debug!(job = %job.id, request, "the conflict resolver still owns the landing's conflict; waiting");
         return Ok(());
+    }
+    // Governed files wait for the owner's approval: no resolver can start before it, so no land
+    // attempt is spent and the question says how to grant it (a repeat park is a no-op).
+    match crate::resolver::governance::standing(pool, request).await {
+        Standing::NeedsApproval(how) => {
+            parks.push((
+                job.root_node_id.clone(),
+                format!(
+                    "The landing conflicts in {how}. The conflict resolver takes it again once every path is approved."
+                ),
+            ));
+            return Ok(());
+        }
+        Standing::Resumable => return Ok(()),
+        Standing::Unasked => {}
     }
     // A budget that could not be read claims nothing and spends no land attempt: the resolve run
     // below could be neither paid for nor refused, so the next tick decides.
@@ -526,6 +542,44 @@ mod tests {
         let stored = fx.job(JOB).await;
         assert!(!stored.manifest.extra.contains_key(LAND_ESCALATED_SINCE));
         assert!(!stored.manifest.extra.contains_key(LAND_ESCALATED_ID));
+    }
+
+    #[tokio::test]
+    async fn a_governed_conflict_parks_with_the_approval_it_needs() {
+        const JOB: &str = "lc-governed";
+        let fx = Fixture::new().await;
+        let gate = FakeGate::answering(vec![]);
+        let root = root_node_of(JOB);
+        let id = escalated(&fx, JOB, &gate).await;
+        // What the resolver loop leaves behind for a conflict in a governed file.
+        sqlx::query("UPDATE vcs_requests SET resolution_attempts = 3 WHERE id = ?")
+            .bind(id)
+            .execute(&fx.state.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO vcs_governed_asks (request_id, ticket_id, paths, created_at)
+             VALUES (?, 41, '[\"nucleos.tests.yaml\"]', '2026-12-29T00:00:00Z')",
+        )
+        .bind(id)
+        .execute(&fx.state.pool)
+        .await
+        .unwrap();
+        age_the_grace(&fx, JOB, id).await;
+
+        for _ in 0..3 {
+            fx.tick(JOB, &gate).await;
+        }
+
+        let questions = fx.open_questions(JOB, &root).await;
+        assert_eq!(questions.len(), 1, "{questions:?}");
+        assert!(
+            questions[0].contains("governed files nucleos.tests.yaml need owner approval")
+                && questions[0].contains("/tasks/41/approve-paths"),
+            "{questions:?}"
+        );
+        assert!(!questions[0].contains("no resolver started"));
+        assert_eq!(land_attempts(&fx, JOB).await.unwrap_or(0), 0);
     }
 
     #[tokio::test]

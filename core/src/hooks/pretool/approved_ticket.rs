@@ -330,6 +330,8 @@ async fn bound_tickets(
     }
 
     let recorded = tree_binding::tickets_of(pool, &own_trees).await?;
+    // The approval ticket of a governed conflict is bound to the run that resolves it.
+    let asked = crate::resolver::governance::tickets_of_run(pool, run_id, project_id).await?;
     let live = store::list_live(pool, project_id, chrono::Utc::now()).await?;
     let mut bound = Vec::new();
     for row in live {
@@ -338,6 +340,7 @@ async fn bound_tickets(
         }
         let is_bound = named.contains(&row.id)
             || recorded.contains(&row.id)
+            || asked.contains(&row.id)
             || row.holder().is_some_and(|holder| {
                 holders
                     .iter()

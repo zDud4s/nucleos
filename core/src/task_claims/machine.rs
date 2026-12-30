@@ -374,6 +374,69 @@ pub async fn open_landing_conflict(
     Ok(true)
 }
 
+/// The ticket that carries the owner's approval request for a conflict in governed files: the
+/// ticket the conflict already has, else a new `conflict:` one. `describe` words the request for
+/// that ticket's id. Never routed to a tree: the resolver takes the conflict once the paths are
+/// approved. `None` when the branches make no key.
+#[allow(clippy::too_many_arguments)]
+pub async fn open_governed_ask(
+    pool: &SqlitePool,
+    project_id: &str,
+    source: &str,
+    target: &str,
+    request_id: i64,
+    paths: &[String],
+    describe: impl FnOnce(i64) -> String + Send,
+    now: DateTime<Utc>,
+) -> sqlx::Result<Option<i64>> {
+    let Some(key) = conflict_key(source, target) else {
+        return Ok(None);
+    };
+    let detail = json!({ "governed_approval": { "request_id": request_id, "paths": paths } });
+    let report = |key, title, detail, text: String| async move {
+        let new = NewTask {
+            key,
+            kind: TaskKind::Incident,
+            title,
+            detail,
+            guard_paths: Vec::new(),
+            hint_paths: Vec::new(),
+        };
+        store::report(
+            pool,
+            project_id,
+            new,
+            &Reporter::Daemon("daemon"),
+            &text,
+            &[],
+            false,
+            None,
+            now,
+        )
+        .await
+    };
+    let mut parent = landing_parent(pool, project_id, source, target, now).await?;
+    if parent.is_none() {
+        parent = live_branch_owner(pool, project_id, source, target, now).await?;
+    }
+    let ticket = match parent {
+        Some(row) => row,
+        None => {
+            let title =
+                format!("merge {source} into {target} conflicts in files that need approval");
+            report(key, title.clone(), detail.clone(), title)
+                .await?
+                .task
+        }
+    };
+    let id = ticket.id;
+    let text = format!("{} (request {request_id})", describe(id));
+    if !report_exists(pool, id, &text).await? {
+        report(ticket.key, ticket.title, detail, text).await?;
+    }
+    Ok(Some(id))
+}
+
 /// The live ticket that owns `source` or `target` as its `fix/ticket-N` branch, if any.
 async fn live_branch_owner(
     pool: &SqlitePool,

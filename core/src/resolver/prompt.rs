@@ -33,6 +33,8 @@ pub(super) struct Facts {
     pub merge_base: Option<String>,
     pub source_tip: Option<String>,
     pub target_tip: Option<String>,
+    /// The governance files the owner approved for this resolution.
+    pub approved: Vec<String>,
 }
 
 /// Asks the project's repository for the facts. The merge is simulated with `git merge-tree`,
@@ -64,6 +66,7 @@ pub(super) async fn gather(project_root: &str, source: &str, target: &str) -> Fa
         merge_base: first_line(merge_base),
         source_tip: first_line(source_tip),
         target_tip: first_line(target_tip),
+        approved: Vec::new(),
     }
 }
 
@@ -129,16 +132,25 @@ pub(super) fn resolution_prompt(
             .map(|file| format!("  - {file}\n"))
             .collect::<String>()
     };
-    let governed = super::governance::governed(&facts.conflicted);
-    let governed = if governed.is_empty() {
-        String::new()
-    } else {
-        format!(
+    let (approved, refused): (Vec<String>, Vec<String>) =
+        super::governance::governed(&facts.conflicted)
+            .into_iter()
+            .partition(|file| super::governance::is_approved(file, &facts.approved));
+    let mut governed = String::new();
+    if !refused.is_empty() {
+        governed.push_str(&format!(
             "Governance files you CANNOT edit (a hook refuses every edit to them in this tree): \
              {}. Do not try; leave them conflicted and say so.\n\n",
-            governed.join(", ")
-        )
-    };
+            refused.join(", ")
+        ));
+    }
+    if !approved.is_empty() {
+        governed.push_str(&format!(
+            "Governance files the owner approved for this resolution: {}. Resolve them like any \
+             other conflicted file, with the Edit or Write tool.\n\n",
+            approved.join(", ")
+        ));
+    }
     let base = facts
         .merge_base
         .clone()
@@ -346,6 +358,7 @@ mod tests {
             merge_base: Some("aaaa1111".into()),
             source_tip: Some("bbbb2222".into()),
             target_tip: Some("cccc3333".into()),
+            approved: Vec::new(),
         }
     }
 

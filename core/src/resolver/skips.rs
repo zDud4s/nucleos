@@ -56,6 +56,13 @@ pub(super) fn active() -> Vec<i64> {
     })
 }
 
+/// Takes `id` back before its time is up, once what refused it is gone.
+pub(super) fn clear(id: i64) {
+    with_skipped(|skipped| {
+        skipped.remove(&id);
+    });
+}
+
 /// Sets `id` aside until `until`; true when it was not already set aside.
 fn skip_until(id: i64, until: Instant) -> bool {
     with_skipped(|map| {
