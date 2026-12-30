@@ -303,7 +303,11 @@ async fn relaunch_after(
     run: &str,
 ) -> Result<bool, String> {
     let key = format!("{BLOCKED_KEY_PREFIX}{run}");
-    match crate::tree_job::open::relaunch_node(state, node, run, &key, Some(BLOCKED_SUFFIX)).await {
+    let suffix = crate::tree_job::prompt_builder::suffix(
+        crate::tree_job::prompt_builder::LaunchKind::Relaunch,
+        BLOCKED_SUFFIX.to_owned(),
+    );
+    match crate::tree_job::open::relaunch_node(state, node, run, &key, Some(&suffix)).await {
         Ok(_) => {}
         // The exec cap refused: nothing started, so the relaunch stays due for a later sweep.
         Err(error) if crate::tree_job::rescue::is_exec_refusal(&error) => return Ok(true),

@@ -25,6 +25,7 @@ use chrono::{Duration, SecondsFormat, Utc};
 use sqlx::SqlitePool;
 
 use super::decisions::{self, Decision, DecisionError};
+use super::prompt_builder::{Body, LaunchKind, PromptCtx, Role, build_node_prompt};
 use super::store;
 use crate::state::AppState;
 
@@ -422,7 +423,7 @@ pub(super) const RUN_FAILED: &str = "failed";
 /// An answer is appended to a prompt: keep it a directive, not an essay.
 const MAX_ANSWER_CHARS: usize = 4000;
 /// The standing mandate every decision run carries.
-const MANDATE: &str = "develop this spec until it is done";
+pub(super) const MANDATE: &str = "develop this spec until it is done";
 
 /// The kind of a question (`decisions` has no kind column): the tag its call site gave it, else
 /// the wording of its HEADER (never the appended handoff). Anything not recognised as owner-only is
@@ -444,22 +445,19 @@ pub(super) fn decision_prompt(
     spec_path: Option<&str>,
     context: &str,
 ) -> String {
-    let spec = super::autonomy_rules::spec_line(spec_path);
-    let question = super::decision_kind::strip_tag(question);
-    let preamble = super::node_run::HEADLESS_PREAMBLE;
-    format!(
-        "{preamble}\n\nYou are the orchestrator of a NucleOS tree, deciding for the owner. \
-         Standing mandate: {MANDATE}.\n\nTree goal: {goal}\n{spec}\nNode: {node_id}\nBranch state: {branch_state}\n\n\
-         {context}Question the tree is stuck on:\n{question}\n\n\
-         Answer from the spec and repo state. Do not edit anything. Reply with the answer only: a \
-         short, concrete instruction for the node, no preamble. Only reply OWNER (the single word, \
-         then one line saying why) if the answer would change the spec's scope, needs an \
-         irreversible outward action, or edits a governance file (nucleos.tests.yaml, \
-         scripts/gates.sh, core/Cargo.toml, a bundle skill). A prerequisite that lives on a sibling \
-         branch that has not landed is not the owner's: tell the node to wait for that branch, not \
-         to reimplement it. Tests red outside the node's diff are pre-existing: tell it to \
-         continue."
-    )
+    build_node_prompt(PromptCtx::new(
+        Role::Decider,
+        LaunchKind::Escalation,
+        Body::Decision {
+            goal,
+            node_id,
+            branch_state,
+            question,
+            spec_path,
+            context,
+        },
+    ))
+    .text
 }
 
 /// The answer text of a finished run, bounded; `None` when it said nothing usable.

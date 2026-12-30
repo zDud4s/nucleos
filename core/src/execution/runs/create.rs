@@ -58,7 +58,8 @@ pub async fn create_run_inner(
     mode: &str,
     steerable: bool,
 ) -> Result<i64, CreateRunError> {
-    create_run_inner_with_mcp_box(state, prompt, project_id, cwd, mode, steerable, false).await
+    create_run_inner_with_mcp_box(state, prompt, project_id, cwd, mode, steerable, false, None)
+        .await
 }
 
 /// Starts a run with a transient worktree MCP box rooted at the directory the CLI will enter. This
@@ -71,10 +72,22 @@ pub async fn create_run_with_worktree_box(
     cwd: Option<String>,
     mode: &str,
     steerable: bool,
+    harness: HarnessRecord,
 ) -> Result<i64, CreateRunError> {
-    create_run_inner_with_mcp_box(state, prompt, project_id, cwd, mode, steerable, true).await
+    create_run_inner_with_mcp_box(
+        state,
+        prompt,
+        project_id,
+        cwd,
+        mode,
+        steerable,
+        true,
+        Some(harness),
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn create_run_inner_with_mcp_box(
     state: &AppState,
     prompt: String,
@@ -83,6 +96,7 @@ async fn create_run_inner_with_mcp_box(
     mode: &str,
     steerable: bool,
     worktree_mcp_box: bool,
+    harness: Option<HarnessRecord>,
 ) -> Result<i64, CreateRunError> {
     create_run_with_policy(
         state,
@@ -103,6 +117,7 @@ async fn create_run_inner_with_mcp_box(
             phase: None,
             briefing: true,
             builtin_tools: Vec::new(),
+            harness,
         },
         None,
         worktree_mcp_box,
@@ -247,13 +262,24 @@ pub async fn create_tree_node_run_resuming(
     schema_diet: Vec<String>,
     root_id: Option<String>,
     leaf: bool,
+    harness: HarnessRecord,
 ) -> Result<i64, CreateRunError> {
     let mut run = NewRun::provisioned(prompt, project_id, project_root, Provisioning::Tree(tree));
     run.resume_session_id = resume_session_id;
     run.schema_diet = schema_diet;
     run.tree_root_id = root_id;
     run.tree_leaf = leaf;
+    run.harness = Some(harness);
     create_run_with_policy(state, run, None, true).await
+}
+
+/// The harness a run is launched with, as its row keeps it (`runs.harness_profile` and
+/// `runs.harness_version`). Derived from the built prompt, never written by hand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessRecord {
+    /// JSON: `{"version": n, "blocks": [...]}`, the blocks in the order the prompt carries them.
+    pub profile: String,
+    pub version: i64,
 }
 
 /// Everything a new run IS, apart from the daemon it is created in.
@@ -290,6 +316,8 @@ pub(super) struct NewRun<'a> {
     /// Built-in tools granted to the run beyond its box's base set, recorded as its loadout when no
     /// node or item loadout exists.
     pub(super) builtin_tools: Vec<String>,
+    /// The harness a tree node run is launched with; `None` for every other run.
+    pub(super) harness: Option<HarnessRecord>,
 }
 
 impl NewRun<'static> {
@@ -324,6 +352,7 @@ impl NewRun<'static> {
             phase: None,
             briefing: true,
             builtin_tools: Vec::new(),
+            harness: None,
         }
     }
 }
@@ -367,6 +396,7 @@ pub async fn create_no_tools_run(
             phase: None,
             briefing,
             builtin_tools: Vec::new(),
+            harness: None,
         },
         Some(crate::execution::runner::ToolPolicy::None),
         false,
@@ -410,6 +440,7 @@ pub async fn create_run_routed(
             phase: None,
             briefing: false,
             builtin_tools,
+            harness: None,
         },
         Some(tool_policy),
         false,
@@ -453,6 +484,7 @@ async fn create_run_with_policy(
         phase,
         briefing: with_briefing,
         builtin_tools,
+        harness,
     } = run;
     // The route a provisioned run carries wins over the one a standalone request asked for.
     let launch = provisioning
@@ -550,7 +582,8 @@ async fn create_run_with_policy(
     // modes the judge serves, `judge_resolve` for worktree runs only; every other run reads `off`.
     let inserted = sqlx::query(
         "INSERT INTO runs (project_id, cwd, prompt, status, mode, session_id, steerable,
-                           permission_mode, account_choice, phase, judge, judge_resolve, created_at)
+                           permission_mode, account_choice, phase, judge, judge_resolve, created_at,
+                           harness_profile, harness_version)
          VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?,
                  CASE WHEN ? IN ('shadow', 'worktree')
                       THEN COALESCE((SELECT judge FROM autopilot_state WHERE project_id = ?), 'off')
@@ -558,7 +591,7 @@ async fn create_run_with_policy(
                  CASE WHEN ? = 'worktree'
                       THEN COALESCE((SELECT judge_resolve FROM autopilot_state WHERE project_id = ?), 'off')
                       ELSE 'off' END,
-                 ?)",
+                 ?, ?, ?)",
     )
     .bind(&project_id)
     .bind(&cwd)
@@ -574,6 +607,8 @@ async fn create_run_with_policy(
     .bind(mode)
     .bind(&project_id)
     .bind(&now)
+    .bind(harness.as_ref().map(|harness| harness.profile.as_str()))
+    .bind(harness.as_ref().map(|harness| harness.version))
     .execute(&state.pool)
     .await;
     let id = match inserted {

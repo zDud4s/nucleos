@@ -303,7 +303,12 @@ async fn wrap_node(
             }) {
                 return Ok(false);
             }
-            let suffix = handoff.as_deref().map(|path| with_handoff("", path));
+            let suffix = handoff.as_deref().map(|path| {
+                super::prompt_builder::suffix(
+                    super::prompt_builder::LaunchKind::Wrap,
+                    with_handoff("", path),
+                )
+            });
             relaunch_or_stop(state, limits, &job.id, node_id, &run_id, &WRAPPED, suffix).await
         }
         (false, Some(_)) => Ok(false),

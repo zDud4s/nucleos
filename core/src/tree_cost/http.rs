@@ -18,6 +18,7 @@ struct BudgetRequest {
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/trees/{id}/cost", get(get_cost))
+        .route("/trees/{id}/leaf-costs", get(get_leaf_costs))
         .route("/trees/{id}/budget", put(put_budget))
         .route("/cost/cache-report", get(get_cache_report))
         .route(
@@ -82,6 +83,21 @@ async fn get_cost(
             "hard_crossed": spend.hard_crossed,
         },
     })))
+}
+
+/// Each leaf of the tree with its attempts and their sums, by model (`tree_cost::leaf`).
+async fn get_leaf_costs(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, StatusCode> {
+    let id = resolve_root_id(&state.pool, &id).await?;
+    let leaves = crate::tree_cost::leaf::leaf_costs(&state.pool, &id)
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "could not read leaf costs");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    Ok(Json(json!({ "root_id": id, "leaves": leaves })))
 }
 
 async fn put_budget(

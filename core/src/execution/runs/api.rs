@@ -749,6 +749,7 @@ pub async fn create_run(
                 phase: req.phase.clone(),
                 briefing: true,
                 builtin_tools: Vec::new(),
+                harness: None,
             },
         )
         .await

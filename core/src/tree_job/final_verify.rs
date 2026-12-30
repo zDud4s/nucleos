@@ -292,15 +292,21 @@ pub(super) fn land_backing_off(job: &TreeJob) -> bool {
 
 /// The prompt suffix of the diagnose run of a final verify that never gave a verdict.
 fn unmeasured_suffix(failing: &str) -> String {
-    format!(
-        "\n\nThe final verify of the integrated tip of this tree could not be measured, several times in a row, so nothing was published. Last reason:\n{failing}\n\nFind out why the project's gate cannot measure the tip the tree would land (the feature branch with every merged branch on it), fix what is in your reach, commit, and finish the node again. This is the one automatic run before the owner is asked."
+    super::prompt_builder::suffix(
+        super::prompt_builder::LaunchKind::FinalFix,
+        format!(
+            "\n\nThe final verify of the integrated tip of this tree could not be measured, several times in a row, so nothing was published. Last reason:\n{failing}\n\nFind out why the project's gate cannot measure the tip the tree would land (the feature branch with every merged branch on it), fix what is in your reach, commit, and finish the node again. This is the one automatic run before the owner is asked."
+        ),
     )
 }
 
 /// The prompt suffix of a fix run of the integrated tip.
 fn fix_suffix(failing: &str) -> String {
-    format!(
-        "\n\nThe final verify of the integrated tip of this tree is red: every branch passed its own gate, but the merged whole does not pass the project's gate, so nothing was published. Failing output:\n{failing}\n\nFix the integrated tip: bring your worktree to the tip the tree would land (the feature branch with every merged branch on it), fix what fails there, commit, and finish the node again. The landing then runs the final verify again."
+    super::prompt_builder::suffix(
+        super::prompt_builder::LaunchKind::FinalFix,
+        format!(
+            "\n\nThe final verify of the integrated tip of this tree is red: every branch passed its own gate, but the merged whole does not pass the project's gate, so nothing was published. Failing output:\n{failing}\n\nFix the integrated tip: bring your worktree to the tip the tree would land (the feature branch with every merged branch on it), fix what fails there, commit, and finish the node again. The landing then runs the final verify again."
+        ),
     )
 }
 

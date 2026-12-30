@@ -13,6 +13,7 @@ use sqlx::SqlitePool;
 use super::decisions::{self, DecisionError};
 use super::engine::branch_node_may_close;
 use super::open::now;
+use super::prompt_builder::{Body, LaunchKind, PromptCtx, Role, build_node_prompt};
 use super::store::{self, TreeJob};
 use crate::execution::concurrency::LIVE_RUN_STATUSES;
 use crate::state::AppState;
@@ -289,7 +290,7 @@ async fn start_again_resuming(
 
 /// What an interrupted node's session is given when it is continued rather than restarted: the
 /// session already holds the node packet and everything done so far.
-const CONTINUE_PROMPT: &str = "The daemon restarted while you were working, which interrupted \
+pub(super) const CONTINUE_PROMPT: &str = "The daemon restarted while you were working, which interrupted \
     your run. Your session is continued as it was: carry on from where you stopped, do not start \
     over, and check the worktree for what you already did.";
 
@@ -309,13 +310,18 @@ fn resumes_interrupted(key: &str) -> bool {
 }
 
 /// What a continued fix, rescue or wrap session is told before the relaunch's own sentence.
-const SESSION_KEPT_PROMPT: &str = "Your session is continued as it was: the node packet and \
+pub(super) const SESSION_KEPT_PROMPT: &str = "Your session is continued as it was: the node packet and \
     everything you did are already in it, so do not start over.";
 
 /// Whether a transcript of `fill` tokens is small enough to continue: strictly below half of the
 /// leaf budget, so the continued session keeps room to finish. The rest restarts cold.
 pub(crate) fn fits_for_resume(fill: i64, leaf_budget: i64) -> bool {
     fill > 0 && fill * 2 < leaf_budget
+}
+
+/// A relaunch prompt composed by the prompt builder: a stored prompt plus what is new to say.
+fn composed(kind: LaunchKind, body: Body<'_>) -> String {
+    build_node_prompt(PromptCtx::new(Role::Unknown, kind, body)).text
 }
 
 /// The session a relaunch under `key` continues, with what it is told; `None` starts it cold.
@@ -342,7 +348,7 @@ async fn resume_for(
             resumable_session(state, launch, dead_run, &["interrupted", "completed"])
                 .await
                 .map(|session| {
-                    let prompt = format!("{SESSION_KEPT_PROMPT}\n\n{}", suffix.trim());
+                    let prompt = composed(LaunchKind::Relaunch, Body::SessionKept { suffix });
                     (session, prompt)
                 })
         }
@@ -645,7 +651,13 @@ pub(super) async fn relaunch_node(
     match found {
         Ok(Some(launch)) => {
             let prompt = match prompt_suffix {
-                Some(suffix) => format!("{}{suffix}", launch.prompt),
+                Some(suffix) => composed(
+                    LaunchKind::Relaunch,
+                    Body::Appended {
+                        stored: &launch.prompt,
+                        suffix,
+                    },
+                ),
                 None => launch.prompt.clone(),
             };
             let resume = resume_for(state, &launch, dead_run, key, prompt_suffix).await;
@@ -745,7 +757,13 @@ pub(super) async fn revive_orphan(
         .map_err(failed)?
         .ok_or_else(|| ReviveError::Failed("no launch was stored to start it from".to_owned()))?;
     let prompt = match owner_prompt.map(str::trim).filter(|text| !text.is_empty()) {
-        Some(text) => format!("{}\n\nThe owner says: {text}", launch.prompt),
+        Some(text) => composed(
+            LaunchKind::Relaunch,
+            Body::OwnerSays {
+                stored: &launch.prompt,
+                text,
+            },
+        ),
         None => launch.prompt.clone(),
     };
     start_again(state, &launch, key, prompt)
@@ -1062,9 +1080,13 @@ pub(super) async fn relaunch_after_answer(
             return None;
         }
     };
-    let prompt = format!(
-        "{}\n\nYou asked the owner: {}\nThe owner answered: {text}",
-        launch.prompt, decision.question
+    let prompt = composed(
+        LaunchKind::DecisionAnswer,
+        Body::Answered {
+            stored: &launch.prompt,
+            question: &decision.question,
+            answer: text,
+        },
     );
     let key = format!("{DECISION_PREFIX}{}", decision.id);
     match start_again(state, &launch, &key, prompt).await {

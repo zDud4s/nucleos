@@ -2,6 +2,7 @@
 
 pub mod budget;
 pub mod http;
+pub mod leaf;
 pub mod ledger;
 pub mod measure;
 pub mod report;

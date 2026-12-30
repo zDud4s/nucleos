@@ -754,6 +754,8 @@ async fn rescue_started(
     if decides_itself {
         suffix.push_str(DECISION_RUN_SUFFIX);
     }
+    let suffix =
+        super::prompt_builder::suffix(super::prompt_builder::LaunchKind::Escalation, suffix);
     match rescue::attempt(state, node, &dead_run, &suffix).await {
         Ok(started) => Ok(started.then_some(dead_run)),
         Err(error) => {

@@ -385,9 +385,12 @@ fn relaunch_suffix(sibling: &str, feature_branch: Option<&str>) -> String {
         }
         None => String::new(),
     };
-    format!(
-        "\n\nThe sibling branch `{sibling}` you waited for has landed. {merge}Then continue the \
-         node from where you stopped; do not close `blocked` on that prerequisite again."
+    super::prompt_builder::suffix(
+        super::prompt_builder::LaunchKind::Relaunch,
+        format!(
+            "\n\nThe sibling branch `{sibling}` you waited for has landed. {merge}Then continue the \
+             node from where you stopped; do not close `blocked` on that prerequisite again."
+        ),
     )
 }
 
@@ -886,10 +889,13 @@ pub(super) async fn release_git(state: &AppState, job_id: &str) -> Result<(), St
             }
             branch.park = None;
             changed = true;
-            let suffix = format!(
-                "\n\n{}; continue with your open items. Do not close `blocked` on that \
-                 prerequisite again.",
-                facts.join("; ")
+            let suffix = super::prompt_builder::suffix(
+                super::prompt_builder::LaunchKind::Relaunch,
+                format!(
+                    "\n\n{}; continue with your open items. Do not close `blocked` on that \
+                     prerequisite again.",
+                    facts.join("; ")
+                ),
             );
             resumed.push((node, tip.chars().take(12).collect(), suffix));
         }

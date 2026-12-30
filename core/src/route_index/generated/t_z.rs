@@ -403,6 +403,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "get_tree_journal",
     },
     RouteEntry {
+        method: "GET",
+        path: "/trees/{id}/leaf-costs",
+        purpose: "Get leaf costs.",
+        body: Body::None,
+        handler: "get_leaf_costs",
+    },
+    RouteEntry {
         method: "POST",
         path: "/trees/{id}/merge-base",
         purpose: "Post merge base.",

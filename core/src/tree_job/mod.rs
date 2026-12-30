@@ -98,6 +98,7 @@ mod pending_rebase;
 mod pending_start;
 mod plan_shape;
 mod planned_routes;
+pub(crate) mod prompt_builder;
 mod queue_order;
 mod registry_wait;
 mod relaunch;

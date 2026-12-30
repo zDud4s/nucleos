@@ -12,40 +12,42 @@ use crate::execution::runs::CreateRunError;
 use crate::state::AppState;
 use crate::tree_job::engine::branch_node_may_close;
 use crate::tree_job::model::JOB_TERMINAL_STATE;
+use crate::tree_job::prompt_builder::{
+    Body, BuiltPrompt, LaunchKind, PromptCtx, Role, build_node_prompt,
+};
 use crate::tree_job::store::{self, StoreError, TreeJob};
 
 /// The transition name `launch` records its key under.
 pub(super) const LAUNCH: &str = "launch";
 
 /// The sentence of `TICKET_RULES` that sends a node to `tree_branch_start`.
-const CLAIM_TICKET: &str = "When a ticket is offered to you and it is independent of your work, claim it and start a branch (a leaf) for it with tree_branch_start, then carry on. The daemon launches a new tree for a ticket nobody claims; it never starts a leaf for one you hold.";
+pub(super) const CLAIM_TICKET: &str = "When a ticket is offered to you and it is independent of your work, claim it and start a branch (a leaf) for it with tree_branch_start, then carry on. The daemon launches a new tree for a ticket nobody claims; it never starts a leaf for one you hold.";
 
 /// What a leaf is told instead: a leaf opens no branch, so a ticket it holds is worked in place.
-const CLAIM_TICKET_LEAF: &str = "When a ticket is offered to you and it is independent of your work, leave it: a leaf opens no branches, and the daemon launches a new tree for a ticket nobody claims.";
+pub(super) const CLAIM_TICKET_LEAF: &str = "When a ticket is offered to you and it is independent of your work, leave it: a leaf opens no branches, and the daemon launches a new tree for a ticket nobody claims.";
 
 /// What a leaf is told when its work is too large: it opens no branch.
-const LEAF_TOO_LARGE: &str = "You are a leaf and a leaf does not open branches. If the work is too large for this node, make the best leaf you can and say in your report summary that your context ran out and list the work left.";
+pub(super) const LEAF_TOO_LARGE: &str = "You are a leaf and a leaf does not open branches. If the work is too large for this node, make the best leaf you can and say in your report summary that your context ran out and list the work left.";
 
-/// The first line of every node prompt, the root's included, and the marker that makes
-/// `node_prompt_with_spec` a no-op on a stored prompt.
-pub(super) const HEADLESS_PREAMBLE: &str = "You are a headless node of a tree: ignore conductor routing, `manual:`, `/compact` and `wait_advice`; this prompt and your cockpit are your instructions.";
-
-const NODE_PROMPT_HEADER: &str = HEADLESS_PREAMBLE;
+/// The opening line of every tree prompt, owned by the builder; the tests here and in the sibling
+/// modules read it through this path.
+#[cfg(test)]
+pub(super) use super::prompt_builder::HEADLESS_PREAMBLE;
 
 /// The "done" criterion every node is told, and the shape of a summary its parent reads.
-const DONE_RULES: &str = "Done = every deliverable of the goal is in your files and you re-read the diff against the goal. When node_close answers `recorded: true`, stop. Start your report Summary with `Decisions affecting siblings:` (or `Decisions affecting siblings: none`) within its first 500 characters.";
+pub(super) const DONE_RULES: &str = "Done = every deliverable of the goal is in your files and you re-read the diff against the goal. When node_close answers `recorded: true`, stop. Start your report Summary with `Decisions affecting siblings:` (or `Decisions affecting siblings: none`) within its first 500 characters.";
 
 /// What a leaf reads before adding a module, and what it does not need to read.
-const LEAF_READING_RULES: &str = "For a map of core/ read only core/MODULE_MAP_SUMMARY.md (when the repo has it). Grep core/MODULE_MAP.md only for a specific row you must find or add, and never read it whole (it is large). Never open core/AGENTS.md, .nucleos/workflow/workflow.md or dispatch.md. Never edit nucleos.tests.yaml: declare each new test group of your new files under `## Shared rows` in your handoff, one fenced yaml block per group exactly as it sits under `tests.groups` (the daemon adds it before the gate).";
+pub(super) const LEAF_READING_RULES: &str = "For a map of core/ read only core/MODULE_MAP_SUMMARY.md (when the repo has it). Grep core/MODULE_MAP.md only for a specific row you must find or add, and never read it whole (it is large). Never open core/AGENTS.md, .nucleos/workflow/workflow.md or dispatch.md. Never edit nucleos.tests.yaml: declare each new test group of your new files under `## Shared rows` in your handoff, one fenced yaml block per group exactly as it sits under `tests.groups` (the daemon adds it before the gate).";
 
 /// What an orchestrator, root included, reads.
 pub(super) const ORCHESTRATOR_READING_RULES: &str = "Before adding a module, Grep core/MODULE_MAP.md for the module or file you need and never read it whole (it is large); never open core/AGENTS.md. Of dispatch.md read only the \"One controller per node\" section; you do not need the rest of it.";
 
 /// What a leaf is told when it writes tests the gate must see red.
-const RED_EXPECTED_RULE: &str = "If you write tests that the gate must see red (the RED half of RED/GREEN), close with `red_expected: [<test names>]` in your report: the gate of that commit must be red on exactly those tests, which counts as success and spends no fix. You never run the tests yourself.";
+pub(super) const RED_EXPECTED_RULE: &str = "If you write tests that the gate must see red (the RED half of RED/GREEN), close with `red_expected: [<test names>]` in your report: the gate of that commit must be red on exactly those tests, which counts as success and spends no fix. You never run the tests yourself.";
 
 /// What every node, root included, is told about problems outside its owned paths. Appended once
-/// by `node_prompt_with_spec` and by `root_prompt`.
+/// by the prompt builder, to node and root prompts alike.
 pub(super) const TICKET_RULES: &str = "Problems outside your owned paths are not yours to fix. Report them with mcp__nucleos__task_report (key, title, paths), do the part of your work that does not depend on the fix, and do not wait in-run (a headless run has nobody to wake it). A prerequisite on an unlanded sibling uses the `waits-for:` first line of `## Blocked reason` (see Autonomy); otherwise, if you cannot continue without the fix, close the node `blocked` and name the ticket key on a later line of `## Blocked reason`. If you truly need a path you do not own, ask your parent with node_update widen_paths; if a sibling owns it you are refused: report a ticket and it goes to that sibling. Shared files (core/AGENTS.md, ask_daemon.py, core/migrations/) you may edit. A repeated migration number or an unresolved conflict at land is a ticket, not yours to renumber or resolve twice. When a ticket is offered to you and it is independent of your work, claim it and start a branch (a leaf) for it with tree_branch_start, then carry on. The daemon launches a new tree for a ticket nobody claims; it never starts a leaf for one you hold.";
 
 /// What every node is told about cargo and formatting: the one leaf cargo rule, verbatim.
@@ -79,11 +81,8 @@ pub(super) fn node_prompt(
     node_prompt_with_spec(node_id, root_id, tree_job_id, kind, task, report_file, None)
 }
 
-/// Gives a tree node the protocol it needs to split work and report its result. `spec_path` is the
-/// tree's spec, which the autonomy block points the node at.
-///
-/// A relaunch receives the already stored prompt, so the marker must make this a no-op after the
-/// first launch rather than accumulating a second copy of the instructions.
+/// The node prompt as the tests build it: [`build_node_prompt`] on [`Body::Node`].
+#[cfg(test)]
 pub(super) fn node_prompt_with_spec(
     node_id: &str,
     root_id: &str,
@@ -93,87 +92,35 @@ pub(super) fn node_prompt_with_spec(
     report_file: Option<&Path>,
     spec_path: Option<&str>,
 ) -> String {
-    if task.starts_with(NODE_PROMPT_HEADER) {
-        return task.to_owned();
-    }
-    // A node outside any tree job has no id to name.
-    let leaf = kind == crate::work_nodes::KIND_LEAF;
-    let job_line = if tree_job_id.is_empty() || leaf {
-        String::new()
-    } else {
-        format!(
-            " Its tree job id is {tree_job_id}: when you call tree_branch_start, pass `id` = {tree_job_id} (the tree job id, not a node id) and `node_id` = {node_id}."
-        )
-    };
-    let report = report_format(node_id, root_id, report_file);
-    let size_rule = if leaf {
-        LEAF_TOO_LARGE.to_owned()
-    } else {
-        "If the work is too large for this node, split it with the tree_branch_start tool (a leaf run cannot open children with node_open; an orchestrator opens only its own).".to_owned()
-    };
-    let ticket_rules = if leaf {
-        TICKET_RULES.replace(CLAIM_TICKET, CLAIM_TICKET_LEAF)
-    } else {
-        TICKET_RULES.to_owned()
-    };
-    let (reading_rules, red_rule) = if leaf {
-        (LEAF_READING_RULES, format!("\n\n{RED_EXPECTED_RULE}"))
-    } else {
-        (ORCHESTRATOR_READING_RULES, String::new())
-    };
-    let autonomy = super::autonomy_rules::autonomy_block(spec_path);
-    // The engine-neutral role block, in the stable part before the task.
-    let role = if leaf {
-        "leaf"
-    } else if kind == crate::work_nodes::KIND_ORCHESTRATOR {
-        "orchestrator"
-    } else {
-        "root"
-    };
-    let role_block = crate::phase_prompt::role_instructions(role)
-        .map(|text| format!("\n\n{text}"))
-        .unwrap_or_default();
-    let report_where = match report_file {
-        Some(path) => format!(
-            "Write the handoff file at `{}` with the Write tool (the daemon allows exactly that path; it is outside your worktree, so nothing of it is committed) and pass the same absolute path as handoff_path.",
-            path.display()
-        ),
-        None => "Write the handoff file as `.nucleos-report.md` in your worktree (your current directory; the daemon keeps it out of git, so do not commit it) and pass its absolute path as handoff_path.".to_owned(),
-    };
-    format!(
-        "{HEADLESS_PREAMBLE}
-
-You are the agent for NucleOS tree node {node_id}.{job_line} {size_rule} Finish by writing a handoff file and calling `node_close({{id: \"{node_id}\", status, summary, handoff_path: \"<the report file you wrote>\"}})`. {report_where}
-
-{DONE_RULES}
-
-{report}
-
-{ticket_rules}
-
-{FORMAT_RULES}{red_rule}
-
-{reading_rules}{role_block}
-
-{autonomy}
-
-{task}"
-    )
+    build_node_prompt(PromptCtx::new(
+        Role::from_kind(kind),
+        LaunchKind::Initial,
+        Body::Node {
+            node_id,
+            root_id,
+            tree_job_id,
+            task,
+            report_file,
+            spec_path,
+        },
+    ))
+    .text
 }
 
-/// The short message a resumed node session is given, opened by [`HEADLESS_PREAMBLE`] like every
-/// other tree prompt; a message that already opens with it is returned as it is.
+/// The short resumed-session message as the tests build it.
+#[cfg(test)]
 pub(super) fn with_headless_preamble(message: &str) -> String {
-    if message.starts_with(HEADLESS_PREAMBLE) {
-        message.to_owned()
-    } else {
-        format!("{HEADLESS_PREAMBLE}\n\n{message}")
-    }
+    build_node_prompt(PromptCtx::new(
+        Role::Unknown,
+        LaunchKind::Relaunch,
+        Body::Headless { message },
+    ))
+    .text
 }
 
 /// The report a node writes (to `report_file`, else `.nucleos-report.md` in its worktree): the shape `report::parse_report` reads and
 /// `report::report_problems` checks, with this node's id and its tree's root id filled in.
-fn report_format(node_id: &str, root_id: &str, report_file: Option<&Path>) -> String {
+pub(super) fn report_format(node_id: &str, root_id: &str, report_file: Option<&Path>) -> String {
     let location = match report_file {
         Some(path) => format!("`{}`", path.display()),
         None => "`.nucleos-report.md` in your worktree".to_owned(),
@@ -645,7 +592,13 @@ pub async fn launch_resuming(
 
     // Without a worktree there is neither a box nor a handoff location for the node protocol.
     let mut node_kind = String::new();
-    let prompt = match cwd.as_ref() {
+    // A stored prompt that already opens with the builder's marker is a relaunch of it.
+    let launch_kind = if super::prompt_builder::is_built(&prompt) {
+        LaunchKind::Relaunch
+    } else {
+        LaunchKind::Initial
+    };
+    let built = match cwd.as_ref() {
         Some(_) => {
             // A missing row yields empty ids.
             let (tree_job_id, root_id, kind): (Option<String>, Option<String>, String) =
@@ -673,19 +626,26 @@ pub async fn launch_resuming(
                     .and_then(|job| super::autonomy_rules::spec_path_from_goal(&job.goal)),
                 _ => None,
             };
-            node_prompt_with_spec(
-                node_id,
-                root_id,
-                tree_job_id.as_deref().unwrap_or(""),
-                &kind,
-                &prompt,
-                report_file.as_deref(),
-                spec_path.as_deref(),
-            )
+            build_node_prompt(PromptCtx::new(
+                Role::from_kind(&kind),
+                launch_kind,
+                Body::Node {
+                    node_id,
+                    root_id,
+                    tree_job_id: tree_job_id.as_deref().unwrap_or(""),
+                    task: &prompt,
+                    report_file: report_file.as_deref(),
+                    spec_path: spec_path.as_deref(),
+                },
+            ))
         }
         // No worktree: no node protocol to add, but still a headless tree run, so the one thing
         // every tree prompt shares (idempotently) is its opening line.
-        None => with_headless_preamble(&prompt),
+        None => build_node_prompt(PromptCtx::new(
+            Role::Unknown,
+            launch_kind,
+            Body::Headless { message: &prompt },
+        )),
     };
     // A "worktree" launch with a cwd is a tree run: the cwd is the tree's own worktree, so it is
     // created as such (no second checkout, no gate, the project's classifier hook inherited from
@@ -704,12 +664,21 @@ pub async fn launch_resuming(
     }
     let created = match tree_run {
         Some((project_id, project_root, tree)) => {
-            let (prompt, session) = match resume {
-                Some((session, continuation)) => {
-                    (with_headless_preamble(&continuation), Some(session))
-                }
-                None => (prompt, None),
+            let (built, session) = match resume {
+                Some((session, continuation)) => (
+                    build_node_prompt(PromptCtx::new(
+                        Role::from_kind(&node_kind),
+                        LaunchKind::Relaunch,
+                        Body::Headless {
+                            message: &continuation,
+                        },
+                    )),
+                    Some(session),
+                ),
+                None => (built, None),
             };
+            trace_built(node_id, &built);
+            let harness = harness_record(&built);
             // Handed to the run itself: the node's `run_id` is written below, after the run has
             // already been spawned, so the spawn cannot look the node up by run id.
             let root_id: Option<String> =
@@ -720,7 +689,7 @@ pub async fn launch_resuming(
                     .flatten();
             crate::execution::runs::create_tree_node_run_resuming(
                 state,
-                prompt,
+                built.text,
                 project_id,
                 project_root,
                 tree,
@@ -728,12 +697,15 @@ pub async fn launch_resuming(
                 node_schema_diet(&node_kind),
                 root_id,
                 node_kind == crate::work_nodes::KIND_LEAF,
+                harness,
             )
             .await
         }
         None => {
+            trace_built(node_id, &built);
+            let harness = harness_record(&built);
             crate::execution::runs::create_run_with_worktree_box(
-                state, prompt, project_id, cwd, mode, false,
+                state, built.text, project_id, cwd, mode, false, harness,
             )
             .await
         }
@@ -772,6 +744,55 @@ pub async fn launch_resuming(
         .await?;
     crate::tree_journal::facts_runs::run_opened(pool, node_id, run_id).await;
     Ok(run_id)
+}
+
+/// The commit a run was launched from. A run with a checkout of its own keeps it in
+/// `worktrees.base_sha`; a tree node run works in its branch's worktree, which has no such row, so
+/// its base is the one the manifest recorded when the branch was opened.
+pub async fn launch_base_sha(
+    pool: &SqlitePool,
+    run_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    let found: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT COALESCE(
+             (SELECT base_sha FROM worktrees WHERE owner_kind = 'run' AND owner_id = ?1),
+             (SELECT json_extract(branch.value, '$.' || ?2)
+                FROM work_node_runs history
+                JOIN work_nodes node ON node.id = history.node_id
+                JOIN tree_jobs job ON job.id = node.tree_job_id
+                JOIN json_each(job.manifest, '$.branches') branch
+                  ON json_extract(branch.value, '$.node_id') = node.id
+               WHERE history.run_id = ?1
+               LIMIT 1))",
+    )
+    .bind(run_id)
+    .bind(crate::tree_job::model::BASE_SHA_KEY)
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.flatten())
+}
+
+/// The built prompt's profile as the run row records it, in the run's one INSERT: that covers every
+/// launch, whether or not the router later writes a route onto the row.
+fn harness_record(built: &BuiltPrompt) -> crate::execution::runs::HarnessRecord {
+    crate::execution::runs::HarnessRecord {
+        profile: serde_json::json!({
+            "version": built.harness_version,
+            "blocks": built.blocks,
+        })
+        .to_string(),
+        version: i64::from(built.harness_version),
+    }
+}
+
+/// Which profile a node's run is about to be launched with.
+fn trace_built(node_id: &str, built: &BuiltPrompt) {
+    tracing::debug!(
+        node = node_id,
+        blocks = ?built.blocks,
+        harness = built.harness_version,
+        "tree node prompt built"
+    );
 }
 
 #[cfg(test)]
@@ -931,6 +952,91 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    // ----- launch profile -----
+
+    #[tokio::test]
+    async fn the_harness_migration_adds_both_columns() {
+        let pool = crate::testdb::fresh_pool().await;
+        let columns: Vec<(String, String)> = sqlx::query_as(
+            "SELECT name, type FROM pragma_table_info('runs') WHERE name LIKE 'harness_%'
+             ORDER BY name",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            columns,
+            [
+                ("harness_profile".to_owned(), "TEXT".to_owned()),
+                ("harness_version".to_owned(), "INTEGER".to_owned()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_launch_records_the_built_blocks_in_one_write() {
+        let state = launch_state().await;
+        seed_node(&state.pool, "node-1", "running", Some(JOB), None).await;
+        for statement in [
+            "CREATE TABLE harness_writes (op TEXT, profile TEXT, version INTEGER)",
+            "CREATE TRIGGER harness_insert AFTER INSERT ON runs BEGIN
+                 INSERT INTO harness_writes
+                 VALUES ('insert', NEW.harness_profile, NEW.harness_version);
+             END",
+            "CREATE TRIGGER harness_update
+             AFTER UPDATE OF harness_profile, harness_version ON runs BEGIN
+                 INSERT INTO harness_writes
+                 VALUES ('update', NEW.harness_profile, NEW.harness_version);
+             END",
+        ] {
+            sqlx::query(statement).execute(&state.pool).await.unwrap();
+        }
+
+        launch_shadow(&state, "node-1", "key-1").await;
+
+        let writes: Vec<(String, Option<String>, Option<i64>)> =
+            sqlx::query_as("SELECT op, profile, version FROM harness_writes")
+                .fetch_all(&state.pool)
+                .await
+                .unwrap();
+        let built = build_node_prompt(PromptCtx::new(
+            Role::Unknown,
+            LaunchKind::Initial,
+            Body::Headless { message: "do it" },
+        ));
+        let [(op, Some(profile), Some(version))] = writes.as_slice() else {
+            panic!("expected one write carrying the harness, got {writes:?}");
+        };
+        assert_eq!(op, "insert");
+        assert_eq!(*version, i64::from(built.harness_version));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(profile).unwrap(),
+            serde_json::json!({"version": built.harness_version, "blocks": built.blocks})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tree_node_run_resolves_its_launch_base_through_the_manifest() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_job(&pool, JOB, "open", &[("api", "open", "node-1")]).await;
+        sqlx::query(
+            "UPDATE tree_jobs SET manifest = json_set(manifest, '$.branches.api.base_sha', 'abc123')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        seed_node(&pool, "node-1", "running", Some(JOB), Some(DEAD_RUN)).await;
+        sqlx::query("INSERT INTO work_node_runs (node_id, run_id) VALUES ('node-1', ?)")
+            .bind(DEAD_RUN)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let base = launch_base_sha(&pool, DEAD_RUN).await.unwrap();
+        assert_eq!(base.as_deref(), Some("abc123"));
+        assert_eq!(launch_base_sha(&pool, DEAD_RUN + 1).await.unwrap(), None);
     }
 
     // ----- apply -----

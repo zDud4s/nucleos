@@ -50,6 +50,9 @@ pub const TERMINAL_STATES: [&str; 3] = ["merged", "parked", "dropped"];
 /// The only state in which a JOB is over. A parked job is still live, so that boot can resume it.
 pub const JOB_TERMINAL_STATE: &str = "finished";
 
+/// The `Branch::extra` key holding the commit a branch's worktree was first opened at.
+pub const BASE_SHA_KEY: &str = "base_sha";
+
 /// One branch of a tree, as `new_branch` creates it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Branch {

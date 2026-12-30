@@ -1188,6 +1188,7 @@ the contract, not a snapshot.
 | `transition/skeleton.rs` | The `status` values each diagram skeleton knows (`runs`, `vcs_requests`); the states extractor reports a table holding another as `outdated`. |
 | `tree_cost/budget.rs` | Stub, not implemented yet: tree budgets. |
 | `tree_cost/http.rs` | Stub, not implemented yet: the tree cost HTTP routes. |
+| `tree_cost/leaf.rs` | What each leaf of a tree cost: its attempts (runs) and their cost and tokens, summed and by model. |
 | `tree_cost/ledger.rs` | Stub, not implemented yet: the tree cost ledger. |
 | `tree_cost/measure.rs` | Stub, not implemented yet: cache measurement. |
 | `tree_cost/mod.rs` | Tree cost (migration 0265): per-tree spending, budgets, cache measurement and the wait policy. Module root; declares the submodules and holds the migration's tests. |
@@ -1306,6 +1307,8 @@ the contract, not a snapshot.
 | `tree_job/pending_start.rs` | The driver's replay of pending branch starts (`manifest.extra.pending_starts`): a start the disk refused is retried once the disk admits it, a start waiting for a base waits until the base merges, and one whose base was dropped is dropped with it. |
 | `tree_job/plan_shape.rs` | Warnings, never refusals, about a tree's plan (unexplained `base`, pure chain of parts) and the `parallelism_possible` its base forest has allowed, next to `parallelism_observed`, the most branches of the tree ever live at once (noted after each accepted start). |
 | `tree_job/planned_routes.rs` | Planned branches (unmerged or pending) and the routes they add; writes `.nucleos-planned-routes.json` into a branch worktree before its gate, never the main checkout. |
+| `tree_job/prompt_builder.rs` | The one builder of a tree node's prompt (`build_node_prompt`): owns the headless preamble and the composition formats, returns the text with its blocks and `HARNESS_VERSION`. The model and engine are carried and never change the text. |
+| `tree_job/prompt_builder/tests.rs` | Golden tests of `prompt_builder` per launch kind (byte-for-byte), plus the check that nothing else uses `HEADLESS_PREAMBLE`. |
 | `tree_job/queue_order.rs` | Owner-reorderable pending start queue: stores the owner rank on a tree manifest, lists waiting trees in start order and moves one to front/back/rank; serves `GET /trees/queue` and `POST /trees/{id}/queue_move`. |
 | `tree_job/queue_order_tests.rs` | Tests for the owner queue order: lane and rank sorting, move front/back, refusal of non-waiting trees, routes and next-sweep admission. |
 | `tree_job/registry_wait.rs` | A tree waits for a project registry repair instead of failing on `no_project`: recognises the refusal in a `workflow_sync` answer, grows the pause between retries, and bounds the wait by `WAIT_BUDGET`. |

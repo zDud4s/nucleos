@@ -1175,7 +1175,15 @@ async fn start_branch(
             &node_id,
             &id,
         );
-        format!("{preamble}\n\n{prompt}")
+        super::prompt_builder::build_node_prompt(super::prompt_builder::PromptCtx::new(
+            super::prompt_builder::Role::Orchestrator,
+            super::prompt_builder::LaunchKind::Initial,
+            super::prompt_builder::Body::Nested {
+                preamble: &preamble,
+                prompt: &prompt,
+            },
+        ))
+        .text
     } else {
         prompt
     };

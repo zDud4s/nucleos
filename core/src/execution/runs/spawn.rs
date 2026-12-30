@@ -694,7 +694,7 @@ pub(super) fn spawn_run(
                     let out =
                         super::run_output::prepare_both(&pool, id, &o.stdout, &o.stderr).await;
                     let completed = sqlx::query(
-                        "UPDATE runs SET status = ?, exit_code = ?, stdout = ?, stderr = ?, stdout_ref = ?, stderr_ref = ?, session_id = COALESCE(?, session_id), cost_usd = ?, input_tokens = ?, output_tokens = ?, cache_read_tokens = ?, cache_creation_tokens = ?, num_turns = ?, context_fill = ?, context_peak = ?, compacted = ?, model_requested_at = COALESCE(model_requested_at, CASE WHEN ? THEN ? END), tools_used = ?, completed_at = ?, attempt = ?, gate_status = ?, gate_exit_code = ?, gate_output = ? WHERE id = ? AND status = 'running'",
+                        "UPDATE runs SET status = ?, exit_code = ?, stdout = ?, stderr = ?, stdout_ref = ?, stderr_ref = ?, session_id = COALESCE(?, session_id), model = CASE WHEN harness_profile IS NULL THEN model ELSE COALESCE(model, ?) END, cost_usd = ?, input_tokens = ?, output_tokens = ?, cache_read_tokens = ?, cache_creation_tokens = ?, num_turns = ?, context_fill = ?, context_peak = ?, compacted = ?, model_requested_at = COALESCE(model_requested_at, CASE WHEN ? THEN ? END), tools_used = ?, completed_at = ?, attempt = ?, gate_status = ?, gate_exit_code = ?, gate_output = ? WHERE id = ? AND status = 'running'",
                     )
                     .bind(terminal_status)
                     .bind(o.exit_code)
@@ -703,6 +703,8 @@ pub(super) fn spawn_run(
                     .bind(&out.stdout_ref)
                     .bind(&out.stderr_ref)
                     .bind(&o.session_id)
+                    // A tree node run no route or pin named a model for records what it ran on.
+                    .bind(crate::execution::runner::model_from_stream(&o.stdout))
                     .bind(stored_cost)
                     .bind(o.input_tokens)
                     .bind(o.output_tokens)
@@ -1058,7 +1060,7 @@ pub(super) fn spawn_run(
                         super::run_output::prepare(store.as_ref(), id, "stdout", &seen)
                     };
                     let timed_out = sqlx::query(
-                        "UPDATE runs SET status = 'timed_out', stdout = ?, stdout_ref = ?, context_fill = ?, context_peak = ?, tools_used = ?, completed_at = ?, attempt = ? WHERE id = ? AND status = 'running'",
+                        "UPDATE runs SET status = 'timed_out', stdout = ?, stdout_ref = ?, context_fill = ?, context_peak = ?, tools_used = ?, completed_at = ?, attempt = ?, model = CASE WHEN harness_profile IS NULL THEN model ELSE COALESCE(model, ?) END WHERE id = ? AND status = 'running'",
                     )
                     .bind(&seen_col)
                     .bind(&seen_ref)
@@ -1067,6 +1069,7 @@ pub(super) fn spawn_run(
                     .bind(&tools_used)
                     .bind(&completed_at)
                     .bind(attempt as i64)
+                    .bind(crate::execution::runner::model_from_stream(&seen))
                     .bind(id)
                     .execute(&pool)
                     .await;

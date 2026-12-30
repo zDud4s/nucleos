@@ -765,11 +765,21 @@ pub async fn open_branch(
     }
 
     let target = path_text(&target_dir(&config.dev_home, tree_id, branch_name));
+    // The commit the leaf starts from. A tree worktree has no `worktrees` row to keep it in.
+    let base_sha = git(&path_text(&worktree), &["rev-parse", "HEAD"])
+        .await
+        .ok();
     let code = job
         .manifest
         .branches
         .get_mut(branch_name)
         .expect("branch was read");
+    if let Some(sha) = base_sha {
+        // First value wins, like `worktrees.base_sha`.
+        code.extra
+            .entry(super::model::BASE_SHA_KEY.to_owned())
+            .or_insert(json!(sha));
+    }
     if let Err(error) = apply_transition(code, "open") {
         roll_back(
             &root_text,
@@ -2001,6 +2011,10 @@ mod tests {
         assert_eq!(branch.state, "open");
         assert_eq!(branch.worktree, opened.worktree);
         assert_eq!(branch.git_branch.as_deref(), Some("tree/job-1/api"));
+        // The base is the commit the worktree was opened at.
+        let worktree = branch.worktree.clone().unwrap();
+        let head = git(Path::new(&worktree), &["rev-parse", "HEAD"]);
+        assert_eq!(branch.extra[super::super::model::BASE_SHA_KEY], head.trim());
         assert_eq!(branch.target_dir, opened.target_dir);
         assert_eq!(
             fwd(branch.worktree.unwrap()),

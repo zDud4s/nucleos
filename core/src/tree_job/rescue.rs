@@ -43,14 +43,17 @@ pub(super) fn stopped_suffix(outcome: &str, handoff: Option<&str>) -> String {
         suffix.push_str("\n\nYour last handoff said:\n");
         suffix.push_str(tail(handoff, EVIDENCE_MAX));
     }
-    suffix
+    super::prompt_builder::suffix(super::prompt_builder::LaunchKind::Rescue, suffix)
 }
 
 /// The prompt suffix for a branch whose gate stayed red past the fix cap: the usual fix suffix
 /// (`fix`, the findings and what to do with them) and the warning that this is the last try.
 pub(super) fn red_suffix(fix: &str) -> String {
-    format!(
-        "{fix}\n\nThis is the last automatic rescue run before the owner is asked: the gate stayed red after the automatic fixes, so look for the root cause rather than patching the last finding."
+    super::prompt_builder::suffix(
+        super::prompt_builder::LaunchKind::Rescue,
+        format!(
+            "{fix}\n\nThis is the last automatic rescue run before the owner is asked: the gate stayed red after the automatic fixes, so look for the root cause rather than patching the last finding."
+        ),
     )
 }
 

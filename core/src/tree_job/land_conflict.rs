@@ -308,10 +308,13 @@ async fn resolve_landing(
     let target = landed_target(pool, request)
         .await
         .unwrap_or_else(|| "the integration branch".to_owned());
-    let suffix = format!(
-        "{}\n\n(The branch is the tree's feature branch `{}`: finishing the node lands the tree again.)",
-        resolve_suffix(&target, reason),
-        job.manifest.feature_branch
+    let suffix = super::prompt_builder::suffix(
+        super::prompt_builder::LaunchKind::Resolver,
+        format!(
+            "{}\n\n(The branch is the tree's feature branch `{}`: finishing the node lands the tree again.)",
+            resolve_suffix(&target, reason),
+            job.manifest.feature_branch
+        ),
     );
     let key = format!("{RESOLVE_PREFIX}land-{request}");
     if let Err(error) = relaunch_node(state, &root, &dead_run, &key, Some(&suffix)).await {

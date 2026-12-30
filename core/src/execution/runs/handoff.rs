@@ -405,6 +405,9 @@ pub const CONTINUATION_COLUMNS: &[(&str, &str)] = &[
     ("permission_mode", "permission_mode"),
     ("judge", "judge"),
     ("judge_resolve", "judge_resolve"),
+    // A continuation is the same node's work under the same harness.
+    ("harness_profile", "harness_profile"),
+    ("harness_version", "harness_version"),
     // `role_policy::phase_wall` reads it: dropping it would lift a requested phase's wall.
     ("phase", "phase"),
     // A root's own id is only known after its INSERT, so a root reads NULL, and what continues it

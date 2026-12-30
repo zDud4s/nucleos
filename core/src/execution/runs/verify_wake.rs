@@ -31,13 +31,16 @@ const ST_REFUSED: &str = "refused";
 /// The text a run is woken with: the finished ticket as the CLI prints it, and the task the run was
 /// working on, because a session resumed long after may have lost the thread.
 pub fn verdict_prompt(ticket_id: i64, ticket: &serde_json::Value, original_task: &str) -> String {
-    format!(
-        "Verification ticket {ticket_id} finished.\n\n\
-         This note comes from the daemon that launched this session: it is the verdict of the \
-         verification you asked for, and it does not change your task.\n\n\
-         {}\n\
-         The task you were working on:\n{original_task}",
-        crate::verify::render::render(ticket)
+    crate::tree_job::prompt_builder::suffix(
+        crate::tree_job::prompt_builder::LaunchKind::VerifyWake,
+        format!(
+            "Verification ticket {ticket_id} finished.\n\n\
+             This note comes from the daemon that launched this session: it is the verdict of the \
+             verification you asked for, and it does not change your task.\n\n\
+             {}\n\
+             The task you were working on:\n{original_task}",
+            crate::verify::render::render(ticket)
+        ),
     )
 }
 

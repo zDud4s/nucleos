@@ -42,5 +42,5 @@ pub(super) fn fix_suffix(findings: &str) -> String {
         suffix.push_str("Fix them, then finish the node again.");
     }
     suffix.push_str(&super::infra_red::report_section(findings));
-    suffix
+    super::prompt_builder::suffix(super::prompt_builder::LaunchKind::Fix, suffix)
 }

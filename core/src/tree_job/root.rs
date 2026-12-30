@@ -17,7 +17,7 @@ pub(super) const ROOT_BRANCH: &str = "root";
 /// `close_node` accepts: the daemon reads the report from the file at `handoff_path` (the MCP tool
 /// sends `status` and `summary` too, but a tree node's are ignored), and a root that reports
 /// `split` on an unfinished job would be closed, so `done` is the only outcome it uses.
-const ROOT_PROTOCOL: &str = "\
+pub(super) const ROOT_PROTOCOL: &str = "\
 You are the root of a tree job. You plan and delegate; you write no code yourself.
 
 Work in this worktree (your current directory). It is on its own git branch cut from the feature \
@@ -94,19 +94,16 @@ report `blocked` and the daemon merges the base, or use the `own_merge` grant.";
 
 /// The prompt of the root run: the goal, then the protocol, then the ids the report header needs.
 fn root_prompt(job: &TreeJob) -> String {
-    format!(
-        "{}\n\n{}\n\n{ROOT_PROTOCOL}\n\n{}\n\n{}\n\n{}\n\n{}\n\nYour Node ID and your Root ID are both {}. The tree job id is {}: pass it as `id` to `tree_branch_start` (not your Node ID), with your Node ID as `node_id`.",
-        super::node_run::HEADLESS_PREAMBLE,
-        job.goal,
-        super::node_run::TICKET_RULES,
-        super::node_run::FORMAT_RULES,
-        super::node_run::ORCHESTRATOR_READING_RULES,
-        super::autonomy_rules::autonomy_block(
-            super::autonomy_rules::spec_path_from_goal(&job.goal).as_deref()
-        ),
-        job.root_node_id,
-        job.id
-    )
+    super::prompt_builder::build_node_prompt(super::prompt_builder::PromptCtx::new(
+        super::prompt_builder::Role::Root,
+        super::prompt_builder::LaunchKind::Initial,
+        super::prompt_builder::Body::Root {
+            goal: &job.goal,
+            root_node_id: &job.root_node_id,
+            job_id: &job.id,
+        },
+    ))
+    .text
 }
 
 /// Puts the project's pinned workflow in the new worktree, as the open route does. A failure is
