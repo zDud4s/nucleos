@@ -561,9 +561,10 @@ fn session_start_entry() -> serde_json::Value {
     })
 }
 
-/// The auto-compact window written into a project's `env` when it names none: the root soft
-/// threshold (120k tokens). The CLI clamps it to 100k-1M.
-pub const AUTO_COMPACT_WINDOW_DEFAULT: &str = "120000";
+/// The auto-compact window written into a project's `env` when it names none. The CLI compacts at
+/// the window minus 13k, so this compacts at about 140k tokens, the cheapest point measured. The
+/// CLI clamps it to 100k-1M.
+pub const AUTO_COMPACT_WINDOW_DEFAULT: &str = "153000";
 const AUTO_COMPACT_WINDOW_KEY: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 
 /// The window to write: `NUCLEOS_AUTO_COMPACT_WINDOW` when it holds a positive integer,
@@ -3255,9 +3256,9 @@ pub mod tests {
 
     #[test]
     fn the_auto_compact_window_defaults_and_accepts_a_positive_override() {
-        assert_eq!(auto_compact_window(None), "120000");
-        assert_eq!(auto_compact_window(Some("abc")), "120000");
-        assert_eq!(auto_compact_window(Some("0")), "120000");
+        assert_eq!(auto_compact_window(None), "153000");
+        assert_eq!(auto_compact_window(Some("abc")), "153000");
+        assert_eq!(auto_compact_window(Some("0")), "153000");
         assert_eq!(auto_compact_window(Some(" 160000 ")), "160000");
     }
 

@@ -316,7 +316,8 @@ pub struct RunRequest {
     /// What to call this run's session where the CLI shows sessions, or `None` for nameless.
     /// Cosmetic: no decision depends on it.
     pub session_name: Option<String>,
-    /// The context window this run is given, or `None` for whatever the CLI decides on its own.
+    /// The context window this run is given, or `None` for the daemon's default
+    /// (`autopilot::AUTO_COMPACT_WINDOW_DEFAULT`, set by `launch_env`).
     ///
     /// An ENV VAR, not a flag (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, clamped to 100k-1M and capped at
     /// the model's real window); below it the CLI compacts and carries on in the same session. Its

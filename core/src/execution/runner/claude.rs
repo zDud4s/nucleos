@@ -318,10 +318,9 @@ impl ClaudeCliRunner {
         // Lean for every automated launch, not for owner-typed turns (same marker as the brake).
         let lean = lean_for_launch(crate::accounts::settings::current().lean_claude_runs);
         cmd.args(cli_args_with(&request, &self.model, lean));
-        // Before `request.env` and not after, so an explicit entry still wins. That is what a test
-        // needs to force a window the CLI would otherwise clamp away, and it costs nothing here:
-        // no caller sets both.
-        if let Some((name, value)) = window_env(&request) {
+        // An explicit `request.env` entry wins: `launch_env` leaves its name out, and the entry is
+        // set below.
+        for (name, value) in launch_env(&request) {
             cmd.env(name, value);
         }
         // Read now, while `request.messages` is still there to be asked about: the steering task

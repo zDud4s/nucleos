@@ -531,7 +531,8 @@ async fn git_out(dir: &std::path::Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-/// The worktree and base of the branch `node` owns, from its tree job's manifest.
+/// The worktree of the branch `node` owns and the git ref to diff it against, from its tree job's
+/// manifest. The ref is `base` when that names a git ref, else the branch this one lands into.
 async fn branch_of(pool: &SqlitePool, node: &Node) -> Option<(String, String)> {
     let job_id: String =
         sqlx::query_scalar::<_, Option<String>>("SELECT tree_job_id FROM work_nodes WHERE id = ?")
@@ -552,14 +553,35 @@ async fn branch_of(pool: &SqlitePool, node: &Node) -> Option<(String, String)> {
     if branch.node_id.as_deref() != Some(node.id.as_str()) {
         return None;
     }
-    Some((branch.worktree.clone()?, branch.base.clone()?))
+    let worktree = branch.worktree.clone()?;
+    // A `base` that names another branch of the manifest only orders the two: it is not a git ref,
+    // and the worktree does not fork from it.
+    let explicit = branch
+        .base
+        .clone()
+        .filter(|base| !job.manifest.branches.contains_key(base));
+    let base = match explicit {
+        Some(base) => base,
+        None => match crate::tree_job::nesting::merge_target(&job.manifest, &name) {
+            Ok(target) => target,
+            Err(error) => {
+                tracing::warn!(node = %node.id, %error, "changed lines: no branch to diff against");
+                return None;
+            }
+        },
+    };
+    Some((worktree, base))
 }
 
 /// Changed lines of the node's branch against its base, or `None` when they cannot be measured.
 pub async fn measure_changed_lines(pool: &SqlitePool, node: &Node) -> Option<i64> {
-    let (worktree, base) = branch_of(pool, node).await?;
+    let Some((worktree, base)) = branch_of(pool, node).await else {
+        tracing::debug!(node = %node.id, "changed lines: no branch to measure for the node");
+        return None;
+    };
     let dir = std::path::Path::new(&worktree);
     if !dir.is_dir() {
+        tracing::warn!(node = %node.id, %worktree, "changed lines: the worktree is gone");
         return None;
     }
     let run = async {
@@ -567,7 +589,11 @@ pub async fn measure_changed_lines(pool: &SqlitePool, node: &Node) -> Option<i64
         let stat = git_out(dir, &["diff", "--numstat", &fork]).await?;
         Some(parse_numstat(&stat))
     };
-    tokio::time::timeout(GIT_TIMEOUT, run).await.ok().flatten()
+    let lines = tokio::time::timeout(GIT_TIMEOUT, run).await.ok().flatten();
+    if lines.is_none() {
+        tracing::warn!(node = %node.id, %worktree, %base, "changed lines: git failed or timed out");
+    }
+    lines
 }
 
 /// Measures the node's changed lines at close and stores them in `work_nodes.changed_lines`.
@@ -1125,11 +1151,27 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn closing_a_node_measures_its_branch_with_git_and_o3_fires_from_the_stored_lines() {
+        close_measures_and_fires_o3(Some("master")).await;
+    }
+
+    /// The usual shape: `branch_start` got no `base`, so the diff is against the feature branch.
+    #[tokio::test]
+    async fn closing_a_node_without_a_base_measures_against_the_feature_branch() {
+        close_measures_and_fires_o3(None).await;
+    }
+
+    /// A `base` naming a sibling branch of the manifest is an ordering dependency, not a git ref.
+    #[tokio::test]
+    async fn closing_a_node_with_a_dependency_base_measures_against_the_feature_branch() {
+        close_measures_and_fires_o3(Some("dependency")).await;
+    }
+
     /// Criterion 9 end to end: nothing is written by hand but the job's manifest (which the daemon
     /// writes when it opens the branch). Closing the node measures its branch with real git, stores
     /// the lines in `work_nodes.changed_lines`, and the card computed right after fires o3.
-    #[tokio::test]
-    async fn closing_a_node_measures_its_branch_with_git_and_o3_fires_from_the_stored_lines() {
+    async fn close_measures_and_fires_o3(base: Option<&str>) {
         use crate::execution::git_exec::testkit::{git_ok, repo_with_a_branch_to_merge};
         use crate::tree_job::model::{Branch, Manifest};
         use crate::tree_job::store::{TreeJob, save};
@@ -1139,6 +1181,14 @@ mod tests {
         assert!(git_ok(
             &repo,
             &[OsStr::new("checkout"), OsStr::new("feat/x")]
+        ));
+        assert!(git_ok(
+            &repo,
+            &[
+                OsStr::new("checkout"),
+                OsStr::new("-b"),
+                OsStr::new("tree/leaf")
+            ]
         ));
         let body: String = (0..40).map(|i| format!("line {i}\n")).collect();
         std::fs::write(repo.join("added.txt"), body).unwrap();
@@ -1151,12 +1201,9 @@ mod tests {
         let (pool, root, leaf) = pool_with_leaf(&["core/src/a.rs"], &[]).await;
         let worktree = repo.to_string_lossy().into_owned();
         let mut manifest = Manifest::new("job-lines", "feat/x", "g", &worktree, &[]);
-        let mut branch = Branch::new(
-            "leaf-branch",
-            &owned(&["core/src/a.rs"]),
-            "core",
-            Some("master"),
-        );
+        let dependency = Branch::new("dependency", &owned(&["core/src/b.rs"]), "core", None);
+        manifest.branches.insert("dependency".into(), dependency);
+        let mut branch = Branch::new("leaf-branch", &owned(&["core/src/a.rs"]), "core", base);
         branch.node_id = Some(leaf.clone());
         branch.worktree = Some(worktree.clone());
         manifest.branches.insert("leaf-branch".into(), branch);

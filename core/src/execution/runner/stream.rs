@@ -1,6 +1,7 @@
 //! Single facts read off a run's stream: task events, cache TTL, model, context fill, background tasks and compaction.
 
 use super::*;
+use crate::governance::autopilot::AUTO_COMPACT_WINDOW_DEFAULT;
 
 /// The CLI's word for a task's state, in the four the agent map draws, or `None` for one it does
 /// not know. `stopped` is what `task_notification` says of a task that was killed.
@@ -246,14 +247,24 @@ pub fn context_peak_from_line(line: &str, current: Option<i64>) -> Option<i64> {
     }
 }
 
-/// The environment this run's context window is expressed in, or nothing when it names none.
+/// The environment every Claude CLI run is started with: its auto-compact window (the run's own,
+/// else [`AUTO_COMPACT_WINDOW_DEFAULT`], never the CLI's default) and no claude.ai connectors.
 ///
-/// A function so the variable's NAME is spelled once: a typo fails silently, leaving the CLI on its
-/// own window while the daemon still draws the number it wrote.
-pub fn window_env(request: &RunRequest) -> Option<(&'static str, String)> {
-    request
-        .context_window
-        .map(|window| ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", window.to_string()))
+/// A name `request.env` already carries is left out, so an explicit entry wins. A function so each
+/// variable's NAME is spelled once: a typo fails silently, leaving the CLI on its own window while
+/// the daemon still draws the number it wrote.
+pub fn launch_env(request: &RunRequest) -> Vec<(&'static str, String)> {
+    let window = request.context_window.map_or_else(
+        || AUTO_COMPACT_WINDOW_DEFAULT.to_string(),
+        |window| window.to_string(),
+    );
+    [
+        ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", window),
+        ("ENABLE_CLAUDEAI_MCP_SERVERS", "false".to_string()),
+    ]
+    .into_iter()
+    .filter(|(name, _)| !request.env.iter().any(|(key, _)| key.as_str() == *name))
+    .collect()
 }
 
 /// `BASH_DEFAULT_TIMEOUT_MS`: what a Bash call gets when it names no timeout. The CLI's own default
@@ -268,7 +279,7 @@ pub const BASH_MAX_TIMEOUT_MS: &str = "720000";
 
 /// The environment that bounds a Bash call coherently with `scripts/heavy.py` (75 = retry with
 /// timeout 600000, 76 = stalled and killed). Set before `request.env` at the spawn site, like
-/// [`window_env`], so an explicit entry still wins.
+/// [`launch_env`], so an explicit entry still wins.
 pub fn bash_timeout_env() -> [(&'static str, &'static str); 2] {
     [
         ("BASH_DEFAULT_TIMEOUT_MS", BASH_DEFAULT_TIMEOUT_MS),
@@ -282,7 +293,7 @@ pub fn bash_timeout_env() -> [(&'static str, &'static str); 2] {
 /// A background task wakes the session that started it, and a run with no later turn has none
 /// left: once its turn ends the CLI exits and kills the task, yet the run would be recorded
 /// `completed` half done. Only a steerable run with a channel, or a chat turn (`background_tasks`),
-/// keeps them. Set before `request.env` at the spawn site, like [`window_env`].
+/// keeps them. Set before `request.env` at the spawn site, like [`launch_env`].
 pub fn background_env(request: &RunRequest) -> Option<(&'static str, &'static str)> {
     let can_be_woken = request.steerable && request.messages.is_some();
     (!can_be_woken && !request.background_tasks)
@@ -396,7 +407,46 @@ pub fn track_open_tools(line: &str, open: &mut std::collections::HashSet<String>
 
 #[cfg(test)]
 mod tests {
-    use super::{context_fill_from_line, context_peak_from_line};
+    use super::{
+        AUTO_COMPACT_WINDOW_DEFAULT, context_fill_from_line, context_peak_from_line, launch_env,
+    };
+    use crate::execution::runner::request::neutral_request;
+
+    #[test]
+    fn a_run_naming_no_window_gets_the_default_and_no_claude_ai_connectors() {
+        let request = neutral_request("p");
+        assert_eq!(request.context_window, None);
+
+        assert_eq!(
+            launch_env(&request),
+            [
+                (
+                    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+                    AUTO_COMPACT_WINDOW_DEFAULT.to_string()
+                ),
+                ("ENABLE_CLAUDEAI_MCP_SERVERS", "false".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn explicit_values_are_kept_over_the_launch_defaults() {
+        let mut request = neutral_request("p");
+        request.context_window = Some(500_000);
+        assert!(
+            launch_env(&request)
+                .contains(&("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "500000".to_string()))
+        );
+
+        // Left out here, so the spawn site's `request.env` entry is the only value set.
+        for name in [
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+            "ENABLE_CLAUDEAI_MCP_SERVERS",
+        ] {
+            request.env.push((name.to_string(), "owner".to_string()));
+        }
+        assert!(launch_env(&request).is_empty());
+    }
 
     /// A cold-cache turn: nothing is read from the cache, the whole prompt is written to it.
     const COLD: &str = r#"{"type":"assistant","message":{"usage":{"input_tokens":6,"cache_creation_input_tokens":100000,"cache_read_input_tokens":0,"output_tokens":42}}}"#;
