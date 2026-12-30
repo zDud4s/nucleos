@@ -7,7 +7,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{TaskKind, TaskRow, store};
+use super::{HolderKind, Status, TaskKind, TaskRow, store, ticket_context};
 
 /// A line of the compact listing never exceeds this many characters.
 pub const LINE_MAX_CHARS: usize = 160;
@@ -50,11 +50,29 @@ pub async fn list_compact(
     now: Now,
 ) -> sqlx::Result<Value> {
     let rows = store::list_live(pool, project_id, now).await?;
-    Ok(compact(project_id, &rows, query, now))
+    // One correction run per project, so one read serves every row; none without a postgate claim.
+    let mut fix_run_id = None;
+    for row in &rows {
+        fix_run_id = ticket_context::correction_run(pool, row).await;
+        if fix_run_id.is_some() {
+            break;
+        }
+    }
+    Ok(compact_with_run(project_id, &rows, query, fix_run_id, now))
 }
 
 /// The pure half: `rows` in, the answer out.
 pub fn compact(project_id: &str, rows: &[TaskRow], query: &CompactQuery, now: Now) -> Value {
+    compact_with_run(project_id, rows, query, None, now)
+}
+
+fn compact_with_run(
+    project_id: &str,
+    rows: &[TaskRow],
+    query: &CompactQuery,
+    fix_run_id: Option<i64>,
+    now: Now,
+) -> Value {
     if let Some(id) = query.id {
         let tasks: Vec<Value> = rows
             .iter()
@@ -77,7 +95,10 @@ pub fn compact(project_id: &str, rows: &[TaskRow], query: &CompactQuery, now: No
         let tasks: Vec<Value> = shown.iter().map(|row| full_row(row, now)).collect();
         return json!({ "project_id": project_id, "tasks": tasks, "more": more });
     }
-    let mut lines: Vec<String> = shown.iter().map(|row| line(row, now)).collect();
+    let mut lines: Vec<String> = shown
+        .iter()
+        .map(|row| line_with_run(row, fix_run_id, now))
+        .collect();
     if more > 0 {
         lines.push(format!("{more} more"));
     }
@@ -85,8 +106,23 @@ pub fn compact(project_id: &str, rows: &[TaskRow], query: &CompactQuery, now: No
 }
 
 /// `#id key status who age`, at most [`LINE_MAX_CHARS`] characters. `who` is the holder, or the
-/// session the ticket is offered to, or `-`.
+/// session the ticket is offered to, or `-`. A claim of the post-merge gate reads
+/// `#id key claimed by postgate[, correction run N (state)] age`.
 pub fn line(row: &TaskRow, now: Now) -> String {
+    line_with_run(row, None, now)
+}
+
+fn line_with_run(row: &TaskRow, fix_run_id: Option<i64>, now: Now) -> String {
+    if row.status == Status::Claimed && row.holder_kind == Some(HolderKind::Postgate) {
+        let text = format!(
+            "#{} {} {} {}",
+            row.id,
+            row.key.0,
+            ticket_context::status_label(row, fix_run_id),
+            age_label(&row.created_at, now)
+        );
+        return truncate_chars(&text, LINE_MAX_CHARS);
+    }
     let who = match (row.holder(), &row.offered_to) {
         (Some(holder), _) => format!("{}:{}", holder.kind.as_str(), holder.id),
         (None, Some(offered)) => format!("offered:{}:{}", offered.kind.as_str(), offered.id),
@@ -149,7 +185,7 @@ fn full_row(row: &TaskRow, now: Now) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::task_claims::{Holder, HolderKind, Status, testing};
+    use crate::task_claims::{Holder, testing};
 
     fn now() -> Now {
         chrono::DateTime::parse_from_rfc3339("2026-10-26T03:00:00Z")
@@ -221,6 +257,42 @@ mod tests {
         let text = line(&long, now());
         assert_eq!(text.chars().count(), LINE_MAX_CHARS);
         assert!(text.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn the_compact_line_names_postgate_and_its_correction_run() {
+        let pool = crate::testdb::fresh_pool().await;
+        let mut new = testing::new_task("master-red", TaskKind::Incident);
+        new.detail = json!({ "correction_landed": 5 });
+        let task = store::create_or_adopt_open(&pool, "alpha", new, chrono::Utc::now())
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE task_claims SET status = 'claimed', holder_kind = 'postgate',
+             holder_id = 'alpha' WHERE id = ?",
+        )
+        .bind(task.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO postgate_state (project_id, target, fix_run_id)
+             VALUES ('alpha', 'master', 5)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let answer = list_compact(&pool, "alpha", &CompactQuery::default(), chrono::Utc::now())
+            .await
+            .unwrap();
+        let text = answer["lines"][0].as_str().unwrap();
+        assert!(
+            text.contains(
+                "master-red claimed by postgate, correction run 5 (landed, awaiting green)"
+            ),
+            "{text}"
+        );
+        assert!(text.chars().count() <= LINE_MAX_CHARS, "{text}");
     }
 
     #[test]

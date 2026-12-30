@@ -31,7 +31,11 @@
 //! `incident::takeover_step` once that owner lets go (which then starts the skipped revert, once per
 //! culprit: a revert that failed for real marks the incident and is not repeated), and closed by
 //! `incident::close_if_green` when the gate is green on a descendant of the red. The correction run
-//! never reads or writes it.
+//! itself never reads or writes it.
+//!
+//! Each pass of the correction loop first reconciles the runs it opened (`reconcile.rs`): while the
+//! gate is red, a run that ended without landing is followed by another from its branch, and the
+//! last of `CORRECTION_ATTEMPTS` releases the incident for somebody else.
 //!
 //! A gate that would only repeat a proof is spared. When a new tip appears, the tick asks
 //! whether a daemon `verify` already passed on that tip's exact tree over the last full green or the
@@ -64,6 +68,9 @@ mod correction;
 mod correction_backoff;
 mod incident;
 mod promotion;
+mod reconcile;
+#[cfg(test)]
+mod reconcile_tests;
 mod red;
 mod repro;
 mod revert;
@@ -3080,9 +3087,9 @@ gate_after_land: true
 
     /// A project whose revert has landed and whose fix branch is prepared, waiting for its
     /// correction run, with a real `AppState` to open it in.
-    struct CorrectionFixture {
-        state: crate::state::AppState,
-        fix_branch: String,
+    pub(super) struct CorrectionFixture {
+        pub(super) state: crate::state::AppState,
+        pub(super) fix_branch: String,
         _env: crate::execution::worktree::WorktreeRootOverride,
         _roots: tempfile::TempDir,
         /// The rules this test thread reads, as in `fixture`.
@@ -3090,7 +3097,7 @@ gate_after_land: true
         _container: tempfile::TempDir,
     }
 
-    async fn correction_fixture() -> CorrectionFixture {
+    pub(super) async fn correction_fixture() -> CorrectionFixture {
         // Before `test_state_with_runner`, whose `hold_shared` takes nothing on a scoped thread.
         let machine = crate::project::rules::testing::Home::scoped();
         let container = space_free_tempdir("nucleos-correction-");

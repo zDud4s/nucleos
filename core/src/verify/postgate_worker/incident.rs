@@ -554,6 +554,15 @@ pub(super) async fn takeover_step(
     if row.detail.get("revert_failed_for").and_then(Value::as_str) == Some(culprit) {
         return None;
     }
+    // Nor after the correction attempts on it were used up.
+    if row
+        .detail
+        .get(reconcile::GAVE_UP_KEY)
+        .and_then(Value::as_str)
+        == Some(culprit)
+    {
+        return None;
+    }
     let now = Utc::now();
     let mine = row.holder_kind == Some(HolderKind::Postgate)
         && row.holder_id.as_deref() == Some(project_id);

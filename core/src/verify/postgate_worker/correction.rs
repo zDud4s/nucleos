@@ -163,7 +163,7 @@ pub(super) async fn correction_tries(
     }
 }
 
-/// Forgets the failed attempts of `row`'s branch (its run was opened).
+/// Forgets the failed attempts of `row`'s branch (it landed, or the gate is green).
 pub(super) async fn forget_tries(pool: &sqlx::SqlitePool, row: &PendingCorrection) {
     if let Err(error) = backoff_store::clear(pool, KIND_FIX, &correction_key(row)).await {
         tracing::warn!(project = %row.project_id, %error, "postgate: cannot clear a correction backoff");
@@ -219,7 +219,8 @@ pub(super) fn correction_outcome(retry: bool, released: bool) -> String {
 /// other failure gives it back too, up to `CORRECTION_ATTEMPTS` times and `CORRECTION_BACKOFF`
 /// apart, and the last one leaves the claim at 0 and says in the feed that it gave up. The count and
 /// the wait are kept in the backoff store (kind `fix`, key `<project>/<branch>`), so a restart keeps
-/// them; a branch that gave up, or whose claim could not be released, keeps `fix_run_id = 0` across
+/// them. A run that ends without landing counts as one of those attempts (see `reconcile`), and
+/// opening a run clears none. A branch that gave up, or whose claim could not be released, keeps `fix_run_id = 0` across
 /// restarts and is not picked again. The kill switch and the budget stop
 /// it like any other run the daemon starts on its own; a switch that cannot be read stops it too.
 pub async fn open_corrections(state: &crate::state::AppState) -> Vec<i64> {
@@ -230,6 +231,7 @@ pub async fn open_corrections(state: &crate::state::AppState) -> Vec<i64> {
     {
         return Vec::new();
     }
+    reconcile::reconcile_corrections(pool).await;
     let rows = match sqlx::query_as::<_, PendingCorrection>(
         "SELECT p.project_id, a.project_root, p.target, p.revert_merge_sha, p.revert_sha, \
                 p.fix_branch, p.red_groups \
@@ -281,19 +283,24 @@ pub async fn open_corrections(state: &crate::state::AppState) -> Vec<i64> {
                 continue;
             }
         }
+        let base = reconcile::correction_base(pool, &row).await;
+        let mut prompt = correction_prompt(&row);
+        if base != row.fix_branch {
+            prompt.push_str(&format!(
+                "\n\nAn earlier correction run ended without landing. Your worktree starts from its \
+                 branch `{base}` instead, keeping its commits."
+            ));
+        }
         let started = crate::execution::runs::create_correction_run(
             state,
-            correction_prompt(&row),
+            prompt,
             row.project_id.clone(),
             row.project_root.clone(),
-            crate::execution::runs::Correction {
-                base: row.fix_branch.clone(),
-            },
+            crate::execution::runs::Correction { base },
         )
         .await;
         match started {
             Ok(run_id) => {
-                forget_tries(pool, &row).await;
                 if let Err(error) = set_fix_run(pool, &row, Some(run_id)).await {
                     tracing::warn!(
                         project = %row.project_id, run_id, %error,
@@ -344,6 +351,19 @@ pub async fn open_corrections(state: &crate::state::AppState) -> Vec<i64> {
                         }
                     }
                 } else {
+                    if let Err(error) = reconcile::give_up_on_incident(
+                        pool,
+                        &row.project_id,
+                        Path::new(&row.project_root),
+                        row.revert_merge_sha.as_deref(),
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            project = %row.project_id, %error,
+                            "postgate: cannot hand the incident back"
+                        );
+                    }
                     false
                 };
                 let outcome = correction_outcome(retry, released);
