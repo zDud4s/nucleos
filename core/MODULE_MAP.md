@@ -1034,7 +1034,8 @@ the contract, not a snapshot.
 | `role_policy.rs` | The role policy table: `Role` (root, orchestrator, leaf, reviewer), `policy(role)` with the conductor fence, node fence, git queue and open-children flags, and `resolve`, which takes the role from the `work_nodes` row. A call with no usable `agent_id` gets the most restricted role. |
 | `route_index/generated.rs` | The generated route table (`ROUTES`, the parts below joined in order at compile time) and `schema_of`; written by `scripts/route_index_gate.py --write`, never by hand. |
 | `route_index/generated/a.rs` | Generated: the route entries whose path starts with `a`. |
-| `route_index/generated/b_c.rs` | Generated: the route entries whose path starts with `b` or `c`. |
+| `route_index/generated/b.rs` | Generated: the route entries whose path starts with `b`. |
+| `route_index/generated/c.rs` | Generated: the route entries whose path starts with `c`. |
 | `route_index/generated/d_h.rs` | Generated: the route entries whose path starts with `d` to `h`. |
 | `route_index/generated/j_o.rs` | Generated: the route entries whose path starts with `j` to `o`. |
 | `route_index/generated/p.rs` | Generated: the route entries whose path starts with `p`. |

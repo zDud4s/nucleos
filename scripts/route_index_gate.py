@@ -20,7 +20,8 @@ GENERATED = "core/src/route_index/generated.rs"
 PARTS_DIR = "core/src/route_index/generated"
 PARTS = [
     ("a", "a"),
-    ("b_c", "c"),
+    ("b", "b"),
+    ("c", "c"),
     ("d_h", "h"),
     ("j_o", "o"),
     ("p", "p"),

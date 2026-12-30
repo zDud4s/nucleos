@@ -3,7 +3,8 @@
 use super::{Body, RouteEntry};
 
 mod a;
-mod b_c;
+mod b;
+mod c;
 mod d_h;
 mod j_o;
 mod p;
@@ -13,9 +14,10 @@ mod t_z;
 /// Every route: the parts joined in order, so the table keeps its sort.
 pub const ROUTES: &[RouteEntry] = &JOINED;
 
-const PARTS: [&[RouteEntry]; 7] = [
+const PARTS: [&[RouteEntry]; 8] = [
     a::ROUTES,
-    b_c::ROUTES,
+    b::ROUTES,
+    c::ROUTES,
     d_h::ROUTES,
     j_o::ROUTES,
     p::ROUTES,
