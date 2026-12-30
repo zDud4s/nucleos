@@ -405,7 +405,7 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     RouteEntry {
         method: "GET",
         path: "/trees/{id}/leaf-costs",
-        purpose: "Get leaf costs.",
+        purpose: "Each leaf of the tree with its attempts and their sums, by model (`tree_cost::leaf`).",
         body: Body::None,
         handler: "get_leaf_costs",
     },
