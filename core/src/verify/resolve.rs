@@ -466,8 +466,8 @@ async fn newest_proof(
 /// Read from the stored state at run time because a unit is started again by crash recovery and by
 /// bisect probes, not only by the tick that first queued it.
 ///
-/// With `rules` (the post-land gate only, never a probe) a local gate target the last green did
-/// not cover skips the proof and takes the root commit, so every target runs once.
+/// With `rules` (the post-land gate, its recheck and bisect probes; never a probe of the master
+/// head) a local gate target the last green did not cover skips the proof and takes the root commit, so every target runs once.
 pub(super) async fn postgate_gate_base(
     pool: &SqlitePool,
     project_id: &str,

@@ -66,6 +66,7 @@ mod automation_emit;
 mod correction;
 #[cfg(test)]
 mod correction_backoff;
+mod coverage;
 mod incident;
 mod promotion;
 mod reconcile;
@@ -707,6 +708,14 @@ async fn follow(pool: &sqlx::SqlitePool, project_id: &str, sha: &str, request: i
                         Step::Failed(format!("cannot abandon the gate for {sha}: {error}"))
                     }
                 };
+            }
+            // Stored before the red: a crash between the two leaves the gate running, and it is
+            // followed again.
+            let commands: Vec<Vec<String>> = failed.iter().map(|u| u.argv.clone()).collect();
+            if let Err(error) =
+                verify_postgate::set_red_commands(pool, project_id, sha, &commands).await
+            {
+                return Step::Failed(format!("cannot record what failed: {error}"));
             }
             let mut groups: Vec<String> = Vec::new();
             for unit in failed {

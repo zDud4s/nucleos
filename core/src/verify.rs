@@ -493,9 +493,10 @@ async fn submit_with(
             .map_err(internal)?
     };
 
-    // Only the post-land gate runs the composed, targets-only command; every other caller keeps
-    // the whole `gate_command`.
-    let gate_cmd = if caller == Caller::Postgate {
+    // The post-land gate runs the composed, targets-only command, and so do its recheck and
+    // bisect probes: they must re-run the gate that went red. Every other caller keeps the whole
+    // `gate_command`.
+    let gate_cmd = if caller.is_postgate_family() {
         rules.postgate_command()
     } else {
         rules.gate_command.clone()
@@ -2141,6 +2142,15 @@ tests:
         assert!(argv.contains("gate-diff.sh"), "{argv}");
         assert!(argv.contains("core"), "{argv}");
         assert!(!argv.contains("--version"), "{argv}");
+    }
+
+    #[tokio::test]
+    async fn the_recheck_and_the_probes_run_the_composed_command_too() {
+        let (postgate, _) = queued_gate_unit(TARGETED, Caller::Postgate).await;
+        for caller in [Caller::FlakeCheck, Caller::Bisect] {
+            let (argv, _) = queued_gate_unit(TARGETED, caller).await;
+            assert_eq!(argv, postgate);
+        }
     }
 
     #[tokio::test]

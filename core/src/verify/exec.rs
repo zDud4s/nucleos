@@ -789,9 +789,10 @@ impl Executor {
             return Vec::new();
         };
         let deadline = Instant::now() + GATE_BASE_TIMEOUT;
-        // Only the post-land gate runs the composed targets command; a probe or a recheck runs the
-        // whole `gate_command`, so neither forces the root base on a new local target.
-        let rules = if claimed.requested_by == verify_runs::REQUESTED_BY_POSTGATE {
+        // The post-land gate, its recheck and its bisect probes run the composed targets command,
+        // so all three force the root base on a new local target and select the same targets. A
+        // probe runs the whole `gate_command` and does not.
+        let rules = if claimed.requested_by != verify_runs::REQUESTED_BY_PROBE {
             crate::project::rules::autopilot(project).ok()
         } else {
             None
@@ -3382,6 +3383,23 @@ mod tests {
         let claimed = claimed_in(repo.path(), verify_runs::REQUESTED_BY_POSTGATE);
         let env = ex.gate_env(&claimed).await;
         assert_eq!(gate_base(&env), Some(shas[1].as_str()));
+    }
+
+    #[tokio::test]
+    async fn a_recheck_and_a_bisect_probe_select_from_the_same_base_as_the_gate() {
+        let _home = publish_proj_rules(NEW_LOCAL);
+        let (repo, shas) = history();
+        let root = tempfile::tempdir().unwrap();
+        let ex = executor(4, root.path()).await;
+        store_green_covering(&ex.pool, &shas[1], "[\"core\"]").await;
+        for requested_by in [
+            verify_runs::REQUESTED_BY_FLAKE_CHECK,
+            verify_runs::REQUESTED_BY_BISECT,
+        ] {
+            let claimed = claimed_in(repo.path(), requested_by);
+            let env = ex.gate_env(&claimed).await;
+            assert_eq!(gate_base(&env), Some(shas[0].as_str()), "{requested_by}");
+        }
     }
 
     #[tokio::test]

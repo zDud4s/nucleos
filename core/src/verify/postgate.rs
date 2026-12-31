@@ -19,13 +19,18 @@ use sqlx::SqlitePool;
 use crate::verify::batch::TargetState;
 use crate::verify::bisect::{Probe, Verdict};
 
+mod recheck;
 mod revert;
 mod unmeasured;
 pub use unmeasured::{abandon_launch_failed, retry_or_tell};
 
 pub use crate::transition::postgate_log::{Colour, Transition, history, record_transition};
 use crate::transition::postgate_log::{
-    REASON_COVERED, REASON_FLAKE, REASON_GATE, phase_of, read_before, record_phase,
+    REASON_COVERED, REASON_GATE, phase_of, read_before, record_phase,
+};
+pub use recheck::{
+    begin_bisect, claim_probe, flake_green, flake_unfinished, record_probe, red_commands,
+    set_probe_request, set_red_commands,
 };
 pub use revert::{fail_revert, record_revert, restart_revert, set_fix_branch, set_revert_request};
 
@@ -956,165 +961,6 @@ pub async fn seconds_since_last_start(
     .await
 }
 
-/// The recheck on `red_sha` passed: the red was not the target's, so `red_sha` counts as green and
-/// everything about the red is cleared. Nobody is told. Refused (`false`) unless the
-/// project is in the flake-check phase for exactly that sha. Writes the `→ green` transition in
-/// the same transaction when the project was red.
-///
-/// A tip gate beside the flake-check may already have published a later green: `last_green_sha`
-/// then differs from the red's base and stays, so this never rolls a green back.
-pub async fn flake_green(pool: &SqlitePool, project_id: &str, red_sha: &str) -> sqlx::Result<bool> {
-    let mut tx = crate::storage::begin_write(pool).await?;
-    let before = read_before(&mut tx, project_id).await?;
-    let done = sqlx::query(
-        "UPDATE postgate_state SET \
-             last_green_sha = CASE \
-                 WHEN last_green_sha IS NOT red_base_sha THEN last_green_sha ELSE ? END, \
-             red_groups = '[]', red_since_sha = NULL, \
-             red_phase = NULL, red_sha = NULL, red_base_sha = NULL, probe_sha = NULL, \
-             probe_request_id = NULL, probes = '[]', reported_sha = NULL, culprit_sha = NULL, \
-             candidates = '[]', also_suspect = '[]', \
-             updated_at = CURRENT_TIMESTAMP \
-         WHERE project_id = ? AND red_phase = 'flake_check' AND red_sha = ?",
-    )
-    .bind(red_sha)
-    .bind(project_id)
-    .bind(red_sha)
-    .execute(&mut *tx)
-    .await?;
-    if done.rows_affected() == 0 {
-        return Ok(false);
-    }
-    crate::transition::record(
-        &mut *tx,
-        "postgate",
-        project_id,
-        Some("flake_check"),
-        "green",
-        "flake",
-        None,
-    )
-    .await?;
-    record_transition(
-        &mut tx,
-        project_id,
-        before.red,
-        Colour::Green,
-        Some(red_sha),
-        &[],
-        REASON_FLAKE,
-        before.reverted,
-    )
-    .await?;
-    tx.commit().await?;
-    crate::execution::vcs::release_awaiting_gate(pool, project_id).await;
-    Ok(true)
-}
-
-/// The recheck on `red_sha` ended without a verdict (errored, timed out, infra): the red is not
-/// confirmed, so it is cleared like a flake but NOT counted green (`last_green_sha` stays), nobody
-/// is told and no bisection starts. When the tip is the sha last attempted, `unmeasured_runs` earns
-/// it the one retry `unmeasured_retry_due` grants, so a fresh tip gate follows through the
-/// ordinary path. Refused (`false`) unless the project is in the flake-check phase for `red_sha`.
-pub async fn flake_unfinished(
-    pool: &SqlitePool,
-    project_id: &str,
-    red_sha: &str,
-) -> sqlx::Result<bool> {
-    let mut tx = crate::storage::begin_write(pool).await?;
-    let before = read_before(&mut tx, project_id).await?;
-    let done = sqlx::query(
-        "UPDATE postgate_state SET \
-             unmeasured_runs = CASE WHEN last_attempted_sha = red_sha \
-                 THEN unmeasured_runs + 1 ELSE unmeasured_runs END, \
-             red_groups = '[]', red_since_sha = NULL, \
-             red_phase = NULL, red_sha = NULL, red_base_sha = NULL, probe_sha = NULL, \
-             probe_request_id = NULL, probes = '[]', reported_sha = NULL, culprit_sha = NULL, \
-             candidates = '[]', also_suspect = '[]', \
-             updated_at = CURRENT_TIMESTAMP \
-         WHERE project_id = ? AND red_phase = 'flake_check' AND red_sha = ?",
-    )
-    .bind(project_id)
-    .bind(red_sha)
-    .execute(&mut *tx)
-    .await?;
-    if done.rows_affected() == 0 {
-        return Ok(false);
-    }
-    crate::transition::record(
-        &mut *tx,
-        "postgate",
-        project_id,
-        Some("flake_check"),
-        "unfinished",
-        "gate_unfinished",
-        None,
-    )
-    .await?;
-    record_transition(
-        &mut tx,
-        project_id,
-        before.red,
-        Colour::Green,
-        Some(red_sha),
-        &[],
-        "unfinished",
-        before.reverted,
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(true)
-}
-
-/// The recheck on `red_sha` did not clear it: move to the bisection with no probes recorded.
-/// Refused (`false`) unless the project is in the flake-check phase for exactly that sha.
-pub async fn begin_bisect(
-    pool: &SqlitePool,
-    project_id: &str,
-    red_sha: &str,
-) -> sqlx::Result<bool> {
-    let mut tx = crate::storage::begin_write(pool).await?;
-    let done = sqlx::query(
-        "UPDATE postgate_state SET \
-             red_phase = 'bisect', probe_sha = NULL, probe_request_id = NULL, probes = '[]', \
-             updated_at = CURRENT_TIMESTAMP \
-         WHERE project_id = ? AND red_phase = 'flake_check' AND red_sha = ?",
-    )
-    .bind(project_id)
-    .bind(red_sha)
-    .execute(&mut *tx)
-    .await?;
-    if done.rows_affected() == 0 {
-        return Ok(false);
-    }
-    record_phase(
-        &mut tx,
-        project_id,
-        Some("flake_check"),
-        "bisect",
-        "recheck_red",
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(true)
-}
-
-/// Claims `sha` as the probe being run. One probe at a time: refused (`false`) while another is
-/// claimed, or when no red is being handled.
-pub async fn claim_probe(pool: &SqlitePool, project_id: &str, sha: &str) -> sqlx::Result<bool> {
-    let done = sqlx::query(
-        "UPDATE postgate_state SET \
-             probe_sha = ?, probe_request_id = NULL, updated_at = CURRENT_TIMESTAMP, \
-             submit_floor = (SELECT COALESCE(MAX(id), 0) FROM verify_requests) \
-         WHERE project_id = ? AND red_phase IS NOT NULL AND probe_sha IS NULL",
-    )
-    .bind(sha)
-    .bind(project_id)
-    .execute(pool)
-    .await?;
-    Ok(done.rows_affected() > 0)
-}
-
 /// The verify request already submitted under the claim `project_id` holds right now (its running
 /// gate or its claimed probe), when the ticket id was never stored: a daemon that died between the
 /// submit and `set_request` / `set_probe_request`.
@@ -1136,70 +982,6 @@ pub async fn orphaned_request(pool: &SqlitePool, project_id: &str) -> sqlx::Resu
     .bind(project_id)
     .fetch_optional(pool)
     .await
-}
-
-/// Stores the verify ticket of the probe claimed for `sha`. Refused (`false`) when `sha` is not
-/// the claimed probe or it already has a ticket, so a restart follows the ticket instead of
-/// submitting another.
-pub async fn set_probe_request(
-    pool: &SqlitePool,
-    project_id: &str,
-    sha: &str,
-    request_id: i64,
-) -> sqlx::Result<bool> {
-    let done = sqlx::query(
-        "UPDATE postgate_state SET probe_request_id = ?, updated_at = CURRENT_TIMESTAMP \
-         WHERE project_id = ? AND probe_sha = ? AND probe_request_id IS NULL",
-    )
-    .bind(request_id)
-    .bind(project_id)
-    .bind(sha)
-    .execute(pool)
-    .await?;
-    Ok(done.rows_affected() > 0)
-}
-
-/// Appends the result of the probe claimed for `sha` and frees the probe slot. Refused (`false`)
-/// outside the bisect phase or for a sha that is not the claimed probe. The stored list is read and
-/// rewritten in one transaction, and the write only lands if the list is still what was read.
-pub async fn record_probe(
-    pool: &SqlitePool,
-    project_id: &str,
-    sha: &str,
-    probe: Probe,
-) -> sqlx::Result<bool> {
-    let mut tx = crate::storage::begin_write(pool).await?;
-    let stored: Option<String> = sqlx::query_scalar(
-        "SELECT probes FROM postgate_state \
-         WHERE project_id = ? AND red_phase = 'bisect' AND probe_sha = ?",
-    )
-    .bind(project_id)
-    .bind(sha)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(stored) = stored else {
-        return Ok(false);
-    };
-    let mut pairs: Vec<(String, String)> = decode_list(project_id, "probes", &stored);
-    pairs.push((sha.to_owned(), probe_text(probe).to_owned()));
-    let encoded = serde_json::to_string(&pairs).unwrap_or_else(|_| "[]".to_owned());
-    let done = sqlx::query(
-        "UPDATE postgate_state SET \
-             probes = ?, probe_sha = NULL, probe_request_id = NULL, \
-             updated_at = CURRENT_TIMESTAMP \
-         WHERE project_id = ? AND red_phase = 'bisect' AND probe_sha = ? AND probes = ?",
-    )
-    .bind(encoded)
-    .bind(project_id)
-    .bind(sha)
-    .bind(&stored)
-    .execute(&mut *tx)
-    .await?;
-    if done.rows_affected() == 0 {
-        return Ok(false);
-    }
-    tx.commit().await?;
-    Ok(true)
 }
 
 /// Stores the bisection's `verdict` for the red on `red_sha`, ends the red handling (the phase and

@@ -10,6 +10,7 @@
 //! is the safe side (it can only delay a revert, never make one).
 
 use super::*;
+use crate::verify::postgate::RedPhase;
 use crate::verify::runs::{STATUS_FAILED, STATUS_PASSED};
 
 /// Where the reproduction of a culprit stands.
@@ -146,10 +147,24 @@ pub(super) async fn reproduce(
                 }
                 STATUS_PASSED => {
                     release(project_id, merge_sha);
-                    Repro::NotReproduced(format!(
-                        "the failing step ({}) passed when re-run at the culprit",
-                        step_names(state)
-                    ))
+                    // Either way nothing is reverted; the line must not claim a pass of a step
+                    // the run skipped.
+                    let covered = verify_postgate::red_commands(&executor.pool, project_id)
+                        .await
+                        .is_ok_and(|recorded| {
+                            coverage::covered(RedPhase::Bisect, &recorded, &ticket.units)
+                        });
+                    Repro::NotReproduced(if covered {
+                        format!(
+                            "the failing step ({}) passed when re-run at the culprit",
+                            step_names(state)
+                        )
+                    } else {
+                        format!(
+                            "the re-run at the culprit did not cover the failing step ({})",
+                            step_names(state)
+                        )
+                    })
                 }
                 other => {
                     release(project_id, merge_sha);

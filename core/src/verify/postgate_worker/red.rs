@@ -62,7 +62,21 @@ pub(super) async fn handle_red(
             // A failed format step also opens its `fmt:` ticket, at the same confirmed red.
             incident::open_fmt_tickets(pool, project_id, state, &ticket).await;
         }
-        return settle(pool, project_id, phase, sha, status).await;
+        // A pass that never re-ran a failed target says nothing about it: the red stands.
+        let recorded = match verify_postgate::red_commands(pool, project_id).await {
+            Ok(recorded) => recorded,
+            Err(error) => return Step::Failed(format!("cannot read the red commands: {error}")),
+        };
+        let judged = coverage::judge(phase, status, &recorded, &ticket.units);
+        if judged != status {
+            tracing::warn!(
+                project = project_id,
+                sha,
+                ticket = request,
+                "postgate: the re-run passed without covering what failed; the pass is ignored"
+            );
+        }
+        return settle(pool, project_id, phase, sha, judged).await;
     }
 
     match phase {
