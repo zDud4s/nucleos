@@ -18,6 +18,8 @@ pub enum SiteKind {
     TargetInWorktree,
     WorktreeBranch,
     CargoTargetBranch,
+    /// The incremental cargo target dirs of one tree, one per worktree.
+    TreeTarget,
     TargetPool,
     LegacyTarget,
     ToolCache,
@@ -45,6 +47,7 @@ impl SiteKind {
             Self::TargetInWorktree => "target_in_worktree",
             Self::WorktreeBranch => "worktree_branch",
             Self::CargoTargetBranch => "cargo_target_branch",
+            Self::TreeTarget => "tree_target",
             Self::TargetPool => "target_pool",
             Self::LegacyTarget => "legacy_target",
             Self::ToolCache => "tool_cache",
@@ -72,6 +75,7 @@ impl SiteKind {
             "target_in_worktree" => Self::TargetInWorktree,
             "worktree_branch" => Self::WorktreeBranch,
             "cargo_target_branch" => Self::CargoTargetBranch,
+            "tree_target" => Self::TreeTarget,
             "target_pool" => Self::TargetPool,
             "legacy_target" => Self::LegacyTarget,
             "tool_cache" => Self::ToolCache,
@@ -102,7 +106,7 @@ impl SiteKind {
         };
         match self {
             Self::WorktreeRun => ttl(72 * HOUR, Since::OwnerEnded),
-            Self::TargetInWorktree | Self::NodeModules => Retention::WithOwner,
+            Self::TargetInWorktree | Self::NodeModules | Self::TreeTarget => Retention::WithOwner,
             Self::WorktreeBranch | Self::CargoTargetBranch => ttl(HOUR, Since::OwnerEnded),
             Self::ToolCache => Retention::Cap {
                 bytes: 20 * GIB,
@@ -144,8 +148,10 @@ impl SiteKind {
             Self::HeavyState => Some(200 * MIB),
             Self::BrowserInstall => Some(3 * GIB / 2),
             Self::Snapshot => Some(500 * MIB),
-            // Tool caches differ per tool, so the registrar supplies the cap.
+            // Tool caches differ per tool, so the registrar supplies the cap. A tree target holds
+            // one dir per worktree and lives only as long as its tree.
             Self::ToolCache
+            | Self::TreeTarget
             | Self::LegacyTarget
             | Self::Db
             | Self::Archive
@@ -246,11 +252,12 @@ pub struct SiteSpec {
 mod tests {
     use super::*;
 
-    const ALL: [SiteKind; 22] = [
+    const ALL: [SiteKind; 23] = [
         SiteKind::WorktreeRun,
         SiteKind::TargetInWorktree,
         SiteKind::WorktreeBranch,
         SiteKind::CargoTargetBranch,
+        SiteKind::TreeTarget,
         SiteKind::TargetPool,
         SiteKind::LegacyTarget,
         SiteKind::ToolCache,

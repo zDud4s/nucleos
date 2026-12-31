@@ -132,6 +132,7 @@ pub mod store;
 pub mod superseded;
 mod tests_manifest_append;
 mod ticket_end;
+pub(crate) mod tree_target;
 pub use ticket_end::tickets_named;
 pub mod timing;
 mod update;

@@ -1347,7 +1347,9 @@ def _disk_sample(hc, directory: Path, force: bool = False) -> dict | None:
     except OSError:
         pass
     try:
-        sample = hc.disk_probe(directory, [_td_root(), Path.cwd()])
+        tree = os.environ.get(TREE_TARGET_ENV)  # it may sit on a drive of its own
+        paths = [_td_root(), Path.cwd()] + ([Path(tree)] if tree else [])
+        sample = hc.disk_probe(directory, paths)
     except Exception:
         return None
     # Linux has no PDH: heavy_disk reads /proc/diskstats. Either way the queue-depth rule (limit
@@ -4782,14 +4784,17 @@ def disk_floor_check(argv: list[str], root: str | None = None) -> str | None:
     one-line refusal, or None. NUCLEOS_HEAVY_FAKE_FREE_GB fakes the free space (tests). Fails
     open: a drive that cannot be measured never blocks."""
     try:
-        if not _is_cargo(argv) or _cargo_subcommand(argv) in _NO_TD_SUBCOMMANDS:
+        tree = tree_target_dir(argv, root)
+        if not tree and (not _is_cargo(argv) or _cargo_subcommand(argv) in _NO_TD_SUBCOMMANDS):
             return None
         raw = os.environ.get("NUCLEOS_HEAVY_MIN_FREE_GB")
         floor = float(raw) if raw not in (None, "") else MIN_FREE_GB_DEFAULT
         if floor <= 0:
             return None
+        if tree:
+            floor += tree_headroom_gb(tree)
         flagged = _flag_values(_cargo_args(argv), "--target-dir")
-        td = ((flagged[-1] if flagged else None) or os.environ.get("CARGO_TARGET_DIR")
+        td = (tree or (flagged[-1] if flagged else None) or os.environ.get("CARGO_TARGET_DIR")
               or os.environ.get("CARGO_BUILD_TARGET_DIR")
               or injected_target_dir(argv, root or os.getcwd()) or os.getcwd())
         probe = Path(td).absolute()
@@ -4807,6 +4812,58 @@ def disk_floor_check(argv: list[str], root: str | None = None) -> str | None:
         return None
 
 
+# Per-tree incremental target dir (owner-approved): the daemon sets it on the gate units of a
+# tree's own worktree, never on pooled ad-hoc builds or the integration postgate, and deletes the
+# dir by lifecycle. Such a build leaves the pool and sccache, which refuses incremental compiles.
+TREE_TARGET_ENV = "NUCLEOS_TREE_TARGET_DIR"
+TREE_TARGET_GB = 9.9  # one incremental tree dir, against ~1.9 GB for an sccache one
+
+
+def tree_target_dir(argv: list[str], root: str | None = None,
+                    cwd: str | None = None) -> str | None:
+    """The tree's target dir when `argv` (cargo, or a wrapper with a cargo inside) must build in
+    it: TREE_TARGET_ENV is set and the cargo names no target dir of its own. An inherited
+    CARGO_TARGET_DIR is not its own: an outer broker or script sets that, and the tree wins."""
+    td = os.environ.get(TREE_TARGET_ENV)
+    if not td or os.environ.get("NUCLEOS_HEAVY_TARGET") == "0":
+        return None
+    try:
+        cargo = list(argv)
+        if not _is_cargo(cargo):
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import heavy_classify  # type: ignore
+
+            cargo = pool_argv(argv, heavy_classify.classify(argv))
+        if (not cargo or _cargo_subcommand(cargo) in _NO_TD_SUBCOMMANDS
+                or _flag_values(_cargo_args(cargo), "--target-dir")
+                or _own_target_dir_config(cargo, root or worktree_root(cargo),
+                                          cwd or os.getcwd())):
+            return None
+    except Exception:
+        return None
+    return td
+
+
+def apply_tree_env(env: dict, td: str) -> dict:
+    """Make `env` build incrementally into `td` with no rustc wrapper. The wrapper is set EMPTY,
+    not removed: empty beats both an inherited variable and the cargo config's `rustc-wrapper`,
+    and keeps every later step (sccache pin, server start, foreign profile) from turning it
+    back."""
+    env.pop("CARGO_BUILD_TARGET_DIR", None)
+    env["CARGO_TARGET_DIR"] = td
+    env["CARGO_INCREMENTAL"] = "1"
+    env["RUSTC_WRAPPER"] = env["CARGO_BUILD_RUSTC_WRAPPER"] = ""
+    return env
+
+
+def tree_headroom_gb(td: str) -> float:
+    """Free space the tree dir still needs above the floor: its whole footprint until a build
+    has created it, nothing afterwards (its bytes are already off the free figure)."""
+    p = Path(td)
+    built = (p / "debug").is_dir() or (p / "release").is_dir()
+    return 0.0 if built else TREE_TARGET_GB
+
+
 def injected_target_dir(argv: list[str], root: str, cwd: str | None = None) -> str | None:
     """Whether a cargo child that named no target dir gets one from the broker's pool: the
     root the pool dirs live in when it does, else None. WHICH pool dir is decided by a lease
@@ -4815,6 +4872,8 @@ def injected_target_dir(argv: list[str], root: str, cwd: str | None = None) -> s
         return None
     if _cargo_subcommand(argv) in _NO_TD_SUBCOMMANDS:
         return None  # it never touches a target dir: leasing one only cleans it for nothing
+    if tree_target_dir(argv, root, cwd):
+        return None  # the tree's own dir, not a pool slot
     if os.environ.get("CARGO_TARGET_DIR") or os.environ.get("CARGO_BUILD_TARGET_DIR"):
         return None
     if _flag_values(_cargo_args(argv), "--target-dir"):
@@ -5439,7 +5498,8 @@ def prepare_slot(directory: Path, lease, worktree: str, program: str, cwd: str,
 def resolve_target_dir(argv: list[str], crate: Path, root: str, cwd: str,
                        injected: str | None = None) -> str:
     env = os.environ
-    found = env.get("CARGO_TARGET_DIR") or env.get("CARGO_BUILD_TARGET_DIR")
+    found = (tree_target_dir(argv, root, cwd) or env.get("CARGO_TARGET_DIR")
+             or env.get("CARGO_BUILD_TARGET_DIR"))
     if not found:
         flag = _flag_values(_cargo_args(argv), "--target-dir")
         found = flag[-1] if flag else None
@@ -5562,15 +5622,16 @@ def registry_write(directory: Path, target_dir: str, fingerprint: str, worktree:
     os.replace(tmp, path)
 
 
-def _ensure_disk_floor(directory: Path, lease) -> None:
-    """Reclaim pool disk below the free-space floor (heavy_disk.py). Fail-open."""
+def _ensure_disk_floor(directory: Path, lease, headroom_gb: float | None = None) -> None:
+    """Reclaim pool disk below the free-space floor (heavy_disk.py); `headroom_gb` is the room a
+    run outside the pool needs on top of it. Fail-open."""
     try:
         here = str(Path(__file__).resolve().parent)
         if here not in sys.path:
             sys.path.insert(0, here)
         import heavy_disk  # type: ignore
 
-        heavy_disk.ensure_floor(directory, lease, globals())
+        heavy_disk.ensure_floor(directory, lease, globals(), headroom_gb=headroom_gb)
     except Exception as exc:
         sys.stderr.write(f"heavy: disk floor check skipped: {exc}\n")
 
@@ -6179,7 +6240,13 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
     if not argv:
         sys.stderr.write("heavy: no command given\n")
         return 2
+    # A hold-worktree session builds nothing itself: each cargo call inside it resolves the
+    # tree dir on its own.
+    tree = None if held else tree_target_dir(argv)
     refusal = disk_floor_check(argv)
+    if refusal and tree:  # free pool slots may make the room a tree dir needs
+        _ensure_disk_floor(state_dir(), None, tree_headroom_gb(tree))
+        refusal = disk_floor_check(argv)
     if refusal:
         sys.stderr.write(refusal + "\n")
         return EXIT_QUEUE_TIMEOUT  # transient: the gate requeues the unit instead of failing it
@@ -6190,6 +6257,8 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         stop = mark_started(held)
         if stop is not None:
             return stop
+        if tree:
+            env = apply_tree_env(dict(os.environ), tree)
         try:
             code, _ = run_child(argv, env, None)
         except OSError as exc:
@@ -6597,6 +6666,10 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                 fp = None
                 sys.stderr.write(f"heavy: no fingerprint: {exc}\n")
         run_argv = argv
+        if tree and env is not None:
+            _ensure_disk_floor(directory, None, tree_headroom_gb(tree))
+            apply_tree_env(env, tree).pop("CARGO_TARGET_DIR")  # placed just below
+            inject = tree
         if inject and env is not None:
             # A direct cargo call gets the slot as a flag (see `with_target_dir`); a wrapper's
             # inner cargo can only be reached through the env var.
@@ -6611,10 +6684,11 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                     stripped[k] = env.pop(k)
         if env is not None:
             pin_sccache_env(env)  # one server, one cache for every job (also a wrapper's cargo)
-            _ensure_sccache_server(argv, env)  # before the job below, so it outlives this run
+            if not tree:
+                _ensure_sccache_server(argv, env)  # before the job below, so it outlives this run
         if env is not None and _is_cargo(argv):
             env.update(foreign_profile_env(env))  # #112: another user's profile in the cargo config
-        if env is not None and (held or kind == "cargo" or cargo_argv):
+        if env is not None and not tree and (held or kind == "cargo" or cargo_argv):
             ensure_sccache_server(env)  # #802: before the child joins the kill-on-close job
             _ensure_sccache_wmi_fallback(env)  # #805: WMI fallback when the job forbids breakaway
         ff = _failfirst_plan(argv, run_argv, directory)
@@ -6678,6 +6752,8 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             env.pop("CARGO_TARGET_DIR", None)  # the lease goes now: build without it
         if env is not None:
             env.update(stripped)  # the fallback re-runs the original argv: give back the dirs
+        if tree:  # a broker bug must not put a tree's gate back on the pool's settings
+            env = apply_tree_env(dict(os.environ) if env is None else env, tree)
         had_token = bool(holding)  # _release_all hands it back; the row says what it WAS
         _release_all(directory, lock_hash, holding, lease)
         _drop_queued_entries(directory)  # the one written at enqueue must not block the queue
@@ -6746,9 +6822,10 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                         row["cpu_share"] = share
             except Exception:
                 pass  # fail-open: no share, the child runs as before
-        if env is not None and (_is_cargo(argv) or kind == "cargo"):
+        if env is not None and not tree and (_is_cargo(argv) or kind == "cargo"):
             ensure_sccache_server(env)  # before the child, so it is not born inside `job`
-        sc_before = sccache_counters(env) if env is not None and _is_cargo(argv) else None
+        sc_before = (sccache_counters(env)
+                     if env is not None and not tree and _is_cargo(argv) else None)
         tail = OutputTail()
         code, stats = _run_brokered(argv, run_argv, env, job, row, low=warm,
                                     progress=directory / "progress" / str(os.getpid()),

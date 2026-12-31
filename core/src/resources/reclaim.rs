@@ -17,7 +17,7 @@ use crate::resources::ledger::{self, ActionRow, SiteFilter, SiteRow};
 use crate::resources::owners::{self, BranchOwner, OwnerMap};
 use crate::resources::prune::{self, PruneReport};
 use crate::resources::retention::{self, Due, EvalInput, OwnerState};
-use crate::tree_job::open;
+use crate::tree_job::{open, tree_target};
 
 pub mod caps;
 pub mod delete;
@@ -35,8 +35,9 @@ const WORKTREE_DROP_HOLD_SECS: i64 = 24 * 60 * 60;
 /// The most sites of one kind a pass looks at.
 const LIST_LIMIT: i64 = 10_000;
 /// The kinds this pass reclaims; every other kind has its own path (prune, caps) or is never deleted.
-const PASS_KINDS: [SiteKind; 3] = [
+const PASS_KINDS: [SiteKind; 4] = [
     SiteKind::CargoTargetBranch,
+    SiteKind::TreeTarget,
     SiteKind::TargetInWorktree,
     SiteKind::WorktreeBranch,
 ];
@@ -228,6 +229,7 @@ fn fence_of(pending: &Pending, dev_home: &Path) -> Option<PathBuf> {
     let path = Path::new(&pending.site.path);
     match pending.site.kind {
         SiteKind::CargoTargetBranch => Some(dev_home.join("cargo-target")),
+        SiteKind::TreeTarget => Some(tree_target::root_dir(dev_home)),
         SiteKind::WorktreeBranch => match &pending.branch {
             Some(branch) => Some(branch.project_root.join(open::WORKTREES_DIR)),
             None => path
@@ -273,7 +275,11 @@ async fn verdict_of(cfg: &ResourceConfig, dev_home: &Path, pending: &Pending, no
         pinned: site.pinned,
         owner: pending.owner,
         now,
-        min_age: cfg.reclaim_min_age,
+        // A finished or unknown tree's cache is rebuildable and ~10 GB per worktree: no age hold.
+        min_age: match site.kind {
+            SiteKind::TreeTarget => Duration::ZERO,
+            _ => cfg.reclaim_min_age,
+        },
         fence: &fence,
         git,
     })
@@ -527,6 +533,50 @@ mod tests {
         let log = actions(&pool).await;
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].1.as_deref(), Some("deleted"));
+    }
+
+    #[tokio::test]
+    async fn a_gone_trees_target_goes_at_once_and_a_live_trees_stays() {
+        let pool = crate::testdb::fresh_pool().await;
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        save_tree(&pool, "t1", home.path(), vec![live("a")]).await;
+        let mut sites = Vec::new();
+        for tree in ["t1", "gone"] {
+            let dir = tree_target::root_dir(home.path()).join(tree);
+            fs::create_dir_all(dir.join("a")).unwrap();
+            fs::write(dir.join("a").join("artifact.bin"), b"x").unwrap();
+            let spec = SiteSpec {
+                kind: SiteKind::TreeTarget,
+                path: dir,
+                project_id: None,
+                owner: Owner {
+                    kind: OwnerKind::Tree,
+                    id: Some(tree.to_owned()),
+                },
+                created_by: Creator::Nucleos,
+                cap_bytes: None,
+                retention: SiteKind::TreeTarget.default_retention(),
+            };
+            let id = ledger::register(&pool, &spec, 0).await.unwrap();
+            sites.push(ledger::get(&pool, id).await.unwrap().unwrap());
+        }
+
+        // The stock config, whose age hold must not apply to a tree target just written.
+        let report = pass(
+            &pool,
+            &ResourceConfig::defaults(),
+            data.path(),
+            home.path(),
+            secs(&stamp_now()),
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.deleted, vec![PathBuf::from(&sites[1].path)]);
+        assert!(Path::new(&sites[0].path).exists());
+        assert!(!Path::new(&sites[1].path).exists());
     }
 
     #[tokio::test]

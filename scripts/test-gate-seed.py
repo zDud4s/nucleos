@@ -323,7 +323,7 @@ echo "ARGS|${gate_args[*]}"
 def pool_args(**env) -> str:
     """`gate_args` after the real gates.sh `gate_build_args` (sourced: no gate group runs)."""
     base = {k: v for k, v in os.environ.items()
-            if not k.startswith(("NUCLEOS_GATE", "NUCLEOS_TARGET"))}
+            if not k.startswith(("NUCLEOS_GATE", "NUCLEOS_TARGET", "NUCLEOS_TREE"))}
     with tempfile.TemporaryDirectory() as work:
         done = subprocess.run(
             [_summary.BASH, "-c", POOL_SCRIPT, "t", _summary.GATES.as_posix()],

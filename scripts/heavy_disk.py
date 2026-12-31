@@ -118,15 +118,18 @@ def _lru(directory, h) -> list[int]:
     return sorted(range(1, h["target_slots"]() + 1), key=key)
 
 
-def ensure_floor(directory: Path, lease, h, free_fn=None, floor_gb: float | None = None) -> None:
-    """Reclaim pool disk until the floor is met. Never raises."""
+def ensure_floor(directory: Path, lease, h, free_fn=None, floor_gb: float | None = None,
+                 headroom_gb: float | None = None) -> None:
+    """Reclaim pool disk until the floor is met. Never raises. `headroom_gb` is given by a run
+    with no lease (a tree target dir, which is never a slot): the target is floor + headroom."""
     try:
         floor = min_free_gb() if floor_gb is None else floor_gb
-        if floor <= 0 or not lease:
+        if floor <= 0 or (not lease and headroom_gb is None):
             return
+        floor += headroom_gb or 0.0
         free_fn = free_fn or free_gb
         root = h["_td_root"]()
-        mine = lease[0]
+        mine = lease[0] if lease else None
         free = free_fn(root)
         if free >= floor:
             return
@@ -139,7 +142,7 @@ def ensure_floor(directory: Path, lease, h, free_fn=None, floor_gb: float | None
 
         order = _lru(directory, h)
         # 1 + 2: incremental dirs, free slots first, then the leased one.
-        for k in [k for k in order if k != mine] + [mine]:
+        for k in [k for k in order if k != mine] + ([mine] if lease else []):
             if free >= floor:
                 return
             slot = h["slot_dir"](k)

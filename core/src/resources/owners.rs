@@ -159,8 +159,28 @@ const RUN_TERMINAL: &str =
 const JOB_TERMINAL: &str = "'completed','failed','gate_failed','gate_errored','expired','stopped',\
      'cancelled','interrupted'";
 
-/// The state of a run, job or item owner. An id with no row is `Missing` with `UNSET_SINCE`;
-/// any other owner kind is answered `Live`, so nothing it owns is ever due.
+/// A tree's state. A tree with no row has nothing left that could use what it owns, so it reads as
+/// ended long ago rather than `Missing`, which would hold it for a day.
+async fn tree_owner(pool: &SqlitePool, tree_id: &str) -> sqlx::Result<OwnerState> {
+    let row: Option<(String, String, String)> =
+        sqlx::query_as("SELECT state, manifest, updated_at FROM tree_jobs WHERE id = ?")
+            .bind(tree_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(match row {
+        None => OwnerState::Ended { at: 0 },
+        Some((state, manifest, updated_at)) if state == JOB_TERMINAL_STATE => {
+            let updated_at = parse_secs(&updated_at).unwrap_or(0);
+            let at = serde_json::from_str::<Manifest>(&manifest)
+                .map_or(updated_at, |manifest| finish_secs(&manifest, updated_at));
+            OwnerState::Ended { at }
+        }
+        Some(_) => OwnerState::Live,
+    })
+}
+
+/// The state of a tree, run, job or item owner. A run, job or item id with no row is `Missing` with
+/// `UNSET_SINCE`; any other owner kind is answered `Live`, so nothing it owns is ever due.
 pub async fn run_owner(
     pool: &SqlitePool,
     owner_kind: &str,
@@ -179,6 +199,7 @@ pub async fn run_owner(
             "SELECT CASE WHEN j.status IN ({JOB_TERMINAL}) THEN 1 ELSE 0 END, j.completed_at \
              FROM job_nodes i JOIN jobs j ON j.id = i.job_id WHERE i.id = ?"
         ),
+        "tree" => return tree_owner(pool, owner_id).await,
         _ => return Ok(OwnerState::Live),
     };
     // The text is assembled from the constant status lists above and fixed table names; the only

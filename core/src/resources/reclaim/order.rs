@@ -16,7 +16,7 @@ pub struct Candidate {
 pub fn class_of(kind: SiteKind) -> u8 {
     match kind {
         SiteKind::Scratch | SiteKind::StagedBin => 1,
-        SiteKind::CargoTargetBranch => 2,
+        SiteKind::CargoTargetBranch | SiteKind::TreeTarget => 2,
         SiteKind::TargetInWorktree => 3,
         SiteKind::NodeModules => 4,
         SiteKind::WorktreeBranch => 5,

@@ -234,6 +234,13 @@ pub fn sweep_after_proof(pool: &SqlitePool) {
 /// `tree_jobs` is the only registry of these worktrees (they have no `worktrees` row), so
 /// `gc_pass` never sees them; `run_gc` calls this beside it.
 pub async fn sweep_finished_worktrees(pool: &SqlitePool, min_age: Duration) -> usize {
+    let removed = sweep_worktrees(pool, min_age).await;
+    // After the worktrees: a branch's cargo target dir goes in the pass that removed its worktree.
+    super::tree_target::sweep(pool, open::dev_home()).await;
+    removed
+}
+
+async fn sweep_worktrees(pool: &SqlitePool, min_age: Duration) -> usize {
     type Row = (String, String, String, Option<String>, String);
     let rows: Vec<Row> =
         match sqlx::query_as("SELECT id, state, manifest, project_id, root_node_id FROM tree_jobs")

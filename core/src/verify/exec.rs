@@ -898,6 +898,18 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
     env.extend(tree_env(&executor.pool, &claimed.worktree).await);
     let project = claimed.project_id.as_deref();
     env.extend(heavy_reserve::env(&executor.pool, project, broker_wait.is_some()).await);
+    // Pushed last: a direct cargo unit's target dir wins over a warm one.
+    let direct_cargo = broker_wait.is_none() && weight_of(&claimed.argv, i64::MAX) == 2;
+    env.extend(
+        crate::tree_job::tree_target::env(
+            &executor.pool,
+            &crate::tree_job::open::dev_home(),
+            &claimed.worktree,
+            &claimed.requested_by,
+            direct_cargo,
+        )
+        .await,
+    );
     let (argv, via_broker) = unit_argv_for(
         &executor.config.broker_prefix,
         &claimed.argv,

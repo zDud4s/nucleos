@@ -486,7 +486,12 @@ tier_report() {
 
 gate_build_args() {
   gate_args=()
-  if gate_use_target_pool; then
+  if [ -n "${NUCLEOS_TREE_TARGET_DIR:-}" ]; then
+    # A tree's own gate, whatever its branch: heavy.py builds it incrementally in that dir, which
+    # a --target-dir or a seed here would override.
+    [ -n "${gate_pool_said:-}" ] || echo "core: target dir from the tree (incremental)"
+    gate_pool_said=1
+  elif gate_use_target_pool; then
     [ -n "${gate_pool_said:-}" ] || echo "core: target dir from the heavy.py pool (tree branch, G4)"
     gate_pool_said=1
   else
@@ -1690,9 +1695,11 @@ if [ "$target" = broker ]; then
     # G6 (known red replayed per source state) lives in heavy_cache.py; its tests sit in
     # test-gate-seed.py (hooks: "gates: warm seed"), outside the discovery above, so a change to
     # heavy_cache.py alone still runs them here.
-    NUCLEOS_HEAVY_LOCAL=1 NUCLEOS_DEV_ANOMALIES=0 run "broker: red verdict" . "$py" scripts/test-gate-seed.py RedVerdictTests
-    NUCLEOS_HEAVY_LOCAL=1 NUCLEOS_DEV_ANOMALIES=0 run "broker: heavy logs" . "$py" scripts/tests/test_heavy_logs.py
-    NUCLEOS_HEAVY_LOCAL=1 NUCLEOS_DEV_ANOMALIES=0 run "broker: heavy loadtest" . "$py" scripts/tests/test_heavy_loadtest.py
+    # NUCLEOS_TREE_TARGET_DIR= (empty is unset): a tree's gate must not hand its own target dir
+    # to the broker runs these tests make.
+    NUCLEOS_TREE_TARGET_DIR= NUCLEOS_HEAVY_LOCAL=1 NUCLEOS_DEV_ANOMALIES=0 run "broker: red verdict" . "$py" scripts/test-gate-seed.py RedVerdictTests
+    NUCLEOS_TREE_TARGET_DIR= NUCLEOS_HEAVY_LOCAL=1 NUCLEOS_DEV_ANOMALIES=0 run "broker: heavy logs" . "$py" scripts/tests/test_heavy_logs.py
+    NUCLEOS_TREE_TARGET_DIR= NUCLEOS_HEAVY_LOCAL=1 NUCLEOS_DEV_ANOMALIES=0 run "broker: heavy loadtest" . "$py" scripts/tests/test_heavy_loadtest.py
   fi
 fi
 

@@ -5,6 +5,7 @@
 
 use crate::resources::kinds::{Creator, Owner, OwnerKind, SiteKind, SiteSpec, SiteState};
 use crate::resources::ledger::{self, SiteFilter};
+use crate::tree_job::tree_target::TREE_TARGETS_DIR;
 use sqlx::SqlitePool;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -98,6 +99,12 @@ pub fn classify_path(roots: &ManagedRoots, path: &Path) -> Option<(SiteKind, Own
                 _ => None,
             };
         }
+        if first.eq_ignore_ascii_case(TREE_TARGETS_DIR) {
+            return match rel.len() {
+                2 => Some((SiteKind::TreeTarget, owner(OwnerKind::Tree, Some(&rel[1])))),
+                _ => None,
+            };
+        }
         if first.starts_with(".cargo-target-pool-") && rel.len() == 1 {
             return k(SiteKind::TargetPool);
         }
@@ -177,6 +184,7 @@ fn containers(roots: &ManagedRoots) -> BTreeMap<PathBuf, bool> {
     for dir in [
         dev.clone(),
         dev.join("cargo-target"),
+        dev.join(TREE_TARGETS_DIR),
         dev.join("run").join("broker"),
         dev.join("scratch"),
         dev.join("caches"),
@@ -353,6 +361,7 @@ mod tests {
     fn classify_path_covers_every_inventory_row() {
         let cases: &[(&str, SiteKind)] = &[
             ("/dev/cargo-target/leaf-1", SiteKind::CargoTargetBranch),
+            ("/dev/tree-target/tree-1", SiteKind::TreeTarget),
             (
                 "/proj/nucleos/.claude/worktrees/leaf-1",
                 SiteKind::WorktreeBranch,

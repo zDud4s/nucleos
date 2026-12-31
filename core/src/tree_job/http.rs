@@ -722,6 +722,7 @@ async fn post_abandon(
         .await;
     // An abandoned `fix/ticket-N` tree gives ticket N back to the launcher.
     super::ticket_end::on_tree_abandoned(&state.pool, &job).await;
+    super::tree_target::remove_tree(super::open::dev_home(), &id).await;
     Ok(Json(json!({
         "id": id, "state": job.state, "finish": finish,
         "dropped_branches": dropped, "dropped_pending_starts": pending,

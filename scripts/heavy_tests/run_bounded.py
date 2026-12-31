@@ -165,6 +165,9 @@ def main(argv: list[str] | None = None) -> int:
                     default=float(os.environ.get("NUCLEOS_TEST_TIMEOUT_S") or DEFAULT_TIMEOUT_S))
     args = ap.parse_args(argv)
 
+    # A tree's gate unit runs these tests with the daemon's tree target dir set; the fake cargo
+    # runs they make must not inherit it. A test that means it sets it itself.
+    os.environ.pop("NUCLEOS_TREE_TARGET_DIR", None)
     mark = uuid.uuid4().hex
     os.environ[MARK] = f"{os.environ.get(MARK, '')}:{mark}"  # a nested run keeps the outer one's
     if os.name == "nt":

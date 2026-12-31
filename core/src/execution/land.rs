@@ -539,7 +539,7 @@ pub fn remove_landed_target_dirs(
         .collect()
 }
 
-fn remove_one_target_dir(parent: &Path, name: &str) -> TargetDirRemoval {
+pub(crate) fn remove_one_target_dir(parent: &Path, name: &str) -> TargetDirRemoval {
     let path = parent.join(name);
     let meta = match std::fs::symlink_metadata(&path) {
         Ok(meta) => meta,
