@@ -250,9 +250,33 @@ pub async fn gate_scope_with_files(
     wait: Duration,
     extra_files: &[String],
 ) -> (Option<i64>, ScopeVerdict) {
+    gate_scope_narrowing(executor, caller, worktree, wait, extra_files, false).await
+}
+
+/// `gate_scope_with_files` with the groups' `filters` applied, for a merge into an intermediate
+/// branch (a tree's feature branch), which a whole gate measures later. A narrowed verdict records
+/// no measured tree. Never for a land on the integration or release branch.
+pub async fn gate_intermediate_scope_with_files(
+    executor: &Arc<Executor>,
+    caller: Caller,
+    worktree: &Path,
+    wait: Duration,
+    extra_files: &[String],
+) -> (Option<i64>, ScopeVerdict) {
+    gate_scope_narrowing(executor, caller, worktree, wait, extra_files, true).await
+}
+
+async fn gate_scope_narrowing(
+    executor: &Arc<Executor>,
+    caller: Caller,
+    worktree: &Path,
+    wait: Duration,
+    extra_files: &[String],
+    narrow: bool,
+) -> (Option<i64>, ScopeVerdict) {
     use crate::gate::GateOutcome;
 
-    let pending = match submit_scope(executor, caller, worktree, extra_files).await {
+    let pending = match submit_scope(executor, caller, worktree, extra_files, narrow).await {
         Ok(pending) => pending,
         Err(()) => return (None, ScopeVerdict::Unavailable),
     };
@@ -295,12 +319,13 @@ pub enum ScopePoll {
 }
 
 /// Submits the `scope` request of `gate_scope_with_files` and returns its ticket without waiting.
-/// `Err(())` is `Unavailable`: nothing was queued.
+/// `Err(())` is `Unavailable`: nothing was queued. `narrow` applies the groups' `filters`.
 async fn submit_scope(
     executor: &Arc<Executor>,
     caller: Caller,
     worktree: &Path,
     extra_files: &[String],
+    narrow: bool,
 ) -> Result<PendingScope, ()> {
     let args = VerifyArgs {
         kind: Kind::Test,
@@ -321,7 +346,8 @@ async fn submit_scope(
         .await
         .ok()
         .flatten();
-    let (id, map_trusted) = match submit_checked(executor, caller, &args).await {
+    let submitted = submit_with(executor, caller, &args, narrow, GateTerms::default()).await;
+    let (id, map_trusted) = match submitted {
         Ok(submitted) => submitted,
         Err(error) => {
             tracing::warn!(
@@ -338,7 +364,8 @@ async fn submit_scope(
     Ok(PendingScope {
         ticket: id,
         tree: before,
-        trusted: map_trusted,
+        // A narrowed run measured part of a group: nothing may confirm its tree.
+        trusted: map_trusted && !narrow,
         started_ms: None,
     })
 }
@@ -375,6 +402,18 @@ pub async fn submit_job_scope(
     submit_caller_scope(executor, Caller::Job(job_id), worktree, &[]).await
 }
 
+/// `submit_job_scope` for an item that is not the job's last: the groups' `filters` narrow it, as
+/// they narrow a tree leaf's gate, because the final job gate measures the whole later.
+pub async fn submit_job_item_scope(
+    executor: &Arc<Executor>,
+    job_id: i64,
+    worktree: &Path,
+) -> Result<PendingScope, ScopeVerdict> {
+    submit_scope(executor, Caller::Job(job_id), worktree, &[], true)
+        .await
+        .map_err(|()| ScopeVerdict::Unavailable)
+}
+
 /// `submit_job_scope` for any named caller, over the branch diff unioned with `extra_files`.
 /// `Err(verdict)` is `Unavailable`.
 pub async fn submit_caller_scope(
@@ -383,7 +422,7 @@ pub async fn submit_caller_scope(
     worktree: &Path,
     extra_files: &[String],
 ) -> Result<PendingScope, ScopeVerdict> {
-    submit_scope(executor, caller, worktree, extra_files)
+    submit_scope(executor, caller, worktree, extra_files, false)
         .await
         .map_err(|()| ScopeVerdict::Unavailable)
 }

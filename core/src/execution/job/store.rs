@@ -1616,6 +1616,10 @@ mod tests {
 pub(super) struct StoredScope {
     pub ordinal: usize,
     pub pending: crate::verify::PendingScope,
+    /// The ticket was submitted with the groups' `filters` applied, so it cannot answer for a
+    /// last item.
+    #[serde(default)]
+    pub narrowed: bool,
 }
 
 /// The stored scope ticket of `job_id`, `None` when there is none or it cannot be read.
@@ -1674,6 +1678,7 @@ mod scope_wait_tests {
                 trusted: true,
                 started_ms,
             },
+            narrowed: false,
         }
     }
 

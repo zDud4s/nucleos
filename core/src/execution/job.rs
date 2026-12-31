@@ -10287,20 +10287,32 @@ tests:
     /// `scope_job_with`; `run` says whether the verify executor's worker loop is started. Without
     /// it a submitted ticket stays fully queued.
     async fn scope_job_opts(rostered: bool, rules: &str, run: bool) -> ScopeJob {
+        scope_job_mapped(rostered, rules, run, "").await
+    }
+
+    /// `scope_job_opts`; `group_extra` is appended to the map's one group.
+    async fn scope_job_mapped(
+        rostered: bool,
+        rules: &str,
+        run: bool,
+        group_extra: &str,
+    ) -> ScopeJob {
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path();
         std::fs::create_dir_all(root.join("core")).unwrap();
         std::fs::write(root.join("core/a.rs"), "fn a() {}\n").unwrap();
         std::fs::write(
             root.join(crate::tests_map::MAP_FILE),
-            "version: 1
+            format!(
+                "version: 1
 tests:
   groups:
     core:
       paths: [core/]
       check: git --version
       command: git --version
-",
+{group_extra}"
+            ),
         )
         .unwrap();
         for args in [
@@ -10551,6 +10563,65 @@ tests:
         let said = scoped_feed(&f.pool).await;
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].contains("verify scope"), "{}", said[0]);
+    }
+
+    /// A `select` and one filter over `core/a.rs`, the path the job's diff changes.
+    const FILTERS: &str = "      select: git --version {filter}
+      filters:
+        - paths: [core/a.rs]
+          expr: 'test(/^a::/)'
+";
+
+    async fn scope_argvs(pool: &sqlx::SqlitePool) -> Vec<Vec<String>> {
+        let rows: Vec<String> =
+            sqlx::query_scalar("SELECT argv FROM verify_runs WHERE origin = 'verify' ORDER BY id")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        rows.iter()
+            .map(|argv| serde_json::from_str(argv).unwrap())
+            .collect()
+    }
+
+    /// An item before the last takes the groups' `filters`, as a tree leaf's gate does.
+    #[tokio::test]
+    async fn gate_item_narrows_an_intermediate_item_by_the_filters() {
+        let f = scope_job_mapped(true, "gate_command: git --version\n", true, FILTERS).await;
+
+        gate_item_with(&f.state, &f.job, 0, 2, Some(f.executor.clone())).await;
+
+        assert_eq!(
+            scope_argvs(&f.pool).await,
+            [["git", "--version", "test(/^a::/)"]]
+        );
+        assert_eq!(item_statuses(&f.pool, f.job.id).await[0], "passed");
+    }
+
+    /// The last item is the final job gate: scoped, it still runs each group whole.
+    #[tokio::test]
+    async fn gate_item_keeps_the_last_item_whole_despite_the_filters() {
+        let f = scope_job_mapped(true, SCOPED_FINAL_RULES, true, FILTERS).await;
+
+        gate_item_with(&f.state, &f.job, 1, 2, Some(f.executor.clone())).await;
+
+        assert_eq!(scope_argvs(&f.pool).await, [["git", "--version"]]);
+    }
+
+    /// An item that became the last while its narrowed ticket waited is submitted again, whole.
+    #[tokio::test]
+    async fn a_stored_narrowed_ticket_does_not_answer_for_the_last_item() {
+        let f = scope_job_mapped(true, SCOPED_FINAL_RULES, false, FILTERS).await;
+        let zero = std::time::Duration::ZERO;
+
+        gate_item_timed(&f.state, &f.job, 0, 2, Some(f.executor.clone()), zero, zero).await;
+        let stored = stored_scope_gate(&f.pool, f.job.id).await.unwrap();
+        assert!(stored.contains("\"narrowed\":true"), "{stored}");
+
+        gate_item_timed(&f.state, &f.job, 0, 1, Some(f.executor.clone()), zero, zero).await;
+
+        assert_eq!(scope_requests(&f.pool).await.len(), 2);
+        let stored = stored_scope_gate(&f.pool, f.job.id).await.unwrap();
+        assert!(stored.contains("\"narrowed\":false"), "{stored}");
     }
 
     /// The switch alone is not enough: without `gate_after_land` there is no net behind a partial

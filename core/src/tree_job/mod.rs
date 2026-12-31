@@ -42,7 +42,7 @@ mod final_report_answer;
 mod final_verify;
 mod fix_prompt;
 mod gate;
-pub(crate) use gate::merge_red_proof;
+pub(crate) use gate::{is_intermediate_branch, merge_red_proof};
 mod gate_preexisting;
 mod kept;
 mod key_precheck;

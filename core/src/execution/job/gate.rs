@@ -390,26 +390,33 @@ pub(super) async fn gate_item_timed(
         // No elapsed time ends the item: the ticket is submitted once and kept on the job row, and a
         // tick that finds it unanswered returns without blocking the serial job tick.
         let stored = match load_scope_gate(pool, job.id).await {
-            Some(stored) if stored.ordinal == ordinal => Some(stored.pending),
+            // A narrowed ticket never answers for the last item.
+            Some(stored) if stored.ordinal == ordinal && !(last && stored.narrowed) => Some(stored),
             _ => None,
         };
-        let polled = match stored {
-            Some(pending) => {
+        // Only the last item's gate is the job's safety net; `filters` narrow the ones before it.
+        let narrowed = stored.as_ref().map_or(!last, |stored| stored.narrowed);
+        let submitted = match stored {
+            Some(stored) => Ok(stored.pending),
+            None if narrowed => {
+                crate::verify::submit_job_item_scope(&executor, job.id, &worktree).await
+            }
+            None => crate::verify::submit_job_scope(&executor, job.id, &worktree).await,
+        };
+        let polled = match submitted {
+            Ok(pending) => {
                 crate::verify::poll_job_scope(&executor, pending, &worktree, slice, run_limit).await
             }
-            None => match crate::verify::submit_job_scope(&executor, job.id, &worktree).await {
-                Ok(pending) => {
-                    crate::verify::poll_job_scope(&executor, pending, &worktree, slice, run_limit)
-                        .await
-                }
-                Err(verdict) => crate::verify::ScopePoll::Done(verdict),
-            },
+            Err(verdict) => crate::verify::ScopePoll::Done(verdict),
         };
         let verdict = match polled {
             crate::verify::ScopePoll::Pending(pending) => {
-                if let Err(error) =
-                    save_scope_gate(pool, job.id, Some(&StoredScope { ordinal, pending })).await
-                {
+                let waiting = StoredScope {
+                    ordinal,
+                    pending,
+                    narrowed,
+                };
+                if let Err(error) = save_scope_gate(pool, job.id, Some(&waiting)).await {
                     tracing::warn!(job_id = job.id, %error, "cannot store the scope ticket");
                 }
                 return Pass::Stopped;

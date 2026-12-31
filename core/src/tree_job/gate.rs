@@ -192,6 +192,37 @@ pub(crate) async fn merge_red_proof(
     None
 }
 
+/// Whether `branch` is provably a live tree job's feature branch, which a whole gate measures
+/// later, and so not the project's recorded integration branch. Any doubt or read error is `false`.
+pub(crate) async fn is_intermediate_branch(
+    pool: &sqlx::SqlitePool,
+    project_id: &str,
+    branch: &str,
+) -> bool {
+    let recorded: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT integration_branch FROM autopilot_state WHERE project_id = ?",
+    )
+    .bind(project_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .flatten();
+    if !recorded.is_some_and(|name| !name.is_empty() && name != branch) {
+        return false;
+    }
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM tree_jobs
+         WHERE project_id = ? AND state != ? AND feature_branch = ?",
+    )
+    .bind(project_id)
+    .bind(super::model::JOB_TERMINAL_STATE)
+    .bind(branch)
+    .fetch_one(pool)
+    .await
+    .is_ok_and(|live| live > 0)
+}
+
 /// The verdict of a finished ticket; a red is asked whether it is the one the branch declared, then
 /// whether the base already has it.
 async fn verdict_from(io: &impl GateIo, ticket: &Ticket) -> Result<GateVerdict, NotMeasured> {

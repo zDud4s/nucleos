@@ -2073,6 +2073,120 @@ integration_steps:
         assert_eq!(merge_gate_rows(&pool).await, 1, "the full gate ran");
     }
 
+    // ---- which merges may be narrowed by the groups' filters ----------------------------------
+
+    /// Gates the merge of `feat/x`, whose map has a filter over `feature.txt`, as a merge into
+    /// `merge_target` (a land when `land_target` names it too), with a live tree job whose feature
+    /// branch is `tree/x`. The `gate_command` is red, so only a scope can pass. Returns the gate
+    /// result and the argv of each unit the scope ran.
+    async fn gate_with_filters(
+        rules: &str,
+        land_target: Option<&str>,
+        merge_target: &str,
+    ) -> (Result<MergeGate, Outcome>, Vec<String>) {
+        let (container, repo) = repo_with_a_branch_to_merge("nucleos-gitexec-filters-");
+        let roots = space_free_tempdir("nucleos-gitexec-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+        std::fs::write(
+            repo.join(crate::tests_map::MAP_FILE),
+            "version: 1
+tests:
+  no_test: [seed.txt]
+  groups:
+    feature:
+      paths: [feature.txt]
+      check: git --version
+      command: git --version
+      select: git --version {filter}
+      filters:
+        - paths: [feature.txt]
+          expr: 'test(/^a::/)'
+",
+        )
+        .expect("write the map");
+        assert!(git_ok(&repo, &[OsStr::new("add"), OsStr::new("-A")]));
+        assert!(git_ok(
+            &repo,
+            &[
+                OsStr::new("commit"),
+                OsStr::new("-m"),
+                OsStr::new("add the map")
+            ]
+        ));
+        write_autopilot_rules(&format!("{rules}gate_command: {RED_GATE}\n"));
+        let pool = crate::testdb::fresh_pool().await;
+        roster(&pool, &repo).await;
+        sqlx::query("UPDATE autopilot_state SET integration_branch = 'master'")
+            .execute(&pool)
+            .await
+            .expect("record the integration branch");
+        sqlx::query(
+            "INSERT INTO tree_jobs (id, root_node_id, project_id, feature_branch, goal, state, \
+             manifest, created_at, updated_at) \
+             VALUES ('t', 'n', 'alpha', 'tree/x', 'g', 'running', '{}', '', '')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed the tree job");
+        let executor = verify_executor(&pool, container.path());
+        compute_merge(&repo, "feat/x", "master", deadline())
+            .await
+            .expect("compute the merge the gate measures");
+
+        let gate = gate_the_merge_into(
+            Some(&pool),
+            7,
+            "alpha",
+            &repo,
+            &integration_worktree(&repo),
+            Duration::from_secs(120),
+            Duration::from_secs(60),
+            land_target,
+            Some(&executor),
+            false,
+            Some(merge_target),
+            None,
+            &MasterDelta::Unmoved,
+        )
+        .await;
+        let argvs: Vec<String> =
+            sqlx::query_scalar("SELECT argv FROM verify_runs WHERE origin = ? ORDER BY id")
+                .bind(crate::verify::runs::ORIGIN_VERIFY)
+                .fetch_all(&pool)
+                .await
+                .expect("read the scope's units");
+        (gate, argvs)
+    }
+
+    #[tokio::test]
+    async fn a_merge_into_a_trees_feature_branch_is_narrowed() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (gate, argvs) = gate_with_filters("gate_before_publish: true\n", None, "tree/x").await;
+
+        assert!(matches!(gate, Ok(MergeGate::Scope)), "{gate:?}");
+        assert_eq!(argvs, [r#"["git","--version","test(/^a::/)"]"#]);
+    }
+
+    #[tokio::test]
+    async fn a_land_on_the_integration_branch_is_not_narrowed() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (gate, argvs) = gate_with_filters(BOTH_SWITCHES, Some("master"), "master").await;
+
+        assert!(matches!(gate, Ok(MergeGate::Scope)), "{gate:?}");
+        assert_eq!(argvs, [r#"["git","--version"]"#]);
+    }
+
+    /// A target no live tree job names is not provably intermediate: the full gate measures it.
+    #[tokio::test]
+    async fn a_merge_into_an_unknown_branch_stays_whole() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (gate, argvs) =
+            gate_with_filters("gate_before_publish: true\n", None, "feature/other").await;
+
+        assert!(gate.is_err(), "{gate:?}");
+        assert!(argvs.is_empty(), "{argvs:?}");
+    }
+
     // ---- a clean merge onto a master that moved while the branch waited ------------------------
 
     /// A map with two groups, `feature` (the branch's file) and `other` (what master changes).

@@ -346,7 +346,8 @@ async fn submit_checked(
     submit_with(executor, caller, args, false, GateTerms::default()).await
 }
 
-/// `submit_checked`; `narrow` lets the groups' `filters` narrow a gate (`submit_narrowed`).
+/// `submit_checked`; `narrow` lets the groups' `filters` narrow a gate (`submit_narrowed` and the
+/// intermediate gates of `scope_gate`).
 async fn submit_with(
     executor: &Arc<Executor>,
     caller: Caller,
@@ -527,9 +528,10 @@ async fn submit_with(
             &fillable,
             gate_cmd.as_deref(),
             true,
-            // Filters narrow only a session's own iteration run and a tree branch's gate
-            // (`submit_narrowed`). A scope run (the daemon's item and merge gates, the evidence a
-            // green run leaves for a tip) and any other daemon caller measure the whole group.
+            // Filters narrow a session's own iteration run and the gates of work a whole gate
+            // measures later: a tree branch (`submit_narrowed`), a job item that is not the last
+            // and a merge into a tree's feature branch (`scope_gate`). Every other scope run (the
+            // final job gate, a land, the evidence for a tip) measures the whole group.
             narrow
                 || (args.scope == ScopeArg::Own
                     && matches!(caller, Caller::Owner | Caller::Run(_))),
@@ -4303,6 +4305,51 @@ tests:
         assert_eq!(unit.argv, ["git", "--version", "test(/^a::/)"]);
         assert_eq!(unit.cached_from, None, "{narrow:?}");
         assert_eq!(unit.status, "passed", "{narrow:?}");
+    }
+
+    #[tokio::test]
+    async fn an_intermediate_item_gate_is_narrowed_and_vouches_for_no_tree() {
+        let f = fixture(Some(&filtered_core_map()), None, true).await;
+        insert_job_worktree(&f, &f.c1).await;
+
+        let pending = submit_job_item_scope(&f.ex, 1, f.repo.path())
+            .await
+            .unwrap();
+        // Untrusted for tree evidence, so no poll can confirm the tree this part measured.
+        assert!(!pending.trusted, "{pending:?}");
+        let id = pending.ticket;
+        let (narrow, _) = finished(&f.pool, id).await;
+        assert_eq!(narrow.units[0].argv, ["git", "--version", "test(/^a::/)"]);
+        assert_nothing_recorded(&f.pool, id).await;
+
+        // The final job gate over the same diff runs the group whole.
+        let whole = submit_job_scope(&f.ex, 1, f.repo.path()).await.unwrap();
+        let (whole, _) = finished(&f.pool, whole.ticket).await;
+        assert_eq!(whole.units[0].argv, ["git", "--version"]);
+    }
+
+    #[tokio::test]
+    async fn only_an_intermediate_merge_gate_is_narrowed() {
+        let f = fixture(Some(&filtered_core_map()), None, true).await;
+        insert_job_worktree(&f, &f.c1).await;
+        let extra = ["core/a.rs".to_owned()];
+
+        let (id, _) = gate_intermediate_scope_with_files(
+            &f.ex,
+            Caller::Merge(1),
+            f.repo.path(),
+            WAIT,
+            &extra,
+        )
+        .await;
+        let (narrow, _) = finished(&f.pool, id.unwrap()).await;
+        assert_eq!(narrow.units[0].argv, ["git", "--version", "test(/^a::/)"]);
+        assert_nothing_recorded(&f.pool, id.unwrap()).await;
+
+        let (id, _) =
+            gate_scope_with_files(&f.ex, Caller::Merge(2), f.repo.path(), WAIT, &extra).await;
+        let (whole, _) = finished(&f.pool, id.unwrap()).await;
+        assert_eq!(whole.units[0].argv, ["git", "--version"]);
     }
 
     #[tokio::test]

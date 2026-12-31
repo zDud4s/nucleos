@@ -1073,7 +1073,19 @@ pub(super) async fn gate_the_merge_into(
     };
 
     let combine = rules.gate_after_land && land_target.is_some();
-    if combine && let Some(executor) = verify {
+    // A tree's feature branch gets a whole gate later, so a merge into it may be measured by a
+    // filtered scope. A land never is, and unproven is not intermediate.
+    let intermediate = match (pool, land_target, merge_target) {
+        (Some(pool), None, Some(target))
+            if !crate::project::policy::is_release_branch(release.as_deref(), target) =>
+        {
+            crate::tree_job::is_intermediate_branch(pool, project_id, target).await
+        }
+        _ => false,
+    };
+    if (combine || intermediate)
+        && let Some(executor) = verify
+    {
         let tree = integration.to_path_buf();
         let root = project_root.to_path_buf();
         let trusted = tokio::task::spawn_blocking(move || {
@@ -1106,14 +1118,26 @@ pub(super) async fn gate_the_merge_into(
                 MasterDelta::Files(files) => files,
                 MasterDelta::Unmoved | MasterDelta::Wide => &[],
             };
-            let (ticket, verdict) = crate::verify::gate_scope_with_files(
-                executor,
-                crate::verify::Caller::Merge(request_id),
-                integration,
-                scope_wait,
-                extra,
-            )
-            .await;
+            let caller = crate::verify::Caller::Merge(request_id);
+            let (ticket, verdict) = if intermediate {
+                crate::verify::gate_intermediate_scope_with_files(
+                    executor,
+                    caller,
+                    integration,
+                    scope_wait,
+                    extra,
+                )
+                .await
+            } else {
+                crate::verify::gate_scope_with_files(
+                    executor,
+                    caller,
+                    integration,
+                    scope_wait,
+                    extra,
+                )
+                .await
+            };
             match verdict {
                 crate::verify::ScopeVerdict::Measured(crate::gate::GateOutcome::Passed)
                 // `NothingRan` also stands on a moved master: the planner selects no unit only when
