@@ -947,7 +947,8 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
     // and the env var for a unit that reaches `heavy.py` through `gates.sh`.
     // The post-merge gate runs in `postgate-nucleos`, no tree worktree, so it is VIP by caller.
     let vip = verify_runs::is_postgate_family(&claimed.requested_by)
-        || crate::tree_job::slots::worktree_is_vip(&executor.pool, &claimed.worktree).await;
+        || crate::tree_job::slots::worktree_is_vip(&executor.pool, &claimed.worktree).await
+        || crate::tree_job::slots::merge_unit_is_vip(&executor.pool, claimed.id).await;
     if vip {
         env.push((
             crate::execution::runs::HEAVY_PRIO_ENV.to_owned(),

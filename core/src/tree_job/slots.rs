@@ -626,6 +626,38 @@ pub(crate) async fn worktree_is_vip(pool: &sqlx::SqlitePool, worktree: &str) -> 
     })
 }
 
+/// Whether unit `unit_id` gates a merge of a branch of a live VIP tree. A merge gate runs in a
+/// composition worktree, which [`worktree_is_vip`] cannot place, so the tree is found from the merge
+/// request that asked for the unit. Fails open (`false`).
+pub(crate) async fn merge_unit_is_vip(pool: &sqlx::SqlitePool, unit_id: i64) -> bool {
+    let merge: Option<(String, String)> = sqlx::query_as(
+        "SELECT json_extract(v.args, '$.source'), v.project_root FROM verify_runs u
+         JOIN verify_requests r ON r.id = u.origin_id AND u.origin = ?
+         JOIN vcs_requests v ON r.caller = 'merge:' || v.id
+         WHERE u.id = ?",
+    )
+    .bind(crate::verify::runs::ORIGIN_VERIFY)
+    .bind(unit_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    let Some((source, root)) = merge else {
+        return false;
+    };
+    let Ok(jobs) = store::list_non_terminal(pool).await else {
+        return false;
+    };
+    jobs.iter().any(|job| is_vip_source(&job.manifest, &root, &source))
+}
+
+/// Whether `source` of a merge in `project_root` is a branch of the VIP tree of `manifest`.
+fn is_vip_source(manifest: &Manifest, project_root: &str, source: &str) -> bool {
+    is_vip(manifest)
+        && normalize_root(&manifest.project_root) == normalize_root(project_root)
+        && (manifest.feature_branch == source || manifest.branches.contains_key(source))
+}
+
 /// The env var that names the tree a run belongs to, so the broker keys its queue by tree.
 pub(crate) const TREE_ID_ENV: &str = "NUCLEOS_TREE_ID";
 
@@ -776,6 +808,16 @@ mod waiting_root_tests {
     const AT: &str = "2026-12-24T10:00:00+00:00";
     const CAP_REFUSAL: &str = "the branch is not admitted: max_live_branches_global: 2 leaves \
                                are live in the project, the limit is 2";
+
+    #[test]
+    fn a_merge_is_vip_only_for_a_branch_of_a_vip_tree() {
+        let mut manifest = Manifest::new("t", "feat/x", "goal", "/repo", &[]);
+        assert!(!is_vip_source(&manifest, "/repo", "feat/x"));
+        manifest.extra.insert(PRIORITY_KEY.to_owned(), json!(true));
+        assert!(is_vip_source(&manifest, "/repo/", "feat/x"));
+        assert!(!is_vip_source(&manifest, "/repo", "feat/other"));
+        assert!(!is_vip_source(&manifest, "/elsewhere", "feat/x"));
+    }
 
     fn job(id: &str, root: &str) -> TreeJob {
         TreeJob {
