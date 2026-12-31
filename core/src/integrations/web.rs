@@ -271,10 +271,11 @@ pub async fn prune(
     // old would compare as NEWER and survive. `retention_is_exact_at_the_boundary` pins this.
     let cutoff = (now - chrono::Duration::days(retain_days)).to_rfc3339();
     // Safe to retry: one DELETE against a cutoff fixed above.
+    let write = crate::storage::write_db(pool);
     let result = crate::storage::retry_write(|| {
         sqlx::query("DELETE FROM web_pages WHERE fetched_at < ?")
             .bind(&cutoff)
-            .execute(pool)
+            .execute(write.pool())
     })
     .await?;
 
@@ -1113,6 +1114,42 @@ mod tests {
         let left = list(&db.pool, 50).await.unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].final_url, "https://docs.rs/new");
+        db.close().await;
+    }
+
+    /// Retention writes on the write connection, so it finishes while the shared pool is exhausted.
+    #[tokio::test]
+    async fn retention_writes_without_a_shared_connection() {
+        let db = TempDb::new().await;
+        let pool = crate::storage::open_split_for_test(
+            &db.path().join("nucleos.db"),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let now = now();
+        store(
+            &pool,
+            &page("https://docs.rs/old", "old"),
+            raw(),
+            now - chrono::Duration::days(31),
+        )
+        .await
+        .unwrap();
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.unwrap());
+        }
+
+        let deleted =
+            tokio::time::timeout(std::time::Duration::from_secs(10), prune(&pool, 30, now))
+                .await
+                .expect("retention asked the shared pool for a connection")
+                .expect("prune");
+
+        assert_eq!(deleted, 1);
+        drop(held);
+        crate::storage::close_pools(&pool).await;
         db.close().await;
     }
 

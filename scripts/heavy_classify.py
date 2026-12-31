@@ -10,7 +10,6 @@ import json
 import os
 import re
 import shlex
-import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -721,6 +720,26 @@ def _wrapped(prog, args, rest, cwd, depth) -> Verdict | None:
     return None
 
 
+# Every program name `_classify_plain` or `_wrapped` dispatches on (python is `_is_python`, a
+# script run by its path is the suffix or separator test in `could_match`). A new branch in
+# either must add its name here, or the hook never classifies it.
+_TRIGGERS = frozenset(
+    {"cargo", "npm", "npx", "tsc", "go", "eval", "iex", "invoke-expression", "cmd", "xargs",
+     "find", "make", "gmake", "mingw32-make", "just"}) | _SHELLS | _POWERSHELLS
+
+
+def could_match(argv) -> bool:
+    """False only when `classify(argv)` cannot say heavy, gate or wrapped. Looks at the program
+    word alone: no filesystem, no subprocess."""
+    _, rest = split_env(list(argv))
+    if not rest:
+        return False
+    head = rest[0]
+    prog = _prog(head)
+    return (prog in _TRIGGERS or _is_python(prog) or "/" in head or "\\" in head
+            or Path(head).suffix.lower() in _SCRIPT_KINDS)
+
+
 def classify(argv, cwd=None, _depth=0) -> Verdict:
     try:
         _, rest = split_env(list(argv))
@@ -749,19 +768,62 @@ def classify(argv, cwd=None, _depth=0) -> Verdict:
         return Verdict()
 
 
+def _is_git_dir(gitdir):
+    """The common dir of `gitdir`, or None when it is not a git directory (git's own test:
+    a HEAD here, `objects` and `refs` in the common dir)."""
+    if not os.path.isfile(os.path.join(gitdir, "HEAD")):
+        return None
+    common = gitdir
+    pointer = os.path.join(gitdir, "commondir")
+    if os.path.isfile(pointer):
+        with open(pointer, encoding="utf-8") as fh:
+            common = os.path.join(gitdir, fh.read().rstrip("\r\n"))
+    common = os.path.realpath(common)
+    if all(os.path.isdir(os.path.join(common, d)) for d in ("objects", "refs")):
+        return common
+    return None
+
+
+def _common_dir(cwd, env):
+    """What `git -C cwd rev-parse --git-common-dir` answers, read from the files: the hook
+    spawns nothing, because on a stalled machine a child process outlives the hook limit."""
+    start = os.path.realpath(str(cwd))
+    if not os.path.isdir(start):
+        return None
+    if env.get("GIT_DIR"):
+        common = _is_git_dir(os.path.join(start, env["GIT_DIR"]))
+        if common and env.get("GIT_COMMON_DIR"):
+            return os.path.realpath(os.path.join(start, env["GIT_COMMON_DIR"]))
+        return common
+    ceilings = {os.path.normcase(os.path.realpath(c))
+                for c in (env.get("GIT_CEILING_DIRECTORIES") or "").split(os.pathsep) if c}
+    here = start
+    while True:
+        dot = os.path.join(here, ".git")
+        if os.path.isfile(dot):
+            # A linked worktree or a submodule: `gitdir: <path>`. A broken one is fatal to git.
+            with open(dot, encoding="utf-8") as fh:
+                text = fh.read().rstrip("\r\n")
+            if not text.startswith("gitdir: "):
+                return None
+            return _is_git_dir(os.path.join(here, text[len("gitdir: "):]))
+        # `here` itself is a git directory for a bare repository or a cwd inside `.git`.
+        common = (os.path.isdir(dot) and _is_git_dir(dot)) or _is_git_dir(here)
+        if common:
+            return common
+        parent = os.path.dirname(here)
+        if parent == here or os.path.normcase(parent) in ceilings:
+            return None
+        here = parent
+
+
 def resolve_main(cwd, env):
     """The main checkout: NUCLEOS_HEAVY_MAIN, else the parent of git's common dir."""
     try:
         override = (env or {}).get("NUCLEOS_HEAVY_MAIN")
         if override:
             return Path(override)
-        full_env = {**os.environ, **(env or {})}
-        out = subprocess.run(
-            ["git", "-C", str(cwd), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            capture_output=True, text=True, env=full_env, timeout=15,
-        )
-        if out.returncode != 0 or not out.stdout.strip():
-            return None
-        return Path(out.stdout.strip()).parent
+        common = _common_dir(cwd, {**os.environ, **(env or {})})
+        return Path(common).parent if common else None
     except Exception:
         return None

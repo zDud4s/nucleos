@@ -347,14 +347,17 @@ pub async fn for_payload(
     interpreter: &str,
     payload: &serde_json::Value,
 ) -> Vec<HookOutcome> {
-    let Some(event) = payload.get("hook_event_name").and_then(|v| v.as_str()) else {
+    if payload
+        .get("hook_event_name")
+        .and_then(|v| v.as_str())
+        .is_none()
+    {
         return Vec::new();
-    };
+    }
     let Some(cwd) = payload.get("cwd").and_then(|v| v.as_str()) else {
         return Vec::new();
     };
     let cwd = Path::new(cwd);
-    let tool_name = payload.get("tool_name").and_then(|v| v.as_str());
 
     // The same resolution the vcs queue uses for a session's own directory: the working tree it
     // stands in, then the roster's project whose main checkout that tree belongs to — so a linked
@@ -368,7 +371,25 @@ pub async fn for_payload(
         Ok(project_id) => project_id,
         Err(_) => return Vec::new(),
     };
-    let pins = match crate::project::rules::pins(&project_id) {
+    for_project(library, interpreter, payload, &project_id).await
+}
+
+/// The half of [`for_payload`] that needs no database: the caller already knows the project.
+pub async fn for_project(
+    library: &Path,
+    interpreter: &str,
+    payload: &serde_json::Value,
+    project_id: &str,
+) -> Vec<HookOutcome> {
+    let Some(event) = payload.get("hook_event_name").and_then(|v| v.as_str()) else {
+        return Vec::new();
+    };
+    let Some(cwd) = payload.get("cwd").and_then(|v| v.as_str()) else {
+        return Vec::new();
+    };
+    let cwd = Path::new(cwd);
+    let tool_name = payload.get("tool_name").and_then(|v| v.as_str());
+    let pins = match crate::project::rules::pins(project_id) {
         Ok(pins) => pins,
         Err(error) => {
             tracing::warn!(project = %project_id, %error, "bundle hooks skipped: unreadable pins");

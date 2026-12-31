@@ -144,11 +144,18 @@ fn internal(error: impl std::fmt::Display) -> Fail {
     )
 }
 
+/// How the `RAISE` of the trigger that closes new declared `topic:` tickets begins.
+const NO_NEW_TOPIC: &str = "no new topic: tickets";
+
 /// The store's refusal of a claim it will not take (a declared `master-red`) is a
-/// `sqlx::Error::Protocol` carrying a message for the agent: a 409, not a server fault.
+/// `sqlx::Error::Protocol` carrying a message for the agent: a 409, not a server fault. So is the
+/// database trigger's refusal of a new `topic:` ticket; any other database error stays a 500.
 fn claim_error(error: sqlx::Error) -> Fail {
     match error {
         sqlx::Error::Protocol(message) => (StatusCode::CONFLICT, message),
+        sqlx::Error::Database(refused) if refused.message().starts_with(NO_NEW_TOPIC) => {
+            (StatusCode::CONFLICT, refused.message().to_owned())
+        }
         other => internal(other),
     }
 }
@@ -158,7 +165,7 @@ fn claim_error(error: sqlx::Error) -> Fail {
 const SESSION_REFRESH_WAIT: Duration = Duration::from_millis(500);
 
 /// The shape the hook also checks (`SESSION_ID_SHAPE` in `ask_daemon.py`).
-fn valid_session_id(id: &str) -> bool {
+pub(super) fn valid_session_id(id: &str) -> bool {
     crate::daemon_client::valid_session_id(id)
 }
 
@@ -735,7 +742,7 @@ fn remember_cwd(cwd: &str, resolved: Resolved, now: Instant) {
 
 /// The roster project a hook's `cwd` belongs to: the git toplevel, then `vcs::project_for_worktree`.
 /// Any refusal is `None`: for a hook that means "claims do not apply here", never an error.
-async fn resolve_cwd(pool: &sqlx::SqlitePool, cwd: &str) -> Resolved {
+pub(super) async fn resolve_cwd(pool: &sqlx::SqlitePool, cwd: &str) -> Resolved {
     let now = Instant::now();
     if let Some(known) = cached_cwd(cwd, now) {
         return known;
@@ -1717,6 +1724,56 @@ mod tests {
             "{}",
             refused.1
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_topic_ticket_refused_by_the_trigger_is_a_409_with_its_message() {
+        let pool = crate::testdb::fresh_pool().await;
+        let at = located("alpha", "/w");
+        let mine = holder(HolderKind::Run, "7", "/w");
+        let now = chrono::Utc::now();
+        let live = ClaimBody {
+            key: Some("topic:before".into()),
+            ..Default::default()
+        };
+        claim_task(&pool, &at, &mine, &live, now).await.unwrap();
+        // The shipped trigger's refusal, without its wait for the backfill's done marker.
+        sqlx::query(
+            "CREATE TRIGGER test_refuses_new_topic BEFORE INSERT ON task_claims
+             WHEN NEW.kind = 'declared' AND substr(NEW.task_key, 1, 6) = 'topic:'
+             BEGIN SELECT RAISE(ABORT, 'no new topic: tickets: use file:<path>'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let body = ClaimBody {
+            key: Some("topic:after".into()),
+            ..Default::default()
+        };
+        let claimed = claim_task(&pool, &at, &mine, &body, now)
+            .await
+            .expect_err("a new topic: claim is refused");
+        let body = ReportBody {
+            key: Some("topic:unrelated-words".into()),
+            ..Default::default()
+        };
+        let reported = report_task(&pool, &at, &mine, &body, now)
+            .await
+            .expect_err("a new topic: report is refused");
+        for refused in [claimed, reported] {
+            assert_eq!(refused.0, StatusCode::CONFLICT, "{}", refused.1);
+            assert_eq!(refused.1, "no new topic: tickets: use file:<path>");
+        }
+
+        let joined = ReportBody {
+            key: Some("topic:before".into()),
+            ..Default::default()
+        };
+        let joined = report_task(&pool, &at, &mine, &joined, now)
+            .await
+            .expect("joining a live topic: ticket inserts nothing");
+        assert_eq!(joined["created"], false, "{joined}");
     }
 
     #[tokio::test]

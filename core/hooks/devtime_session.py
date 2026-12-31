@@ -8,12 +8,17 @@ with anything but 0.
 import json
 import os
 import sys
+import time
 import urllib.request
 
-TIMEOUT_SECONDS = 8
+# The whole run, below the entry's configured timeout (devtime_session.rs); token discovery may
+# take at most TOKEN_SECONDS of it and the request gets whatever is left.
+BUDGET_SECONDS = 16
+TOKEN_SECONDS = 8
 
 
 def main():
+    deadline = time.monotonic() + BUDGET_SECONDS
     # ask_daemon.py is one directory up in the unit config dir.
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     sys.dont_write_bytecode = True
@@ -24,7 +29,7 @@ def main():
         return
     payload = json.loads(sys.stdin.buffer.read() or b"{}")
     cwd = payload.get("cwd") or os.getcwd()
-    token, _why = ask_daemon.read_control_token(cwd, total_timeout=TIMEOUT_SECONDS)
+    token, _why = ask_daemon.read_control_token(cwd, total_timeout=TOKEN_SECONDS, from_files=True)
     if not token:
         return
     daemon_url = os.environ.get("NUCLEOS_DAEMON_URL") or ask_daemon.DEFAULT_DAEMON_URL
@@ -33,7 +38,8 @@ def main():
         data=json.dumps({"cwd": cwd}).encode(),
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+    left = max(0.05, deadline - time.monotonic())
+    with urllib.request.urlopen(request, timeout=left) as response:
         text = json.load(response).get("text")
     if text:
         ask_daemon.tell(text, "SessionStart")

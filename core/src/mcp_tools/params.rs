@@ -960,7 +960,7 @@ pub(super) struct TaskListParams {
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct TaskClaimParams {
-    /// What is being claimed: `master-red`, `test:<path>::<name>`, `file:<path>`, `spec-item:<spec>#<n>` or `topic:<slug>`.
+    /// What is being claimed: `master-red`, `test:<path>::<name>`, `file:<path>` or `spec-item:<spec>#<n>`. Do not open a new `topic:` ticket (refused once the tickets are migrated); the key of a live one still joins it.
     pub(super) key: String,
     /// One line saying what is wrong. Defaults to the key.
     pub(super) title: Option<String>,
@@ -974,7 +974,7 @@ pub(super) struct TaskClaimParams {
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct TaskReportParams {
-    /// What is wrong: `master-red`, `test:<path>::<name>`, `file:<path>`, `spec-item:<spec>#<n>` or `topic:<slug>`. The same key adds a report to the same ticket.
+    /// What is wrong: `master-red`, `test:<path>::<name>`, `file:<path>` or `spec-item:<spec>#<n>`. The same key adds a report to the same ticket. Do not open a new `topic:` ticket (refused once the tickets are migrated).
     pub(super) key: String,
     /// One line saying what is wrong. Defaults to the key.
     pub(super) title: Option<String>,
@@ -1012,6 +1012,25 @@ pub(super) struct TaskDeclineParams {
     pub(super) suggest_session_id: Option<String>,
     /// Filled in by the NucleOS hook. Leave empty.
     pub(super) session_id: Option<String>,
+}
+
+#[cfg(test)]
+mod task_key_tests {
+    use super::*;
+
+    #[test]
+    fn the_key_descriptions_do_not_offer_a_new_topic_key() {
+        for schema in [
+            serde_json::to_value(rmcp::schemars::schema_for!(TaskClaimParams)).unwrap(),
+            serde_json::to_value(rmcp::schemars::schema_for!(TaskReportParams)).unwrap(),
+        ] {
+            let text = schema["properties"]["key"]["description"]
+                .as_str()
+                .expect("the key is described");
+            assert!(!text.contains("topic:<slug>"), "{text}");
+            assert!(text.contains("spec-item:<spec>#<n>"), "{text}");
+        }
+    }
 }
 
 #[cfg(test)]

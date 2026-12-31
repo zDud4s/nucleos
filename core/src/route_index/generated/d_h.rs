@@ -446,6 +446,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "POST",
+        path: "/hooks/session-event",
+        purpose: "`POST /hooks/session-event`: what a session event needs from the daemon, answered within `deadline_ms`.",
+        body: Body::Shapeless("SessionEventRequest"),
+        handler: "session_event",
+    },
+    RouteEntry {
+        method: "POST",
         path: "/hooks/session-git-decision",
         purpose: "The decision for a session nobody launched: a person's own editor, in a worktree, with no run behind it.",
         body: Body::Shapeless("SessionGitPayload"),

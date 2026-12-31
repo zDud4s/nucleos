@@ -167,7 +167,7 @@ async fn lease_once(
     let caps: contract::Capabilities = registry::capabilities(state, channel).await;
     let stamped = stamp(now);
     let lease_until = stamp(now + LEASE);
-    let mut tx = state.pool.begin().await?;
+    let mut tx = crate::storage::begin_write(&state.pool).await?;
 
     // Expiry is checked at delivery, before anything is chosen.
     sqlx::query(

@@ -132,6 +132,34 @@ GATE_UNAVAILABLE_RETRY_DELAYS_SECONDS = (0.5, 1.0)
 GATE_TIMEOUT_SECONDS = 20
 GATE_TIMEOUT_RETRIES = 1
 
+# A hook must never be cut by the CLI: each event has one total budget, strictly below the timeout
+# its settings entry has (or the CLI's default where it has none: 30 s for UserPromptSubmit, 600 s
+# for the others). `left` clamps every request and subprocess to what is left of it.
+# `core/hooks/tests/test_hook_budgets.py` holds these against the Rust that writes the timeouts.
+HOOK_BUDGET_SECONDS = {
+    # Above ASK_WAIT_TIMEOUT_SECONDS, so the deliberately long waits are never shortened.
+    "PreToolUse": 2_591_400,
+    "PostToolUse": 60,
+    "PostToolUseFailure": 60,
+    "Stop": 70,
+    "SubagentStop": 70,
+    "UserPromptSubmit": 22,
+    "SessionStart": 22,
+}
+# Kept back from the daemon's `deadline_ms`, for the reply to travel and the output to be written.
+DEADLINE_MARGIN_SECONDS = 2
+_deadline = None
+
+
+def left(own):
+    """`own` seconds, or what is left of this hook's budget when that is less.
+
+    Never zero or negative: a spent budget makes the call time out at once, down the same path as
+    any other timeout, rather than raising somewhere that does not expect it."""
+    if _deadline is None:
+        return own
+    return max(0.05, min(own, _deadline - time.monotonic()))
+
 
 def is_timeout(exc) -> bool:
     """Whether `exc` is the daemon not answering in time, as opposed to answering no or being down."""
@@ -482,13 +510,41 @@ def run_token():
     return token or None
 
 
-def read_control_token(cwd: str, git_timeout=10, print_timeout=20, total_timeout=None):
+def main_root_from_files(cwd):
+    """The main checkout of the repository holding `cwd`, read from its `.git` entry, or None.
+
+    What `git rev-parse --git-common-dir` answers, without the subprocess: a `.git` directory is
+    the common dir; a `.git` file names a git dir whose `commondir` names it (a linked worktree)."""
+    try:
+        for folder in _ancestors(cwd):
+            entry = os.path.join(folder, ".git")
+            if os.path.isdir(entry):
+                return str(folder)
+            if not os.path.isfile(entry):
+                continue
+            with open(entry, encoding="utf-8") as handle:
+                first = handle.readline().strip()
+            if not first.startswith("gitdir:"):
+                return None
+            git_dir = os.path.join(folder, first[len("gitdir:"):].strip())
+            pointer = os.path.join(git_dir, "commondir")
+            if os.path.isfile(pointer):
+                with open(pointer, encoding="utf-8") as handle:
+                    git_dir = os.path.join(git_dir, handle.read().strip())
+            return os.path.dirname(os.path.normpath(git_dir))
+    except Exception:
+        return None
+    return None
+
+
+def read_control_token(cwd: str, git_timeout=10, print_timeout=20, total_timeout=None, from_files=False):
     """`(token, why)`: the token or None, and why none (`"repo"`, `"token"` or `"sandbox"`).
 
     Raises nothing and never denies, so a caller that must stay silent (the follow-up that
     reports a settled request) can use it; `control_token` turns the failure into its denials.
     `total_timeout`, when given, is one budget for git and every `--print-token` together; each
-    call gets the smaller of its own timeout and what is left of it.
+    call gets the smaller of its own timeout and what is left of it. `from_files` finds the
+    repository by reading `.git` and runs `git` only when that finds nothing.
     """
     # A run's own key first, by either route: inside a run this must never fall through to
     # `--print-token`, which answers with the daemon's CONTROL token -- a wider key than the run was
@@ -505,28 +561,30 @@ def read_control_token(cwd: str, git_timeout=10, print_timeout=20, total_timeout
 
     deadline = None if total_timeout is None else time.monotonic() + total_timeout
 
-    def left(own):
+    def within(own):
         if deadline is None:
-            return own
+            return left(own)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise subprocess.TimeoutExpired("token discovery", total_timeout)
-        return min(own, remaining)
+        return left(min(own, remaining))
 
     try:
-        common = subprocess.run(
-            ["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            capture_output=True, text=True, encoding="utf-8", timeout=left(git_timeout),
-        )
-        if common.returncode != 0:
-            return None, "repo"
-        main_root = os.path.dirname(common.stdout.strip())
+        main_root = main_root_from_files(cwd) if from_files else None
+        if main_root is None:
+            common = subprocess.run(
+                ["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                capture_output=True, text=True, encoding="utf-8", timeout=within(git_timeout),
+            )
+            if common.returncode != 0:
+                return None, "repo"
+            main_root = os.path.dirname(common.stdout.strip())
 
         for binary in daemon_binaries(main_root):
             if os.path.exists(binary):
                 printed = subprocess.run(
                     [binary, "--print-token"], capture_output=True, text=True,
-                    timeout=left(print_timeout),
+                    timeout=within(print_timeout),
                 )
                 if printed.returncode == 0 and printed.stdout.strip():
                     return printed.stdout.strip(), None
@@ -679,7 +737,7 @@ def settled_notice(payload, token=None):
                         headers={"Authorization": f"Bearer {token}"},
                         method="GET",
                     )
-                    with urllib.request.urlopen(request, timeout=2) as response:
+                    with urllib.request.urlopen(request, timeout=left(2)) as response:
                         ticket = json.loads(response.read())
                     if isinstance(ticket, dict) and ticket.get("status") in SETTLED_STATUSES:
                         text = notice_for(ticket)
@@ -755,6 +813,16 @@ def _number(value):
     return 0
 
 
+def _note_claims_answer(path, state, answer, now):
+    """Records an exchange that worked: when the daemon may be asked again."""
+    state["ok"] = True
+    if answer.get("registered") is not True:
+        state["next"] = now + CLAIMS_UNREGISTERED_BACKOFF_SECONDS
+    else:
+        state["next"] = now + CLAIMS_INTERVAL_SECONDS
+    _save_claims_state(path, state)
+
+
 def claims_exchange(payload, want_incidents=False, force=False, now=None):
     """Registers this session with the daemon; returns the daemon's answer or None. Silent on every error.
 
@@ -802,7 +870,7 @@ def claims_exchange(payload, want_incidents=False, force=False, now=None):
         )
         try:
             remaining = max(0.2, CLAIMS_TIMEOUT_SECONDS - (time.monotonic() - started))
-            with urllib.request.urlopen(request, timeout=remaining) as response:
+            with urllib.request.urlopen(request, timeout=left(remaining)) as response:
                 answer = json.loads(response.read())
         except Exception:
             answer = None
@@ -811,12 +879,7 @@ def claims_exchange(payload, want_incidents=False, force=False, now=None):
             state["ok"] = False
             _save_claims_state(path, state)
             return None
-        state["ok"] = True
-        if answer.get("registered") is not True:
-            state["next"] = now + CLAIMS_UNREGISTERED_BACKOFF_SECONDS
-        else:
-            state["next"] = now + CLAIMS_INTERVAL_SECONDS
-        _save_claims_state(path, state)
+        _note_claims_answer(path, state, answer, now)
         return answer
     except Exception:
         return None
@@ -874,6 +937,14 @@ def claims_context(payload, want_incidents=False, force=False, always_list=False
     """
     try:
         answer = claims_exchange(payload, want_incidents=want_incidents, force=force)
+        return claims_text(payload, answer, want_incidents, always_list)
+    except Exception:
+        return ""
+
+
+def claims_text(payload, answer, want_incidents=False, always_list=False):
+    """`claims_context`'s wording of one daemon `answer`, and its digest of the tickets shown."""
+    try:
         if not isinstance(answer, dict) or answer.get("registered") is not True:
             return ""
         notices = answer.get("notices")
@@ -980,7 +1051,7 @@ def report_outcome(payload: dict) -> None:
         )
         # Three seconds, not `PreToolUse`'s five: a slow outcome report must not delay the NEXT
         # turn, and unlike the gate above there is no verdict on the other end worth waiting for.
-        with urllib.request.urlopen(request, timeout=3):
+        with urllib.request.urlopen(request, timeout=left(3)):
             pass
     except Exception:
         # Every failure is the same non-event: the ledger missed one entry. Nothing here is worth
@@ -2263,24 +2334,36 @@ CONDUCTOR_SINGLE_WARNING = (
 )
 
 
+def conductor_registration(payload, state=None):
+    """The `/conductor/register` body for this prompt, or None when it registers nothing: a
+    subagent, a run, mode `off`, a harness notification or `single_warning: false`."""
+    try:
+        if payload.get("hook_event_name") != "UserPromptSubmit" or not is_root_call(payload):
+            return None
+        if os.environ.get("NUCLEOS_RUN_ID") is not None:
+            return None
+        state = state if isinstance(state, dict) else conductor_state(payload)
+        if conductor_mode(state) == "off" or conductor_config(state).get("single_warning") is False:
+            return None
+        if _conductor_automatic_prompt(payload.get("prompt")):
+            return None
+        session_id = payload.get("session_id")
+        if not isinstance(session_id, str) or not SESSION_ID_SHAPE.fullmatch(session_id):
+            return None
+        return {"session_id": session_id, "project": state.get("state_dir")}
+    except Exception:
+        return None
+
+
 def conductor_single_warning(payload, state=None):
     """Registers this top-level session as the project's conductor with the daemon
     (`POST /conductor/register`) and returns the one-line warning when the daemon saw another
     conductor of the same project in the last 30 minutes, or "". A warning, never a block: silent on
-    every error, with no daemon, for a subagent, in mode `off`, for harness notifications and with
-    `single_warning: false` in conductor.json (spec 2026-12-05 G5)."""
+    every error and with no daemon (spec 2026-12-05 G5). `main` sends the same registration inside
+    `/hooks/session-event` instead."""
     try:
-        if payload.get("hook_event_name") != "UserPromptSubmit" or not is_root_call(payload):
-            return ""
-        if os.environ.get("NUCLEOS_RUN_ID") is not None:
-            return ""
-        state = state if isinstance(state, dict) else conductor_state(payload)
-        if conductor_mode(state) == "off" or conductor_config(state).get("single_warning") is False:
-            return ""
-        if _conductor_automatic_prompt(payload.get("prompt")):
-            return ""
-        session_id = payload.get("session_id")
-        if not isinstance(session_id, str) or not SESSION_ID_SHAPE.fullmatch(session_id):
+        body = conductor_registration(payload, state)
+        if body is None:
             return ""
         token, _why = read_control_token(payload.get("cwd"), 1, 1, total_timeout=1)
         if not token:
@@ -2288,11 +2371,11 @@ def conductor_single_warning(payload, state=None):
         daemon_url = os.environ.get("NUCLEOS_DAEMON_URL") or DEFAULT_DAEMON_URL
         request = urllib.request.Request(
             f"{daemon_url}/conductor/register",
-            data=json.dumps({"session_id": session_id, "project": state.get("state_dir")}).encode(),
+            data=json.dumps(body).encode(),
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=CONDUCTOR_REGISTER_TIMEOUT_SECONDS) as response:
+        with urllib.request.urlopen(request, timeout=left(CONDUCTOR_REGISTER_TIMEOUT_SECONDS)) as response:
             reply = json.loads(response.read() or b"{}")
         others = reply.get("others") if isinstance(reply, dict) else None
         return CONDUCTOR_SINGLE_WARNING if isinstance(others, list) and others else ""
@@ -2336,7 +2419,7 @@ def _conductor_report(payload, reason):
             },
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=CONDUCTOR_FEED_TIMEOUT_SECONDS):
+        with urllib.request.urlopen(request, timeout=left(CONDUCTOR_FEED_TIMEOUT_SECONDS)):
             pass
     except Exception:
         pass
@@ -2506,7 +2589,7 @@ def scope_refusal(payload):
             method="POST",
         )
         remaining = max(0.2, CLAIMS_TIMEOUT_SECONDS - (time.monotonic() - started))
-        with urllib.request.urlopen(request, timeout=remaining) as response:
+        with urllib.request.urlopen(request, timeout=left(remaining)) as response:
             if getattr(response, "status", 200) != 200:
                 return None
             answer = json.loads(response.read())
@@ -2567,7 +2650,7 @@ def agent_model_decision(payload: dict):
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=AGENT_MODEL_TIMEOUT) as response:
+        with urllib.request.urlopen(request, timeout=left(AGENT_MODEL_TIMEOUT)) as response:
             answer = json.loads(response.read())
         model = answer.get("model") if isinstance(answer, dict) else None
         if isinstance(model, str) and model in AGENT_MODEL_ALIASES:
@@ -2712,7 +2795,7 @@ def interactive_session(payload: dict) -> None:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with urllib.request.urlopen(request, timeout=left(30)) as response:
             decision = json.loads(response.read())
     except Exception as exc:
         if is_timeout(exc):
@@ -2835,7 +2918,7 @@ def report_agent_outcome(payload: dict) -> None:
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=AGENT_OUTCOME_TIMEOUT) as response:
+        with urllib.request.urlopen(request, timeout=left(AGENT_OUTCOME_TIMEOUT)) as response:
             response.read()
     except Exception:
         pass
@@ -2882,14 +2965,18 @@ def bundle_hooks(payload: dict, extra: str = "") -> None:
                 },
                 method="POST",
             )
-            with urllib.request.urlopen(request, timeout=BUNDLE_HOOKS_TIMEOUT) as response:
+            with urllib.request.urlopen(request, timeout=left(BUNDLE_HOOKS_TIMEOUT)) as response:
                 answer = json.loads(response.read())
             found = answer.get("results") if isinstance(answer, dict) else None
             if isinstance(found, list):
                 results = found
     except Exception:
         results = []
+    finish_bundle(results, payload.get("hook_event_name"), extra)
 
+
+def finish_bundle(results, event, extra=""):
+    """Reproduces Claude Code's reading of the bundle `results`, adds `extra`, and exits."""
     outputs = []
     for result in results:
         if not isinstance(result, dict):
@@ -2900,10 +2987,167 @@ def bundle_hooks(payload: dict, extra: str = "") -> None:
         out = result.get("stdout")
         if isinstance(out, str) and out.strip():
             outputs.append(out)
-    outputs = with_context(outputs, payload.get("hook_event_name"), extra)
+    outputs = with_context(outputs, event, extra)
     if outputs:
         write_utf8(sys.stdout, merged_stdout(outputs) + "\n")
     sys.exit(0)
+
+
+# One marker per UserPromptSubmit/SessionStart hook, written at its start and removed at its end.
+# What is left behind is a hook that was cancelled or ran out of budget.
+MARKERS_DIR_ENV = "NUCLEOS_HOOK_MARKERS_DIR"
+MARKERS_REPORTED_AT_ONCE = 20
+# Past this a marker nobody could report (no daemon, or one without the route) is dropped.
+MARKER_MAX_AGE_SECONDS = 7 * 24 * 3600
+
+
+def markers_dir():
+    return os.environ.get(MARKERS_DIR_ENV) or os.path.join(
+        tempfile.gettempdir(), "nucleos-hook-markers"
+    )
+
+
+def write_marker(payload):
+    """Writes this hook's marker and returns its path, or None. Silent on every error."""
+    try:
+        folder = markers_dir()
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f"{os.getpid()}-{time.time_ns()}.json")
+        with open(f"{path}.tmp", "w", encoding="utf-8") as handle:
+            json.dump({
+                "event": str(payload.get("hook_event_name") or ""),
+                "session_id": str(payload.get("session_id") or ""),
+                "started_at": int(time.time()),
+            }, handle)
+        os.replace(f"{path}.tmp", path)
+        return path
+    except Exception:
+        return None
+
+
+def remove_marker(path):
+    try:
+        if path:
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def leftover_markers(own, session_id):
+    """`(paths, entries)` of the hooks that never finished.
+
+    A marker younger than the budget may belong to a hook of another session that is still running,
+    so it is left alone; one of this session cannot, since a session runs one of these at a time."""
+    paths, entries = [], []
+    try:
+        folder = markers_dir()
+        now = time.time()
+        for name in sorted(os.listdir(folder)):
+            path = os.path.join(folder, name)
+            if path == own or not name.endswith(".json"):
+                continue
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    entry = json.load(handle)
+                entry = {key: entry[key] for key in ("event", "session_id", "started_at")}
+                age = now - entry["started_at"]
+                budget = HOOK_BUDGET_SECONDS.get(entry["event"], HOOK_BUDGET_SECONDS["UserPromptSubmit"])
+            except Exception:
+                continue
+            if age > MARKER_MAX_AGE_SECONDS:
+                remove_marker(path)
+                continue
+            if entry["session_id"] != session_id and age < budget:
+                continue
+            paths.append(path)
+            # The daemon takes `started_at` as text.
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(entry["started_at"]))
+            entries.append({**entry, "started_at": stamp})
+            if len(entries) >= MARKERS_REPORTED_AT_ONCE:
+                break
+    except Exception:
+        pass
+    return paths, entries
+
+
+def _note_claims_failure(path):
+    """A daemon that did not answer is not asked about claims again for a minute."""
+    if path is None:
+        return
+    state = _claims_state(path)
+    state["ok"] = False
+    state["next"] = time.time() + CLAIMS_ERROR_BACKOFF_SECONDS
+    _save_claims_state(path, state)
+
+
+def session_event(payload, marker=None):
+    """UserPromptSubmit and SessionStart: ONE request, `POST /hooks/session-event`, for the claims,
+    the conductor registration and the bundle hooks, inside this event's budget. Exits.
+
+    Fails open every way: what the daemon did not answer is not said, and the local conductor line
+    is still printed. A 404 is a daemon without the route, treated the same."""
+    event = payload.get("hook_event_name")
+    session_id = payload.get("session_id")
+    cwd = payload.get("cwd")
+    in_run = os.environ.get("NUCLEOS_RUN_ID") is not None
+    hint = "" if in_run else (conductor_context(payload) or conductor_prompt_reminder(payload))
+
+    claims_path = None
+    if not in_run and not claims_off() and isinstance(cwd, str) and cwd.strip():
+        claims_path = claims_state_path(session_id)
+    conductor = conductor_registration(payload)
+
+    answer = None
+    try:
+        # A run's key does not open this route, as with `/hooks/bundle`: skip the call.
+        token, _why = (None, None) if in_run else read_control_token(
+            cwd or os.getcwd(), 3, 5, total_timeout=left(8), from_files=True,
+        )
+        remaining = left(HOOK_BUDGET_SECONDS["UserPromptSubmit"])
+        if token and remaining > DEADLINE_MARGIN_SECONDS:
+            paths, unfinished = leftover_markers(marker, str(session_id or ""))
+            daemon_url = os.environ.get("NUCLEOS_DAEMON_URL") or DEFAULT_DAEMON_URL
+            request = urllib.request.Request(
+                f"{daemon_url}/hooks/session-event",
+                data=json.dumps({
+                    "payload": payload,
+                    "deadline_ms": int((remaining - DEADLINE_MARGIN_SECONDS) * 1000),
+                    "want_claims": claims_path is not None,
+                    "want_incidents": claims_path is not None,
+                    "conductor": conductor,
+                    "unfinished": unfinished,
+                }).encode(),
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(request, timeout=left(remaining)) as response:
+                answer = json.loads(response.read())
+            if isinstance(answer, dict):
+                for path in paths:
+                    remove_marker(path)
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            _note_claims_failure(claims_path)
+    except Exception:
+        _note_claims_failure(claims_path)
+    if not isinstance(answer, dict):
+        answer = {}
+
+    parts = []
+    claims = answer.get("claims")
+    if claims_path is not None and isinstance(claims, dict):
+        _note_claims_answer(claims_path, _claims_state(claims_path), claims, time.time())
+        parts.append(claims_text(
+            payload, claims, want_incidents=True, always_list=(event == "SessionStart"),
+        ))
+    parts.append(hint)
+    others = answer.get("others")
+    if conductor is not None and isinstance(others, list) and others:
+        parts.append(CONDUCTOR_SINGLE_WARNING)
+    results = answer.get("bundle")
+    finish_bundle(
+        results if isinstance(results, list) else [], event, "\n\n".join(p for p in parts if p),
+    )
 
 
 def main() -> None:
@@ -2912,6 +3156,18 @@ def main() -> None:
     # reacts to a parse failure in its OWN way.
     payload, parse_error = read_stdin_once()
 
+    global _deadline
+    name = payload.get("hook_event_name") if isinstance(payload, dict) else None
+    if not isinstance(name, str) or name not in HOOK_BUDGET_SECONDS:
+        name = "PreToolUse"
+    _deadline = time.monotonic() + HOOK_BUDGET_SECONDS[name]
+    try:
+        dispatch(payload, parse_error)
+    finally:
+        _deadline = None
+
+
+def dispatch(payload, parse_error) -> None:
     # `hook_event_name` is the CLI's own field, not something either the interactive filter or
     # the `PreToolUse` gate below has ever needed to read — until now. This branch runs whatever
     # `NUCLEOS_RUN_ID` says, because a `PostToolUse` outcome fires for the SAME conversation a
@@ -2933,25 +3189,20 @@ def main() -> None:
 
     # Before the run branch, which would otherwise send a `Stop` to the tool gate: these events
     # carry no tool call, and they fail open whoever's session fired them.
+    if event in ("UserPromptSubmit", "SessionStart"):
+        marker = write_marker(payload)
+        try:
+            if event == "UserPromptSubmit" and os.environ.get("NUCLEOS_RUN_ID") is None:
+                conductor_prompt(payload, conductor_state(payload))
+            session_event(payload, marker)
+        finally:
+            # An over-budget hook leaves its marker, for the next one to report.
+            if _deadline is None or time.monotonic() < _deadline - 0.1:
+                remove_marker(marker)
     if event in SESSION_EVENTS:
-        if event == "UserPromptSubmit" and os.environ.get("NUCLEOS_RUN_ID") is None:
-            conductor_prompt(payload, conductor_state(payload))
-        extra = ""
-        if event in ("UserPromptSubmit", "SessionStart") and os.environ.get("NUCLEOS_RUN_ID") is None:
-            # Forced: a prompt is rare next to tool calls, and a list that is a minute stale is not
-            # worth the rate limit. `always_list` after a compaction, which drops the context.
-            extra = claims_context(
-                payload, want_incidents=True, force=True, always_list=(event == "SessionStart"),
-            )
-            hint = conductor_context(payload) or conductor_prompt_reminder(payload)
-            if hint:
-                extra = f"{extra}\n\n{hint}" if extra else hint
-            warning = conductor_single_warning(payload)
-            if warning:
-                extra = f"{extra}\n\n{warning}" if extra else warning
         if event == "SubagentStop" and os.environ.get("NUCLEOS_RUN_ID") is None:
             report_agent_outcome(payload)
-        bundle_hooks(payload, extra)
+        bundle_hooks(payload)
 
     # Refused for a person's session and for a governed run alike, before either is asked
     # anything: the override belongs to the project's owner, not to an agent.
@@ -3012,7 +3263,7 @@ def main() -> None:
         method="POST",
     )
     try:
-        decision = open_json_retrying_unavailable(request, timeout=GATE_TIMEOUT_SECONDS)
+        decision = open_json_retrying_unavailable(request, timeout=left(GATE_TIMEOUT_SECONDS))
     except Exception as exc:
         if is_timeout(exc):
             deny(
@@ -3102,7 +3353,7 @@ def wait_for_answer(daemon_url, token, run_id):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=ASK_WAIT_TIMEOUT_SECONDS) as response:
+        with urllib.request.urlopen(request, timeout=left(ASK_WAIT_TIMEOUT_SECONDS)) as response:
             answered = json.loads(response.read())
     except Exception as exc:
         deny(f"nobody could be asked about this ({exc}) - failing closed")
@@ -3146,7 +3397,7 @@ def admit_heavy(daemon_url, token, run_id, payload) -> None:
                 },
                 method="POST",
             )
-            with urllib.request.urlopen(request, timeout=ADMIT_POLL_TIMEOUT_SECONDS) as response:
+            with urllib.request.urlopen(request, timeout=left(ADMIT_POLL_TIMEOUT_SECONDS)) as response:
                 answer = json.loads(response.read())
             if not isinstance(answer, dict) or answer.get("admission") != "waiting":
                 return

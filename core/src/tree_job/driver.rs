@@ -338,7 +338,8 @@ async fn pass(
     }
 
     super::park_heal::sweep(state, &mut job).await;
-    // Parks that skip `decisions::park` (sibling waits, the branch route, a late gate submit).
+    // Also covers the parks `decisions::park` never sees (sibling waits, the branch route, a late
+    // gate submit); reloaded so this pass keeps what it forgot.
     super::park_withdraw::sweep(pool, job_id).await;
     let Some(mut job) = store::load(pool, job_id).await.map_err(|e| e.to_string())? else {
         return Ok(());

@@ -78,7 +78,7 @@ async fn insert_tick(
     last: &mut Last,
 ) -> sqlx::Result<usize> {
     let at = now.to_rfc3339_opts(SecondsFormat::Secs, true);
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     sqlx::query(
         "INSERT INTO slot_samples (sampled_at, project_id, in_use, slot_limit)
          VALUES (?, NULL, ?, ?)",
@@ -130,7 +130,7 @@ pub async fn rollup_day(pool: &SqlitePool, day: NaiveDate) -> sqlx::Result<u64> 
     )
     .bind(&from)
     .bind(&to)
-    .execute(pool)
+    .execute(crate::storage::write_db(pool).pool())
     .await?;
     Ok(done.rows_affected())
 }
@@ -181,11 +181,12 @@ async fn delete_in_batches(
     batch: i64,
 ) -> sqlx::Result<u64> {
     let mut total = 0;
+    let write = crate::storage::write_db(pool);
     loop {
         let gone = sqlx::query(sql)
             .bind(cutoff)
             .bind(batch)
-            .execute(pool)
+            .execute(write.pool())
             .await?
             .rows_affected();
         total += gone;
@@ -352,6 +353,37 @@ mod tests {
             .fetch_one(pool)
             .await
             .unwrap()
+    }
+
+    /// Ticket 1232: with every shared connection taken, the tick, the rollup and the prune still
+    /// write, so none of them waits for the write lock while holding one.
+    #[tokio::test]
+    async fn the_sampler_writes_without_a_shared_connection() {
+        let db = crate::storage::TempDb::new().await;
+        let pool = crate::storage::open_split_for_test(
+            &db.path().join("nucleos.db"),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.unwrap());
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut last = Last::new();
+            let tick = at("2026-10-01T10:00:00Z");
+            let written = write_tick(&pool, tick, Ok(snapshot(1, &[])), &mut last).await;
+            assert_eq!(written, 1);
+            assert_eq!(rollup_day(&pool, day("2026-10-01")).await.unwrap(), 1);
+            let later = at("2026-12-01T00:00:00Z");
+            assert_eq!(prune_raw(&pool, later, PRUNE_BATCH).await.unwrap(), 1);
+        })
+        .await
+        .expect("a sampler write asked the shared pool for a connection");
+        drop(held);
+        crate::storage::close_pools(&pool).await;
+        db.close().await;
     }
 
     /// The house row every tick (it is the clock); an idle project is written once

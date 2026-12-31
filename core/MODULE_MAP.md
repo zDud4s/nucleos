@@ -799,7 +799,7 @@ the contract, not a snapshot.
 | `http/fleet.rs` | Autopilot state, kill switches, quota and fleet capacity (`/autopilot/*`, `/quota`, `/fleet/*`, `/concurrency`, including `PUT /concurrency/reserve/{project}`). |
 | `http/fs.rs` | Owner-only directory browsing for a remote browser (`/fs/dirs`), limited to directory names and metadata. |
 | `http/git_ops.rs` | Declared git and GitHub operations and land targets (`/projects/{id}/git-ops`, `/github-ops`, `/land-targets`, `/github/*`). |
-| `http/hooks.rs` | Claude Code hook decisions (`/hooks/*`). |
+| `http/hooks.rs` | Claude Code hook decisions (`/hooks/*`), and `/hooks/session-event`: claims, conductor and bundle hooks answered by the caller's deadline; what is not ready is delivered later. |
 | `http/idempotency.rs` | The `Idempotency-Key` middleware of `POST /runs`, `POST /jobs` and `POST /assistant/message`: a repeated key with the same body replays the original 2xx answer, a different body is 422, an in-flight key is 409. In-memory and bounded. |
 | `http/judging.rs` | Shadow decisions, judge verdicts and the scoreboard (`/shadow-decisions/*`, `/judge-*`, `/scoreboard`, `/verify/*`). |
 | `http/knowledge.rs` | Jobs, knowledge, owner notes and capture requests (`/jobs/*`, `/knowledge/*`, `/owner-notes/*`, `/capture-requests/*`). |

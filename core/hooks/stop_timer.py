@@ -14,7 +14,11 @@ import json
 import os
 import runpy
 import sys
+import threading
 from pathlib import Path
+
+# Below the entry's 3500 s (stop_timer.rs) and above the timer's longest window (55 min).
+BUDGET_SECONDS = 3450
 
 
 def main() -> None:
@@ -26,6 +30,10 @@ def main() -> None:
         return
     sys.path.insert(0, str(scripts))
     sys.argv = [str(timer)]
+    # The bundle's script runs in this process, so only leaving it can bound it; 0 wakes nobody.
+    limit = threading.Timer(BUDGET_SECONDS, os._exit, (0,))
+    limit.daemon = True
+    limit.start()
     runpy.run_path(str(timer), run_name="__main__")
 
 

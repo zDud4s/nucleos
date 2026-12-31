@@ -142,44 +142,51 @@ pub struct RuleWrite {
     pub turn_stats: Vec<TurnStatRow>,
 }
 
-pub(super) async fn insert_finding(
-    conn: &mut SqliteConnection,
-    row: &FindingRow,
-) -> sqlx::Result<()> {
-    sqlx::query(
-        "INSERT INTO devtime_findings
-            (finding_key, project_id, session_id, scope, rule_id, rule_version, level, waste, lever,
-             confidence, lane, started_at, ended_at, cost_ms, count, attempt_ids, sessions,
-             rules_version, parser_version, run_id, node_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                 (SELECT run_id FROM devtime_sessions WHERE session_id = ?),
-                 (SELECT node_id FROM devtime_sessions WHERE session_id = ?))
-         ON CONFLICT(finding_key) DO NOTHING",
-    )
-    .bind(&row.finding_key)
-    .bind(&row.project_id)
-    .bind(&row.session_id)
-    .bind(&row.scope)
-    .bind(&row.rule_id)
-    .bind(row.rule_version)
-    .bind(&row.level)
-    .bind(&row.waste)
-    .bind(&row.lever)
-    .bind(&row.confidence)
-    .bind(&row.lane)
-    .bind(&row.started_at)
-    .bind(&row.ended_at)
-    .bind(row.cost_ms)
-    .bind(row.count)
-    .bind(json_or_empty(&row.attempt_ids))
-    .bind(json_or_empty(&row.sessions))
-    .bind(&row.rules_version)
-    .bind(row.parser_version)
-    // A tree-node session's findings carry its run and node (migration 0305).
-    .bind(&row.session_id)
-    .bind(&row.session_id)
-    .execute(&mut *conn)
-    .await?;
+/// Inserts findings, several rows to a statement: the caller's transaction holds the one write
+/// connection, so a statement per row would keep every other writer waiting. A key already stored
+/// is left as it is.
+async fn insert_findings(conn: &mut SqliteConnection, rows: &[FindingRow]) -> sqlx::Result<()> {
+    for batch in rows.chunks(SPAN_STMT_ROWS) {
+        let mut sql = sqlx::QueryBuilder::<Sqlite>::new(
+            "INSERT INTO devtime_findings
+                (finding_key, project_id, session_id, scope, rule_id, rule_version, level, waste,
+                 lever, confidence, lane, started_at, ended_at, cost_ms, count, attempt_ids,
+                 sessions, rules_version, parser_version, run_id, node_id) ",
+        );
+        sql.push_values(batch, |mut values, row| {
+            values
+                .push_bind(&row.finding_key)
+                .push_bind(&row.project_id)
+                .push_bind(&row.session_id)
+                .push_bind(&row.scope)
+                .push_bind(&row.rule_id)
+                .push_bind(row.rule_version)
+                .push_bind(&row.level)
+                .push_bind(&row.waste)
+                .push_bind(&row.lever)
+                .push_bind(&row.confidence)
+                .push_bind(&row.lane)
+                .push_bind(&row.started_at)
+                .push_bind(&row.ended_at)
+                .push_bind(row.cost_ms)
+                .push_bind(row.count)
+                .push_bind(json_or_empty(&row.attempt_ids))
+                .push_bind(json_or_empty(&row.sessions))
+                .push_bind(&row.rules_version)
+                .push_bind(row.parser_version);
+            // A tree-node session's findings carry its run and node (migration 0305).
+            values
+                .push("(SELECT run_id FROM devtime_sessions WHERE session_id = ")
+                .push_bind_unseparated(&row.session_id)
+                .push_unseparated(")");
+            values
+                .push("(SELECT node_id FROM devtime_sessions WHERE session_id = ")
+                .push_bind_unseparated(&row.session_id)
+                .push_unseparated(")");
+        });
+        sql.push(" ON CONFLICT(finding_key) DO NOTHING");
+        sql.build().execute(&mut *conn).await?;
+    }
     Ok(())
 }
 
@@ -616,9 +623,7 @@ pub async fn replace_cross_findings(
         .execute(&mut *tx)
         .await?;
     }
-    for row in rows {
-        insert_finding(&mut tx, row).await?;
-    }
+    insert_findings(&mut tx, rows).await?;
     tx.commit().await
 }
 

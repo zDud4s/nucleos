@@ -333,7 +333,7 @@ async fn claim_where(
     loop {
         // IMMEDIATE: the claim writes, and a deferred transaction that read first could fail to
         // upgrade to the write lock in WAL mode.
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::storage::begin_write(pool).await?;
         let row: Option<QueueRow> = sqlx::query_as(
             "UPDATE distill_queue SET status = ?
               WHERE id = (SELECT q.id FROM distill_queue q
@@ -819,7 +819,7 @@ pub async fn run_distill_loop(state: crate::state::AppState) {
 /// answer window has closed and open the day's digest. Neither needs a model, so a refused route
 /// (`route_for`) must not stop them; both run outside `claim_next`'s transaction.
 pub(crate) async fn capture_step(pool: &SqlitePool, now: DateTime<Utc>) {
-    match pool.acquire().await {
+    match crate::storage::write_db(pool).pool().acquire().await {
         Ok(mut conn) => {
             if let Err(error) = crate::capture::expire_due(&mut conn, now).await {
                 tracing::warn!("capture: expiring requests failed: {error}");

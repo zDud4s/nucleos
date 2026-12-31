@@ -17,6 +17,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 
+# The hook limit this script is registered under, and the time it allows itself inside it.
+HOOK_TIMEOUT_SECONDS = 15
+BUDGET_SECONDS = 7
+
 DENY_REASON = (
     "Full builds and gates belong to the orchestrator, once, at the end; "
     "run only your own tests with a filter (test_one), e.g. "
@@ -102,6 +106,48 @@ def _load_classify():
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
+
+
+def _load_trace():
+    """guard_trace, or None: tracing is evidence only and never stops the guard."""
+    try:
+        name = "guard_trace"
+        if name not in sys.modules:
+            spec = importlib.util.spec_from_file_location(name, HERE / "guard_trace.py")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            sys.modules[name] = mod
+        return sys.modules[name]
+    except Exception:
+        return None
+
+
+def can_match(payload):
+    """True when some rule of `decide` could apply. String work only, so the common command
+    reaches no checkout resolution and no classification. An unparsable command gets no
+    rewrite, and the subagent cargo rule reads the raw text."""
+    tool = payload.get("tool_name")
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return False
+    if tool in ("Agent", "Task"):
+        return tool_input.get("isolation") == "worktree"
+    command = tool_input.get("command")
+    if tool not in ("Bash", "PowerShell") or not isinstance(command, str) or not command.strip():
+        return False
+    posix = tool == "Bash"
+    if payload.get("agent_id") and (_runs_cargo(command, posix) or _WARM.search(command)):
+        return True
+    hc = _load_classify()
+    try:
+        for start, end in split_segments(command, posix):
+            seg = command[start:end]
+            toks = _tokens(seg[_lead_end(seg, posix):], posix)
+            if toks and hc.could_match(toks):
+                return True
+    except ValueError:
+        return False
+    return False
 
 
 def split_segments(text, posix=True):
@@ -283,26 +329,44 @@ def _log_deny(payload, out):
         pass
 
 
+def _run(payload, trace):
+    if not can_match(payload):
+        return
+    hc = _load_classify()
+    cwd = payload.get("cwd") or os.getcwd()
+    if trace:
+        trace.stage("resolve_main")
+    main_dir = hc.resolve_main(cwd, os.environ)
+    # Registered at user level, so it also sees other repositories: act only on a
+    # repository whose main checkout carries this workflow.
+    if not main_dir or ("NUCLEOS_HEAVY_MAIN" not in os.environ
+            and not (Path(main_dir) / "scripts" / "heavy_classify.py").is_file()):
+        return
+    broker_ok = bool(main_dir) and (Path(main_dir) / "scripts" / "heavy.py").is_file()
+    if trace:
+        trace.stage("decide")
+    out = decide(payload, main_dir, broker_ok, sys.executable.replace("\\", "/"))
+    if out is not None:
+        _log_deny(payload, out)
+        sys.stdout.write(json.dumps(out))
+
+
 def main():
+    trace = None
     try:
         payload = json.loads(sys.stdin.read())
         if not isinstance(payload, dict):
             return 0
-        hc = _load_classify()
-        cwd = payload.get("cwd") or os.getcwd()
-        main_dir = hc.resolve_main(cwd, os.environ)
-        # Registered at user level, so it also sees other repositories: act only on a
-        # repository whose main checkout carries this workflow.
-        if not main_dir or ("NUCLEOS_HEAVY_MAIN" not in os.environ
-                and not (Path(main_dir) / "scripts" / "heavy_classify.py").is_file()):
-            return 0
-        broker_ok = bool(main_dir) and (Path(main_dir) / "scripts" / "heavy.py").is_file()
-        out = decide(payload, main_dir, broker_ok, sys.executable.replace("\\", "/"))
-        if out is not None:
-            _log_deny(payload, out)
-            sys.stdout.write(json.dumps(out))
+        tracer = _load_trace()
+        if tracer:
+            trace = tracer.begin("heavy_guard", payload, BUDGET_SECONDS, HOOK_TIMEOUT_SECONDS,
+                                 _guard_log_path())
+        _run(payload, trace)
     except Exception as exc:  # fail-open: a hook bug must never block a command
         print(f"heavy_guard: {exc}", file=sys.stderr)
+    finally:
+        if trace:
+            trace.finish()
     return 0
 
 

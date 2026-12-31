@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell|Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"C:/Users/Paulo/.claude/hooks/pretool-guards.py\"",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

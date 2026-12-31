@@ -2,8 +2,8 @@
 //!
 //! A park stops the branch but not its gate's ticket, whose units would still wait in the executor
 //! or broker queue and later run for nobody. `decisions::park` sweeps the job after it commits, over
-//! every parked branch. A branch parked another way (a sibling wait, the branch route) is only swept
-//! by the job's next such park.
+//! every parked branch. The driver sweeps again on each pass, which covers a branch parked another
+//! way (a sibling wait, the branch route) and a ticket submitted after its branch was parked.
 //!
 //! A ticket that lost a unit is also forgotten: it can only end `errored`, which the resumed gate
 //! would count as a failed measurement. The resumed branch submits afresh instead, and the queue
@@ -31,12 +31,21 @@ pub(super) async fn sweep(pool: &SqlitePool, job_id: &str) {
         }
     };
     let changed = withdraw_parked(job.manifest.branches.values_mut(), |ticket| {
-        crate::verify::broker_wait::withdraw_queued(pool, ticket)
+        withdraw_queued(pool, ticket)
     })
     .await;
     if changed && let Err(error) = persist_wait(pool, &mut job).await {
         tracing::warn!(job = %job_id, %error, "could not forget a withdrawn gate ticket");
     }
+}
+
+async fn withdraw_queued(pool: &SqlitePool, ticket: i64) -> sqlx::Result<Vec<i64>> {
+    // No test installs the process-wide executor: `tests::QUEUED` stands in for its queue.
+    #[cfg(test)]
+    if let Ok(queued) = tests::QUEUED.try_with(|queued| queued.contains(&ticket)) {
+        return Ok(if queued { vec![ticket] } else { Vec::new() });
+    }
+    crate::verify::broker_wait::withdraw_queued(pool, ticket).await
 }
 
 /// Calls `withdraw` for each ticket a parked branch holds and forgets those it ended a unit of.
@@ -77,7 +86,53 @@ mod tests {
 
     use serde_json::json;
 
+    use super::super::driver::advance_job;
+    use super::super::driver::tests::{Fixture, code_branch};
     use super::*;
+
+    tokio::task_local! {
+        /// The tickets that have queued verify work.
+        pub(super) static QUEUED: Vec<i64>;
+    }
+
+    const JOB: &str = "withdraw-job";
+
+    fn held(mut branch: Branch, tickets: &[i64]) -> Branch {
+        for (key, ticket) in TICKET_KEYS.iter().zip(tickets) {
+            branch
+                .extra
+                .insert((*key).to_owned(), json!({ "ticket": ticket, "head": "h1" }));
+        }
+        branch
+    }
+
+    #[tokio::test]
+    async fn a_driver_pass_withdraws_the_work_of_branches_parked_without_a_decision_park() {
+        let fx = Fixture::new().await;
+        // A sibling wait, as `waits_for::begin` leaves it.
+        let mut waiting = held(code_branch("api", "parked", Some("api-node")), &[1]);
+        waiting.park = Some(json!({ "prev_state": "building", "waits_for": "web" }));
+        // The branch route's park; its second ticket has nothing queued.
+        let mut routed = held(code_branch("cli", "parked", Some("cli-node")), &[2, 3]);
+        routed.park = Some(json!({ "prev_state": "building" }));
+        let working = held(code_branch("web", "building", Some("web-node")), &[4]);
+        fx.seed_job(JOB, vec![waiting, routed, working], None).await;
+        fx.add_node(JOB, "web-node", "leaf").await;
+        fx.run_live("web-node").await;
+
+        QUEUED
+            .scope(vec![1, 2, 4], advance_job(&fx.state, JOB))
+            .await;
+
+        let api = fx.branch(JOB, "api").await;
+        assert_eq!(api.state, "parked");
+        assert!(!api.extra.contains_key(TICKET_KEYS[0]));
+        let cli = fx.branch(JOB, "cli").await;
+        assert!(!cli.extra.contains_key(TICKET_KEYS[0]));
+        assert!(cli.extra.contains_key(TICKET_KEYS[1]));
+        let web = fx.branch(JOB, "web").await;
+        assert!(web.extra.contains_key(TICKET_KEYS[0]));
+    }
 
     fn branch(state: &str, tickets: &[i64]) -> Branch {
         let mut branch = Branch::new("b", &[], "l", None);

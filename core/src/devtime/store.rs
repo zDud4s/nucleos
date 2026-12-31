@@ -957,12 +957,13 @@ pub async fn session_rows(pool: &SqlitePool, session_id: &str) -> sqlx::Result<S
 
 /// Rows one write transaction of [`replace_spans`] or [`write_rule_results`] may touch. A session
 /// can hold tens of thousands of spans, and a transaction holds the one write connection until it
-/// commits, so a rewrite of all of them in one go would stall every other writer for seconds.
-const SPAN_TX_ROWS: usize = 2000;
+/// commits, so a rewrite of all of them in one go would stall every other writer for seconds. Kept
+/// small: several of these run back to back, and the other writers get in between them.
+const SPAN_TX_ROWS: usize = 500;
 
-/// Rows (or ids) per multi-row statement of those two: at 21 binds a row or fewer it stays far
-/// below SQLite's variable limit.
-const SPAN_STMT_ROWS: usize = 400;
+/// Rows (or ids) per multi-row statement of those two and of [`replace_cross_findings`]: at 21
+/// binds a row or fewer it stays far below SQLite's variable limit.
+const SPAN_STMT_ROWS: usize = 250;
 
 /// A stored span, with the columns [`replace_spans`] compares.
 #[derive(sqlx::FromRow)]
@@ -1910,6 +1911,28 @@ mod tests {
 
     async fn count(pool: &SqlitePool, sql: &'static str) -> i64 {
         sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn replace_cross_findings_stores_more_rows_than_one_statement_holds() {
+        let pool = test_pool().await;
+        add_session(&pool, "s1", "p1", 0).await;
+        let n = SPAN_STMT_ROWS * 2 + 3;
+        let rows: Vec<FindingRow> = (0..n)
+            .map(|i| finding(&format!("fx{i}"), "F1", "s1", "cross", "exact"))
+            .collect();
+
+        replace_cross_findings(&pool, "p1", &["F1"], &rows)
+            .await
+            .unwrap();
+
+        let stored = count(
+            &pool,
+            "SELECT COUNT(*) FROM devtime_findings
+             WHERE scope = 'cross' AND sessions = '[]' AND attempt_ids = '[\"a1\"]'",
+        )
+        .await;
+        assert_eq!(stored, n as i64);
     }
 
     const OLD: &str = "2025-01-01T00:00:00.000Z";

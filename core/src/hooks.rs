@@ -2803,7 +2803,7 @@ mod tests {
             .parse::<u64>()
             .expect("the ask wait is a plain number of seconds");
         assert!(
-            source.contains("urlopen(request, timeout=ASK_WAIT_TIMEOUT_SECONDS)"),
+            source.contains("urlopen(request, timeout=left(ASK_WAIT_TIMEOUT_SECONDS))"),
             "the ask wait is not what `wait_for_answer` opens the connection with"
         );
         assert!(

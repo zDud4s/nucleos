@@ -1516,6 +1516,11 @@ def verify_hint_cases():
     return cases
 
 
+def _session_reply(claims=None, bundle=()):
+    """What `POST /hooks/session-event` answers: the one request of a prompt or a session start."""
+    return {"claims": claims, "others": None, "bundle": list(bundle)}
+
+
 def _run_bundle(payload, urlopen_side_effect):
     """Runs `main()` on a payload with a mocked stdin/urlopen; returns `(exit_code, printed)`."""
     captured = io.StringIO()
@@ -1545,7 +1550,7 @@ def session_start_cases():
     context = json.dumps({
         "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "tree"}
     })
-    reply = _Reply({"results": [{"exit_code": 0, "stdout": context, "stderr": ""}]})
+    reply = _Reply(_session_reply(bundle=[{"exit_code": 0, "stdout": context, "stderr": ""}]))
     payload = {"hook_event_name": "SessionStart", "cwd": "/work/repo"}
 
     code, printed = _run_bundle(payload, [reply])
@@ -1802,33 +1807,33 @@ def claims_prompt_cases():
     bundle_none = {"results": []}
 
     with tempfile.TemporaryDirectory() as tmp:
-        code, printed, _ = _run_claims_main(tmp, prompt, [answer, bundle_none])
+        code, printed, _ = _run_claims_main(tmp, prompt, [_session_reply(answer)])
         good = code == 0 and incident in printed and hook.TICKET_HEADERS["master-red"] in printed
         cases.append(("a prompt lists the live incidents even when no workflow bundle has a hook", "" if good else f"{code!r} {printed!r}"))
 
-        code, printed, _ = _run_claims_main(tmp, prompt, [answer, bundle_none])
+        code, printed, _ = _run_claims_main(tmp, prompt, [_session_reply(answer)])
         cases.append(("the same list is not repeated on the next prompt", "" if incident not in printed else f"{printed!r}"))
 
         changed = dict(answer, incidents=[incident, "#5 test:a::b since 7654321: being fixed by run #9"])
-        code, printed, _ = _run_claims_main(tmp, prompt, [changed, bundle_none])
+        code, printed, _ = _run_claims_main(tmp, prompt, [_session_reply(changed)])
         cases.append(("a changed list is shown again", "" if "#5" in printed else f"{printed!r}"))
 
         start = dict(prompt, hook_event_name="SessionStart", source="compact")
-        code, printed, _ = _run_claims_main(tmp, start, [changed, bundle_none])
+        code, printed, _ = _run_claims_main(tmp, start, [_session_reply(changed)])
         cases.append(("after a compaction the list comes back even if unchanged", "" if "#5" in printed else f"{printed!r}"))
 
-        code, printed, _ = _run_claims_main(tmp, prompt, [dict(answer, incidents=[]), bundle_none])
-        code, printed, _ = _run_claims_main(tmp, prompt, [changed, bundle_none])
+        code, printed, _ = _run_claims_main(tmp, prompt, [_session_reply(dict(answer, incidents=[]))])
+        code, printed, _ = _run_claims_main(tmp, prompt, [_session_reply(changed)])
         cases.append(("a list that went empty and came back is shown again", "" if "#5" in printed else f"{printed!r}"))
 
     with tempfile.TemporaryDirectory() as tmp:
-        bundle = {"results": [{"exit_code": 0, "stdout": "tree", "stderr": ""}]}
-        code, printed, _ = _run_claims_main(tmp, prompt, [answer, bundle])
+        bundle = [{"exit_code": 0, "stdout": "tree", "stderr": ""}]
+        code, printed, _ = _run_claims_main(tmp, prompt, [_session_reply(answer, bundle)])
         cases.append(("claim context and a bundle's plain text share one document", "" if "tree" in printed and incident in printed else f"{printed!r}"))
 
         as_json = json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "tree"}})
-        bundle = {"results": [{"exit_code": 0, "stdout": as_json, "stderr": ""}]}
-        code, printed, _ = _run_claims_main(tmp, prompt, [dict(answer, incidents=[incident + " v2"]), bundle])
+        bundle = [{"exit_code": 0, "stdout": as_json, "stderr": ""}]
+        code, printed, _ = _run_claims_main(tmp, prompt, [_session_reply(dict(answer, incidents=[incident + " v2"]), bundle)])
         try:
             context = json.loads(printed)["hookSpecificOutput"]["additionalContext"]
             failure = "" if "tree" in context and "v2" in context else f"{context!r}"
@@ -1836,9 +1841,9 @@ def claims_prompt_cases():
             failure = f"not one JSON document: {printed!r} ({exc!r})"
         cases.append(("with a bundle that prints JSON the claim text goes inside its additionalContext", failure))
 
-        block = {"results": [{"exit_code": 2, "stdout": "", "stderr": "stop"}]}
+        block = [{"exit_code": 2, "stdout": "", "stderr": "stop"}]
         with mock.patch("sys.stderr", io.StringIO()):
-            code, printed, _ = _run_claims_main(tmp, prompt, [dict(answer, incidents=[incident + " v3"]), block])
+            code, printed, _ = _run_claims_main(tmp, prompt, [_session_reply(dict(answer, incidents=[incident + " v3"]), block)])
         cases.append(("a bundle's exit 2 still blocks, and the claim text does not hide it", "" if code == 2 else f"{code!r}"))
 
     with tempfile.TemporaryDirectory() as tmp:

@@ -64,7 +64,7 @@ pub async fn enqueue_study(pool: &SqlitePool, area: &str, reason: &str) -> sqlx:
 /// Fails every `running` row older than `STUDY_STALE_SECS` and frees its area. Returns the count.
 pub async fn reset_stale(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<usize> {
     let cutoff = (now - chrono::Duration::seconds(STUDY_STALE_SECS)).to_rfc3339();
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     sqlx::query(
         "UPDATE areas SET study_in_flight = 0, study_started_at = NULL
          WHERE slug IN (SELECT area FROM area_study_queue
@@ -88,7 +88,7 @@ pub async fn reset_stale(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<
 /// Daemon start: nothing can still be running after a restart (its run was interrupted), so every
 /// `running` row becomes `failed` and every in-flight flag is cleared.
 pub async fn recover_on_start(pool: &SqlitePool) -> sqlx::Result<usize> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     let done = sqlx::query(
         "UPDATE area_study_queue SET state = 'failed', error = 'interrupted: daemon restart',
                 finished_at = ?
@@ -344,3 +344,36 @@ pub async fn run_study_loop(state: AppState) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod writer_tests {
+    use super::*;
+
+    /// Both recoveries write on the write connection, so they finish while the shared pool is
+    /// exhausted.
+    #[tokio::test]
+    async fn the_recoveries_write_without_a_shared_connection() {
+        let db = crate::storage::TempDb::new().await;
+        let pool = crate::storage::open_split_for_test(
+            &db.path().join("nucleos.db"),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.unwrap());
+        }
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            assert_eq!(reset_stale(&pool, Utc::now()).await.unwrap(), 0);
+            assert_eq!(recover_on_start(&pool).await.unwrap(), 0);
+        })
+        .await
+        .expect("a recovery asked the shared pool for a connection");
+
+        drop(held);
+        crate::storage::close_pools(&pool).await;
+        db.close().await;
+    }
+}

@@ -64,13 +64,15 @@ async fn in_batches(
 ) -> sqlx::Result<(u64, u64)> {
     let batch = batch.max(1);
     let (mut total, mut statements) = (0u64, 0u64);
+    // Wait for the write lock on the write pool, not on a connection readers need.
+    let write = crate::storage::write_db(pool);
     loop {
         let sql = sql.clone();
         let done = crate::storage::retry_write(|| {
             sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
                 .bind(cutoff)
                 .bind(batch)
-                .execute(pool)
+                .execute(write.pool())
         })
         .await?;
         statements += 1;
@@ -343,6 +345,35 @@ mod tests {
         assert_eq!(count(pool, "task_claim_events").await, 1);
         assert_eq!(count(pool, "tree_transitions").await, 2);
         assert_eq!(count(pool, "devtime_feedback").await, 1);
+        db.close().await;
+    }
+
+    /// Ticket 1232: with every shared connection taken, the sweep still writes, so it never waits
+    /// for the write lock while holding one of them.
+    #[tokio::test]
+    async fn the_sweep_writes_without_a_shared_connection() {
+        let db = TempDb::new().await;
+        let pool = crate::storage::open_split_for_test(
+            &db.path().join("nucleos.db"),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        vcs_row(&pool, "succeeded", OLD).await;
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.unwrap());
+        }
+        let swept = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            sweep_in_batches(&pool, now(), PRUNE_BATCH, std::time::Duration::ZERO),
+        )
+        .await
+        .expect("the sweep asked the shared pool for a connection")
+        .0;
+        assert_eq!(swept.vcs_requests, 1);
+        drop(held);
+        crate::storage::close_pools(&pool).await;
         db.close().await;
     }
 

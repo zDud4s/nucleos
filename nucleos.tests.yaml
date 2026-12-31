@@ -130,6 +130,21 @@ tests:
       - scripts/gate-diff.sh
       - scripts/tests/test_gate_trusted.py
       command: python scripts/tests/test_gate_trusted.py
+    hook-budgets:
+      paths:
+      - core/hooks/tests/test_hook_budgets.py
+      reads:
+      - core/hooks/
+      - .claude/hooks/ask_daemon.py
+      - core/src/governance/autopilot.rs
+      - core/src/governance/autopilot/
+      - core/hooks/tests/test_hook_budgets.py
+      command: python core/hooks/tests/test_hook_budgets.py
+    guards:
+      paths: [scripts/guard_trace.py, scripts/global_hooks/pretool-guards.py, scripts/global_hooks/no-sibling-worktree.py, scripts/global_hooks/bounded-grep.py, scripts/global_hooks/settings-hooks.json]
+      reads: [scripts/guard_trace.py, scripts/global_hooks/pretool-guards.py, scripts/global_hooks/no-sibling-worktree.py, scripts/global_hooks/bounded-grep.py, scripts/global_hooks/settings-hooks.json, scripts/heavy_guard.py, scripts/heavy_classify.py, scripts/heavy_tests/test_hook_budgets.py, scripts/heavy_tests/test_hook_guards.py]
+      command: bash scripts/gates.sh broker
+      sweep: false
     new-migration:
       paths:
       - scripts/new-migration.py
@@ -180,6 +195,13 @@ tests:
       - scripts/gate-diff.sh
       - .github/workflows/ci.yml
       command: python scripts/tests/test_push_gates.py
+    session-event-hook:
+      paths:
+      - core/hooks/tests/test_session_event.py
+      reads:
+      - core/hooks/
+      - core/hooks/tests/test_session_event.py
+      command: python core/hooks/tests/test_session_event.py
     sidecars:
       paths:
       - sidecars/
