@@ -108,6 +108,31 @@ fn under_dir(child: &str, dir: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Expands the first `{a,b}` group of a glob into one glob per alternative; later groups are left
+/// for the next call. `None` when any brace in the glob is nested or unbalanced.
+fn expand_braces(glob: &str) -> Option<Vec<String>> {
+    let mut open = false;
+    for character in glob.chars() {
+        match character {
+            '{' if open => return None,
+            '{' => open = true,
+            '}' if !open => return None,
+            '}' => open = false,
+            _ => {}
+        }
+    }
+    if open {
+        return None;
+    }
+    let (head, rest) = glob.split_once('{')?;
+    let (body, tail) = rest.split_once('}')?;
+    Some(
+        body.split(',')
+            .map(|alternative| format!("{head}{alternative}{tail}"))
+            .collect(),
+    )
+}
+
 /// **Pure.** Whether every file the `child` glob can name is also named by the `parent` glob. Both
 /// arguments must already be `normalise_glob` output. Conservative: when unsure, `false`.
 ///
@@ -118,18 +143,36 @@ fn under_dir(child: &str, dir: &str) -> bool {
 ///   with `<prefix>/` (a segment boundary, so `core/srcx` is not inside `core/src/**`), and may
 ///   carry wildcards after that;
 /// - any other wildcard form (`*.rs`, `a*/b`, `**`): the child must be literal and match the parent
-///   glob, where `*` and `?` stay inside a segment and `**` crosses segments. A parent with `[` or
-///   `{` contains nothing, because those forms are not understood here.
+///   glob, where `*` and `?` stay inside a segment and `**` crosses segments;
+/// - parent `<pattern>/**` with wildcards in the pattern also takes a child `<dir>/**` with a
+///   literal dir, when some leading run of the dir's segments matches the pattern;
+/// - parent `{a,b}` alternatives (not nested): contained in any one expansion. A parent with `[`,
+///   nested or unbalanced braces contains nothing, because those forms are not understood here.
 pub fn path_contained(child: &str, parent: &str) -> bool {
     if !has_wildcard(parent) {
         return under_dir(child, parent);
     }
-    if let Some(prefix) = parent.strip_suffix("/**")
-        && !has_wildcard(prefix)
-    {
-        return under_dir(child, prefix);
+    if parent.contains('{') {
+        return expand_braces(parent).is_some_and(|expanded| {
+            expanded
+                .iter()
+                .any(|alternative| path_contained(child, alternative))
+        });
     }
-    if has_wildcard(child) || parent.contains(['[', '{']) {
+    if let Some(prefix) = parent.strip_suffix("/**") {
+        if !has_wildcard(prefix) {
+            return under_dir(child, prefix);
+        }
+        if let Some(dir) = child.strip_suffix("/**")
+            && !has_wildcard(dir)
+            && !prefix.contains('[')
+        {
+            let pattern: Vec<&str> = prefix.split('/').collect();
+            let text: Vec<&str> = dir.split('/').collect();
+            return (1..=text.len()).any(|run| segments_match(&pattern, &text[..run]));
+        }
+    }
+    if has_wildcard(child) || parent.contains('[') {
         return false;
     }
     let pattern: Vec<&str> = parent.split('/').collect();
@@ -175,4 +218,41 @@ pub(crate) fn check_containment(parent: &Node, child_paths: &[String]) -> Result
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_contained;
+
+    #[test]
+    fn a_dir_glob_is_contained_in_a_wildcard_dir_parent() {
+        assert!(path_contained("core/src/team/**", "core/src/t*/**"));
+        assert!(path_contained("core/src/team/sub/**", "core/src/t*/**"));
+        assert!(!path_contained("core/src/x/**", "core/src/t*/**"));
+        assert!(!path_contained("core/src/**", "core/src/t*/**"));
+        assert!(!path_contained("core/src/team/*.rs", "core/src/t*/**"));
+        assert!(!path_contained("core/src/t*/**", "core/src/t*/**"));
+    }
+
+    #[test]
+    fn a_brace_parent_contains_what_any_alternative_contains() {
+        assert!(path_contained("core/src/team/**", "core/src/{s,t}*/**"));
+        assert!(path_contained("core/src/team/x.rs", "core/src/{s,t}*/**"));
+        assert!(path_contained("core/b/x.rs", "core/{a,b}/**"));
+        assert!(path_contained("b/d.rs", "{a,b}/{c,d}.rs"));
+        assert!(!path_contained("core/src/u/**", "core/src/{s,t}*/**"));
+    }
+
+    #[test]
+    fn nested_unbalanced_and_class_parents_contain_nothing() {
+        for parent in [
+            "core/{a,{b,c}}/**",
+            "core/{a,b/**",
+            "core/{a,b}}/**",
+            "core/[a]*/**",
+            "core/{a,[b]}/x/**",
+        ] {
+            assert!(!path_contained("core/b/**", parent), "{parent:?}");
+        }
+    }
 }

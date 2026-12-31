@@ -1443,9 +1443,9 @@ mod tests {
         // A wildcard child is never contained in this form.
         assert!(!path_contained("src/*.rs", "src/*.rs"));
         assert!(!path_contained("src/l?b.rs", "src/*.rs"));
-        // Classes and alternatives are not understood, so they contain nothing.
+        // Classes are not understood; alternatives are expanded.
         assert!(!path_contained("a/x", "[ab]/x"));
-        assert!(!path_contained("a/x", "{a,b}/x"));
+        assert!(path_contained("a/x", "{a,b}/x"));
         // A wildcard inside a `/**` prefix also takes this form.
         assert!(path_contained("a1/b/c.rs", "a*/**"));
         assert!(!path_contained("b1/b/c.rs", "a*/**"));
