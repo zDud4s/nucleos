@@ -1220,7 +1220,7 @@ async fn daemon_main() -> std::process::ExitCode {
     if scheduled_routines_wanted {
         tokio::spawn(verify::postgate_worker::run_correction_loop(state.clone()));
     }
-    tokio::spawn(verify::exec::run_executor(verify_executor));
+    tokio::spawn(verify::exec::supervise_executor(verify_executor));
     startup::rearm_verify_wakes(&state).await;
     tokio::spawn(execution::vcs::run_queue_worker(
         state.pool.clone(),

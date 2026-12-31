@@ -422,55 +422,50 @@ struct SkipLog {
 }
 
 /// Removes `path` only if `try_reserve` grants it and it was not used since the sweep started;
-/// `release` follows every granted reservation, whether the removal happened or not.
-fn try_remove(
+/// the reservation is dropped when this returns or unwinds, whether the removal happened or not.
+fn try_remove<G>(
     path: &Path,
     started_ms: u128,
-    try_reserve: &dyn Fn(&Path) -> bool,
-    release: &dyn Fn(&Path),
+    try_reserve: &dyn Fn(&Path) -> Option<G>,
     skips: &SkipLog,
 ) -> bool {
-    if !try_reserve(path) {
+    let Some(_reservation) = try_reserve(path) else {
         skips.in_use.borrow_mut().insert(path.to_path_buf());
         return false;
-    }
+    };
     // Read under the reservation, so a unit that touched it meanwhile is seen.
     let stale = last_used(path) < started_ms;
     if !stale {
         skips.fresh.borrow_mut().insert(path.to_path_buf());
     }
-    let removed = stale && remove(path);
-    release(path);
-    removed
+    stale && remove(path)
 }
 
 /// Removes worktree dirs whose `.worktree` path no longer exists, then enforces the caps,
 /// least recently used first. `shared/` counts, never deleted. Returns the dirs removed.
 ///
 /// The walk can take minutes, so nothing is decided from a snapshot of what is in use: right
-/// before each removal `try_reserve(dir)` must return true (the caller then keeps the dir from
-/// being taken until `release(dir)`), and a dir whose `.last_used` is not older than the sweep's
-/// start is skipped.
-pub fn sweep(
+/// before each removal `try_reserve(dir)` must return a reservation (the caller then keeps the dir
+/// from being taken until that value is dropped, which a panic does too), and a dir whose
+/// `.last_used` is not older than the sweep's start is skipped.
+pub fn sweep<G>(
     root: &Path,
     caps: &Caps,
-    try_reserve: &dyn Fn(&Path) -> bool,
-    release: &dyn Fn(&Path),
+    try_reserve: &dyn Fn(&Path) -> Option<G>,
 ) -> Vec<PathBuf> {
-    sweep_counted(root, caps, try_reserve, release).0
+    sweep_counted(root, caps, try_reserve).0
 }
 
 /// [`sweep`], also counting the dirs it could not remove because a unit held them or they were
 /// freshly stamped. A dir later removed by another pass of the same sweep still counts as skipped.
-pub fn sweep_counted(
+pub fn sweep_counted<G>(
     root: &Path,
     caps: &Caps,
-    try_reserve: &dyn Fn(&Path) -> bool,
-    release: &dyn Fn(&Path),
+    try_reserve: &dyn Fn(&Path) -> Option<G>,
 ) -> (Vec<PathBuf>, Skipped) {
     let started_ms = now_ms();
     let log = SkipLog::default();
-    let gone = |path: &Path| try_remove(path, started_ms, try_reserve, release, &log);
+    let gone = |path: &Path| try_remove(path, started_ms, try_reserve, &log);
     let mut removed = Vec::new();
     let warm_root = root.join("warm");
     let Ok(projects) = std::fs::read_dir(&warm_root) else {
@@ -611,7 +606,7 @@ mod tests {
 
     /// A sweep where nothing is in use.
     fn sweep_all(root: &Path, caps: &Caps) -> Vec<PathBuf> {
-        sweep(root, caps, &|_| true, &|_| {})
+        sweep(root, caps, &|_| Some(()))
     }
 
     fn caps(machine: u64, default_project: u64) -> Caps {
@@ -819,13 +814,16 @@ mod tests {
         let wt = tempfile::tempdir().unwrap();
         let old = mk(root.path(), "p", "d1", wt.path(), Some("10"), 1000);
         let new = mk(root.path(), "p", "d2", wt.path(), Some("30"), 1000);
+        struct Held<'a>(&'a std::cell::RefCell<Vec<PathBuf>>, PathBuf);
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push(self.1.clone());
+            }
+        }
         let released = std::cell::RefCell::new(Vec::new());
-        let removed = sweep(
-            root.path(),
-            &caps(u64::MAX, 1500),
-            &|dir| dir != old.as_path(),
-            &|dir| released.borrow_mut().push(dir.to_path_buf()),
-        );
+        let removed = sweep(root.path(), &caps(u64::MAX, 1500), &|dir| {
+            (dir != old.as_path()).then(|| Held(&released, dir.to_path_buf()))
+        });
         assert_eq!(removed, vec![new.clone()]);
         assert_eq!(released.into_inner(), vec![new.clone()]);
         assert!(old.exists());
@@ -870,12 +868,9 @@ mod tests {
             1000,
         );
         let old = mk(root.path(), "a", "d3", wt.path(), Some("20"), 1000);
-        let (removed, skipped) = sweep_counted(
-            root.path(),
-            &caps(1, 1),
-            &|dir| dir != held.as_path(),
-            &|_| {},
-        );
+        let (removed, skipped) = sweep_counted(root.path(), &caps(1, 1), &|dir| {
+            (dir != held.as_path()).then_some(())
+        });
         assert_eq!(removed, vec![old.clone()]);
         assert_eq!(
             skipped,

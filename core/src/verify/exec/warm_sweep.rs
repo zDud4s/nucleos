@@ -98,12 +98,7 @@ pub(super) fn sweep_all_counted(
     let mut skipped = warm::Skipped::default();
     for home in homes {
         let caps = sweep_caps(home, machine_root, config);
-        let (gone, skips) = warm::sweep_counted(
-            home,
-            &caps,
-            &|dir| executor.try_reserve_removal(dir),
-            &|dir| executor.release_removal(dir),
-        );
+        let (gone, skips) = warm::sweep_counted(home, &caps, &|dir| executor.reserve_removal(dir));
         removed.extend(gone);
         skipped.in_use += skips.in_use;
         skipped.fresh += skips.fresh;

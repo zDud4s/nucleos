@@ -54,8 +54,6 @@ const REAP_EVERY: Duration = Duration::from_secs(60);
 const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
 /// The first sweep after start, so a restart reclaims what piled up without waiting `SWEEP_EVERY`.
 const FIRST_SWEEP_AFTER: Duration = Duration::from_secs(2 * 60);
-/// How often a unit looks again at a warm dir the sweep is removing.
-const REMOVING_POLL: Duration = Duration::from_millis(100);
 /// How long past its ceiling a unit may hang before the executor gives up on it itself.
 const HARD_DEADLINE_GRACE: Duration = Duration::from_secs(120);
 /// The wall-clock backstop of a post-merge or probe unit. Its own limit is the stall watch's
@@ -148,6 +146,11 @@ pub struct Executor {
     warm_home: Option<PathBuf>,
     pub wake: Arc<Notify>,
     in_flight: Mutex<InFlight>,
+    /// Signalled whenever a warm dir stops being reserved for removal.
+    removal_released: Notify,
+    /// Tickets whose probe result could not be written, with the probing task's id. In memory
+    /// because the database is what failed; see [`Self::record_lost_probe`].
+    lost_probes: Mutex<HashMap<i64, i64>>,
     /// Cancel handles of the units this executor drives (`verify/cancel.rs`).
     pub(super) cancels: crate::verify::cancel::Handles,
     /// The shared poller of the units `settle` waits on.
@@ -190,6 +193,10 @@ impl Reservation {
     /// Holds `dir` for this unit, first waiting out a sweep that is removing it.
     async fn hold_dir(&mut self, dir: PathBuf) {
         loop {
+            // Registered before the check, so a release between the two is not missed.
+            let released = self.executor.removal_released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
             {
                 let mut state = self.executor.lock();
                 if !state.removing.contains(&dir) {
@@ -197,7 +204,7 @@ impl Reservation {
                     break;
                 }
             }
-            tokio::time::sleep(REMOVING_POLL).await;
+            released.await;
         }
         self.dirs.push(dir);
     }
@@ -206,6 +213,9 @@ impl Reservation {
     /// unit's job queued, and is pinned from the moment `marker` says it started.
     async fn hold_dir_queued(&mut self, dir: PathBuf, marker: warm::StartMarker) {
         loop {
+            let released = self.executor.removal_released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
             {
                 let mut state = self.executor.lock();
                 if !state.removing.contains(&dir) {
@@ -217,9 +227,21 @@ impl Reservation {
                     break;
                 }
             }
-            tokio::time::sleep(REMOVING_POLL).await;
+            released.await;
         }
         self.queued.push((dir, marker));
+    }
+}
+
+/// A dir granted to the sweep for removal; released on drop, panics included.
+struct Removal<'a> {
+    executor: &'a Executor,
+    dir: PathBuf,
+}
+
+impl Drop for Removal<'_> {
+    fn drop(&mut self) {
+        self.executor.release_removal(&self.dir);
     }
 }
 
@@ -319,6 +341,8 @@ impl Executor {
             warm_home,
             wake: Arc::new(Notify::new()),
             in_flight: Mutex::new(InFlight::default()),
+            removal_released: Notify::new(),
+            lost_probes: Mutex::default(),
             cancels: crate::verify::cancel::Handles::default(),
             settles: Arc::default(),
             sweeping: AtomicBool::new(false),
@@ -357,9 +381,37 @@ impl Executor {
         self.limits.capacity()
     }
 
+    /// The probe of `ticket_id` could not be written: the ticket ends as aborted instead of
+    /// launching the proof again each time the lease lapses.
+    pub(super) fn record_lost_probe(&self, ticket_id: i64, task_id: i64) {
+        self.lost_probes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(ticket_id, task_id);
+    }
+
+    /// The probing task of `ticket_id`, when its result was lost to a failed write.
+    pub(super) fn lost_probe(&self, ticket_id: i64) -> Option<i64> {
+        self.lost_probes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&ticket_id)
+            .copied()
+    }
+
     /// The configured ceiling of one unit, in seconds, as the settings hold it now.
     pub(crate) fn unit_timeout_seconds(&self) -> u64 {
         self.limits.unit_timeout_seconds()
+    }
+
+    /// Reserves `dir` for removal (see [`Self::try_reserve_removal`]) until the returned guard
+    /// drops.
+    fn reserve_removal(&self, dir: &Path) -> Option<Removal<'_>> {
+        // `then`, not `then_some`: a guard built for a refused dir would release on drop.
+        self.try_reserve_removal(dir).then(|| Removal {
+            executor: self,
+            dir: dir.to_path_buf(),
+        })
     }
 
     /// The sweep's guard: grants `dir` for removal unless a unit holds it, and keeps units off it
@@ -396,6 +448,7 @@ impl Executor {
     fn release_removal(&self, dir: &Path) {
         self.lock().removing.remove(dir);
         warm::lower_guard(dir);
+        self.removal_released.notify_waiters();
     }
 
     /// Queues (or joins) a unit and wakes the worker.
@@ -1080,6 +1133,29 @@ impl Executor {
             POLL
         } else {
             IDLE_POLL
+        }
+    }
+}
+
+/// [`run_executor`], started again whenever it ends: a queue with no worker never drains.
+pub async fn supervise_executor(executor: Arc<Executor>) {
+    supervise(move || run_executor(Arc::clone(&executor))).await
+}
+
+/// Runs `task` for ever, spawning it anew when it panics or returns. Ends only when the runtime
+/// cancels it, which happens at shutdown.
+async fn supervise<F, Fut>(mut task: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    loop {
+        match tokio::spawn(task()).await {
+            Ok(()) => tracing::warn!("verify executor: the worker returned; restarting it"),
+            Err(error) if error.is_cancelled() => return,
+            Err(error) => {
+                tracing::warn!(%error, "verify executor: the worker panicked; restarting it")
+            }
         }
     }
 }
@@ -2912,6 +2988,63 @@ mod tests {
             queued: Vec::new(),
             _admission: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_panicking_sweep_releases_its_dir_and_wakes_the_hold() {
+        let root = tempfile::tempdir().unwrap();
+        let ex = executor(4, root.path()).await;
+        let dir = root.path().join("warm/proj/abc");
+        let (reserved, is_reserved) = std::sync::mpsc::channel();
+        let (go, may_panic) = std::sync::mpsc::channel::<()>();
+        let (sweeper, swept) = (Arc::clone(&ex), dir.clone());
+        let sweep = std::thread::spawn(move || {
+            let _removal = sweeper.reserve_removal(&swept).expect("free dir");
+            reserved.send(()).unwrap();
+            may_panic.recv().unwrap();
+            panic!("sweep failed between reserve and release");
+        });
+        is_reserved.recv().unwrap();
+
+        let mut reservation = bare_reservation(&ex);
+        let wanted = dir.clone();
+        let hold = tokio::spawn(async move {
+            reservation.hold_dir(wanted).await;
+            reservation
+        });
+        // One turn of the current-thread runtime parks the hold on the removal.
+        tokio::task::yield_now().await;
+        assert!(!hold.is_finished(), "the hold must wait out the removal");
+
+        go.send(()).unwrap();
+        assert!(sweep.join().is_err(), "the sweep panicked");
+        let held = hold.await.unwrap();
+        assert!(ex.lock().removing.is_empty());
+        assert_eq!(ex.lock().in_use[&dir], 1);
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn the_supervisor_restarts_an_executor_that_panicked() {
+        use std::sync::atomic::Ordering;
+
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarted = Arc::new(Notify::new());
+        let (count, signal) = (Arc::clone(&starts), Arc::clone(&restarted));
+        let supervisor = tokio::spawn(supervise(move || {
+            let (count, signal) = (Arc::clone(&count), Arc::clone(&signal));
+            async move {
+                if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    panic!("first run fails");
+                }
+                signal.notify_one();
+                std::future::pending::<()>().await;
+            }
+        }));
+
+        restarted.notified().await;
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+        supervisor.abort();
     }
 
     /// `.held` stays while any unit holds the dir and goes with the last one, which also

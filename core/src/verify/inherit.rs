@@ -1098,6 +1098,14 @@ async fn probe_step(
     if let Some(outcome) = probe::ProbeOutcome::of(request) {
         return Ok(ProbeStep::Task(outcome.note(head)));
     }
+    // Its answer could not be written: it ends on that failure rather than prove again.
+    if let Some(task_id) = executor.and_then(|executor| executor.lost_probe(request.id)) {
+        let outcome = probe::ProbeOutcome {
+            task_id,
+            result: probe::ProbeResult::Aborted,
+        };
+        return Ok(ProbeStep::Task(outcome.note(head)));
+    }
     // Somebody proved these groups green on this very head a moment ago.
     if let Some(head) = head
         && probe::passed_recently(&request.project_id, head, groups, Instant::now())
@@ -1145,6 +1153,83 @@ async fn probe_step(
         }
         ProbeStart::InFlight(row) => Ok(ProbeStep::Pending(row.id)),
         ProbeStart::Exists(row) => Ok(ProbeStep::Incident(Box::new(row))),
+    }
+}
+
+#[cfg(test)]
+mod lost_probe_tests {
+    use super::*;
+    use crate::config::VerifyConfig;
+
+    #[tokio::test]
+    async fn a_failed_probe_write_ends_the_ticket_as_aborted() {
+        let pool = crate::testdb::fresh_pool().await;
+        let executor = Executor::new(pool.clone(), VerifyConfig::default(), None);
+        let id = verify_store::insert_request(
+            &pool,
+            &verify_store::NewRequest {
+                project_id: "proj-lost-probe",
+                worktree: "/work/tree",
+                kind: "test",
+                scope: "scope",
+                base: None,
+                priority: 0,
+                caller: "agent",
+                note: None,
+                unclaimed: &[],
+            },
+        )
+        .await
+        .unwrap();
+        let request = verify_store::get_request(&pool, id).await.unwrap().unwrap();
+        let started = store::begin_probe(
+            &pool,
+            &request.project_id,
+            &id.to_string(),
+            &request.worktree,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let ProbeStart::Started(row) = started else {
+            panic!("the first probe of a project starts");
+        };
+        let groups = vec!["core".to_owned()];
+
+        // Every write from here on fails.
+        pool.close().await;
+        let proved = probe::Proved {
+            result: probe::ProbeResult::Passed,
+            failed: None,
+            passed_head: None,
+        };
+        probe::settle_probe(
+            &executor,
+            &request.project_id,
+            row.id,
+            id,
+            &groups,
+            None,
+            proved,
+        )
+        .await;
+
+        let step = probe_step(
+            &pool,
+            Some(&executor),
+            &request,
+            Path::new("/work/tree"),
+            &groups,
+            None,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let aborted = probe::ProbeOutcome {
+            task_id: row.id,
+            result: probe::ProbeResult::Aborted,
+        };
+        assert!(matches!(step, ProbeStep::Task(note) if note == aborted.note(None)));
     }
 }
 

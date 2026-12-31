@@ -610,6 +610,47 @@ async fn run_probe(
             (ProbeResult::Aborted, None, None)
         }
     };
+    let proved = Proved {
+        result,
+        failed,
+        passed_head,
+    };
+    settle_probe(
+        executor,
+        project_id,
+        task_id,
+        ticket_id,
+        &groups,
+        head.as_deref(),
+        proved,
+    )
+    .await;
+}
+
+/// What case 2's proof found, before it is written.
+pub(super) struct Proved {
+    pub result: ProbeResult,
+    pub failed: Option<FailedProbe>,
+    /// The master head the groups passed on.
+    pub passed_head: Option<String>,
+}
+
+/// Writes a proof's result. A write that fails is recorded on the executor, so the ticket ends as
+/// aborted rather than proving the same groups for ever.
+pub(super) async fn settle_probe(
+    executor: &Executor,
+    project_id: &str,
+    task_id: i64,
+    ticket_id: i64,
+    groups: &[String],
+    head: Option<&str>,
+    proved: Proved,
+) {
+    let Proved {
+        result,
+        failed,
+        passed_head,
+    } = proved;
     // `None` deletes the probing row (passed, or aborted: either way nothing is proven red).
     // The ticket is passed so a stale probe can never settle another ticket's live probe
     // (a foreign probe comes back untouched, still `probing`).
@@ -633,13 +674,13 @@ async fn run_probe(
         }
         Ok(_) => {
             if let Some(head) = passed_head {
-                remember_pass(project_id, &head, &groups, Instant::now());
+                remember_pass(project_id, &head, groups, Instant::now());
             }
             // The next ticket on this head would start the same proof and stop the same way.
             if result == ProbeResult::Aborted
-                && let Some(head) = &head
+                && let Some(head) = head
             {
-                remember_abort(project_id, head, &groups, Instant::now());
+                remember_abort(project_id, head, groups, Instant::now());
             }
             let outcome = ProbeOutcome { task_id, result };
             if let Ok(json) = serde_json::to_string(&outcome)
@@ -647,10 +688,12 @@ async fn run_probe(
                     verify_store::set_probe_outcome(&executor.pool, ticket_id, &json).await
             {
                 tracing::warn!(%error, ticket_id, "verify probe: cannot record the outcome");
+                executor.record_lost_probe(ticket_id, task_id);
             }
         }
         Err(error) => {
             tracing::warn!(%error, task_id, "verify probe: cannot settle the probing row");
+            executor.record_lost_probe(ticket_id, task_id);
         }
     }
 }
