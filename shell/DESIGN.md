@@ -21,8 +21,10 @@ Dark is the base, light the override (`:root[data-theme="light"]`). The owner pi
 | Ground | `--bg` #0a0c0f, `--surface` #0f1217 (cards), `--surface-raised` #161a21 (hover, active row), `--surface-sunken` #07090c (notch, wells), `--surface-rail` #0d0f13 (sidebar) |
 | Edges | `--border` #232933 (card), `--border-strong` #2a313d (hover, top edge of a stat), `--border-row` #1b2028 (rows inside a card), `--border-field` (form controls) |
 | Text | `--text`, `--text-muted`, `--text-faint` (all AA on every ground) |
-| Brand | `--accent` (cyan) is the theme's identity (owner, 2026-11-22). Allowed: links, the logo and wordmark, the current location (sidebar active row's icon, edge and quiet fill, plus the existing current-row exceptions), the contacts avatar. Never a status colour (ok, error, pending have their own tones) and never loose decoration (shadows, borders, headings). `reserved-cyan.test.ts` enforces it: a new use needs an entry there with a reason |
-| State | seven tones `--tone-{active,shadow,off,pending,paused,danger,info}-{fg,bg,border}` plus `awaiting` |
+| Brand | `--accent` (cyan) is the theme's identity (owner, 2026-11-22). Allowed: links, the logo and wordmark, the current location (sidebar active row's icon, edge and quiet fill, plus the existing current-row exceptions), the contacts avatar, sidebar and footer counts. The one status it carries is "asks for you" (below); ok, warning and error never wear it, nor does loose decoration (shadows, borders, headings). `reserved-cyan.test.ts` enforces it: a new use needs an entry there with a reason |
+| State | seven tones `--tone-{active,shadow,off,pending,paused,danger,info}-{fg,bg,border}` plus `awaiting`. `pending` and `awaiting` mean "asks for you" and are the accent's cyan (#4fd1e0 dark, the #0a7785 family light). `paused` (orange) is every warning: quota near its limit, spend near its cap, a stall. No yellow or amber |
+
+**Asks for you is cyan** (owner, 2026-12-26; revokes the 2026-11-22 rule that cyan is never a status colour). Reason: what needs the owner should carry the product's own colour, and amber read as a warning about something that is only waiting. Cyan therefore means both "link / you are here" and "needs you", so pending is never told by colour alone: it wears a count pill, a ring, a mark or a word, and never the underline of a link or the row fill and edge of the current location. Warnings stay warm so they are not mistaken for a request. Text in either tone clears WCAG AA in both themes.
 | Type | display `--font-display` (titles, empty-state headings), body `--font-body`, figures `--font-mono`. Scale `--text-xs` 11 / `sm` 13 / `base` 15 / `md` 16 / `lg` 18 / `xl` 22 / `2xl` 28 / `3xl` 36px; weights 400/500/600/700 |
 | Spacing | 4px grid `--space-1..8`. B2 aliases: `--page-pad`, `--section-gap` (18px), `--card-pad` (18x20px) |
 | Radius | `--radius-sm` 3, `--radius-md` 6, `--radius-lg` 8 (cards), `--radius-pill` |
@@ -46,7 +48,7 @@ Kept from `src/app/QuotaNotch.tsx`; B2 only restyles it.
 - A rail on the right edge in a reserved gutter (`--gutter-notch`, 46px; `.app-main-notched` reserves exactly that, in every host). The rail is 46px wide with a 1px `--border-strong` hairline, 12px corners on the page side, no flares, a soft shadow cast toward the page. Ground `--surface-sunken`. A hairline separates two providers.
 - One two-track ring per provider: 32px, 2.5px tracks 2px apart (`Ring` `stroke`/`gap`), outer 7d, inner 5h, a 10px provider mark in the hole. Under it the fullest live window's percent (mono 11px) over its name (9.5px).
 - Hover or focus opens a bubble to the left, tail on the ring: a 262px card on `--surface`, 10px corners, a 9px tail. Both windows with reset text, bar (5px, 2px corners, quarter ticks), percent, fidelity, and the two controls (refresh, keep in front). Opens after a linger, closes on leave.
-- Tone follows pacing: info below the pace line, pending near it, danger over. Unread is a dashed track and an em dash, never zero.
+- Tone follows pacing: info below the pace line, paused (orange) near it, danger over. Unread is a dashed track and an em dash, never zero.
 - Moving or floating the notch must not move the page.
 
 ## 5. State patterns
@@ -112,8 +114,8 @@ Use the tokens and `ui-` primitives; delete the screen's own card shadows, radii
 - **Brand band (the top row, the switcher itself).** A faint cyan-tinted gradient ground with a hairline under it; the logo (or the project's initial and mode dot, on the mode's own tone) in a 34px tile with a soft cyan halo, the wordmark `NucleOS` in the text colour with only its `OS` in `--accent` (the project's name in white), a boxed chevron at the end. Second line, muted: "N projects" outside a project, "<mode> · N projects" inside. Collapsed: the logo tile alone. The owner's choice M2, 2026-11-22.
 - **Groups.** Operate, Work, Pillars; label 11px uppercase, tracking .08em, faint. Groups sit `--space-3` apart.
 - **Rows.** 28px, 13px label, 17px lucide icon at stroke 1.7, 11px gap, 1px between rows. Hover `--surface-raised`. Active: `--surface-raised` ground, the icon and the 2px left edge in `--accent`, label at full ink.
-- **Counts.** A solid pill in the pending tone (`--tone-pending-fg`), mono 11px. A dot for an alert (System).
-- **Footer.** Pinned, never inside the scroller. System, Notifications and Decisions are one row of three boxed 34px tiles (marks only, word in the name and title; Decisions carries a pending-tone count only when above zero), then the kill switch. Collapsed, the three stack as icons.
+- **Counts.** A solid accent pill (`--accent` / `--accent-ink`), mono 11px: a count asks for you. A dot for an alert (System).
+- **Footer.** Pinned, never inside the scroller. System, Notifications and Decisions are one row of three boxed 34px tiles (marks only, word in the name and title; Notifications and Decisions carry a count only when above zero, pinned to the tile's top-right corner clear of the mark, drawn as "99+" past 99 with the exact number in the name and title), then the kill switch. Collapsed, the three stack as icons and a count is a corner mark.
 - **Beside the notch.** The sidebar and the notch never touch: the notch lives in the 46px gutter at the right edge of the page area, the sidebar on the left.
 
 ## 10. Project page (`/projects/$projectId/*`)
@@ -151,7 +153,7 @@ shared primitives are `src/pages/workspace.css` (frame owner only); each tab own
 ### Type, density, spacing
 - Spacing is the 4px scale only: inside a card `--space-5` inline and `--space-4`/`--space-3` block; between cards `--section-gap`; between a label and its value `--space-1`/`--space-2`. No pixel literals for gaps.
 - Type: title 16px semibold (`--text-md`), body 13px (`--text-sm`), meta 11px (`--text-xs`), figures `--font-mono` (`.ws-figure`), display face only for the page title and a lead sentence. Identifiers (branch, path, id) are mono 12/13px via `.ws-mono`.
-- Colour: surfaces and text tokens only; chroma only for state through `--tone-*`. `--accent` only on links; `reserved-cyan.test.ts` enforces it.
+- Colour: surfaces and text tokens only; chroma only for state through `--tone-*`. `--accent` itself only on links (asks-you goes through `--tone-pending-*`); `reserved-cyan.test.ts` enforces it.
 
 ### Empty, loading, error
 - Loading with known shape: `Skeleton` (rows/cards) inside the panel or card row it will fill, via `useDelayedLoading`; unknown shape: `LogoMark`. No "Loading..." paragraph.

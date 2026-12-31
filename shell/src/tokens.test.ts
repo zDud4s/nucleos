@@ -317,7 +317,7 @@ describe("the light theme clears AA where it is read", () => {
 
 /**
  * Two tokens defined ahead of their adoption: the minimum hit target and the "waiting on you"
- * amber. Defined once here, applied by the pages that need them.
+ * cyan. Defined once here, applied by the pages that need them.
  */
 describe("--hit-min and --tone-awaiting", () => {
   const css = read("tokens.css");
@@ -328,7 +328,7 @@ describe("--hit-min and --tone-awaiting", () => {
     expect(root.get("--hit-min")).toBe("2rem");
   });
 
-  it("--tone-awaiting is the pending amber on dark and a darker amber on light", () => {
+  it("--tone-awaiting is the pending cyan on dark and a darker cyan on light", () => {
     for (const part of ["fg", "bg", "border"]) {
       expect(root.get(`--tone-awaiting-${part}`), `dark ${part}`).toBe(`var(--tone-pending-${part})`);
       expect(light.has(`--tone-awaiting-${part}`), `light ${part}`).toBe(true);

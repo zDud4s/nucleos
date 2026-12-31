@@ -18,9 +18,9 @@
  *
  * The seven state tones are the app's whole colour vocabulary for *state*.
  * Interaction does not get a hue of its own — a primary button is expressed by
- * contrast, and the one brand colour (`--accent`) is reserved for the wordmark,
- * links and the focus ring. That is what keeps a focused button from reading as
- * a status, and a status from reading as something you can click.
+ * contrast, and the one brand colour (`--accent`) is for the wordmark, links,
+ * the focus ring and needs-you (the pending tone, owner 2026-12-26). A needs-you
+ * therefore carries a shape or a word of its own, so it never reads as a link.
  */
 
 :root {
@@ -146,12 +146,13 @@
   --tone-off-bg: rgba(139, 148, 163, 0.12);
   --tone-off-border: rgba(139, 148, 163, 0.28);
 
-  /* pending — waiting for a person. The only tone that asks for you. */
-  --tone-pending-fg: #f7c04a;
-  --tone-pending-bg: rgba(247, 192, 74, 0.12);
-  --tone-pending-border: rgba(247, 192, 74, 0.32);
+  /* pending — waiting for a person. The only tone that asks for you, in the accent's cyan
+     (owner, 2026-12-26). Never colour alone: a pill, ring, mark or word goes with it. */
+  --tone-pending-fg: #4fd1e0;
+  --tone-pending-bg: rgba(79, 209, 224, 0.12);
+  --tone-pending-border: rgba(79, 209, 224, 0.32);
 
-  /* paused — held by a rule or a ceiling. Warm, but not a summons. */
+  /* paused — held by a rule or a ceiling, or running into one: every warning. Orange, not a summons. */
   --tone-paused-fg: #f09168;
   --tone-paused-bg: rgba(240, 145, 104, 0.12);
   --tone-paused-border: rgba(240, 145, 104, 0.32);
@@ -166,8 +167,8 @@
   --tone-info-bg: rgba(102, 181, 240, 0.12);
   --tone-info-border: rgba(102, 181, 240, 0.3);
 
-  /* awaiting — "N waiting on you". The pending amber under its own name, so a page that asks
-     for the owner's answer says so in one place; the light theme inherits the pending override. */
+  /* awaiting — "N waiting on you". The pending cyan under its own name, so a page that asks
+     for the owner's answer says so in one place. */
   --tone-awaiting-fg: var(--tone-pending-fg);
   --tone-awaiting-bg: var(--tone-pending-bg);
   --tone-awaiting-border: var(--tone-pending-border);
@@ -182,11 +183,12 @@
 
   /* ------------------------------------------------------ chart series -- */
   /* Categorical, for series that are identities (a project, a mode, a token type) and carry no
-     verdict. Never a tone (those mean a state) and never the accent (that means a link).
+     verdict. Never a tone (those mean a state) and never the accent token (that means a link or
+     needs-you). No amber: that hue left the palette on 2026-12-26.
      Muted on dark, deliberately: the first set was saturated enough that a share bar of five
      projects outshouted the numbers it explains. Same hues, less chroma. */
   --chart-1: #7fa7d9;
-  --chart-2: #c9a46a;
+  --chart-2: #63c3d6;
   --chart-3: #8fb79a;
   --chart-4: #a99bd8;
   --chart-5: #d48aa6;
@@ -194,14 +196,14 @@
   --chart-7: #a8b07a;
   --chart-8: #b98e74;
   /* The judge's spend: always its own segment, never one of the eight. */
-  --chart-judge: #d8c27a;
+  --chart-judge: #d3dae8;
   /* Everything past the eighth project, folded by the núcleo into `__other__`. */
   --chart-other: #4a5262;
   /* Cost estimated from elapsed time: drawn, but never passed off as measured. */
   --chart-estimated: #98a1b2;
   /* One area per metric (`AreaChart`'s `tone`): a metric's own colour, so the spend chart and the
      spend card's sparkline match, and never one of the eight — those name a series inside a metric. */
-  --chart-cost: #e9b949;
+  --chart-cost: #4cc3d9;
   --chart-runs: #3aa384;
   --chart-delivered: #7fa7d9;
   --chart-tokens: #a99bd8;
@@ -406,9 +408,11 @@
   --tone-off-bg: rgba(87, 96, 110, 0.1);
   --tone-off-border: rgba(87, 96, 110, 0.24);
 
-  --tone-pending-fg: #8a5c00;
-  --tone-pending-bg: rgba(138, 92, 0, 0.1);
-  --tone-pending-border: rgba(138, 92, 0, 0.28);
+  /* The accent's hue, darker: #0a7785 itself is under 4.5:1 on its own fill over sunken.
+     This reads 4.77:1 there. */
+  --tone-pending-fg: #076a76;
+  --tone-pending-bg: rgba(10, 119, 133, 0.1);
+  --tone-pending-border: rgba(10, 119, 133, 0.28);
 
   /* On its own 10% fill: 5.22:1 over --surface, 4.85:1 over --bg, 4.53:1 over
      --surface-sunken. #a94e22 measured 4.80, 4.46 and 4.17, so a Held Ember badge off the card
@@ -418,11 +422,11 @@
   --tone-paused-bg: rgba(169, 78, 34, 0.1);
   --tone-paused-border: rgba(169, 78, 34, 0.28);
 
-  /* awaiting: the pending amber, one step darker — pending's #8a5c00 reads 4.39:1 on the
-     sunken ground, and a count of decisions waiting on the owner may not be the quiet one. */
-  --tone-awaiting-fg: #7a5200;
-  --tone-awaiting-bg: rgba(138, 92, 0, 0.1);
-  --tone-awaiting-border: rgba(138, 92, 0, 0.28);
+  /* awaiting: the pending cyan, one step darker — a count of decisions waiting on the owner may
+     not be the quiet one. 5.57:1 on its own fill over sunken. */
+  --tone-awaiting-fg: #065f6a;
+  --tone-awaiting-bg: rgba(10, 119, 133, 0.1);
+  --tone-awaiting-border: rgba(10, 119, 133, 0.28);
 
   --tone-danger-fg: #bd2b33;
   --tone-danger-bg: rgba(189, 43, 51, 0.09);
@@ -433,17 +437,17 @@
   --tone-info-border: rgba(23, 95, 158, 0.26);
 
   --chart-1: #2f6fd6;
-  --chart-2: #c4661f;
+  --chart-2: #0e869f;
   --chart-3: #3d8f33;
   --chart-4: #7a4fd1;
   --chart-5: #c2386b;
   --chart-6: #1f8f74;
   --chart-7: #6f7f2e;
   --chart-8: #9a5a3c;
-  --chart-judge: #a07800;
+  --chart-judge: #273248;
   --chart-other: #8b94a3;
   --chart-estimated: #57606e;
-  --chart-cost: #a37a00;
+  --chart-cost: #0b7f99;
   --chart-runs: #1f8a68;
   --chart-delivered: #2f6fd6;
   --chart-tokens: #6a4fc1;

@@ -26,8 +26,9 @@ import { Review, useReview } from "./Review";
 import { WaitingProto } from "./WaitingProto";
 import {
   FILTERS,
+  asFilter,
   countFor,
-  filterForQueue,
+  scopeForQueue,
   groupItems,
   groupMatchesProject,
   readCollapsed,
@@ -56,12 +57,13 @@ export interface WaitingInboxProps {
 }
 
 /**
- * The Waiting inbox, on `/waiting` and `/waiting/$queue`: the same page, the queue only picks the
- * filter. `?project=` opens that project's group and folds the others without remembering it.
+ * The Waiting inbox, on `/waiting` and `/waiting/$queue`. A queue's address shows that queue's items
+ * alone, with "Show all" back to the whole inbox. `?project=` opens that project's group and folds
+ * the others without remembering it; `?filter=` is the filter the inbox starts on.
  */
 export function WaitingInbox({ queue: givenQueue, project: givenProject }: WaitingInboxProps = {}) {
   const params = useParams({ strict: false }) as { queue?: string };
-  const search = useSearch({ strict: false }) as { project?: unknown };
+  const search = useSearch({ strict: false }) as { project?: unknown; filter?: unknown };
   const queue = givenQueue ?? params.queue;
   const project = givenProject ?? (typeof search.project === "string" && search.project !== "" ? search.project : undefined);
 
@@ -74,15 +76,22 @@ export function WaitingInbox({ queue: givenQueue, project: givenProject }: Waiti
     [handledToday.data, handled],
   );
 
-  const items = useMemo(() => (data?.items ?? []).filter((i) => !handled.has(i.id)), [data, handled]);
+  const scope = scopeForQueue(queue);
+  const kind = scope?.kind;
+  const waiting = useMemo(() => (data?.items ?? []).filter((i) => !handled.has(i.id)), [data, handled]);
+  /** What this address shows: every item, or one queue's. */
+  const items = useMemo(() => (kind === undefined ? waiting : waiting.filter((i) => i.queue === kind)), [waiting, kind]);
   const review = useReview(items, undoToast.show);
   const accept = useAcceptProposals(review.show);
   const choose = useChooseItem(review.show);
   const answer = useAnswerItem(review.show);
   const reopen = useReopenItem(review.show);
-  const base = filterForQueue(queue);
 
-  // Palette: jump to each filter of the inbox, at the address its segment stands for.
+  const [picked, setPicked] = useState<{ queue: string | undefined; filter: InboxFilter } | null>(null);
+  const start = queue === undefined ? (asFilter(search.filter) ?? "all") : (scope?.filter ?? "all");
+  const filter: InboxFilter = picked !== null && picked.queue === queue ? picked.filter : start;
+
+  // Palette: jump to each filter of the whole inbox. A category is not a queue, so it is `?filter=`.
   const navigate = useNavigate();
   const jumps = useMemo<PaletteGroup | null>(
     () => ({
@@ -92,20 +101,20 @@ export function WaitingInbox({ queue: givenQueue, project: givenProject }: Waiti
         id: `waiting.jump.${f.value}`,
         label: `Open ${f.label}`,
         match: `waiting open go to ${f.label}`,
-        hint: String(countFor(items, f.value)),
+        hint: String(countFor(waiting, f.value)),
         run: () => {
-          const search = project === undefined ? {} : { project };
-          void (f.value === "all"
-            ? navigate({ to: "/waiting", search })
-            : navigate({ to: "/waiting/$queue", params: { queue: f.value }, search }));
+          setPicked(null);
+          setAuto(false);
+          void navigate({
+            to: "/waiting",
+            search: { ...(project === undefined ? {} : { project }), ...(f.value === "all" ? {} : { filter: f.value }) },
+          });
         },
       })),
     }),
-    [items, project, navigate],
+    [waiting, project, navigate],
   );
   usePaletteGroup(jumps);
-  const [picked, setPicked] = useState<{ queue: string | undefined; filter: InboxFilter } | null>(null);
-  const filter: InboxFilter = picked !== null && picked.queue === queue ? picked.filter : (base ?? "all");
 
   /** The "Fechadas automaticamente" filter, outside the inbox's own filters: it lists closed decisions, not items. */
   const [auto, setAuto] = useState(false);
@@ -286,7 +295,11 @@ export function WaitingInbox({ queue: givenQueue, project: givenProject }: Waiti
     paneRef,
   );
 
-  if (base === undefined) return <PageHeader title="Unknown queue" />;
+  if (scope === undefined) return <PageHeader title="Unknown queue" />;
+
+  /** The closed-decisions list belongs to the whole inbox, never to one queue. */
+  const showAuto = auto && kind === undefined;
+  const says = kind === undefined ? undefined : QUEUES[kind].says;
 
   const filterOptions: { value: InboxFilter | "auto"; label: string }[] = [
     ...FILTERS.map((f) => ({ value: f.value, label: `${f.label} ${countFor(items, f.value)}` })),
@@ -332,20 +345,29 @@ export function WaitingInbox({ queue: givenQueue, project: givenProject }: Waiti
         headline={total === 0 ? undefined : `${total} waiting`}
         actions={
           <div className="wp-head-tools">
-            <Segmented<InboxFilter | "auto">
-              label="Filter"
-              value={auto ? "auto" : filter}
-              options={filterOptions}
-              onChange={(f) => {
-                if (f === "auto") {
-                  setAuto(true);
-                  return;
-                }
-                setAuto(false);
-                setPicked({ queue, filter: f });
-              }}
-            />
-            {total > 0 && !auto && (
+            {kind === undefined ? (
+              <Segmented<InboxFilter | "auto">
+                label="Filter"
+                value={showAuto ? "auto" : filter}
+                options={filterOptions}
+                onChange={(f) => {
+                  if (f === "auto") {
+                    setAuto(true);
+                    return;
+                  }
+                  setAuto(false);
+                  setPicked({ queue, filter: f });
+                }}
+              />
+            ) : (
+              <Button
+                variant="ghost"
+                onClick={() => void navigate({ to: "/waiting", search: project === undefined ? {} : { project } })}
+              >
+                Show all
+              </Button>
+            )}
+            {total > 0 && !showAuto && (
               <Button variant="ghost" onClick={startReview}>
                 {filter === "all" || filtered.length === 0 ? "Review all" : `Review ${filtered.length}`} <Kbd>V</Kbd>
               </Button>
@@ -353,11 +375,16 @@ export function WaitingInbox({ queue: givenQueue, project: givenProject }: Waiti
           </div>
         }
       />
-      <WaitingProto project={project} />
-      {auto ? (
+      {kind === undefined && <WaitingProto project={project} />}
+      {showAuto ? (
         <AutoClosed />
       ) : total === 0 ? (
-        <Empty handled={handledList} onReopen={(h) => reopen.commit({ id: h.id, title: h.title })} />
+        // "Handled today" names no queue, so a queue's page leaves it out rather than list other kinds.
+        <Empty
+          message={says === undefined ? undefined : says.charAt(0).toUpperCase() + says.slice(1)}
+          handled={kind === undefined ? handledList : []}
+          onReopen={(h) => reopen.commit({ id: h.id, title: h.title })}
+        />
       ) : (
         <div className="wp-inbox">
           {groups.length === 0 ? (

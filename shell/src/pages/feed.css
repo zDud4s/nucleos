@@ -319,7 +319,7 @@
  * because a container query cannot restyle the container it queries.
  *
  * A container, so the trace adapts to the room it is given rather than to the window: with the
- * rail open at 800×600 it has ~500px, and the right column drops its words before the track
+ * rail open at 800×600 it has ~500px, and the words wrap to a second line before the track
  * shrinks to nothing.
  */
 .feed-trace {
@@ -339,16 +339,57 @@
   --feed-trace-ruler: 30px;
 }
 
+/*
+  Narrow, the columns give up width and the rows take a second line: the owner under the name, the
+  ending above the duration, the window under the title. A row that drops its words is a coloured dot.
+  Each selector carries a second class so it outranks the base rules further down.
+*/
 @container feed-trace (max-width: 47.5rem) {
   .feed-trace-frame {
     --feed-trace-gutter: 9.5rem;
-    --feed-trace-meta: 4rem;
+    --feed-trace-meta: 6rem;
   }
 
-  .feed-trace-says,
-  .feed-trace-owner,
-  .feed-trace-span {
-    display: none;
+  .feed-trace-head {
+    flex-wrap: wrap;
+  }
+
+  .feed-trace-head .feed-trace-span {
+    order: 1;
+    flex: 1 0 100%;
+    white-space: normal;
+  }
+
+  .feed-trace-row.feed-trace-seq {
+    height: 3.25rem;
+  }
+
+  .feed-trace-seq .feed-trace-label {
+    flex-wrap: wrap;
+    align-content: center;
+    row-gap: 0;
+    line-height: var(--leading-tight);
+  }
+
+  .feed-trace-label .feed-trace-owner {
+    flex: 1 0 100%;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .feed-trace-row .feed-trace-meta {
+    flex-direction: column;
+    align-items: flex-end;
+    justify-content: center;
+    gap: 0;
+    line-height: var(--leading-tight);
+  }
+
+  .feed-trace-meta .feed-trace-says {
+    text-align: right;
+    white-space: normal;
   }
 }
 

@@ -89,12 +89,12 @@ describe("DevtimeSection", () => {
     expect(bare?.querySelector("svg")).toBeNull();
   });
 
-  it("turns the quality strip amber when the last read is older than five cycles", async () => {
+  it("turns the quality strip orange when the last read is older than five cycles", async () => {
     const state = busy();
     state.devtime.quality.last_cycle_at = new Date(Date.now() - 10 * 60_000).toISOString();
     await mount(state);
     const strip = await screen.findByText(/Last read 10 min ago/);
-    expect(strip.closest(".an-dt-quality")?.classList.contains("an-dt-quality-amber")).toBe(true);
+    expect(strip.closest(".an-dt-quality")?.classList.contains("an-dt-quality-stale")).toBe(true);
   });
 
   it("opens active time by waste and switches it to kind", async () => {

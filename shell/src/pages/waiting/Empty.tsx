@@ -6,10 +6,12 @@ import "./waiting-actions.css";
 export interface EmptyProps {
   handled: readonly WaitingHandledItem[];
   onReopen: (item: WaitingHandledItem) => void;
+  /** What is empty, when it is one queue and not the whole inbox. */
+  message?: string;
 }
 
 /** "Handled today": what the person did, as the daemon sends it. Reopen shows only where the daemon allows it. */
-function HandledList({ handled, onReopen }: EmptyProps): ReactNode {
+function HandledList({ handled, onReopen }: Omit<EmptyProps, "message">): ReactNode {
   return (
     <div className="wp-handled">
       <h3 className="wp-handled-head">
@@ -35,10 +37,10 @@ function HandledList({ handled, onReopen }: EmptyProps): ReactNode {
 }
 
 /** Nothing waiting; below it what was handled today. */
-export function Empty({ handled, onReopen }: EmptyProps): ReactNode {
+export function Empty({ handled, onReopen, message = "Nothing waiting" }: EmptyProps): ReactNode {
   return (
     <div className="wp-empty">
-      <p>Nothing waiting</p>
+      <p>{message}</p>
       {handled.length > 0 && <HandledList handled={handled} onReopen={onReopen} />}
     </div>
   );

@@ -1,6 +1,6 @@
-import type { WaitingCategory, WaitingItem } from "../../data/waiting-items";
+import type { WaitingCategory, WaitingItem, WaitingQueue } from "../../data/waiting-items";
 
-/* The inbox's pure parts: which queue shows which filter, how items group, what stays collapsed. */
+/* The inbox's pure parts: what a queue address shows, how items group, what stays collapsed. */
 
 export type InboxFilter = "all" | WaitingCategory;
 
@@ -11,23 +11,40 @@ export const FILTERS: readonly { value: InboxFilter; label: string }[] = [
   { value: "other", label: "Other" },
 ];
 
-/** §S2.2: `/waiting/$queue` is the same inbox with this filter chosen. `other` is not in `QUEUES`. */
-export const QUEUE_FILTER: Record<string, InboxFilter> = {
-  decisions: "decisions",
-  approvals: "approvals",
-  teamActions: "approvals",
-  recruits: "approvals",
-  git: "approvals",
-  wheel: "approvals",
-  merges: "other",
-  exclusions: "other",
-  other: "other",
+/** Every queue an item can come from; a `Record` so a new `WaitingQueue` does not compile until listed. */
+const QUEUE_KINDS: Record<WaitingQueue, true> = {
+  decisions: true,
+  approvals: true,
+  teamActions: true,
+  recruits: true,
+  git: true,
+  wheel: true,
+  merges: true,
+  exclusions: true,
 };
 
-/** The filter a `$queue` pre-selects; `undefined` for a key the table does not know. */
-export function filterForQueue(queue: string | undefined): InboxFilter | undefined {
-  if (queue === undefined) return "all";
-  return Object.prototype.hasOwnProperty.call(QUEUE_FILTER, queue) ? QUEUE_FILTER[queue] : undefined;
+export interface QueueScope {
+  /** Only this queue's items are on the page; absent means every item is. */
+  kind?: WaitingQueue;
+  /** The filter the page starts on. */
+  filter: InboxFilter;
+}
+
+/**
+ * §S2.2: what `/waiting/$queue` shows. A queue shows its own items and nothing else; `other` is not
+ * a queue but the category filter of that name. `undefined` for a key that is neither.
+ */
+export function scopeForQueue(queue: string | undefined): QueueScope | undefined {
+  if (queue === undefined) return { filter: "all" };
+  if (queue === "other") return { filter: "other" };
+  return Object.prototype.hasOwnProperty.call(QUEUE_KINDS, queue)
+    ? { kind: queue as WaitingQueue, filter: "all" }
+    : undefined;
+}
+
+/** A `?filter=` value, if it names one of the filters. */
+export function asFilter(raw: unknown): InboxFilter | undefined {
+  return FILTERS.find((f) => f.value === raw)?.value;
 }
 
 export const NO_PROJECT = "No project";

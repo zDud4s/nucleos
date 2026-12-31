@@ -4,8 +4,11 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 /**
- * DESIGN.md reserves cyan for links. The earlier audit used `rg -- "--accent"`,
- * which cannot see Tailwind utility classes and left twelve non-link uses uncounted.
+ * DESIGN.md reserves `--accent` for links, identity and the current location. Cyan also
+ * means "asks for you", but that is spent through the `--tone-pending-*` /
+ * `--tone-awaiting-*` tokens (and the counts listed below), never by reaching for
+ * `--accent` in a new place. The audit reads Tailwind utility classes as well as
+ * `var(--accent)`, because a search for `--accent` alone cannot see them.
  */
 const moduleUrl = import.meta.url.startsWith("file:") ? import.meta.url : `file://${import.meta.url}`;
 const shellSource = fileURLToPath(new URL("./", moduleUrl));
@@ -44,14 +47,14 @@ const ALLOWED = new Map<string, { reason: string; only?: string }>([
   ["b2.css:.nav-item-active::before", { reason: "B2 rail's current row marker bar" }],
   ["contacts.css:.contacts-avatar", { reason: "the contact's initials disc, the owner's call on 2026-10-05" }],
   // Sidebar: cyan is the theme's identity, so the
-  // current row (icon and edge) wear it. Still never a status colour.
+  // current row (icon and edge) wear it.
   ["b2.css:.nav-item-active .nav-icon", { reason: "the rail's current row: identity", only: "var(--accent)" }],
   ["b2.css:.nav-item-active::before", { reason: "the rail's current-row edge: identity", only: "var(--accent)" }],
   [
     "b2.css:.nav-switch-wordmark-os",
     { reason: "the wordmark's OS: identity, the owner's choice W2 on 2026-11-22", only: "var(--accent)" },
   ],
-  // Sidebar count badges: the counts stay in the accent.
+  // Sidebar count badges: a count asks for you, so it wears the accent.
   ["app.css:.app-notify-count", { reason: "sidebar count badge, owner's decision 2026-11-27" }],
   ["app.css:.nav-collapsed .app-notify-count", { reason: "collapsed sidebar count badge, owner's decision 2026-11-27" }],
   ["app.css:.nav-collapsed .nav-badge", { reason: "collapsed sidebar count badge, owner's decision 2026-11-27" }],

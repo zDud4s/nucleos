@@ -12,6 +12,7 @@ import { KindBadge } from "../pages/Feed";
 import { DAEMON_NAME } from "../copy";
 import { Drawer, ErrorNote, Quiet, RelativeTime, Skeleton, Tip } from "../ui";
 import { useReportOverlay } from "../ui/overlay";
+import { badgeCount } from "./badge-count";
 
 /**
  * The notifications drawer: what the calendar is holding, and the last lines of
@@ -78,8 +79,9 @@ export function NotificationsDrawer() {
             ? "Notifications, nothing held"
             : `Notifications, ${held.length} held by the calendar`
         }
-        /* The word is not drawn beside the bell any more, so the pointer gets it here. */
-        title="Notifications"
+        /* The word is not drawn beside the bell any more, so the pointer gets it here,
+           with the exact number the capped count may not show. */
+        title={held.length === 0 ? "Notifications" : `Notifications, ${held.length} held by the calendar`}
         onClick={() => setOpen((current) => !current)}
       >
         {/*
@@ -93,7 +95,7 @@ export function NotificationsDrawer() {
         <span className="app-notify-label">Notifications</span>
         {held.length > 0 && (
           <span className="app-notify-count" aria-hidden="true">
-            {held.length}
+            {badgeCount(held.length)}
           </span>
         )}
       </button>

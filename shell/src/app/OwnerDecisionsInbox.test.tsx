@@ -38,6 +38,16 @@ describe("OwnerDecisionsInbox", () => {
     await waitFor(() => expect(badge.textContent).toContain("1"));
   });
 
+  it("caps the drawn count at 99+ and keeps the exact number in the name and title", async () => {
+    apiFetch.mockImplementation(async () =>
+      Array.from({ length: 290 }, (_, i) => ({ ...open[0], id: `d${i}` })),
+    );
+    renderInbox();
+    const badge = await screen.findByRole("button", { name: "Decisions, 290 waiting" });
+    expect(badge.getAttribute("title")).toBe("Decisions, 290 waiting");
+    expect(badge.querySelector(".app-notify-count")?.textContent).toBe("99+");
+  });
+
   it("leads to the Waiting decisions section instead of opening a panel", async () => {
     const onOpen = vi.fn();
     renderInbox(onOpen);

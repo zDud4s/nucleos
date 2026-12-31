@@ -207,7 +207,7 @@ describe("QuotaNotch", () => {
     expect(fills[0].style.width).toBe("46%");
     expect(fills[0].className).toContain("quota-notch-bar-info");
     expect(fills[1].style.width).toBe("82%");
-    expect(fills[1].className).toContain("quota-notch-bar-pending");
+    expect(fills[1].className).toContain("quota-notch-bar-paused");
   });
 
   /** A window nobody read has no length to draw: the track is dashed and carries no fill at all. */

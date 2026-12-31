@@ -15,7 +15,29 @@ use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use serde::Serialize;
 use sqlx::SqlitePool;
 
-use crate::analytics::devtime::ratio;
+use crate::analytics::Window;
+use crate::analytics::devtime::{ratio, window_stamps};
+
+/// The body of `GET /analytics/devtime/metrics`.
+#[derive(Debug, Serialize)]
+pub struct MetricsReport {
+    pub time: TimeReport,
+    pub first_pass: Vec<FirstPassRow>,
+}
+
+/// [`time_report`] and [`first_pass`] over one window.
+pub async fn window_report(
+    pool: &SqlitePool,
+    project: Option<&str>,
+    window: Window,
+    now: DateTime<Utc>,
+) -> sqlx::Result<MetricsReport> {
+    let (since, until) = window_stamps(window, now);
+    Ok(MetricsReport {
+        time: time_report(pool, project, &since, &until).await?,
+        first_pass: first_pass(pool, project, &since, &until).await?,
+    })
+}
 
 const ACTIVE: [&str; 5] = [
     "model",

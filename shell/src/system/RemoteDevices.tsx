@@ -62,7 +62,7 @@ export function RemoteDevices() {
   const devices = useRemoteDevices();
   const createCode = useCreatePairingCode();
   const [name, setName] = useState("");
-  const [level, setLevel] = useState<Choice>("admin");
+  const [level, setLevel] = useState<Choice>("read-only");
   const [created, setCreated] = useState<PairingCode | null>(null);
   const setup = useRemoteSetup();
 

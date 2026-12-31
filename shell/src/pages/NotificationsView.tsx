@@ -281,7 +281,7 @@ function PolicyEditor({
       >
         {base && primary === false && (
           <div className="sy-notify-never">
-            <Callout tone="pending">
+            <Callout tone="paused">
               This channel is dormant: it is not the primary. Its overrides are stored and take effect
               when it becomes the primary.
             </Callout>

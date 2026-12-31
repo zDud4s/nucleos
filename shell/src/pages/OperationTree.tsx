@@ -99,7 +99,7 @@ function Abandon({ treeId }: { treeId: string }) {
   );
 }
 
-/** The question the tree is parked on, drawn as the room's yellow decision card and answered in place. */
+/** The question the tree is parked on, drawn as the room's decision card and answered in place. */
 export function TreeDecision({
   title,
   waiting,
@@ -137,7 +137,7 @@ export function TreeDecision({
   return (
     <section data-own aria-label="Waiting for you" className="q">
       <div className="qh">
-        <span className="pill" style={{ color: "var(--pending)" }}>
+        <span className="pill" style={{ color: "var(--tone-pending-fg)" }}>
           Tree decision
         </span>
         <span className="a" style={{ marginLeft: "auto" }}>

@@ -222,7 +222,7 @@
 }
 
 /* The mark is a glyph and never only a colour: one in twelve of the people who
-   would use this cannot separate the red from the amber. */
+   would use this cannot separate the red from the orange. */
 .pj-concern-mark {
   flex: none;
   width: 1rem;

@@ -107,7 +107,7 @@ describe("inSequence", () => {
 describe("nodeShape", () => {
   /**
    * Kinds are answered by shape, never colour: every hue this system has is a state, and a gate
-   * drawn permanently amber would spend the one tone that means "this needs you". Five kinds, five
+   * drawn permanently cyan would spend the one tone that means "this needs you". Five kinds, five
    * shapes, and the role beats the kind.
    */
   it("gives every kind its own shape, and draws a gate as a gate whatever it runs", () => {

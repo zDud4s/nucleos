@@ -124,6 +124,12 @@
 
 /* ================================================================= detail == */
 
+/* The question is the title, whole: its own line breaks kept, and an unbroken string wraps. */
+.council-question-title .ui-page-title {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /* "Stopped early" is a deviation from the plan, so it is a chip and not faint prose. */
 .council-early {
   padding: 0 var(--space-2);

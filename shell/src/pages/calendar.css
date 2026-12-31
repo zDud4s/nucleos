@@ -327,11 +327,13 @@ span.calendar-skeleton-event {
   cursor: grab;
 }
 
+/* One line, always: the row's height is fixed, so a count that wrapped took its line out of the
+   chips and cut the last one in half. */
 .calendar-day-head {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-1);
+  min-width: 0;
 }
 
 /* The short/long-day badge. Warm rather than red — a 23- or 25-hour day is a
@@ -357,8 +359,12 @@ span.calendar-skeleton-event {
 }
 
 .calendar-day-more {
+  min-width: 0;
   margin-left: auto;
   padding-left: var(--space-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--text-xs);
   color: var(--text-faint);
 }

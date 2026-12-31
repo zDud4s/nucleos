@@ -73,10 +73,18 @@ describe("WaitingInbox", () => {
     expect(document.querySelector("details")).toBeNull();
   });
 
-  it("starts on the queue's filter: merges is Other", async () => {
+  it("shows only the queue's own kind, with Show all instead of the filters", async () => {
+    daemon.apiFetch.mockImplementation(async (path: string) =>
+      path === "/waiting/items"
+        ? { v: 1, items: [...ITEMS, item("x1", { category: "other", queue: "exclusions", type: "exclusion" })] }
+        : [],
+    );
     renderInbox({ queue: "merges" }, "/waiting/merges");
     await screen.findByText("Title m1");
-    expect(screen.queryByText("Title d1")).toBeNull();
+    for (const other of ["d1", "d2", "p1", "x1"]) expect(screen.queryByText(`Title ${other}`)).toBeNull();
+    expect(screen.getByText("1 waiting")).toBeTruthy();
+    expect(screen.queryByText("Fechadas automaticamente")).toBeNull();
+    expect(screen.getByRole("button", { name: "Show all" })).toBeTruthy();
   });
 
   it("accepts other as a queue and says so for an unknown one", async () => {
@@ -110,11 +118,21 @@ describe("WaitingInbox", () => {
     expect(document.querySelector(".wp-row[aria-current='true']")?.getAttribute("data-id")).toBe("d2");
   });
 
+  it("says the queue is empty, not the inbox, when only other kinds wait", async () => {
+    daemon.apiFetch.mockImplementation(async (path: string) =>
+      path === "/waiting/items" ? { v: 1, items: [ITEMS[0]] } : [],
+    );
+    renderInbox({ queue: "recruits" }, "/waiting/recruits");
+    await screen.findByText("No team has asked for a specialist");
+    expect(screen.queryByText("Title d1")).toBeNull();
+    expect(screen.getByRole("button", { name: "Show all" })).toBeTruthy();
+  });
+
   it("says so when the filter is empty", async () => {
     daemon.apiFetch.mockImplementation(async (path: string) =>
       path === "/waiting/items" ? { v: 1, items: [ITEMS[0]] } : [],
     );
-    renderInbox({ queue: "merges" }, "/waiting/merges");
+    renderInbox({ queue: "other" }, "/waiting/other");
     await screen.findByText("Nothing in this filter");
   });
 

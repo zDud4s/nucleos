@@ -175,7 +175,6 @@ export function rpath(p: [number, number][], r: number): string {
 
 // time scale: x = XN - KC*ln(1 + ageMinutes/TAUM). TAUM is short (30 s) because the prototype's simulation moves in seconds, not in 3-minute ticks.
 const KC0 = 150, TAUM = 0.5, XN0 = 1100, LH = 44, TOP = 70, MINSP = 58, ROOTX = 46;
-const METRO_MINS = 0.55;
 const DBG: boolean = false; // the prototype's `?dbg` hook
 // Module state, set at the start of every scene()/lane() call; XN, KC: x of the now line and px per log unit; layout() stretches both together when a crowded tree cannot fit its minimum gaps
 let NOWT = 0, GS = 1, XN = XN0, KC = KC0;
@@ -789,14 +788,14 @@ export function metroScene(it: { id: string; stage: string; name?: string }, tre
   if (!all) nodes.push({ key: "m-jp", x: L.jX, y: ry, r: 15, hue: "off", style: "hollow", tx: tx(15, false, ["join"]), title: "waiting for all branches to merge", info: [["state", "waiting"]] });
   // now hairline + time axis (1m / 10m / 1h / 1d)
   const nodeY = (L.nrows - 1) * LH + TOP;
-  let raw = `<line x1="${XN}" y1="${TOP - 40}" x2="${XN}" y2="${f(nodeY + 46)}" stroke="#2a303a" stroke-width="1" stroke-dasharray="2 4"/><text class="mx" x="${XN}" y="${TOP - 44}">now</text>`;
+  let raw = `<line x1="${XN}" y1="${TOP - 40}" x2="${XN}" y2="${f(nodeY + 46)}" style="stroke:var(--border-strong)" stroke-width="1" stroke-dasharray="2 4"/><text class="mx" x="${XN}" y="${TOP - 44}">now</text>`;
   ([["1m", 1], ["10m", 10], ["1h", 60], ["1d", 1440]] as [string, number][]).forEach(([l, m]) => {
     const x = L.warp(m); if (x < 20) return;
-    raw += `<line x1="${f(x)}" y1="${f(nodeY + 58)}" x2="${f(x)}" y2="${f(nodeY + 66)}" stroke="#3a414d"/><text class="mx ax" x="${f(x)}" y="${f(nodeY + 78)}">${l}</text>`;
+    raw += `<line x1="${f(x)}" y1="${f(nodeY + 58)}" x2="${f(x)}" y2="${f(nodeY + 66)}" style="stroke:var(--border-strong)"/><text class="mx ax" x="${f(x)}" y="${f(nodeY + 78)}">${l}</text>`;
   });
-  raw += `<line x1="${f(Math.max(20, L.warp(1440)))}" y1="${f(nodeY + 66)}" x2="${XN}" y2="${f(nodeY + 66)}" stroke="#232933"/>` + dots.join("");
+  raw += `<line x1="${f(Math.max(20, L.warp(1440)))}" y1="${f(nodeY + 66)}" x2="${XN}" y2="${f(nodeY + 66)}" style="stroke:var(--border)"/>` + dots.join("");
   const edges: SEdge[] = [];
-  return { nodes, edges, paths, raw, bb: [0, 0, L.W, L.H], minS: METRO_MINS, lvl: "metro", metro: true, warpX: L.warp }; // the view fits the whole map at scale >= minS, else anchors on the right ("now" + planned, see refit)
+  return { nodes, edges, paths, raw, bb: [0, 0, L.W, L.H], lvl: "metro", metro: true, warpX: L.warp }; // the view fits the whole map at natural size or larger, else anchors on the right ("now" + planned, see refit)
 }
 
 /* ---------- simple item view (no branches): the same grammar as the tree map, one lane ----------
@@ -960,11 +959,11 @@ export function metroLane(c: LaneOpts, now: number): Scene {
   nodes.forEach((n) => { n.x += dx; });
   paths.forEach((p) => p.pts.forEach((q) => { q[0] += dx; }));
   const xn = XN + dx;
-  let raw = `<line x1="${xn}" y1="${TOP - 40}" x2="${xn}" y2="${f(nodeY + 46)}" stroke="#2a303a" stroke-width="1" stroke-dasharray="2 4"/><text class="mx" x="${xn}" y="${TOP - 44}">now</text>`;
+  let raw = `<line x1="${xn}" y1="${TOP - 40}" x2="${xn}" y2="${f(nodeY + 46)}" style="stroke:var(--border-strong)" stroke-width="1" stroke-dasharray="2 4"/><text class="mx" x="${xn}" y="${TOP - 44}">now</text>`;
   ([["1m", 1], ["10m", 10], ["1h", 60], ["1d", 1440]] as [string, number][]).forEach(([l, m]) => {
     const x = warp(m) + dx; if (x < 20) return;
-    raw += `<line x1="${f(x)}" y1="${f(nodeY + 58)}" x2="${f(x)}" y2="${f(nodeY + 66)}" stroke="#3a414d"/><text class="mx ax" x="${f(x)}" y="${f(nodeY + 78)}">${l}</text>`;
+    raw += `<line x1="${f(x)}" y1="${f(nodeY + 58)}" x2="${f(x)}" y2="${f(nodeY + 66)}" style="stroke:var(--border-strong)"/><text class="mx ax" x="${f(x)}" y="${f(nodeY + 78)}">${l}</text>`;
   });
-  raw += `<line x1="${f(Math.max(20, warp(1440) + dx))}" y1="${f(nodeY + 66)}" x2="${xn}" y2="${f(nodeY + 66)}" stroke="#232933"/>`;
-  return { nodes, edges: [], paths, raw, bb: [0, 0, W, H2], minS: METRO_MINS, lvl: "metro", metro: true, warpX: (m: number) => warp(m) + dx }; // a long lane anchors on the right ("now" + what follows, see refit); the past is a pan to the left
+  raw += `<line x1="${f(Math.max(20, warp(1440) + dx))}" y1="${f(nodeY + 66)}" x2="${xn}" y2="${f(nodeY + 66)}" style="stroke:var(--border)"/>`;
+  return { nodes, edges: [], paths, raw, bb: [0, 0, W, H2], lvl: "metro", metro: true, warpX: (m: number) => warp(m) + dx }; // a long lane anchors on the right ("now" + what follows, see refit); the past is a pan to the left
 }

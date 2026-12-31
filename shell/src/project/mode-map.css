@@ -14,7 +14,7 @@
   padding: var(--space-4);
 }
 
-/* Only "as I wanted" is green and only "part-way" amber; every other figure keeps the ink. */
+/* Only "as I wanted" is green and only "part-way" orange; every other figure keeps the ink. */
 .ws-verdict-settled {
   color: var(--tone-active-fg);
 }
@@ -768,9 +768,9 @@
   color: var(--text-muted);
 }
 
-.ws-map .ws-map-notice[data-tone="pending"] {
-  border-color: var(--tone-pending-border);
-  background: var(--tone-pending-bg);
+.ws-map .ws-map-notice[data-tone="paused"] {
+  border-color: var(--tone-paused-border);
+  background: var(--tone-paused-bg);
 }
 
 .ws-map .ws-map-sub {

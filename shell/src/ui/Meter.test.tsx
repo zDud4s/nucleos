@@ -127,7 +127,7 @@ describe("Meter threshold", () => {
     expect(screen.getByRole("img", { name: "at work: 1 of 5, threshold 3" })).toBeDefined();
   });
 
-  it("takes the pending tone and says so once the value reaches the threshold", () => {
+  it("takes the warning tone and says so once the value reaches the threshold", () => {
     const { container } = render(<Meter label="at work" value={3} ceiling={5} tone="active" threshold={3} />);
 
     expect(container.querySelector(".ui-gauge-past-threshold")).not.toBeNull();

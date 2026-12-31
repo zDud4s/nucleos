@@ -84,8 +84,8 @@ export function inSequence(nodes: GraphNode[], edges: GraphEdge[]): GraphNode[] 
 /**
  * What a node is drawn as: one of five shapes, and never one of the seven tones.
  *
- * Never colour: every hue is a STATE in this system (violet is shadow mode, amber is the only tone
- * that asks something of you, blue is a stated fact), and a permanently amber gate would teach the
+ * Never colour: every hue is a STATE in this system (violet is shadow mode, cyan is the only tone
+ * that asks something of you, blue is a stated fact), and a permanently cyan gate would teach the
  * eye to ignore the colour meant to summon it. DESIGN.md: chroma reports state and nothing else.
  *
  * So the kind is carried by shape, face and an icon, on the neutral ladder: an agent is rounded, a

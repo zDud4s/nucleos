@@ -93,12 +93,14 @@ describe("RemoteDevices", () => {
     renderPanel();
     expect(await screen.findByText("No device paired")).toBeDefined();
 
+    // A new device starts at the least access; more is a choice the owner makes.
+    expect((screen.getByLabelText("Access level") as HTMLSelectElement).value).toBe("read-only");
     fireEvent.change(screen.getByLabelText("Device name"), { target: { value: "Phone" } });
     fireEvent.click(screen.getByRole("button", { name: "Create code" }));
 
     const field = await screen.findByLabelText("the pairing code for Phone");
     expect((field as HTMLInputElement).value).toBe("ABCDE-FGHJK");
-    expect(posted).toEqual([{ device_name: "Phone", access_level: "admin" }]);
+    expect(posted).toEqual([{ device_name: "Phone", access_level: "read-only" }]);
     expect(screen.getByText(/Valid 5 minutes/)).toBeDefined();
 
     // The listing shows the device, never the code.

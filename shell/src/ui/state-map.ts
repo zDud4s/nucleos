@@ -119,7 +119,7 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
   },
   /**
    * Whether a credential is in the store (`MachineSecret.present`: true, false, or null when the
-   * store could not be asked). A shell derivation, allowed by this docstring. `unknown` is amber
+   * store could not be asked). A shell derivation, allowed by this docstring. `unknown` is cyan
    * and not grey: unlike `unset`, which wants a credential pasted, it wants somebody to look at the
    * store.
    */
@@ -191,17 +191,17 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     // A round in which no item passed has nothing for a review to judge, so none runs. A fact, not a
     // failure: the red items already said so.
     job_review_skipped: { tone: "info", label: "job review skipped" },
-    // A review that never reached the API is run once more. Stated Blue and not amber: the verdict it
+    // A review that never reached the API is run once more. Stated Blue and not cyan: the verdict it
     // stands for is still to come, but it comes from the job, not from the reader — the same
     // argument `job_waiting` makes below. The sequence stays open (`lanes.ts`) until it lands.
     job_review_retried: { tone: "info", label: "job review retried" },
-    // Stated Blue, not Awaiting-You Amber. `job.rs::brakes` parks a job for exactly seven reasons —
+    // Stated Blue, not Awaiting-You Cyan. `job.rs::brakes` parks a job for exactly seven reasons —
     // `kill-switch`, `budget`, `quota`, `excluded`, `attention`, `slot` and `disk` (`park` writes the line) — and
     // none of them is a question put to the reader: an approval is `awaiting_approval`, a status
-    // and not a park. Amber on every parked job taught the Feed to summon somebody for a slot that
+    // and not a park. Cyan on every parked job taught the Feed to summon somebody for a slot that
     // frees itself. The verdict, where there is one, is the `wait_reason` badge beside it.
     job_waiting: { tone: "info", label: "job waiting" },
-    // Awaiting-You Amber: unlike a parked job, this line IS a question put to the reader — the
+    // Awaiting-You Cyan: unlike a parked job, this line IS a question put to the reader — the
     // distiller holds the job until the owner answers, dismisses or the wait runs out.
     capture_requested: { tone: "pending", label: "asked of you" },
     capture_digest: { tone: "pending", label: "questions for you" },
@@ -290,7 +290,7 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     worktree_gc_failed: { tone: "danger", label: "worktree cleanup failed" },
     // The resolver's own lines: `worktree_gate_failed` is never edited. `judge_needs_owner` waits
     // on a hand — the reader decides what the failed gate or the refused action needs — so it is
-    // Awaiting-You Amber; a correction started is a fact; a correction that did not finish is a
+    // Awaiting-You Cyan; a correction started is a fact; a correction that did not finish is a
     // failure of the automatic turn.
     judge_needs_owner: { tone: "pending", label: "the judge hands this to you" },
     judge_correction_started: { tone: "info", label: "correction started" },
@@ -406,7 +406,7 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
    */
   folder: { missing: { tone: "danger", label: "gone" }, unset: { tone: "off", label: "not named" } },
   /** Context-fit verdicts are shell derivations of the analytics read: under is a fault, over and split are costs, fit is fine. */
-  context_fit: { under: { tone: "danger", label: "Under" }, over: { tone: "pending", label: "Over" }, split: { tone: "paused", label: "Split" }, fit: { tone: "active", label: "Fit" } },
+  context_fit: { under: { tone: "danger", label: "Under" }, over: { tone: "paused", label: "Over" }, split: { tone: "paused", label: "Split" }, fit: { tone: "active", label: "Fit" } },
   /** The four kinds are facts, not a severity scale, so all four use Stated Blue. */
   knowledge: { prompt: { tone: "info", label: "instruction" }, memory: { tone: "info", label: "fact" }, skill: { tone: "info", label: "how-to" }, subagent: { tone: "info", label: "delegation" } },
   /**
@@ -476,11 +476,11 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
    * never stored, only derived from `gate_failed` and an attempt count, so the wire cannot say it.
    * `state-map-completeness.test.ts` holds this row to that function.
    *
-   * **`conflicted` is Held Ember — not Wrong Red, and not Awaiting-You Amber.** The daemon says
+   * **`conflicted` is Held Ember — not Wrong Red, and not Awaiting-You Cyan.** The daemon says
    * which in the variant's own doc (`core/src/execution/job.rs`, `ItemState::Conflicted`): "The item is put
    * down rather than failed: a conflict is a question about two pieces of work, not a verdict on
    * either", and it "Leaves for `Running` — the resolution node, in that same tree". Red would be
-   * the verdict the daemon declines to give. Amber would be a summons, and nobody is being waited
+   * the verdict the daemon declines to give. Cyan would be a summons, and nobody is being waited
    * on: `ItemState::claimable_as` answers `Some("conflicted")` and `batch_of` takes a claimable
    * item as work (the comment above `next_step`'s positional search: "`Conflicted` is found by
    * the same search, and it is work for the same reason: the item owes a run"), so the queue
@@ -538,7 +538,7 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
    * A shell derivation, allowed by this docstring: `active` is a row of `fleet_exclusions` and
    * `pending` is a `fleet-exclusion` proposal still in the queue (the Waiting queue's `ExclusionRequests`). A rule in force holds a job back, which is Held Ember's whole meaning —
    * not Deliberating Violet, which is shadow mode and nothing else. A question nobody has answered
-   * asks something of the reader, so it is amber.
+   * asks something of the reader, so it is cyan.
    */
   exclusion: {
     active: { tone: "paused", label: "rule in force" },
@@ -576,7 +576,7 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
    * It must not read as `slot` — nothing clears until somebody frees space. Paused rather than
    * pending — like budget, it waits on a hand.
    *
-   * `slot` is Stated Blue and not amber: the slot frees itself when the run holding it ends, so the
+   * `slot` is Stated Blue and not cyan: the slot frees itself when the run holding it ends, so the
    * wait asks nothing of the reader — it is a fact about the queue. Budget, exclusion and disk keep
    * Held Ember, because each is a rule or a ceiling somebody could lift.
    */
@@ -604,13 +604,13 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
    * thing a quota display must never do, since the same reading is what a
    * brake is later allowed to stop work on.
    *
-   * `warn` is Awaiting-You Amber and `exhausted` is red: the first asks the
-   * owner to decide what to spend the rest on, the second says the decision has
-   * been made for them.
+   * `warn` is the orange warning (`paused`) and `exhausted` is red: the first says
+   * the ceiling is near, the second that it has been reached. Neither is a
+   * question put to the owner, so neither takes the needs-you cyan.
    */
   quota: {
     ok: { tone: "info", label: "within the window" },
-    warn: { tone: "pending", label: "most of the window is gone" },
+    warn: { tone: "paused", label: "most of the window is gone" },
     exhausted: { tone: "danger", label: "the window is spent" },
     stale: { tone: "off", label: "this window has since reset" },
     unmeasured: { tone: "off", label: "no quota source to read" },
@@ -826,7 +826,7 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
    * The hands-free conversation's phase (`ConversationPhase`, `shell/src/lib/conversation.ts`).
    *
    * A shell derivation, allowed by this docstring: the núcleo never writes it, this shell's own
-   * state machine does. `hearing` is Awaiting-You Amber because it is somebody's turn being
+   * state machine does. `hearing` is Awaiting-You Cyan because it is somebody's turn being
    * recorded; `thinking` and `speaking` are the núcleo's turn and stay Stated Blue.
    */
   voice_conversation: {
@@ -899,7 +899,7 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
    * rather than Acting Green.
    */
   team_run: {
-    // Awaiting-You Amber asks something of the reader; a director planning a round asks nothing.
+    // Awaiting-You Cyan asks something of the reader; a director planning a round asks nothing.
     planning: { tone: "active", label: "planning" },
     working: { tone: "active", label: "working" },
     delivering: { tone: "active", label: "delivering" },
@@ -915,7 +915,7 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
    * `'pending'` (`:3398`), `'running'` (`:2890`), `'done'` (`:3253`) and `'failed'`
    * (`:2669, :2852, :3229, :3265, :3813, :3842`) and writes nothing else into
    * `team_items.state`. `state-map-completeness.test.ts` reads the Rust rather than trusting this line.
-   * Awaiting-You Amber asks something of the reader; unstarted work is queued, not a summons.
+   * Awaiting-You Cyan asks something of the reader; unstarted work is queued, not a summons.
    * `done` is a terminal fact, not work in flight, so it is Stated Blue.
    */
   team_item: {

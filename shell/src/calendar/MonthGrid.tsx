@@ -39,7 +39,8 @@ const MAX_CHIPS = 3;
  * `matchMedia` so a resized window re-renders; three where there is none (jsdom).
  */
 const CHIP_STEPS: readonly [query: string, cap: number][] = [
-  ["(max-height: 720px)", 1],
+  /* Two chips on today's cell, under its now line, need a 760px window. */
+  ["(max-height: 760px)", 1],
   ["(max-height: 900px)", 2],
 ];
 

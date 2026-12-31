@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { WaitingItem } from "../../data/waiting-items";
 import {
   countFor,
-  filterForQueue,
+  asFilter,
+  scopeForQueue,
   groupItems,
   groupMatchesProject,
   readCollapsed,
@@ -33,16 +34,19 @@ function item(id: string, over: Partial<WaitingItem> = {}): WaitingItem {
   };
 }
 
-describe("filterForQueue (§S2.2)", () => {
-  it("maps every queue key, including other", () => {
-    expect(filterForQueue(undefined)).toBe("all");
-    expect(filterForQueue("decisions")).toBe("decisions");
-    for (const q of ["approvals", "teamActions", "recruits", "git", "wheel"]) expect(filterForQueue(q)).toBe("approvals");
-    for (const q of ["merges", "exclusions", "other"]) expect(filterForQueue(q)).toBe("other");
+describe("scopeForQueue (§S2.2)", () => {
+  it("scopes each queue key to its own kind; other is a filter", () => {
+    expect(scopeForQueue(undefined)).toEqual({ filter: "all" });
+    expect(scopeForQueue("other")).toEqual({ filter: "other" });
+    for (const q of ["decisions", "approvals", "teamActions", "recruits", "git", "wheel", "merges", "exclusions"]) {
+      expect(scopeForQueue(q)).toEqual({ kind: q, filter: "all" });
+    }
   });
   it("rejects an unknown key, and inherited property names", () => {
-    expect(filterForQueue("nope")).toBeUndefined();
-    expect(filterForQueue("toString")).toBeUndefined();
+    expect(scopeForQueue("nope")).toBeUndefined();
+    expect(scopeForQueue("toString")).toBeUndefined();
+    expect(asFilter("approvals")).toBe("approvals");
+    expect(asFilter("auto")).toBeUndefined();
   });
 });
 

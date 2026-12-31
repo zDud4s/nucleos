@@ -281,6 +281,11 @@
 
 .chats-palette-waiting {
   margin-left: auto;
+  min-width: 1.25rem;
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-pill);
+  background: var(--tone-pending-bg);
+  text-align: center;
   color: var(--tone-pending-fg);
   font-family: var(--font-mono);
   font-size: var(--text-xs);
@@ -2464,15 +2469,15 @@
 }
 
 /* The permission mode decides whether a turn runs commands unasked, so when it is not the default
-   it is read at a glance: full text colour, and amber for the two that stop asking. The default
-   stays on the faint ground the other triggers share. */
+   it is read at a glance: full text colour, and the warning tone for the two that stop asking. The
+   default stays on the faint ground the other triggers share. */
 .chats-tool-mode[data-mode] {
   color: var(--text);
 }
 
 .chats-tool-mode[data-mode="bypass"],
 .chats-tool-mode[data-mode="dont_ask"] {
-  color: var(--tone-awaiting-fg);
+  color: var(--tone-paused-fg);
 }
 
 .chats-tool:hover:not(:disabled),
@@ -3984,8 +3989,8 @@
   background: transparent;
 }
 
-/* Amber is what DESIGN.md reserves for "waiting on you". The ring (a hollow, slightly larger dot)
-   is the second signal that is not a hue: the other states are solid. */
+/* The awaiting tone is what DESIGN.md reserves for "waiting on you". The ring (a hollow, slightly
+   larger dot) is the second signal that is not a hue: the other states are solid. */
 .chats-dot-needs_input {
   width: 0.625rem;
   height: 0.625rem;

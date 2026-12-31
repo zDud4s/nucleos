@@ -57,18 +57,18 @@ describe("devtime adapters", () => {
     expect(precisionText({ ...rule, precision: null, n_cases: 3 }, true)).toBe("few cases (3) · global, all projects");
   });
 
-  it("writes the quality strip in last-cycle words, amber when the last read is old or ingest is off", () => {
+  it("writes the quality strip in last-cycle words, orange when the last read is old or ingest is off", () => {
     const now = Date.parse("2026-10-17T12:00:00Z");
     const fresh = qualityLine({ ingest_enabled: true, last_cycle_at: "2026-10-17T11:58:00Z", unmapped_sessions_last_cycle: 3,
       skipped_daemon_sessions_last_cycle: 12, sessions: 148, dirty_sessions: 4, unruled_sessions: 0 }, now);
-    expect(fresh.amber).toBe(false);
+    expect(fresh.stale).toBe(false);
     expect(fresh.clauses).toEqual([
       "Last read 2 min ago",
       "3 sessions without a project in the last cycle",
       "12 daemon sessions skipped in the last cycle",
       "4 dirty",
     ]);
-    expect(qualityLine({ ...fresh.quality, last_cycle_at: "2026-10-17T11:50:00Z" }, now).amber).toBe(true);
-    expect(qualityLine({ ...fresh.quality, ingest_enabled: false }, now).amber).toBe(true);
+    expect(qualityLine({ ...fresh.quality, last_cycle_at: "2026-10-17T11:50:00Z" }, now).stale).toBe(true);
+    expect(qualityLine({ ...fresh.quality, ingest_enabled: false }, now).stale).toBe(true);
   });
 });

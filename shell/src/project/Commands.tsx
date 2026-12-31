@@ -342,7 +342,7 @@ const REFUSALS: Record<string, string> = {
  *
  * The verdict is a dot **and** a sentence in the title, never a colour alone: `failed` and
  * `errored` are two facts that send somebody to two different places, and a reader who cannot
- * distinguish red from amber would otherwise be told the tests broke when the measurement did.
+ * distinguish red from orange would otherwise be told the tests broke when the measurement did.
  */
 function GateButton({
   row,

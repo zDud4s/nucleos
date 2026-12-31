@@ -167,7 +167,7 @@ export function IdentitiesPanel({ channel, primary = false }: { channel: Channel
         {warnings.length > 0 && (
           <div className="identities-warnings">
             {warnings.map((w) => (
-              <Callout key={w} tone="pending">
+              <Callout key={w} tone="paused">
                 {w}
               </Callout>
             ))}

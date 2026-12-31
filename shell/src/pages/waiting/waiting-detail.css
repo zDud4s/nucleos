@@ -1,4 +1,4 @@
-/* The Waiting detail and its evidence. Every class is prefixed wp-. Amber (tone-pending) lives on .wp-impact only. */
+/* The Waiting detail and its evidence. Every class is prefixed wp-. The pending tone (tone-pending) lives on .wp-impact only. */
 /* The pane body already pads the page (waiting-list.css); the detail adds none of its own. */
 .wp-nb { white-space: nowrap; }
 .wp-muted { color: var(--text-muted); }
@@ -21,7 +21,8 @@
 .wp-title { display: block; font: 600 28px/1.18 var(--font-display); letter-spacing: -0.02em; margin: 0 0 12px; text-wrap: balance; }
 .wp-title .wp-code { font-size: 0.82em; }
 .wp-cause { margin: 0 0 16px; max-width: 64ch; font: var(--text-md)/1.5 var(--font-body); color: var(--text); }
-/* Amber lives here and nowhere else. */
+/* The pending tone lives here and nowhere else. The hourglass and the sentence say it without colour;
+   a boxed, never underlined line is neither a link nor a selected row. */
 .wp-impact { display: flex; align-items: center; gap: 8px; align-self: flex-start; margin: 0 0 24px; padding: 6px 12px; border-radius: 8px; background: var(--tone-pending-bg); border: 1px solid var(--tone-pending-border); font: var(--text-base)/1.45 var(--font-body); color: var(--text); }
 .wp-impact svg { flex: none; color: var(--tone-pending-fg); }
 

@@ -452,8 +452,9 @@
 }
 
 /* Glued to the right edge and running the page's full height, like the Chats list. */
+/* 26rem where there is room; under a narrow row it gives way so the browser keeps the larger half. */
 .web-side {
-  flex: 0 0 26rem;
+  flex: 0 0 min(26rem, 42%);
   min-width: 0;
   overflow-y: auto;
   padding: var(--space-3);

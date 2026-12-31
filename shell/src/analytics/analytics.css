@@ -550,7 +550,7 @@
   color: var(--text-muted);
 }
 
-.an-dt-quality-amber {
+.an-dt-quality-stale {
   color: var(--tone-paused-fg);
 }
 

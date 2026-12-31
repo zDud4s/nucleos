@@ -418,3 +418,20 @@ describe("NowLine", () => {
     expect(container.firstChild).toBeNull();
   });
 });
+
+/** At 1024 wide a cell is short and narrow: the chips it draws must fit whole. */
+describe("a short window", () => {
+  it("keeps one chip at 760px of height, where two would be cut", () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(max-height: 760px)" || query === "(max-height: 900px)",
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    try {
+      august([occurrence(), occurrence({ event_id: 2, title: "Retro" })]);
+      expect(within(cellFor(aug(20))).getByText("+1 more")).toBeDefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});

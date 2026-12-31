@@ -256,7 +256,7 @@ export function StampsPanel({
  */
 function GitSilent() {
   return (
-    <p className="ws-map-notice" data-tone="pending">
+    <p className="ws-map-notice" data-tone="paused">
       Git would not answer when this map was read, so no stamp below could be checked. Read it
       again in a moment.
     </p>
@@ -416,7 +416,7 @@ function PartWay({
   const { shown, hidden } = capped(rows);
 
   return (
-    <Titled about="About this pile" title="Part-way, and you know it" count={total} tip={`${total} ${pluralWord(total, "decision", "decisions")} you stamped with a note. The note is on the row and never on a hover. §5.2 makes it the whole of amber. This verdict does not expire when the code moves; it expires by time, because what rots is the note.`}
+    <Titled about="About this pile" title="Part-way, and you know it" count={total} tip={`${total} ${pluralWord(total, "decision", "decisions")} you stamped with a note. The note is on the row and never on a hover. §5.2 makes the note the whole of this verdict. This verdict does not expire when the code moves; it expires by time, because what rots is the note.`}
       >
       <ul aria-label="Stamps you gave with a note" className="ws-list">
         {shown.map(({ row, standing }) => (

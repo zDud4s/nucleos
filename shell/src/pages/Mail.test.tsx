@@ -419,4 +419,16 @@ describe("Mail search field", () => {
     expect(rule).not.toBeNull();
     expect(rule?.[1]).toMatch(/min-height:\s*var\(--hit-min\)/);
   });
+
+  it("a narrow list keeps the sender and drops only the summary", () => {
+    const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "mail.css"), "utf8");
+    const narrow = /@container mail-list \(max-width: 44rem\)\s*\{([\s\S]*?\n)\}/.exec(css)?.[1];
+    expect(narrow).toContain(".mail-row-summary");
+    expect(narrow).not.toContain(".mail-row-from");
+  });
+
+  it("the sender's standing word never breaks in the middle", () => {
+    const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "mail.css"), "utf8");
+    expect(/\n\.mail-detail-standing\s*\{([^}]*)\}/.exec(css)?.[1]).toContain("white-space: nowrap");
+  });
 });

@@ -1249,6 +1249,25 @@ describe("Autopilot - the ledger line names what it counts", () => {
     expect(ledger).toContain(", 2 projects' queues full");
     expect(ledger).not.toContain("project queue full");
   });
+
+  it("a card names its queue and its unjudged work apart", async () => {
+    const world = cockpitWorld({
+      projects: [project({ project_id: "alpha", mode: "active", open_review_items: 2, wip_limit: 2, pending: 0 })],
+    });
+    daemon.apiFetch.mockImplementation(cockpitFetch(world));
+
+    await renderCockpit();
+
+    // One project is no listbox to choose from, so wait for the card itself.
+    await waitFor(() => expect(document.querySelector(".ap-fan-card")).not.toBeNull());
+    const card = document.querySelector<HTMLElement>(".ap-fan-card");
+    expect(card?.querySelector(".ap-fan-visor-label")?.textContent).toBe("Queue");
+    expect(card?.querySelector(".ap-fan-figure")?.textContent).toBe("2/2");
+    expect([...(card?.querySelectorAll("dt") ?? [])].map((term) => term.textContent)).toEqual([
+      "Ready",
+      "to judge",
+    ]);
+  });
 });
 
 /* ---------------------------------------------------------- the ask form -- */

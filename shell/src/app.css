@@ -32,6 +32,10 @@
 }
 
 .app-main {
+  /* The containing block for what is absolute inside the page (`.sr-only` above
+     all): without it those escaped this scroller and gave the window a second
+     scrollbar. */
+  position: relative;
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
@@ -724,8 +728,8 @@
   background: var(--tone-info-fg);
 }
 
-.quota-notch-bar-pending {
-  background: var(--tone-pending-fg);
+.quota-notch-bar-paused {
+  background: var(--tone-paused-fg);
 }
 
 .quota-notch-bar-danger {
@@ -1839,23 +1843,40 @@
 }
 
 /* The dot and the count leave the flow for the corner, so the mark alone is
-   what gets centred. */
-/* Beside its own mark, not in the half's far corner: centred in a half-row, a
-   corner mark landed forty pixels from the icon it belonged to. */
-.nav-footer-pair .nav-dot,
-.nav-footer-pair .app-notify-count {
+   what gets centred. The dot sits beside its own mark: in the tile's far corner
+   it read as belonging to no icon. */
+.nav-footer-pair .nav-dot {
   position: absolute;
   top: var(--space-1);
-  right: auto;
   left: calc(50% + 0.375rem);
 }
 
-/* Stacked at icon width, the mark is back on the left axis, so its corner is
-   the row's own again. */
-.nav-collapsed .nav-footer-pair .nav-dot,
-.nav-collapsed .nav-footer-pair .app-notify-count {
+/* The count is pinned to the tile's top-right corner and grows leftwards, so it
+   cannot leave the tile; it is capped at "99+" and small enough to clear the
+   mark centred under it. */
+.nav-footer-pair .app-notify-count {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  min-width: 0.875rem;
+  padding: 0 2px;
+  font-size: 0.625rem;
+  line-height: 0.875rem;
+}
+
+/* Stacked at icon width, the mark is back on the left axis, so the dot goes to
+   the row's own corner. The count is already there (as a mark, below). */
+.nav-collapsed .nav-footer-pair .nav-dot {
   left: auto;
   right: var(--space-1);
+}
+
+/* The collapsed count is a 6px mark: undo the pinned pill's box. */
+.nav-collapsed .nav-footer-pair .app-notify-count {
+  top: var(--space-1);
+  right: var(--space-1);
+  min-width: 0;
+  padding: 0;
 }
 
 .nav-footer-pair > .app-notify {

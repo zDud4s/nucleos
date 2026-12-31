@@ -6,9 +6,10 @@
  * The rule that keeps this honest: no class appears in a component that is not defined below, and
  * none is defined that no component uses (`scripts/css-contract.mjs` checks both ways).
  *
- * Tones: green is "really acting" (busy), amber is the one tone that asks for you (idle), off grey
- * is lost, info blue is a tool call, danger is an error. Selected is neutral (`--text`), never the
- * cyan accent, which is reserved for links.
+ * Tones: green is "really acting" (busy), pending is the one tone that asks for you (idle, and the
+ * state is also written out), paused orange is a shaky connection, off grey is lost, info blue is a
+ * tool call, danger is an error. Selected is neutral (`--text`), never `--accent`, which is reserved
+ * for links.
  *
  * Imported from `OperationAgents.tsx` and `OperationNodeDrawer.tsx`.
  */
@@ -64,7 +65,7 @@
 
 .fleet-conn-connecting,
 .fleet-conn-reconnecting {
-  color: var(--tone-pending-fg);
+  color: var(--tone-paused-fg);
 }
 
 /* ------------------------------------------------------------------ node -- */
@@ -171,7 +172,7 @@
 
 .fleet-ln-status {
   font-style: italic;
-  color: var(--tone-pending-fg);
+  color: var(--text-muted);
 }
 
 .fleet-ln-final {

@@ -118,8 +118,8 @@ function ago(ms: number): string {
   return hours < 48 ? `${hours} h ago` : `${Math.round(hours / 24)} days ago`;
 }
 
-/** The strip's clauses; zero counts are left out. Amber past five cycles or with ingest off. */
-export function qualityLine(quality: DevtimeQuality, now: number): { clauses: string[]; amber: boolean; quality: DevtimeQuality } {
+/** The strip's clauses; zero counts are left out. Orange past five cycles or with ingest off. */
+export function qualityLine(quality: DevtimeQuality, now: number): { clauses: string[]; stale: boolean; quality: DevtimeQuality } {
   const read = quality.last_cycle_at === null ? null : Date.parse(quality.last_cycle_at);
   const clauses = [
     read === null ? "Never read" : `Last read ${ago(now - read)}`,
@@ -130,6 +130,6 @@ export function qualityLine(quality: DevtimeQuality, now: number): { clauses: st
     quality.dirty_sessions > 0 ? `${quality.dirty_sessions} dirty` : "",
     quality.unruled_sessions > 0 ? `${quality.unruled_sessions} not yet classified` : "",
   ].filter((clause) => clause !== "");
-  const amber = !quality.ingest_enabled || read === null || now - read > STALE_AFTER_MS;
-  return { clauses, amber, quality };
+  const stale = !quality.ingest_enabled || read === null || now - read > STALE_AFTER_MS;
+  return { clauses, stale, quality };
 }

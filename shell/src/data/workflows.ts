@@ -327,7 +327,7 @@ export function useForgetWorkflow() {
  * The tone a standing is drawn in.
  *
  * Three tones for four standings, and the pairing is the argument. `drifted` and `missing` share
- * Awaiting You Amber because both are *the thing you pinned is not the thing you have*, and both
+ * Awaiting You Cyan because both are *the thing you pinned is not the thing you have*, and both
  * wait on a decision only the owner can make — follow the library again or eject, fetch the bundle
  * or stop using it. That is the one tone that asks something of you, which is exactly what they do.
  *

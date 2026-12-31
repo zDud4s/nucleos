@@ -201,9 +201,9 @@ describe("the roster", () => {
     expect(within(card("moved")).getByText("C:/Projects/moved is not on this disk")).toBeTruthy();
     expect(within(card("moved")).getByText("Open")).toBeTruthy();
 
-    // For a project that is meant to be running, a folder nobody named is unfinished: amber.
+    // For a project that is meant to be running, a folder nobody named is unfinished: orange.
     const unset = within(card("empty")).getByText("no folder named");
-    expect(unset.className).toContain("pending");
+    expect(unset.className).toContain("paused");
   });
 
   /** A folder that is fine is the path under the name; a gate that passed is a quiet word. */

@@ -62,6 +62,11 @@ pub(crate) fn stamp(moment: DateTime<Utc>) -> String {
     moment.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
+/// The `[since, until)` stamps of `window`, `until` cut at `now`.
+pub(crate) fn window_stamps(window: Window, now: DateTime<Utc>) -> (String, String) {
+    (stamp(window.start()), stamp(now.min(window.end())))
+}
+
 fn ratio(numerator: i64, denominator: i64) -> Option<f64> {
     (denominator != 0).then(|| numerator as f64 / denominator as f64)
 }

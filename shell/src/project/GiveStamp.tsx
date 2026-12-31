@@ -113,7 +113,7 @@ function Refused({ error }: { error: unknown }) {
     );
   }
   if (error.status === 400) {
-    return <ErrorNote>An amber needs a note, and this one arrived empty.</ErrorNote>;
+    return <ErrorNote>A part-way stamp needs a note, and this one arrived empty.</ErrorNote>;
   }
   return <ErrorNote>{error.detail}</ErrorNote>;
 }

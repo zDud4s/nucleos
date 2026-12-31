@@ -377,7 +377,7 @@ function HealthReadoutPanel({
         <HealthError error={health.error} />
       )}
       {health.data !== undefined && isAggregateTimeout(health.data) && (
-        <Notice tone="pending" role="status">
+        <Notice tone="paused" role="status">
           The readout timed out.
           <Tip
             name="About the timeout"
@@ -1675,7 +1675,7 @@ function TokensPanel() {
       </form>
       {adminAsked && (
         <div className="st-card-note">
-        <Notice tone="pending" role="status">
+        <Notice tone="paused" role="status">
           An admin token can do everything this machine can, including the budget and the kill
           switch. Press the button again to mint it, or pick another level.
         </Notice>

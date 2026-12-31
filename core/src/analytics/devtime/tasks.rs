@@ -16,9 +16,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::SqlitePool;
+
+use crate::analytics::Window;
+use crate::analytics::devtime::window_stamps;
 
 /// Markers that open a task by themselves.
 pub const HARD_MARKERS: [&str; 5] = ["clear", "commit", "land", "chat_start", "task_named"];
@@ -343,6 +346,133 @@ pub fn task_metrics(tasks: &[Task], spans: &[SpanFact]) -> Vec<TaskMetrics> {
         }
     }
     out
+}
+
+/* ------------------------------------------------------------ listing -- */
+
+/// The most tasks one listing returns, the newest ones.
+pub const LIST_CAP: usize = 200;
+
+/// One span of a task, on any lane.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TaskSpan {
+    pub lane: String,
+    pub kind: String,
+    pub started_ms: i64,
+    pub ended_ms: i64,
+    pub waste: Option<String>,
+    pub confidence: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ListedTask {
+    #[serde(flatten)]
+    pub task: Task,
+    pub metrics: TaskMetrics,
+    pub spans: Vec<TaskSpan>,
+}
+
+/// The body of `GET /analytics/devtime/tasks`.
+#[derive(Debug, Default, Serialize)]
+pub struct TaskList {
+    /// Newest first.
+    pub tasks: Vec<ListedTask>,
+    /// Over the sessions read for this listing.
+    pub precision: InferencePrecision,
+}
+
+/// Every lane's spans of a session, split among its tasks as [`task_metrics`] splits them.
+async fn task_spans(
+    pool: &SqlitePool,
+    session_id: &str,
+    tasks: &[Task],
+) -> sqlx::Result<Vec<Vec<TaskSpan>>> {
+    let rows: Vec<(String, String, String, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT lane, kind, started_at, ended_at, waste, confidence FROM devtime_spans
+         WHERE session_id = ? ORDER BY started_at, id",
+    )
+    .bind(session_id)
+    .fetch_all(pool)
+    .await?;
+    let mut out = vec![Vec::new(); tasks.len()];
+    for (lane, kind, started, ended, waste, confidence) in rows {
+        let (Some(started_ms), Some(ended_ms)) = (ms_of(&started), ms_of(&ended)) else {
+            continue;
+        };
+        let Some(index) = tasks.iter().rposition(|t| t.started_ms <= started_ms) else {
+            continue;
+        };
+        out[index].push(TaskSpan {
+            lane,
+            kind,
+            started_ms,
+            ended_ms,
+            waste,
+            confidence,
+        });
+    }
+    Ok(out)
+}
+
+/// The tasks that started in the window, of every project or of one.
+pub async fn window_tasks(
+    pool: &SqlitePool,
+    project: Option<&str>,
+    window: Window,
+    now: DateTime<Utc>,
+) -> sqlx::Result<TaskList> {
+    let (since, until) = window_stamps(window, now);
+    let sessions: Vec<String> = sqlx::query_scalar(
+        "SELECT t.session_id FROM devtime_turns t
+         JOIN devtime_sessions s ON s.session_id = t.session_id
+         WHERE t.started_at >= ?1 AND t.started_at < ?2 AND (?3 IS NULL OR s.project_id = ?3)
+         GROUP BY t.session_id ORDER BY MAX(t.started_at) DESC, t.session_id",
+    )
+    .bind(&since)
+    .bind(&until)
+    .bind(project)
+    .fetch_all(pool)
+    .await?;
+    let (Some(since_ms), Some(until_ms)) = (ms_of(&since), ms_of(&until)) else {
+        return Ok(TaskList::default());
+    };
+    let cfg = SoftConfig::default();
+    let mut out = TaskList::default();
+    for session_id in sessions {
+        if out.tasks.len() >= LIST_CAP {
+            break;
+        }
+        let (tasks, metrics, precision) = session_tasks(pool, &session_id, &cfg).await?;
+        out.precision.add(&precision);
+        let spans = task_spans(pool, &session_id, &tasks).await?;
+        out.tasks.extend(
+            tasks
+                .into_iter()
+                .zip(metrics)
+                .zip(spans)
+                .filter(|((task, _), _)| (since_ms..until_ms).contains(&task.started_ms))
+                .map(|((task, metrics), spans)| ListedTask {
+                    task,
+                    metrics,
+                    spans,
+                }),
+        );
+    }
+    out.tasks
+        .sort_by_key(|listed| std::cmp::Reverse(listed.task.started_ms));
+    out.tasks.truncate(LIST_CAP);
+    Ok(out)
+}
+
+/// Whether the session has a turn at `turn_seq`, what a correction is attached to.
+pub async fn turn_exists(pool: &SqlitePool, session_id: &str, turn_seq: i64) -> sqlx::Result<bool> {
+    let found: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM devtime_turns WHERE session_id = ? AND seq = ?")
+            .bind(session_id)
+            .bind(turn_seq)
+            .fetch_optional(pool)
+            .await?;
+    Ok(found.is_some())
 }
 
 /* ------------------------------------------------------------ storage -- */

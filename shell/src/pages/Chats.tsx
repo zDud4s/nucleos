@@ -148,6 +148,7 @@ import { attachmentFrom, isPicture } from "../lib/picture";
 import { PlusMenu } from "../chats/PlusMenu";
 import { Slider } from "../ui/Slider";
 import { ProviderMark } from "../ui/ProviderMark";
+import { useWidth } from "../ui/useWidth";
 import { displayName } from "../lib/modelName";
 import { diffFiles, type DiffFile, type FileChange } from "../lib/diff";
 import { Diff } from "../ui/Diff";
@@ -202,6 +203,14 @@ registerPrefetcher("/chats", (qc) =>
   }),
 );
 
+/** The `@container chats` fold in `chats.css`, in rem. */
+const RAIL_FOLD_REM = 54;
+
+function railFoldWidth(): number {
+  const rootPx = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
+  return RAIL_FOLD_REM * (rootPx > 0 ? rootPx : 16);
+}
+
 /**
  * Chats — one master-detail page serving `/chats` and `/chats/$chatId`.
  *
@@ -230,13 +239,14 @@ export function Chats() {
    * The list is a panel you open. Open by default so a first visit finds a conversation without
    * knowing a shortcut; closed, the transcript gets the whole width.
    */
-  // Shut when the window is narrow enough for the list to fold into a drawer (`chats.css`), or it
-  // would open covering the conversation. The 960px threshold is the app's own breakpoint.
-  const [railOpen, setRailOpen] = useState(
-    () => typeof window === "undefined" || window.innerWidth >= 960,
-  );
-  // On a phone the list covers the whole conversation, so picking from it has to shut it.
+  // Shut on a phone, and while the page is narrow enough for the list to fold into a drawer
+  // (`chats.css`), or it would open covering the conversation. The width is measured on the same box
+  // the container query measures; a click of the switch wins over both.
   const phone = useIsPhone();
+  const { ref: appRef, width: appWidth } = useWidth<HTMLDivElement>(Number.POSITIVE_INFINITY);
+  const [railChoice, setRailOpen] = useState<boolean | null>(null);
+  const railOpen = railChoice ?? (!phone && appWidth > railFoldWidth());
+  // On a phone the list covers the whole conversation, so picking from it has to shut it.
   const shutRailOnPhone = () => {
     if (phone) setRailOpen(false);
   };
@@ -388,7 +398,7 @@ export function Chats() {
   return (
     /* The class that turns this route from a document into an application: see `.chats-app`, which
        stops the shell scrolling the whole page and hands the height to the two columns below. */
-    <div className="chats-app">
+    <div className="chats-app" ref={appRef}>
       {/* No header band. The page's top row is the tabs bar, and the conversation's own controls
           ride in it — so the heading the outline needs is said to a screen reader only. The
           subject is the conversation on screen when there is one, and "Chats" when there is not. */}

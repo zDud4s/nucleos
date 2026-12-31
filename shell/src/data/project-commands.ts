@@ -140,7 +140,7 @@ export function useForgetProjectCommand() {
 /**
  * The tone a verdict is drawn in, or `null` for a command nobody has run.
  *
- * `errored` gets `paused` — the amber the gate reading uses for "could not run" — rather than the
+ * `errored` gets `paused` — the orange the gate reading uses for "could not run" — rather than the
  * red `failed` gets, because those two facts send somebody to different places.
  */
 export function outcomeTone(last: LastRun | null): string | null {

@@ -102,17 +102,23 @@
   border-bottom: 0;
 }
 
-/* Half a panel is enough for the word and the three buttons on one line. */
+/* The word and the three buttons sit on one line; where they cannot, the buttons move down as one
+   group. */
 .mail-kv-pairs .mail-detail-sender {
-  flex-wrap: nowrap;
-  gap: var(--space-3);
+  gap: var(--space-2) var(--space-3);
 }
 
 .mail-kv-pairs .mail-detail-standing {
   min-width: 0;
 }
 
-@media (max-width: 60rem) {
+/* The pairs need the panel's width, not the window's: under this a value track cannot hold the
+   sender's word and buttons. */
+.mail-detail-facts {
+  container: mail-facts / inline-size;
+}
+
+@container mail-facts (max-width: 52rem) {
   .mail-kv-pairs {
     grid-template-columns: 6rem minmax(0, 1fr);
   }
@@ -314,13 +320,12 @@
   color: var(--text-faint);
 }
 
-/* A narrow list gives up its summary before it gives up a second line. */
+/* A narrow list gives up its summary, never who sent it. */
 @container mail-list (max-width: 44rem) {
   .mail-row-head {
-    grid-template-columns: 5.5rem minmax(0, 1fr) auto;
+    grid-template-columns: 5.5rem minmax(0, 9rem) minmax(0, 1fr) auto;
   }
 
-  .mail-row-from,
   .mail-row-summary {
     display: none;
   }
@@ -359,6 +364,7 @@
 
 .mail-detail-standing {
   min-width: 9rem;
+  white-space: nowrap;
 }
 
 .mail-detail-verdict-actions {
@@ -515,9 +521,10 @@
     overflow-wrap: anywhere;
   }
 
-  /* Class and time on the first line, the subject under them: ~190px to a subject was too few. */
+  /* Class, sender and time on the first line, the subject under them: ~190px to a subject was too
+     few. */
   .mail-row-head {
-    grid-template-columns: 5.5rem minmax(0, 1fr);
+    grid-template-columns: 5.5rem minmax(0, 1fr) auto;
     row-gap: var(--space-1);
   }
 

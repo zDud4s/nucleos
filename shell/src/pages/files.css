@@ -674,7 +674,7 @@
   outline: none;
 }
 
-/* The pending tone is the edge alone: filled amber across the page's width, a
+/* The pending tone is the edge alone: filled with that tone across the page's width, a
    routine question about a name read as something gone wrong. The words are the
    text colour, which the tone's foreground only reads well on its own fill. */
 .fi-ask p {

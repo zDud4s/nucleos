@@ -25712,6 +25712,121 @@ mod tests {
         }
     }
 
+    /// The turn that opens `s1`'s only task. It starts before the seeded span: each statement reads
+    /// its own `now`, and a span older than every task belongs to none.
+    async fn seed_devtime_turn(state: &AppState) {
+        sqlx::query(
+            "INSERT INTO devtime_turns (session_id, seq, started_at, ended_at, interrupted,
+                 parser_version)
+             VALUES ('s1', 0,
+                 strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-95 minutes'),
+                 strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-80 minutes'), 0, 1)",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn analytics_devtime_metrics_and_tasks_answer_globally_and_per_project() {
+        let (state, db) = file_test_state().await;
+        seed_devtime(&state).await;
+        seed_devtime_turn(&state).await;
+        let token = store_api_token_at_level(&state, "reader", ApiTokenLevel::ReadOnly).await;
+
+        for base in ["/analytics", "/projects/alpha/analytics"] {
+            let metrics = get_json(&state, &format!("{base}/devtime/metrics")).await;
+            assert_eq!(metrics["time"]["aggregate"]["active_ms"], 600_000, "{base}");
+            assert_eq!(metrics["time"]["projects"][0]["project_id"], "alpha");
+            assert!(metrics["time"]["weeks"][0]["week"].is_string());
+            assert!(metrics["first_pass"].is_array());
+
+            let tasks = get_json(&state, &format!("{base}/devtime/tasks")).await;
+            assert_eq!(tasks["tasks"][0]["session_id"], "s1", "{base}");
+            assert_eq!(tasks["tasks"][0]["opened"], "start");
+            assert_eq!(tasks["tasks"][0]["metrics"]["spans"], 1);
+            assert_eq!(tasks["tasks"][0]["spans"][0]["lane"], "main");
+            assert_eq!(tasks["precision"]["proposed"], 0);
+
+            for leaf in ["metrics", "tasks"] {
+                let uri = format!("{base}/devtime/{leaf}");
+                let response = api_token_request(state.clone(), "GET", &uri, &token, None).await;
+                assert_eq!(response.status(), StatusCode::OK, "{uri}");
+                assert_eq!(
+                    get_status(&state, &format!("{uri}?days=8")).await,
+                    StatusCode::BAD_REQUEST,
+                    "{uri}"
+                );
+            }
+        }
+        for leaf in ["metrics", "tasks"] {
+            let uri = format!("/projects/nope/analytics/devtime/{leaf}");
+            assert_eq!(
+                get_status(&state, &uri).await,
+                StatusCode::NOT_FOUND,
+                "{uri}"
+            );
+        }
+        for method in ["PUT", "DELETE"] {
+            let response = api_token_request(
+                state.clone(),
+                method,
+                "/analytics/devtime/tasks/s1/overrides",
+                &token,
+                Some(serde_json::json!({"turn_seq": 0, "kind": "split", "name": null})),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method}");
+        }
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn analytics_devtime_task_overrides_are_written_removed_and_refused() {
+        let state = test_state().await;
+        seed_devtime(&state).await;
+        seed_devtime_turn(&state).await;
+        let uri = "/analytics/devtime/tasks/s1/overrides";
+        let call = |method: &'static str, body: serde_json::Value| {
+            api_token_request(state.clone(), method, uri, "test-token", Some(body))
+        };
+
+        let rename = serde_json::json!({"turn_seq": 0, "kind": "rename", "name": "fix login"});
+        assert_eq!(call("PUT", rename.clone()).await.status(), StatusCode::OK);
+        let tasks = get_json(&state, "/analytics/devtime/tasks").await;
+        assert_eq!(tasks["tasks"][0]["name"], "fix login");
+
+        assert_eq!(call("DELETE", rename).await.status(), StatusCode::OK);
+        let tasks = get_json(&state, "/analytics/devtime/tasks").await;
+        assert!(tasks["tasks"][0]["name"].is_null());
+
+        for (method, body, status) in [
+            (
+                "PUT",
+                serde_json::json!({"turn_seq": 0, "kind": "nope", "name": null}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "DELETE",
+                serde_json::json!({"turn_seq": 0, "kind": "nope", "name": null}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "PUT",
+                serde_json::json!({"turn_seq": 0, "kind": "rename", "name": null}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "PUT",
+                serde_json::json!({"turn_seq": 9, "kind": "split", "name": null}),
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            let response = call(method, body.clone()).await;
+            assert_eq!(response.status(), status, "{method} {body}");
+        }
+    }
+
     /// One finding of the first registered rule, an hour ago, in `alpha`'s session `s1`.
     async fn seed_finding(state: &AppState, key: &str) {
         sqlx::query(

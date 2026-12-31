@@ -122,8 +122,8 @@ export const NAV: NavGroup[] = [
     items: [
       /*
         No badge, decided 2026-09-22. It counted untriaged mail in the Awaiting You tone, and
-        untriaged is the daemon's backlog rather than anything asked of the reader — amber that
-        means "the machine has not got there yet" teaches a person to ignore amber everywhere
+        untriaged is the daemon's backlog rather than anything asked of the reader — a cyan that
+        means "the machine has not got there yet" teaches a person to ignore cyan everywhere
         else. What genuinely asks for the reader arrives where it can be cleared: an urgent
         message raises `email_urgent` on the feed and in Notifications, and triage falling behind
         raises `email_triage_stalled`. A queue row has no "answered" state, so any count taken

@@ -3,17 +3,20 @@
 
 export type Tone = "active" | "good" | "done" | "off" | "pending" | "paused" | "danger" | "shadow" | "info";
 
-/** Colour of a tone, one channel per meaning (prototype `TONECOL`). */
+/**
+ * Colour of a tone, one channel per meaning (prototype `TONECOL`), as theme tokens. A `var()` only
+ * resolves in CSS, so SVG takes these through `style=`, never through a presentation attribute.
+ */
 export const TONECOL: Readonly<Record<Tone, string>> = {
-  active: "#46dfae",
-  good: "#46dfae",
-  done: "#5b6473",
-  off: "#5b6473",
-  pending: "#f7c04a",
-  paused: "#f09168",
-  danger: "#fa6a70",
-  shadow: "#a99bd8",
-  info: "#66b5f0",
+  active: "var(--tone-active-fg)",
+  good: "var(--tone-active-fg)",
+  done: "var(--text-faint)",
+  off: "var(--text-faint)",
+  pending: "var(--tone-pending-fg)",
+  paused: "var(--tone-paused-fg)",
+  danger: "var(--tone-danger-fg)",
+  shadow: "var(--tone-shadow-fg)",
+  info: "var(--tone-info-fg)",
 };
 
 /** The outer arc: `{v, steps}` = phases (ticks), `{v}` = a continuous track; `deplete` = a deadline running out. */
@@ -108,7 +111,6 @@ export interface Scene {
   raw?: string;
   lvl?: string;
   metro?: boolean;
-  minS?: number;
   focusX?: number;
   focusPad?: number;
   /** Inverse of a metro scene's time warp, for the "older" hint. */

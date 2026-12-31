@@ -786,7 +786,9 @@ describe("Council - the route and the list", () => {
 
     fireEvent.click(await screen.findByRole("link", { name: /should we ship the frontend rewrite\?/ }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/council/c-1"));
-    expect(await screen.findByRole("heading", { level: 1, name: "Council" })).toBeDefined();
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "should we ship the frontend rewrite?" }),
+    ).toBeDefined();
   });
 });
 
@@ -1218,10 +1220,21 @@ describe("Council - the lectern", () => {
 
     await renderCouncil("/council/c-1");
 
-    await screen.findByRole("heading", { level: 1, name: "Council" });
-    await screen.findAllByText(/should we ship the frontend rewrite\?/);
+    await screen.findByRole("heading", { level: 1, name: "should we ship the frontend rewrite?" });
     expect(screen.queryByLabelText("Question")).toBeNull();
     expect(screen.queryByRole("button", { name: "Convene" })).toBeNull();
+  });
+
+  it("titles an open council with its whole question, however long", async () => {
+    const question = `should we ship the frontend rewrite?\n${"and rehearse the migration first ".repeat(20)}end`;
+    const views: Record<string, CouncilView> = { "c-1": councilView({ id: "c-1", question }) };
+    daemon.apiFetch.mockImplementation(councilFetch([councilSummary({ question })], views));
+
+    await renderCouncil("/council/c-1");
+
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(question),
+    );
   });
 
   it("names chairs from 1", async () => {

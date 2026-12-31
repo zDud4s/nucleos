@@ -564,7 +564,7 @@ function Gap() {
  * words when it is not.
  *
  * The tone follows who is asking. For a project meant to be running, a folder that is gone is a
- * fault (red) and one nobody named is unfinished (amber). For a switched-off project neither is a
+ * fault (red) and one nobody named is unfinished (orange). For a switched-off project neither is a
  * fault, so both are said in the grey of switched off.
  */
 function FolderLine({ project }: { project: ProjectSummary }) {
@@ -585,7 +585,7 @@ function FolderLine({ project }: { project: ProjectSummary }) {
     );
   }
   return (
-    <span className={`block text-xs font-medium ${off ? "text-tone-off-fg" : "text-tone-pending-fg"}`}>
+    <span className={`block text-xs font-medium ${off ? "text-tone-off-fg" : "text-tone-paused-fg"}`}>
       no folder named
     </span>
   );

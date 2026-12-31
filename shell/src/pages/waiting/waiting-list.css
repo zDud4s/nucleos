@@ -60,14 +60,15 @@
 .wp-empty { padding: 64px 24px; text-align: center; color: var(--text-muted); font: 500 16px var(--font-display); }
 
 /* Detail slot: the next branch mounts Detail and the action bar inside it. */
-.wp-pane { overflow: hidden; position: relative; display: flex; flex-direction: column; min-width: 0; outline: none; }
+.wp-pane { container: wp-pane / inline-size; overflow: hidden; position: relative; display: flex; flex-direction: column; min-width: 0; outline: none; }
 .wp-pane:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .wp-pane-body { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; scrollbar-gutter: stable; padding: 40px; }
 
 @media (max-width: 1200px) {
   .wp-inbox { grid-template-columns: minmax(280px, 320px) minmax(0, 1fr); }
 }
-@media (max-width: 1050px) {
+/* By the pane's own width, so a wide sidebar narrows it the same as a narrow window. */
+@container wp-pane (max-width: 640px) {
   .wp-pane-body { padding: 28px 24px; }
 }
 @media (prefers-reduced-motion: reduce) {

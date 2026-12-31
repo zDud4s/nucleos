@@ -233,7 +233,7 @@ export function feedLaneOf(kind: string): FeedLane {
  * How much a line weighs on the Feed: went wrong, held, asks for you, or routine.
  *
  * Read off the map's tone and nothing else, so the Feed can never disagree with a badge about a
- * line: Wrong Red went wrong, Held Ember was held, Awaiting-You Amber asks something of the
+ * line: Wrong Red went wrong, Held Ember was held, Awaiting-You Cyan asks something of the
  * reader, and every other tone — a fact, a shadow decision, something switched off — is routine.
  *
  * `job_waiting` is routine unless its wait is an approval. No park

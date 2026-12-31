@@ -246,7 +246,7 @@ function WorkflowNode({ data, selected }: NodeProps<WorkflowFlowNode>) {
  * A line, with its condition on it.
  *
  * A verdict edge says `pass` or `fail`, and the `fail` line is dashed; a conditional edge carries
- * its condition verbatim. All of them are neutral: an amber verdict would put the "this needs you"
+ * its condition verbatim. All of them are neutral: a cyan verdict would put the "this needs you"
  * tone on every gate's outgoing line whether or not anything was waiting, and the label already
  * does the work.
  *

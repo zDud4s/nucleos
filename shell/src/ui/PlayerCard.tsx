@@ -17,8 +17,8 @@ export interface PlayerCardProps {
   as?: ElementType;
   /** 0 to 2. A frame that grows with the figure; it is a weight, never a hue of its own. */
   tier?: 0 | 1 | 2;
-  /** A state's tone for the frame (`active`, `pending`, `danger`), when the card stands for a state. */
-  tone?: "active" | "pending" | "danger";
+  /** A state's tone for the frame (`active`, `pending`, `paused`, `danger`), when the card stands for a state. */
+  tone?: "active" | "pending" | "paused" | "danger";
   /** The engine's provider (`claude`, `codex`, `gemini`, anything else is the neutral local hue): washes the card background with a faint gradient. */
   provider?: string;
   /** Top left: a self-explanatory mark, such as the engine's logo. */

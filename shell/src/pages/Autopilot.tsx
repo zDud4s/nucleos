@@ -346,7 +346,7 @@ function Ledger({
             (held === 1 ? ", 1 project's queue full" : `, ${held} projects' queues full`)}
         </p>
       )}
-      {/* The window's spend against its ceiling, drawn: at 80% the meter turns amber and says so. */}
+      {/* The window's spend against its ceiling, drawn: at 80% the meter marks it as near and says so. */}
       {budget !== undefined && (
         <div className="ap-ledger-budget">
           <Meter
@@ -898,7 +898,7 @@ function FanVisor({ project }: { project: ProjectSummary }) {
   if (project.mode === "active") {
     return (
       <div className="ap-fan-visor">
-        <span className="ap-fan-visor-label">To review</span>
+        <span className="ap-fan-visor-label">Queue</span>
         <div className="ap-fan-reading">
           <span className="ap-fan-figure">
             {project.open_review_items}
@@ -948,7 +948,11 @@ function FanVisor({ project }: { project: ProjectSummary }) {
   );
 }
 
-/** The two facts under the well: what is waiting for a verdict, and how full the queue is. */
+/**
+ * The two facts under the well. "to judge" is `pending`: shadow decisions and runs still without a
+ * verdict. The queue is `open_review_items`, the open proposals the ceiling holds; an acting
+ * project reads it in the well above, so it gets the classes instead.
+ */
 function FanFacts({ project }: { project: ProjectSummary }) {
   if (project.mode === "active") {
     return (
@@ -960,7 +964,7 @@ function FanFacts({ project }: { project: ProjectSummary }) {
           </dd>
         </div>
         <div className="ap-fan-fact">
-          <dt>to review</dt>
+          <dt>to judge</dt>
           <dd>{project.pending}</dd>
         </div>
       </dl>
@@ -969,7 +973,7 @@ function FanFacts({ project }: { project: ProjectSummary }) {
   return (
     <dl className="ap-fan-facts">
       <div className="ap-fan-fact">
-        <dt>to review</dt>
+        <dt>to judge</dt>
         <dd>{project.pending}</dd>
       </div>
       <div className="ap-fan-fact">

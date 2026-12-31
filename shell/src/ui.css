@@ -1879,7 +1879,7 @@ ol.ui-well {
 /* A quantity that runs out says so before it has: the fill takes a tone at 80% and again at the
    ceiling, and `.ui-gauge-cue` writes the figure so the colour is never the only signal. */
 .ui-gauge-near .ui-gauge-fill {
-  background: var(--tone-pending-fg);
+  background: var(--tone-paused-fg);
 }
 
 .ui-gauge-over .ui-gauge-fill {
@@ -1898,7 +1898,7 @@ ol.ui-well {
 
 /* Past the threshold but under the 80% rule: same tone as "near". */
 .ui-gauge-past-threshold .ui-gauge-fill {
-  background: var(--tone-pending-fg);
+  background: var(--tone-paused-fg);
 }
 
 .ui-gauge-cue {

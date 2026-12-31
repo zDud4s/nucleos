@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 
@@ -101,6 +104,16 @@ function feedCalls(): string[] {
 async function lines(): Promise<HTMLElement> {
   return await screen.findByRole("region", { name: "Lines in this window" });
 }
+
+describe("Feed - a narrow trace", () => {
+  it("wraps the status word and project instead of hiding them", () => {
+    const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "feed.css"), "utf8");
+    const narrow = /@container feed-trace \(max-width: 47\.5rem\)\s*\{([\s\S]*?\n)\}/.exec(css)?.[1];
+    expect(narrow).toContain(".feed-trace-says");
+    expect(narrow).toContain(".feed-trace-owner");
+    expect(narrow).not.toContain("display: none");
+  });
+});
 
 describe("Feed - filter layout", () => {
   it("the Search button is a member of the filter row, not a loose child of it", async () => {
@@ -447,7 +460,7 @@ describe("Feed - a waiting line says what it is waiting for", () => {
 
     expect(within(items[1]).getByText("waiting for a slot")).toBeDefined();
     expect(within(items[1]).queryByText("held by budget")).toBeNull();
-    // Slot contention frees itself: a fact, never the amber that summons somebody.
+    // Slot contention frees itself: a fact, never the pending tone that summons somebody.
     expect(within(items[1]).getByText("waiting for a slot").className).not.toContain("ui-badge-pending");
     expect(within(items[1]).getByText("job waiting").className).not.toContain("ui-badge-pending");
 

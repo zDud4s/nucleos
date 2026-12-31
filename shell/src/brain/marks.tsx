@@ -3,7 +3,7 @@ import type { GNode } from "./graph-types";
 /**
  * The shape key of the Brain: one silhouette per kind of thing, shared by the list rows, the graph
  * legend and the canvas nodes. The shapes carry identity; colour does not — every mark is one
- * neutral tone, so the state tones (ember, amber, green) stay free to mean state only.
+ * neutral tone, so the state tones (ember, cyan, green) stay free to mean state only.
  *
  * Each path lives in a -1..1 box centred on the origin, so the SVG uses it as the viewBox and the
  * canvas scales it by the node radius with the same data.

@@ -118,7 +118,7 @@ describe("OuterArc", () => {
 });
 
 describe("Waves and Glyph", () => {
-  it("waves are amber rings with the wave class", () => {
+  it("waves are cyan rings with the wave class", () => {
     const c = svg(<Waves cx={10} cy={10} r={8} />);
     const rings = c.querySelectorAll("circle.dv-wave");
     expect(rings.length).toBeGreaterThan(0);

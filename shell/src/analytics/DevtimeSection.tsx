@@ -127,9 +127,9 @@ const WHY_UNMAPPED = "Sessions whose folder maps to no registered project are no
 const WHY_DAEMON = "Sessions the daemon itself ran are runs, already in the run analytics above; they are skipped here. Counted in the last ingest cycle only.";
 
 function QualityStrip({ report }: { report: DevtimeOverview }) {
-  const { clauses, amber } = qualityLine(report.quality, Date.now());
+  const { clauses, stale } = qualityLine(report.quality, Date.now());
   return (
-    <p className={amber ? "an-dt-quality an-dt-quality-amber" : "an-dt-quality"}>
+    <p className={stale ? "an-dt-quality an-dt-quality-stale" : "an-dt-quality"}>
       {clauses.map((clause, index) => (
         <span key={clause} title={clause.includes("without a project") ? WHY_UNMAPPED : clause.includes("daemon") ? WHY_DAEMON : undefined}>
           {index > 0 ? " · " : ""}

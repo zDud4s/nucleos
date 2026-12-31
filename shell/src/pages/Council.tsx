@@ -116,7 +116,8 @@ export function Council() {
   return (
     <>
       {councilId !== null && <Crumb to="/council">Councils</Crumb>}
-      <PageHeader title="Council" headline={councilId === null ? headlineFor(rows, councils.data !== undefined) : undefined} />
+      {/* An open council is titled by its question, drawn by the detail once it has been read. */}
+      {councilId === null && <PageHeader title="Council" headline={headlineFor(rows, councils.data !== undefined)} />}
 
       {councilId === null ? (
         <div className="council-index" data-running={rows.some((row) => councilIsAlive(row.status)) || undefined}>
@@ -426,13 +427,14 @@ function CouncilDetail({ id }: { id: string }) {
 
   if (detail === undefined) {
     return (
-      <Panel title="Council">
+      <>
+        <PageHeader title="Council" />
         {council.isError ? (
           <DetailError error={council.error} onRetry={() => void council.refetch()} />
         ) : showSkeleton ? (
           <Skeleton label="Reading the council" lines={6} />
         ) : null}
-      </Panel>
+      </>
     );
   }
 
@@ -492,6 +494,9 @@ function CouncilSession({ id, detail }: { id: string; detail: CouncilView }) {
 
   return (
     <>
+      <div className="council-question-title">
+        <PageHeader title={detail.question} />
+      </div>
       <dl className="council-facts">
         <CouncilFact label="State">
           <StateBadge domain="council" state={detail.status} />

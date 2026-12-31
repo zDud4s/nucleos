@@ -286,6 +286,13 @@ const READ_ONLY_ROUTES: &[(Method, &str)] = &[
     // per `AUTO_RETRY_HOURS`, and `auto_refresh_prices: false` turns it off.
     (Method::GET, "/analytics/devtime"),
     (Method::GET, "/analytics/devtime/findings"),
+    // Time and first-pass aggregates, and the tasks with their span timings and the owner's short
+    // task labels. Correcting a task (`PUT` / `DELETE /analytics/devtime/tasks/{id}/overrides`)
+    // writes `devtime_task_overrides` and is in NO table.
+    (Method::GET, "/analytics/devtime/metrics"),
+    (Method::GET, "/analytics/devtime/tasks"),
+    (Method::GET, "/projects/{id}/analytics/devtime/metrics"),
+    (Method::GET, "/projects/{id}/analytics/devtime/tasks"),
     // The promotion report per pair and the shadow decisions list, closed fields only. The verdict
     // mark and the promotion write `devtime_shadow` / `devtime_action_state` and are in NO table.
     (Method::GET, "/analytics/devtime/actions"),
@@ -5992,8 +5999,16 @@ mod tests {
             "/analytics/devtime/actions/shadow",
             "/projects/7/analytics/devtime",
             "/projects/7/analytics/devtime/findings",
+            "/analytics/devtime/metrics",
+            "/analytics/devtime/tasks",
+            "/projects/7/analytics/devtime/metrics",
+            "/projects/7/analytics/devtime/tasks",
         ] {
             assert!(permits(&reader, &Method::GET, path), "GET {path}");
+        }
+        for method in [Method::PUT, Method::DELETE] {
+            let path = "/analytics/devtime/tasks/s1/overrides";
+            assert!(!permits(&reader, &method, path), "{method} {path}");
         }
         for path in [
             "/analytics/devtime/actions/shadow/3/verdict",

@@ -99,6 +99,7 @@
 
 .teams-flight {
   margin: 0;
+  container: teams-flight / inline-size;
 }
 
 .teams-flight-title {
@@ -571,6 +572,39 @@
   font-size: var(--text-sm);
   font-variant-numeric: tabular-nums;
   color: var(--text-faint);
+}
+
+/*
+  Beside the sidebar the fixed columns leave the title a few characters: when and
+  spend move to a second line. The phone block below places its own cells and
+  comes later, so it wins there.
+*/
+@container teams-flight (max-width: 52rem) {
+  .teams-flt {
+    grid-template-columns: 7rem minmax(0, 1fr) auto;
+    row-gap: var(--space-2);
+  }
+
+  .teams-flt > :nth-child(2) {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .teams-flt > :nth-child(3) {
+    grid-column: 2;
+    grid-row: 2;
+  }
+
+  .teams-flt > :nth-child(4) {
+    grid-column: 3;
+    grid-row: 2;
+    min-width: 11rem;
+  }
+
+  .teams-flt > :nth-child(5) {
+    grid-column: 3;
+    grid-row: 1;
+  }
 }
 
 /* ================================================== bench live task (team/Work.tsx) == */

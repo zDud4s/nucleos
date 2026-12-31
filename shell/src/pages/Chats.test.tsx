@@ -6124,6 +6124,40 @@ describe("Chats - what the header says without being asked", () => {
 });
 
 describe("Chats - closing the list", () => {
+  // 54rem is the `@container chats` fold in chats.css: at or under it the list is a drawer over the
+  // conversation, so it must start shut.
+  it.each([
+    [777, "Show conversations"],
+    [864, "Show conversations"],
+    [865, "Hide conversations"],
+  ])("starts by the width of the page itself: %ipx offers %s", async (width, name) => {
+    class SizedResizeObserver {
+      private readonly callback: ResizeObserverCallback;
+      constructor(callback: ResizeObserverCallback) {
+        this.callback = callback;
+      }
+      observe(target: Element) {
+        if (!target.classList.contains("chats-app")) return;
+        this.callback(
+          [{ contentRect: { width } } as ResizeObserverEntry],
+          this as unknown as ResizeObserver,
+        );
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", SizedResizeObserver);
+    try {
+      daemon.apiFetch.mockImplementation(
+        chatsFetch([chatSummary({ chat_id: "c-1" })], { "c-1": [] }),
+      );
+      await renderChats("/chats/c-1");
+      expect(await screen.findByRole("button", { name })).toBeDefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("hides the conversations from the top bar and brings them back from the same place", async () => {
     daemon.apiFetch.mockImplementation(
       chatsFetch(

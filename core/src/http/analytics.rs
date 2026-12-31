@@ -6,6 +6,10 @@
 //! `POST /analytics/devtime/findings/{key}/mark`, handed to `crate::analytics::devtime`, and
 //! `POST /analytics/devtime/prices/refresh`, the "refresh prices" button, handed to
 //! `crate::price_refresh`.
+//!
+//! Also `/analytics/devtime/metrics` and `/analytics/devtime/tasks`, each under `/projects/{id}/…`
+//! too, and `PUT` / `DELETE /analytics/devtime/tasks/{id}/overrides`, the owner's task corrections
+//! on session `{id}`.
 
 use axum::response::Response;
 
@@ -26,6 +30,20 @@ pub(super) fn routes() -> Router<AppState> {
         .route(
             "/analytics/devtime/prices/refresh",
             post(post_devtime_prices_refresh),
+        )
+        .route("/analytics/devtime/metrics", get(get_devtime_metrics))
+        .route("/analytics/devtime/tasks", get(get_devtime_tasks))
+        .route(
+            "/analytics/devtime/tasks/{id}/overrides",
+            put(put_devtime_task_override).delete(delete_devtime_task_override),
+        )
+        .route(
+            "/projects/{id}/analytics/devtime/metrics",
+            get(get_project_devtime_metrics),
+        )
+        .route(
+            "/projects/{id}/analytics/devtime/tasks",
+            get(get_project_devtime_tasks),
         )
         .route("/analytics/devtime/actions", get(get_devtime_actions))
         .route(
@@ -470,6 +488,131 @@ pub(super) async fn post_devtime_action_promote(
         .await
         .map(Json)
         .map_err(action_refusal)
+}
+
+/* ------------------------------------------- devtime metrics and tasks -- */
+
+// Only this machine's sessions are read: turns and spans are not replicated, so `machine` is
+// accepted and ignored.
+
+async fn devtime_metrics(
+    state: &AppState,
+    project: Option<&str>,
+    query: &DaysQuery,
+) -> Result<Json<crate::analytics::devtime::metrics::MetricsReport>, Refusal> {
+    let now = chrono::Utc::now();
+    let window = window_of(query, now)?;
+    if let Some(id) = project {
+        known_project(state, id, "devtime metrics").await?;
+    }
+    crate::analytics::devtime::metrics::window_report(&state.pool, project, window, now)
+        .await
+        .map(Json)
+        .map_err(|error| failed(error, "devtime metrics"))
+}
+
+pub(super) async fn get_devtime_metrics(
+    State(state): State<AppState>,
+    Query(query): Query<DaysQuery>,
+) -> Result<Json<crate::analytics::devtime::metrics::MetricsReport>, Refusal> {
+    devtime_metrics(&state, None, &query).await
+}
+
+pub(super) async fn get_project_devtime_metrics(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<DaysQuery>,
+) -> Result<Json<crate::analytics::devtime::metrics::MetricsReport>, Refusal> {
+    devtime_metrics(&state, Some(&id), &query).await
+}
+
+async fn devtime_tasks(
+    state: &AppState,
+    project: Option<&str>,
+    query: &DaysQuery,
+) -> Result<Json<crate::analytics::devtime::tasks::TaskList>, Refusal> {
+    let now = chrono::Utc::now();
+    let window = window_of(query, now)?;
+    if let Some(id) = project {
+        known_project(state, id, "devtime tasks").await?;
+    }
+    crate::analytics::devtime::tasks::window_tasks(&state.pool, project, window, now)
+        .await
+        .map(Json)
+        .map_err(|error| failed(error, "devtime tasks"))
+}
+
+pub(super) async fn get_devtime_tasks(
+    State(state): State<AppState>,
+    Query(query): Query<DaysQuery>,
+) -> Result<Json<crate::analytics::devtime::tasks::TaskList>, Refusal> {
+    devtime_tasks(&state, None, &query).await
+}
+
+pub(super) async fn get_project_devtime_tasks(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<DaysQuery>,
+) -> Result<Json<crate::analytics::devtime::tasks::TaskList>, Refusal> {
+    devtime_tasks(&state, Some(&id), &query).await
+}
+
+/// The body of both override writes; `DELETE` ignores `name`.
+#[derive(Debug, Deserialize)]
+pub(super) struct TaskOverrideBody {
+    turn_seq: i64,
+    kind: String,
+    name: Option<String>,
+}
+
+fn override_failed(error: impl std::fmt::Display) -> Response {
+    tracing::warn!(%error, "devtime task override failed");
+    refuse(StatusCode::INTERNAL_SERVER_ERROR, "analytics failed")
+}
+
+/// Records one correction on session `id`. 400 `bad_kind` / `bad_name`, 404 `unknown_turn`.
+pub(super) async fn put_devtime_task_override(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<TaskOverrideBody>,
+) -> Result<Json<serde_json::Value>, Response> {
+    use crate::analytics::devtime::tasks::{OverrideError, put_override, turn_exists};
+    if !turn_exists(&state.pool, &id, body.turn_seq)
+        .await
+        .map_err(override_failed)?
+    {
+        return Err(refuse(StatusCode::NOT_FOUND, "unknown_turn"));
+    }
+    put_override(
+        &state.pool,
+        &id,
+        body.turn_seq,
+        &body.kind,
+        body.name.as_deref(),
+    )
+    .await
+    .map_err(|error| match error {
+        OverrideError::BadKind => refuse(StatusCode::BAD_REQUEST, "bad_kind"),
+        OverrideError::BadName => refuse(StatusCode::BAD_REQUEST, "bad_name"),
+        OverrideError::Db(error) => override_failed(error),
+    })?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// Removes one correction; removing one that is not there is `ok` too. 400 `bad_kind`.
+pub(super) async fn delete_devtime_task_override(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<TaskOverrideBody>,
+) -> Result<Json<serde_json::Value>, Response> {
+    use crate::analytics::devtime::tasks::{OVERRIDE_KINDS, delete_override};
+    if !OVERRIDE_KINDS.contains(&body.kind.as_str()) {
+        return Err(refuse(StatusCode::BAD_REQUEST, "bad_kind"));
+    }
+    delete_override(&state.pool, &id, body.turn_seq, &body.kind)
+        .await
+        .map_err(override_failed)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 /* ------------------------------------------------------ devtime summary -- */

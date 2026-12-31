@@ -71,6 +71,19 @@ describe("Operation room", () => {
     expect(container.querySelector(".wbtn .badge")?.textContent).toBe("0");
   });
 
+  it("opens one side pane at a time over the canvas, for a narrow window", async () => {
+    const { container } = await open();
+    await explorer();
+    const room = container.querySelector(".room") as HTMLElement;
+    fireEvent.click(screen.getByRole("button", { name: "Explorer" }));
+    expect(room.classList.contains("show-ex")).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    expect(room.classList.contains("show-dt")).toBe(true);
+    expect(room.classList.contains("show-ex")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    expect(room.classList.contains("show-dt")).toBe(false);
+  });
+
   it("goes down by clicking, and each layer is in the address", async () => {
     const { router, container } = await open();
     fireEvent.click(await node(container, "st-build"));

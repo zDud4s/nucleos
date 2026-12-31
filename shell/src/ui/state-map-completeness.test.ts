@@ -366,8 +366,8 @@ describe("state-map completeness", () => {
     // act on this domain, so a quiet tone here is a safety property and not a taste.
     expect(readState("quota", "stale")?.tone).toBe("off");
     expect(readState("quota", "unmeasured")?.tone).toBe("off");
-    // And the one that asks the owner for a decision wears the colour that means exactly that.
-    expect(readState("quota", "warn")?.tone).toBe("pending");
+    // And a nearly spent window is a warning, not a question: orange, never the needs-you cyan.
+    expect(readState("quota", "warn")?.tone).toBe("paused");
   });
 
   it("a team item has four states and planned is not one of them", () => {

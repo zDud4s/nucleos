@@ -44,6 +44,11 @@
   --pcard-glow: var(--tone-pending-bg);
 }
 
+.ui-pcard[data-tone="paused"] {
+  --pcard-line: var(--tone-paused-border);
+  --pcard-glow: var(--tone-paused-bg);
+}
+
 .ui-pcard[data-tone="danger"] {
   --pcard-line: var(--tone-danger-border);
   --pcard-glow: var(--tone-danger-bg);

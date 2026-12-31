@@ -228,6 +228,7 @@ function DetailsPanel({ email }: { email: EmailDetail }) {
 
   return (
     <Panel title="Details">
+      <div className="mail-detail-facts">
       <dl className="mail-kv mail-kv-pairs mail-detail-meta">
         <Fact label="From">
           <span className="mail-detail-ellipsis" title={email.from_addr}>
@@ -308,6 +309,7 @@ function DetailsPanel({ email }: { email: EmailDetail }) {
           </span>
         </Fact>
       </dl>
+      </div>
       {verdict.isSuccess && (
         <p className="mail-outcome" role="status">
           {verdictRecorded(verdict.variables?.verdict)}

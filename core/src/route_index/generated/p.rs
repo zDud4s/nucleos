@@ -103,10 +103,24 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "GET",
+        path: "/projects/{id}/analytics/devtime/metrics",
+        purpose: "Get project devtime metrics.",
+        body: Body::None,
+        handler: "get_project_devtime_metrics",
+    },
+    RouteEntry {
+        method: "GET",
         path: "/projects/{id}/analytics/devtime/summary",
         purpose: "`GET /projects/{id}/analytics/devtime/summary`: the short top-leaks summary an app chat or the SessionStart hook hands the agent.",
         body: Body::None,
         handler: "get_project_devtime_summary",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/projects/{id}/analytics/devtime/tasks",
+        purpose: "Get project devtime tasks.",
+        body: Body::None,
+        handler: "get_project_devtime_tasks",
     },
     RouteEntry {
         method: "GET",

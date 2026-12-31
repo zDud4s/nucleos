@@ -2,8 +2,9 @@
 
 .wp-actions { --wp-slot: 142px; flex: none; display: flex; align-items: center; height: 76px; padding: 0 40px; border-top: 1px solid var(--border); background: var(--surface); box-sizing: border-box; }
 .wp-actions-in { display: flex; align-items: center; gap: 16px; width: 100%; }
-.wp-choices { display: grid; grid-template-columns: repeat(3, var(--wp-slot)); gap: 8px; flex: none; }
-.wp-slot { position: relative; display: block; width: var(--wp-slot); height: 42px; }
+/* The slots are at most --wp-slot and give way together, so Skip is never pushed out of the bar. */
+.wp-choices { display: grid; grid-template-columns: repeat(3, minmax(0, var(--wp-slot))); gap: 8px; flex: 0 1 calc(3 * var(--wp-slot) + 16px); min-width: 0; }
+.wp-slot { position: relative; display: block; width: 100%; min-width: 0; height: 42px; }
 .wp-actions button { white-space: nowrap; }
 .wp-actions .wp-slot .ui-button { width: 100%; height: 100%; min-height: 0; padding: 0 10px; border-radius: 8px; font-size: 14px; justify-content: center; box-sizing: border-box; }
 .wp-slot-label { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: center; }
@@ -26,14 +27,15 @@
 .wp-handled-verb { font-size: 12px; color: var(--text-faint); min-width: 88px; }
 .wp-handled-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted); }
 
-@media (max-width: 1200px) {
+/* By the width of the pane the bar sits in (`wp-pane`, waiting-list.css), not of the window. */
+@container wp-pane (max-width: 640px) {
   .wp-actions { --wp-slot: 118px; padding: 0 24px; }
   .wp-actions-in { gap: 4px; }
-  .wp-choices { gap: 4px; }
+  .wp-choices { gap: 4px; flex-basis: calc(3 * var(--wp-slot) + 8px); }
   .wp-actions .wp-slot .ui-button { font-size: 12.5px; padding: 0 4px; }
   .wp-actions > .wp-actions-in > .ui-button-quiet { width: 40px; margin-right: -8px; }
 }
-@media (max-width: 1050px) {
+@container wp-pane (max-width: 480px) {
   .wp-actions { --wp-slot: 112px; padding: 0 12px; }
   .wp-actions .wp-slot .ui-button { font-size: 12px; }
 }

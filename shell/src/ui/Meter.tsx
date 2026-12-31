@@ -76,7 +76,7 @@ export interface MeterProps {
   /**
    * A line drawn across the bar, in the same units as `value` and `ceiling` — a soft limit
    * short of the ceiling ("warn me at 3 of 5"). Marks a tick on the track, and once `value`
-   * reaches it the fill takes the pending tone and the accessible name says so. Ignored when
+   * reaches it the fill takes the warning (paused) tone and the accessible name says so. Ignored when
    * there is no ceiling or it lies outside `0..ceiling`. The 80% rule of a quantity still
    * applies on top of it.
    */

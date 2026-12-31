@@ -124,6 +124,8 @@ export function Room(p: RoomProps) {
   const buildKids = p.buildKids;
   const kidCount = buildKids?.length ?? 0;
   const [listed, setListed] = useState(false);
+  // Which side pane is open over the canvas in a narrow window (room.css); wide windows show both.
+  const [side, setSide] = useState<"ex" | "dt" | null>(null);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 1000);
@@ -268,9 +270,12 @@ export function Room(p: RoomProps) {
     .reverse();
 
   return (
-    <div className="room">
+    <div className={"room" + (side === "ex" ? " show-ex" : "") + (side === "dt" || p.pane !== undefined ? " show-dt" : "")}>
       <div className="top">
         <h1 className="sr-only">Operação</h1>
+        <button className="btn side" aria-pressed={side === "ex"} onClick={() => setSide(side === "ex" ? null : "ex")}>
+          Explorer
+        </button>
         <div className="crumbs">
           <a className={"back" + (path.length ? "" : " dis")} title="Back (Esc)" onClick={() => nav(path.slice(0, -1))}>
             ‹
@@ -290,7 +295,7 @@ export function Room(p: RoomProps) {
         <span className="sp" />
         <span className="wwrap">
           <button className="btn wbtn" title="Everything waiting on you — click to list" onClick={() => setListed((v) => !v)}>
-            <span className="badge">{model.pending.length}</span>
+            <span className={"badge" + (model.pending.length ? " ask" : "")}>{model.pending.length}</span>
           </button>
           <div className={"wlist" + (listed ? " on" : "")}>
             {model.pending.map((x) => (
@@ -319,6 +324,9 @@ export function Room(p: RoomProps) {
           {p.paused ? "Resume" : "Pause"}
         </button>
         {p.actions}
+        <button className="btn side" aria-pressed={side === "dt"} onClick={() => setSide(side === "dt" ? null : "dt")}>
+          Details
+        </button>
       </div>
       <nav className="ex" aria-label="Explorer" data-own>
         <div className={"er" + (path.length ? "" : " cur")} onClick={() => nav([])}>
@@ -368,11 +376,11 @@ export function Room(p: RoomProps) {
           <div key={t.seq} className="r">
             <span className="f">{t.seq}</span>
             <span>{hhmmss(t.at)}</span>
-            <span>{whereOf(t)}</span>
-            <span>
+            <span title={whereOf(t)}>{whereOf(t)}</span>
+            <span title={`${t.entity_kind} ${t.id} · ${t.from ?? "—"} → ${t.to}`}>
               {t.entity_kind} {t.id} · {t.from ?? "—"} → {t.to}
             </span>
-            <span>{t.cause ?? ""}</span>
+            <span title={t.cause ?? undefined}>{t.cause ?? ""}</span>
             <span className="f">{t.run_id ?? ""}</span>
           </div>
         ))}

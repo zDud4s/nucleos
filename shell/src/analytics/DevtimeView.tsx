@@ -111,9 +111,9 @@ export function weeklyBars(days: DevtimeDay[]): WeekBar[] {
 }
 
 const SEGMENTS = [
-  { key: "useful", label: "Useful", color: "var(--ok, #4a8f5a)" },
-  { key: "rework", label: "Rework", color: "var(--bad, #c0504d)" },
-  { key: "avoidable", label: "Avoidable", color: "var(--warn, #d19a3a)" },
+  { key: "useful", label: "Useful", color: "var(--chart-runs)" },
+  { key: "rework", label: "Rework", color: "var(--tone-danger-fg)" },
+  { key: "avoidable", label: "Avoidable", color: "var(--tone-paused-fg)" },
 ] as const;
 
 function WeeklyBar({ bars }: { bars: WeekBar[] }) {
@@ -240,7 +240,7 @@ function TopLeaks({ items, inProject, days }: { items: DevtimeFinding[]; inProje
 
 /* --------------------------------------------------------------- timeline -- */
 
-const WASTE_COLOR: Record<string, string> = { rework: "var(--bad, #c0504d)", avoidable: "var(--warn, #d19a3a)" };
+const WASTE_COLOR: Record<string, string> = { rework: "var(--tone-danger-fg)", avoidable: "var(--tone-paused-fg)" };
 
 function TaskGantt({ task }: { task: DevtimeTask }) {
   const override = useTaskOverride();
@@ -266,7 +266,7 @@ function TaskGantt({ task }: { task: DevtimeTask }) {
                   key={index}
                   title={`${span.kind}${span.waste === null ? "" : ` · ${span.waste}`}`}
                   data-waste={span.waste ?? "useful"}
-                  style={{ position: "absolute", left: `${box.left}%`, width: `${box.width}%`, height: "100%", background: WASTE_COLOR[span.waste ?? ""] ?? "var(--muted, #8a9099)" }}
+                  style={{ position: "absolute", left: `${box.left}%`, width: `${box.width}%`, height: "100%", background: WASTE_COLOR[span.waste ?? ""] ?? "var(--text-muted)" }}
                 />
               );
             })}

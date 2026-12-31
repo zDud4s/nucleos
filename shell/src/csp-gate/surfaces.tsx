@@ -255,7 +255,7 @@ function DevtimeCharts() {
   }));
   return (
     <>
-      <p className="an-dt-quality an-dt-quality-amber">Last read 10 min ago</p>
+      <p className="an-dt-quality an-dt-quality-stale">Last read 10 min ago</p>
       <AreaChart data={activeByWaste(series)} keys={WASTE_KEYS} label="Active time per day by waste" format={minutes}
                  empty="No sessions in this window" tone="ui-chart-useful" />
       <AreaChart data={turnBars(series)} keys={TURN_KEYS} label="Interrupted and corrected turns per day" format={String}

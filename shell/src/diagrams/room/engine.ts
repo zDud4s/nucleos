@@ -9,8 +9,15 @@ const NS = "http://www.w3.org/2000/svg";
 const mk = <K extends keyof SVGElementTagNameMap>(t: K): SVGElementTagNameMap[K] => document.createElementNS(NS, t);
 
 const PULSE_MS = 1200;
-const MINS = 0.55; // the prototype frames a 1400px window at .95; a narrower canvas fits the same scene smaller
+// The smallest SVG text is 11px (room.css), so a scene is never drawn below its natural size: a canvas too
+// narrow for it pans instead of shrinking it.
+const MINS = 1;
 const MAXS = 1.2;
+
+/** The scale that fits a `bw`×`bh` scene into a `cw`×`ch` canvas without taking text under 11px. */
+export function fitScale(cw: number, ch: number, bw: number, bh: number): number {
+  return Math.max(MINS, Math.min(cw / bw, ch / bh, MAXS));
+}
 const ZIN = 2.2;
 const ZOUT = 0.85;
 const ZFREE = 3.2;
@@ -64,7 +71,7 @@ export interface EngineHandlers {
   onHover(node: SNode | null): void;
 }
 
-const TONES_FIX = "#2a313c";
+const TONES_FIX = "var(--border-strong)";
 
 function fixTicks(n: SNode) {
   const f = n.fixd as { v: number; rescue: boolean };
@@ -84,7 +91,7 @@ function fixTicks(n: SNode) {
 const f2 = (x: number) => x.toFixed(2);
 
 function arcSvg(n: SNode): string {
-  const col = TONECOL[n.hue] || "#5b6473";
+  const col = TONECOL[n.hue] || "var(--text-faint)";
   if (n.fixd) {
     const rr = n.r + 4.5;
     return fixTicks(n)
@@ -121,7 +128,7 @@ function arcSvg(n: SNode): string {
 
 function wipSvg(n: SNode): string {
   if (!n.busy) return "";
-  const col = TONECOL[n.hue] || "#5b6473";
+  const col = TONECOL[n.hue] || "var(--text-faint)";
   const p = n.prog && !n.prog.deplete ? n.prog : null;
   const frozen = !!n.stalled;
   const ap = (r: number, a0: number, a1: number) =>
@@ -159,7 +166,7 @@ function wipSvg(n: SNode): string {
     const L = Math.min(0.2, span);
     const sw = ((Math.min(span, 0.45) * 180) / Math.PI).toFixed(1);
     return (
-      `<g class="tip" style="stroke:#e6e9ef"><path d="${ap(rr, tipA - L, tipA)}"${frozen ? ` opacity=".7"` : ` opacity="0"`}>` +
+      `<g class="tip" style="stroke:var(--text)"><path d="${ap(rr, tipA - L, tipA)}"${frozen ? ` opacity=".7"` : ` opacity="0"`}>` +
       (frozen ? "" : `<animate attributeName="opacity" values="0;.95;0" dur="1.6s" repeatCount="indefinite"/>`) +
       `</path>` +
       (frozen ? "" : `<animateTransform attributeName="transform" type="rotate" from="${-sw} 0 0" to="0 0 0" dur="1.6s" repeatCount="indefinite"/>`) +
@@ -225,6 +232,7 @@ export class Engine {
   private overflow: [boolean, boolean] = [false, false];
   private userPan = false;
   private zf = 1;
+  private baseS = 1;
   private hoverKey: string | null = null;
   private hoverN: SNode | null = null;
   private raf = 0;
@@ -363,7 +371,7 @@ export class Engine {
         [E.core, E.gl, E.cr].forEach((e) => e.setAttribute("d", d));
         E.len = (E.core as unknown as SVGPathElement).getTotalLength?.() ?? 0;
       }
-      const col = p.color || "#4a5363";
+      const col = p.color || "var(--border-field)";
       const x1 = p.pts[0][0];
       const x2 = p.pts[p.pts.length - 1][0];
       const Ln = Math.max(1, x2 - x1);
@@ -376,11 +384,11 @@ export class Engine {
         E.gr.setAttribute("y2", "0");
         E.gr.innerHTML =
           (p.fs
-            ? `<stop offset="0" stop-color="${col}" stop-opacity=".1"/><stop offset="${fm(k)}" stop-color="${col}"/>`
-            : `<stop offset="0" stop-color="${col}"/>`) +
+            ? `<stop offset="0" style="stop-color:${col}" stop-opacity=".1"/><stop offset="${fm(k)}" style="stop-color:${col}"/>`
+            : `<stop offset="0" style="stop-color:${col}"/>`) +
           (p.fe
-            ? `<stop offset="${fm(1 - k)}" stop-color="${col}"/><stop offset="1" stop-color="${col}" stop-opacity=".1"/>`
-            : `<stop offset="1" stop-color="${col}"/>`);
+            ? `<stop offset="${fm(1 - k)}" style="stop-color:${col}"/><stop offset="1" style="stop-color:${col}" stop-opacity=".1"/>`
+            : `<stop offset="1" style="stop-color:${col}"/>`);
         E.core.style.stroke = `url(#${E.gid})`;
       } else E.core.style.stroke = col;
       E.core.style.strokeWidth = "2.2px";
@@ -415,8 +423,8 @@ export class Engine {
       const w = E.flat ? 1.3 : e.thr != null ? 1 + e.thr * 1.1 : 2.2;
       if (e.evk && !E.flat && !snap && this.pending.has(e.evk)) E.t0 = this.vnow();
       E.blocked = !!e.blocked;
-      E.base = E.blocked ? "#fa6a70" : "#4a5363";
-      E.hotc = E.blocked ? "#ff9096" : "#7a8597";
+      E.base = E.blocked ? "var(--tone-danger-fg)" : "var(--border-field)";
+      E.hotc = E.blocked ? "color-mix(in srgb,var(--tone-danger-fg) 70%,var(--text))" : "var(--text-faint)";
       E.el.setAttribute("class", "eg " + (e.cls || "") + (E.flat ? " flat" : ""));
       E.core.setAttribute("class", "core e " + (E.flat ? e.cls || "" : ""));
       E.core.style.strokeWidth = w + "px";
@@ -489,7 +497,9 @@ export class Engine {
     const [x0, y0, x1, y1] = this.sceneBB;
     const bw = x1 - x0;
     const bh = y1 - y0;
-    const sc = Math.max(this.scene.minS || MINS, Math.min(cw / bw, ch / bh, MAXS)) * this.zf;
+    this.baseS = fitScale(cw, ch, bw, bh);
+    // Zooming out (zf < 1) is only the gesture that goes up a level: the drawing itself does not shrink.
+    const sc = this.baseS * Math.max(this.zf, 1);
     this.curS = sc;
     const w = cw / sc;
     const h = ch / sc;
@@ -613,7 +623,7 @@ export class Engine {
         const c = hot ? E.hotc : E.base;
         if (E.curc !== c) {
           E.core.style.stroke = `url(#${E.gid})`;
-          E.gr.querySelectorAll("stop").forEach((st) => st.setAttribute("stop-color", c as string));
+          E.gr.querySelectorAll<SVGStopElement>("stop").forEach((st) => st.setAttribute("style", `stop-color:${c}`));
           E.curc = c as string;
         }
       }
@@ -760,20 +770,19 @@ export class Engine {
         }
         const mx = ev.clientX - r.left;
         const my = ev.clientY - r.top;
-        const flo = this.scene.minS || MINS;
-        const base = this.curS / this.zf;
+        const base = this.baseS;
         let nz = Math.min(this.zf * Math.exp(-ev.deltaY * (ev.deltaMode === 1 ? 16 : 1) * (ev.ctrlKey ? 0.01 : 0.0016)), 4);
         const lock = () => {
           this.wLock = true;
           this.wLockT = t + 350;
         };
-        if (nz * base < flo * ZOUT) {
+        if (nz < ZOUT) {
           if (this.level > 0) {
             lock();
             this.h.onUp();
             return;
           }
-          nz = (flo * ZOUT) / base;
+          nz = ZOUT;
         }
         if (nz >= ZIN) {
           const L = this.pickNode(mx, my);
@@ -788,8 +797,8 @@ export class Engine {
         const bb = this.sceneBB as number[];
         const wx = vx + (mx / r.width) * vw;
         const wy = vy + (my / r.height) * vh;
-        const w2 = r.width / (base * nz);
-        const h2 = r.height / (base * nz);
+        const w2 = r.width / (base * Math.max(nz, 1));
+        const h2 = r.height / (base * Math.max(nz, 1));
         this.zf = nz;
         this.userPan = true;
         this.pan[0] = wx - (mx / r.width) * w2 - bb[0];

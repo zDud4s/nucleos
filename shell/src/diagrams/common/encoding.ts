@@ -6,7 +6,7 @@
  * orange = stuck, link colour = blockage.
  */
 
-/** Cyan belongs to the UI's selection (DESIGN.md). It is never a state hue; only a selection ring may use it. */
+/** This exact cyan is the selection ring's (DESIGN.md). `waiting` is cyan too (asks you), in its own shade. */
 export const SELECTION_CYAN = "#4fd1e0";
 
 export type StateKey = "running" | "waiting" | "red" | "stuck" | "done" | "cancelled" | "shadow" | "neutral";
@@ -14,7 +14,7 @@ export type StateKey = "running" | "waiting" | "red" | "stuck" | "done" | "cance
 /** State -> hue. The only place a state gets a colour. No entry may be {@link SELECTION_CYAN}. */
 export const STATE_HUE: Readonly<Record<StateKey, string>> = {
   running: "#6c9cf0",
-  waiting: "#e3b341",
+  waiting: "#2fb9cc",
   red: "#e5675f",
   stuck: "#f08a3c",
   done: "#5fc58a",
@@ -23,8 +23,8 @@ export const STATE_HUE: Readonly<Record<StateKey, string>> = {
   neutral: "#8b919b",
 };
 
-/** Amber used by the dashed "option" outline (not a state). */
-export const OPTION_AMBER = STATE_HUE.waiting;
+/** The dashed "option" outline (not a state): the `waiting` cyan. */
+export const OPTION_HUE = STATE_HUE.waiting;
 /** The one colour a blocked link takes; an unblocked link is {@link LINK_NEUTRAL}. */
 export const LINK_BLOCKED = STATE_HUE.red;
 export const LINK_NEUTRAL = "#6b717c";
