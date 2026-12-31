@@ -260,6 +260,7 @@ async fn daemon_main() -> std::process::ExitCode {
     nucleos_core::tree_job::decisions_backfill::register_backfill();
     nucleos_app::devtime::store::register_rule_case_backfill();
     nucleos_core::task_claims::tree_binding::register_backfill();
+    nucleos_core::execution::runs::run_output::register_backfill();
     tokio::spawn(nucleos_core::backfill::run_registered(pool.clone()));
 
     startup::reconcile_after_restart(&pool).await;

@@ -29,6 +29,11 @@ mod routes_still_used;
 #[path = "../tests/engine_names.rs"]
 mod engine_names;
 
+// Every data backfill under `core/src` is registered by `main.rs`.
+#[cfg(test)]
+#[path = "../tests/backfills_registered.rs"]
+mod backfills_registered;
+
 // The legacy 4-digit migration numbering is frozen.
 #[cfg(test)]
 #[path = "../tests/migration_numbers.rs"]
