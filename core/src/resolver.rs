@@ -23,7 +23,7 @@ mod landing_lookup;
 mod merge_scope;
 mod moot;
 mod parent_red;
-mod prefmt;
+pub(crate) mod prefmt;
 pub(crate) mod premark;
 mod prompt;
 mod rearm;
@@ -39,7 +39,7 @@ use discards::record_discards;
 use finished::{
     announce_once, branch_already_queued, finished_merge_head, request_is_moot, short_head,
 };
-use gate_retry::{GateRequest, GateRunner, MAX_ERRORED_RELEASES, Refusals, Retry};
+use gate_retry::{ErroredRow, GateRequest, GateRunner, MAX_ERRORED_RELEASES, Refusals, Retry};
 pub(crate) use hold::held_reason;
 #[cfg(test)]
 use hold::stored_pause;
@@ -202,12 +202,13 @@ const GATE_TAIL_CHARS: i64 = 4000;
 /// Frees escalated conflicts whose resolution run ended without a verdict, so `next_conflict`
 /// mints a fresh attempt.
 ///
-/// **Only `cancelled` and `interrupted`, plus a `completed` run whose gate `errored`.** The first two
-/// were stopped — a restart, a cancel — before the agent said anything; an errored gate is
-/// infrastructure (a pool timeout) rather than a verdict on the resolution, so the work is redone
-/// instead of refused for good by `land_finished`. An errored release gives its attempt back (bounded by `MAX_ERRORED_RELEASES` per request, then `land_finished`
-/// re-runs the gate). A `completed` run whose gate `failed` is freed
-/// too, under the cap, with the gate's output tail appended to the request's `output_tail` so the
+/// **Only `cancelled` and `interrupted`, plus some `completed` runs.** The first two were stopped —
+/// a restart, a cancel — before the agent said anything. A `completed` run whose gate `errored` with
+/// a finished merge commit in its open worktree is NOT freed: the gate is infrastructure rather than
+/// a verdict, so `land_finished` re-runs only the gate and no agent is launched. One with nothing to
+/// gate (no finished merge, or no worktree) is freed, unless the error is an infrastructure one, and
+/// gives its attempt back (bounded by `MAX_ERRORED_RELEASES` per request). A `completed` run whose
+/// gate `failed` is freed too, under the cap, with the gate's output tail appended to the request's `output_tail` so the
 /// next prompt shows the agent what broke. A run that failed or gave up had its attempt, and that
 /// stays a person's. A run with a `successor_run_id` is never freed. A row somebody settled (`settled_at`), one a later success already
 /// settled, or one no longer `escalated` is left alone, and `MAX_RESOLUTION_ATTEMPTS` bounds the
@@ -249,13 +250,15 @@ async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
             return 0;
         }
     };
-    // Which of them ended on an errored gate: those give their attempt back (infrastructure is not
-    // an attempt), up to `MAX_ERRORED_RELEASES` per request; past that they are left for
-    // `land_finished`, which re-runs the gate and then refuses.
+    // Which of them ended on an errored gate. One with a finished merge in its open worktree stays
+    // attached, so `land_finished` re-runs only its gate. The others have nothing to gate: they give
+    // their attempt back (infrastructure is not an attempt), up to `MAX_ERRORED_RELEASES` per
+    // request.
     let ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_owned());
-    let errored_rows: Vec<(i64, Option<String>)> = sqlx::query_as(
-        "SELECT c.id, r.gate_output FROM vcs_requests AS c
+    let errored_rows: Vec<ErroredRow> = sqlx::query_as(
+        "SELECT c.id, r.gate_output, w.path, w.base_sha FROM vcs_requests AS c
            JOIN runs AS r ON r.id = c.resolution_run_id
+           LEFT JOIN worktrees AS w ON w.path = r.cwd AND w.removed_at IS NULL
           WHERE r.status = 'completed' AND r.gate_status = 'errored'
             AND c.id IN (SELECT value FROM json_each(?))",
     )
@@ -263,27 +266,7 @@ async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
     .fetch_all(pool)
     .await
     .unwrap_or_default();
-    // An infrastructure error (the machine was busy, not the merge wrong) is never released: the
-    // resolution stays attached and `land_finished` re-runs only its gate (`gate_infra`), so no new
-    // agent is launched and no attempt is spent or given back.
-    let infra: Vec<i64> = errored_rows
-        .iter()
-        .filter(|(_, output)| gate_infra::is_infra_reason(output.as_deref()))
-        .map(|(id, _)| *id)
-        .collect();
-    let errored: Vec<i64> = (errored_rows.into_iter().map(|(id, _)| id))
-        .filter(|id| !infra.contains(id))
-        .collect();
-    let mut spent = Vec::new();
-    for id in &errored {
-        if gate_retry::errored_releases(pool, *id).await >= MAX_ERRORED_RELEASES {
-            spent.push(*id);
-        }
-    }
-    let errored: Vec<i64> = errored
-        .into_iter()
-        .filter(|id| !spent.contains(id))
-        .collect();
+    let (kept, errored) = gate_retry::split_errored(pool, errored_rows).await;
     // A run a daemon restart interrupted never got a verdict either: it gives its attempt back
     // under the same cap. Past the cap it is still released (no run is left to land), but spends
     // its attempt. A cancelled run always spends it.
@@ -303,10 +286,7 @@ async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
             giving_back.push(id);
         }
     }
-    let ids: Vec<i64> = ids
-        .into_iter()
-        .filter(|id| !spent.contains(id) && !infra.contains(id))
-        .collect();
+    let ids: Vec<i64> = ids.into_iter().filter(|id| !kept.contains(id)).collect();
     let errored = giving_back;
     if ids.is_empty() {
         return 0;
@@ -739,6 +719,7 @@ async fn launch_candidate(state: &AppState, candidate: &Candidate) -> ControlFlo
     // An earlier resolution of this same conflict whose session still fits is continued with only
     // what the target gained since; anything else starts cold, as it always did.
     let prior = continuation::find(&state.pool, &candidate.project_id, &candidate.args).await;
+    let mut carries_failure = false;
     let prompt = match &prior {
         Some(prior) if prior.state == continuation::TreeState::MidMerge => {
             prompt::unfinished_merge_prompt(source.as_str(), target.as_str())
@@ -747,7 +728,10 @@ async fn launch_candidate(state: &AppState, candidate: &Candidate) -> ControlFlo
             let work =
                 prompt::gather_new_work(&candidate.project_root, &prior.branch, target.as_str())
                     .await;
-            prompt::continuation_prompt(target.as_str(), &work)
+            let (prompt, carries) =
+                prompt::resumed_prompt(target.as_str(), &work, prior.gate_failure.as_deref());
+            carries_failure = carries;
+            prompt
         }
         None => {
             let mut facts =
@@ -779,7 +763,11 @@ async fn launch_candidate(state: &AppState, candidate: &Candidate) -> ControlFlo
         }
     };
     // A retry reads what the last attempt got wrong (markers left in, or its gate's tail) first.
-    let prompt = premark::lead_with_previous_failure(prompt, candidate.output_tail.as_deref());
+    let prompt = if carries_failure {
+        prompt
+    } else {
+        premark::lead_with_previous_failure(prompt, candidate.output_tail.as_deref())
+    };
     let attempts_before = candidate.resolution_attempts;
     let resolution = crate::execution::runs::Resolution {
         request_id: candidate.id,
@@ -1162,8 +1150,6 @@ async fn land_finished_with(
             refused.insert(pool, (row.id, head)).await;
             continue;
         }
-        // A formatting-only red must never fail a resolution (once per head).
-        prefmt::before_gate(row.id, &head, &row.worktree_path, &row.gate_status).await;
         // `completed` says the agent stopped, not that the project's gate passed; the queue's land
         // builds nothing, so a resolution that broke the tests would be published unseen.
         match row.gate_status.as_deref() {
@@ -2880,7 +2866,8 @@ mod tests {
     }
 
     /// An `errored` gate is infrastructure (a pool timeout, an unreadable config), not a verdict on
-    /// the resolution: the run is released for a fresh attempt instead of being refused for good.
+    /// the resolution: with a finished merge to gate, no new agent is launched and only the gate
+    /// runs again.
     #[tokio::test]
     async fn an_errored_resolution_gate_is_retried_not_refused() {
         let pool = test_pool().await;
@@ -2897,18 +2884,20 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        let (runner, runs) = fake_gate(vec![true]);
 
         // The loop's own order: release, then land.
-        assert_eq!(release_unfinished(&pool).await, 1);
-        land_finished(&pool, &mut Default::default()).await;
+        assert_eq!(release_unfinished(&pool).await, 0);
+        assert!(next_conflict(&pool).await.unwrap().is_none());
+        let mut refused = Default::default();
+        for _ in 0..3 {
+            tick(&pool, &mut refused, &runner).await;
+        }
 
-        assert!(admitted_resolutions(&pool, &scenario).await.is_empty());
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(admitted_resolutions(&pool, &scenario).await.len(), 1);
         assert!(resolution_failed_summaries(&pool).await.is_empty());
-        let next = next_conflict(&pool)
-            .await
-            .unwrap()
-            .expect("the released conflict is minted a fresh attempt");
-        assert_eq!(next.id, scenario.request);
+        assert_eq!(attempts_of(&pool, scenario.request).await, 1);
     }
 
     /// A gate that always `errored`, and how many times it ran.
@@ -2926,8 +2915,9 @@ mod tests {
         (runner, runs)
     }
 
-    /// Releasing a run whose gate errored gives its attempt back, so infrastructure never spends
-    /// `MAX_RESOLUTION_ATTEMPTS`; the releases are themselves bounded by `MAX_ERRORED_RELEASES`.
+    /// Releasing a run whose gate errored with no finished merge to gate gives its attempt back, so
+    /// infrastructure never spends `MAX_RESOLUTION_ATTEMPTS`; the releases are themselves bounded by
+    /// `MAX_ERRORED_RELEASES`.
     #[tokio::test]
     async fn an_errored_release_keeps_the_attempt_and_is_bounded() {
         let pool = test_pool().await;
@@ -2935,7 +2925,7 @@ mod tests {
             &pool,
             "nucleos-resolver-errored-keep-",
             "completed",
-            Progress::Committed,
+            Progress::Untouched,
         )
         .await;
         gate(&pool, "errored").await;
@@ -2967,7 +2957,7 @@ mod tests {
         );
     }
 
-    /// An errored gate on a run that is not released (its errored releases are spent) is measured
+    /// An errored gate on a run with a finished merge is measured
     /// again, not refused unmeasured: green on the re-run hands the resolution to the queue.
     #[tokio::test]
     async fn an_errored_gate_is_rerun_and_lands_when_green() {

@@ -1123,6 +1123,9 @@ async fn daemon_main() -> std::process::ExitCode {
         // one project's test suite.
         tokio::spawn(execution::job::run_job_loop(state.clone()));
     }
+    // Starts the orders `POST /runs` queued for want of room, oldest first.
+    tokio::spawn(execution::runs::run_starter_loop(state.clone()));
+
     // Holds the machine awake while a run is live (setting `keep_awake_while_working`, on by default).
     tokio::spawn(shutdown::run_keep_awake_loop(
         state.pool.clone(),

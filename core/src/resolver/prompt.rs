@@ -301,6 +301,58 @@ pub(super) fn unfinished_merge_prompt(source: &str, target: &str) -> String {
     )
 }
 
+/// PURE: what a continued session over a clean worktree is told. With nothing new on the target
+/// (no commits, no conflicts) it must not be told the target moved: it is shown the failure of its
+/// gate, or, when there is none, asked to carry on. The second value says whether the prompt
+/// already carries that failure.
+pub(super) fn resumed_prompt(
+    target: &str,
+    work: &NewWork,
+    gate_failure: Option<&str>,
+) -> (String, bool) {
+    if !work.commits.is_empty() || !work.conflicted.is_empty() {
+        return (continuation_prompt(target, work), false);
+    }
+    match gate_failure {
+        Some(failure) => (gate_failed_prompt(target, failure), true),
+        None => (continue_work_prompt(target), false),
+    }
+}
+
+/// How a resumed session with nothing new merged under it is told to finish.
+const RESUME_RULES: &str = "Commit what you change. No conflict marker (`<<<<<<<`, `=======`, \
+     `>>>>>>>`) may remain: after `git add`, run `git diff --cached --check` as its own command \
+     before `git commit`.\n\
+     \n\
+     Do not run `git merge` yourself, `cargo fmt` or the tests: the daemon formats and gates the \
+     result.";
+
+/// PURE: what a session stopped before a verdict is told.
+fn continue_work_prompt(target: &str) -> String {
+    format!(
+        "Your last attempt at this resolution into {target} ended without a verdict. Your session \
+         is continued in the same worktree, and {target} has nothing new for you: continue your \
+         work where you left it, without starting over. If it is already finished and committed, \
+         say so and stop.\n\
+         \n\
+         {RESUME_RULES}"
+    )
+}
+
+/// PURE: what a session whose resolution failed the verification gate is told.
+fn gate_failed_prompt(target: &str, failure: &str) -> String {
+    format!(
+        "Your resolution into {target} failed the verification gate. Your session is continued in \
+         the same worktree, and {target} has nothing new for you: fix what the gate reports, \
+         keeping the rest of your resolution.\n\
+         \n\
+         The gate's output (its tail):\n\
+         {failure}\n\
+         \n\
+         {RESUME_RULES}"
+    )
+}
+
 /// PURE: what a CONTINUED resolution session is told. The session already holds the first
 /// prompt and everything it did, so this names only the commits that arrived since and the files
 /// they touched, and never repeats the whole conflict.
@@ -453,6 +505,45 @@ mod tests {
             continued.contains("git diff --cached --check"),
             "{continued}"
         );
+    }
+
+    #[test]
+    fn a_resume_with_nothing_new_is_not_told_the_target_moved() {
+        let nothing = NewWork::default();
+
+        let (interrupted, carries) = resumed_prompt("master", &nothing, None);
+        assert!(!carries);
+        assert!(interrupted.contains("continue your work"), "{interrupted}");
+
+        let (failed, carries) = resumed_prompt("master", &nothing, Some("test a::b failed"));
+        assert!(carries);
+        assert!(failed.contains("failed the verification gate"), "{failed}");
+        assert!(failed.contains("test a::b failed"), "{failed}");
+
+        for prompt in [interrupted, failed] {
+            assert!(!prompt.contains("moved"), "{prompt}");
+            assert!(!prompt.contains("(none)"), "{prompt}");
+            assert!(!prompt.contains("check_invariants"), "{prompt}");
+            assert!(prompt.contains("git diff --cached --check"), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn a_resume_after_new_work_on_the_target_names_it() {
+        for work in [
+            NewWork {
+                commits: vec!["abc123 new commit".into()],
+                ..NewWork::default()
+            },
+            NewWork {
+                conflicted: vec!["core/src/a.rs".into()],
+                ..NewWork::default()
+            },
+        ] {
+            let (prompt, carries) = resumed_prompt("master", &work, Some("test a::b failed"));
+            assert!(!carries);
+            assert_eq!(prompt, continuation_prompt("master", &work));
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Creating a run row: `create_run_with_policy`, which provisions what `entry_points` described.
 
 use super::disk_room::no_room_on_disk;
+use super::queued::discard_provisional_run;
 use super::resolution::settle_missing_target;
 use super::*;
 
@@ -69,6 +70,26 @@ pub(super) async fn create_run_with_policy(
     policy_override: Option<crate::execution::runner::ToolPolicy>,
     worktree_mcp_box: bool,
 ) -> Result<i64, CreateRunError> {
+    create_run_row(state, run, policy_override, worktree_mcp_box, None).await
+}
+
+/// `create_run_with` for an order already held as the `queued` row `id`: the run starts on that row,
+/// so the id its caller was given stays its id. A refusal for room leaves the row queued.
+pub(super) async fn create_queued_run(
+    state: &AppState,
+    run: NewRun<'_>,
+    id: i64,
+) -> Result<i64, CreateRunError> {
+    create_run_row(state, run, None, false, Some(id)).await
+}
+
+async fn create_run_row(
+    state: &AppState,
+    run: NewRun<'_>,
+    policy_override: Option<crate::execution::runner::ToolPolicy>,
+    worktree_mcp_box: bool,
+    queued: Option<i64>,
+) -> Result<i64, CreateRunError> {
     let NewRun {
         prompt,
         project_id,
@@ -93,6 +114,25 @@ pub(super) async fn create_run_with_policy(
         .as_ref()
         .and_then(Provisioning::launch)
         .or(requested_launch.as_ref());
+    // What is wrong with the order itself is asked before what merely stands in its way: a caller may
+    // hold an order that has to wait, and one that can never start must not be among them.
+    sandbox_gate(&crate::sandbox::status())?;
+    if mode == "worktree" && (project_id.is_none() || cwd.is_none()) {
+        return Err(CreateRunError::Invalid(
+            "worktree mode requires project_id and cwd (the project root)",
+        ));
+    }
+    // `http::post_run_message` refuses these same runs and that refusal stays — but it is a second
+    // barrier, not the first one: the flag on the row decides the argument vector, so a steerable
+    // toolless run would be launched with a stdin open to whatever can reach this process.
+    if steerable
+        && (mode == crate::integrations::email::TRIAGE_MODE
+            || tool_policy_for_mode(mode) == crate::execution::runner::ToolPolicy::None)
+    {
+        return Err(CreateRunError::Invalid(
+            "a run that launches without tools cannot be created steerable",
+        ));
+    }
     // The daemon-wide brake on claude runs (plan-limit pause, hourly cap), asked before anything is
     // claimed or written so a refusal consumes no attempt.
     let engine = if launch
@@ -120,7 +160,6 @@ pub(super) async fn create_run_with_policy(
     {
         return Err(CreateRunError::Paused);
     }
-    sandbox_gate(&crate::sandbox::status())?;
     let node = provisioning.as_ref().and_then(Provisioning::node);
     let resolution = provisioning.as_ref().and_then(Provisioning::resolution);
     let item = provisioning.as_ref().and_then(Provisioning::item);
@@ -138,22 +177,6 @@ pub(super) async fn create_run_with_policy(
     let owns_a_tree = provisioning.as_ref().is_none_or(Provisioning::owns_a_tree);
     let class = class_of(provisioning.as_ref());
     let standalone = provisioning.is_none();
-    if mode == "worktree" && (project_id.is_none() || cwd.is_none()) {
-        return Err(CreateRunError::Invalid(
-            "worktree mode requires project_id and cwd (the project root)",
-        ));
-    }
-    // `http::post_run_message` refuses these same runs and that refusal stays — but it is a second
-    // barrier, not the first one: the flag on the row decides the argument vector, so a steerable
-    // toolless run would be launched with a stdin open to whatever can reach this process.
-    if steerable
-        && (mode == crate::integrations::email::TRIAGE_MODE
-            || tool_policy_for_mode(mode) == crate::execution::runner::ToolPolicy::None)
-    {
-        return Err(CreateRunError::Invalid(
-            "a run that launches without tools cannot be created steerable",
-        ));
-    }
 
     // Asked before the row exists, and not instead of the claim below — a run cannot claim until it
     // has an id, so the authoritative answer costs a row, and a scheduler that fires at a full
@@ -182,39 +205,71 @@ pub(super) async fn create_run_with_policy(
     // existed before the field did; NULL means "no CLI turn wrote one". The project's judge setting
     // is photographed onto the run so its rules do not change halfway through: `judge` for the two
     // modes the judge serves, `judge_resolve` for worktree runs only; every other run reads `off`.
-    let inserted = sqlx::query(
-        "INSERT INTO runs (project_id, cwd, prompt, status, mode, session_id, steerable,
-                           permission_mode, account_choice, phase, judge, judge_resolve, created_at,
-                           harness_profile, harness_version)
-         VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?,
-                 CASE WHEN ? IN ('shadow', 'worktree')
-                      THEN COALESCE((SELECT judge FROM autopilot_state WHERE project_id = ?), 'off')
-                      ELSE 'off' END,
-                 CASE WHEN ? = 'worktree'
-                      THEN COALESCE((SELECT judge_resolve FROM autopilot_state WHERE project_id = ?), 'off')
-                      ELSE 'off' END,
-                 ?, ?, ?)",
-    )
-    .bind(&project_id)
-    .bind(&cwd)
-    .bind(&prompt)
-    .bind(mode)
-    .bind(&session_id)
-    .bind(i64::from(steerable))
-    .bind(permission_mode.map(crate::chats::PermissionMode::as_str))
-    .bind(account_choice.map(|choice| choice.to_string()))
-    .bind(&phase)
-    .bind(mode)
-    .bind(&project_id)
-    .bind(mode)
-    .bind(&project_id)
-    .bind(&now)
-    .bind(harness.as_ref().map(|harness| harness.profile.as_str()))
-    .bind(harness.as_ref().map(|harness| harness.version))
-    .execute(&state.pool)
-    .await;
+    let inserted = match queued {
+        // Compare-and-set on `queued`, so an order cancelled in the meantime is never started.
+        // `created_at` moves to now: it is when the run was launched that the hourly cap counts.
+        Some(queued_id) => {
+            let started = sqlx::query(
+                "UPDATE runs SET status = 'running', queued_reason = NULL, session_id = ?, created_at = ?,
+                    judge = CASE WHEN mode IN ('shadow', 'worktree')
+                        THEN COALESCE((SELECT judge FROM autopilot_state
+                                        WHERE project_id = runs.project_id), 'off')
+                        ELSE 'off' END,
+                    judge_resolve = CASE WHEN mode = 'worktree'
+                        THEN COALESCE((SELECT judge_resolve FROM autopilot_state
+                                        WHERE project_id = runs.project_id), 'off')
+                        ELSE 'off' END
+              WHERE id = ? AND status = 'queued'",
+            )
+            .bind(&session_id)
+            .bind(&now)
+            .bind(queued_id)
+            .execute(&state.pool)
+            .await;
+            let pool = &state.pool;
+            crate::transition::record_query(pool, &started, queued_id, "queued", "running").await;
+            started.and_then(|result| match result.rows_affected() {
+                0 => Err(sqlx::Error::RowNotFound),
+                _ => Ok(queued_id),
+            })
+        }
+        None => sqlx::query(
+            "INSERT INTO runs (project_id, cwd, prompt, status, mode, session_id, steerable,
+                               permission_mode, account_choice, phase, judge, judge_resolve,
+                               created_at, harness_profile, harness_version)
+             VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?,
+                     CASE WHEN ? IN ('shadow', 'worktree')
+                          THEN COALESCE((SELECT judge FROM autopilot_state
+                                          WHERE project_id = ?), 'off')
+                          ELSE 'off' END,
+                     CASE WHEN ? = 'worktree'
+                          THEN COALESCE((SELECT judge_resolve FROM autopilot_state
+                                          WHERE project_id = ?), 'off')
+                          ELSE 'off' END,
+                     ?, ?, ?)",
+        )
+        .bind(&project_id)
+        .bind(&cwd)
+        .bind(&prompt)
+        .bind(mode)
+        .bind(&session_id)
+        .bind(i64::from(steerable))
+        .bind(permission_mode.map(crate::chats::PermissionMode::as_str))
+        .bind(account_choice.map(|choice| choice.to_string()))
+        .bind(&phase)
+        .bind(mode)
+        .bind(&project_id)
+        .bind(mode)
+        .bind(&project_id)
+        .bind(&now)
+        .bind(harness.as_ref().map(|harness| harness.profile.as_str()))
+        .bind(harness.as_ref().map(|harness| harness.version))
+        .execute(&state.pool)
+        .await
+        .map(|result| result.last_insert_rowid()),
+    };
     let id = match inserted {
-        Ok(result) => result.last_insert_rowid(),
+        Ok(id) => id,
         Err(error)
             if error
                 .as_database_error()
@@ -303,7 +358,7 @@ pub(super) async fn create_run_with_policy(
                         // no failed run is left behind (it would also count toward the hourly
                         // cap), and `Busy` is what every caller already parks and retries on.
                         tracing::debug!(run_id = id, reason = %full.reason(), "lost the race for a slot");
-                        discard_provisional_run(&state.pool, id).await;
+                        discard_provisional_run(&state.pool, id, queued.is_some()).await;
                         return Err(CreateRunError::Busy);
                     }
                     Err(error) => {
@@ -945,18 +1000,6 @@ fn inheritance_failure_refuses(is_node: bool, pinned_to_codex: bool) -> bool {
     is_node || pinned_to_codex
 }
 
-/// Removes the row `create_run_inner` inserted when the slot it needed was taken in the meantime.
-/// Compare-and-delete on `running`, so a run something else already moved on is never touched.
-async fn discard_provisional_run(pool: &sqlx::SqlitePool, id: i64) {
-    if let Err(error) = sqlx::query("DELETE FROM runs WHERE id = ? AND status = 'running'")
-        .bind(id)
-        .execute(pool)
-        .await
-    {
-        tracing::warn!(%error, run_id = id, "could not discard a run that lost the race for a slot");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1314,8 +1357,8 @@ mod tests {
         let provisional = insert("running").await;
         let finished = insert("completed").await;
 
-        discard_provisional_run(&state.pool, provisional).await;
-        discard_provisional_run(&state.pool, finished).await;
+        discard_provisional_run(&state.pool, provisional, false).await;
+        discard_provisional_run(&state.pool, finished, false).await;
 
         let rows: Vec<i64> = sqlx::query_scalar("SELECT id FROM runs ORDER BY id")
             .fetch_all(&state.pool)

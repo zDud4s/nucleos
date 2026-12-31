@@ -215,7 +215,9 @@ impl NucleosTools {
         description = "Create a NucleOS run for a project. Optional: phase (plan, execute, \
                        review, ...) picks the engine the project chose for it, engine pins the \
                        run to one engine with no fallback, and parent_run_id (default: the \
-                       calling run) makes it a child of that run in the Fleet."
+                       calling run) makes it a child of that run in the Fleet. With no room for it \
+                       now, the answer says queued and why: the run starts by itself when there \
+                       is room, so do not create it again."
     )]
     pub(super) async fn create_run(
         &self,
@@ -238,7 +240,7 @@ impl NucleosTools {
             .create_run_in_session(&project_id, &prompt, session_id.as_deref(), extras)
             .await
         {
-            Ok(id) => serde_json::json!({"run_id": id}).to_string(),
+            Ok(created) => created_run_json(&created),
             Err(msg) => error_json(msg),
         }
     }
@@ -1131,5 +1133,39 @@ impl NucleosTools {
     )]
     pub(super) async fn wait_advice(&self) -> String {
         json_result(self.client.wait_advice().await)
+    }
+}
+
+/// The `create_run` answer: the run id and, for a queued run, that it is queued and why.
+fn created_run_json(created: &crate::daemon_client::CreatedRun) -> String {
+    let mut answer = serde_json::json!({"run_id": created.id});
+    if created.queued {
+        answer["queued"] = true.into();
+        answer["reason"] = created.reason.clone().into();
+    }
+    answer.to_string()
+}
+
+#[cfg(test)]
+mod create_run_answer_tests {
+    use super::created_run_json;
+    use crate::daemon_client::CreatedRun;
+
+    #[test]
+    fn a_queued_run_says_so_and_why_and_a_started_one_does_not() {
+        let answer = |queued: bool, reason: Option<&str>| -> serde_json::Value {
+            let created = CreatedRun {
+                id: 5,
+                queued,
+                reason: reason.map(str::to_owned),
+            };
+            serde_json::from_str(&created_run_json(&created)).unwrap()
+        };
+
+        assert_eq!(
+            answer(true, Some("house_limit")),
+            serde_json::json!({"run_id": 5, "queued": true, "reason": "house_limit"})
+        );
+        assert_eq!(answer(false, None), serde_json::json!({"run_id": 5}));
     }
 }

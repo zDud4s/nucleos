@@ -10,6 +10,8 @@ mod backlog;
 mod browser;
 mod delivery;
 mod nodes;
+#[cfg(test)]
+mod refusal_tests;
 mod trees;
 
 pub use delivery::*;
@@ -217,13 +219,12 @@ impl DaemonClient {
     }
 
     pub async fn list_projects(&self) -> Result<Vec<ProjectSummary>, String> {
-        self.request(reqwest::Method::GET, "/projects")
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())
+        let projects = answer(
+            self.request(reqwest::Method::GET, "/projects"),
+            "listing projects",
+        )
+        .await?;
+        serde_json::from_value(projects).map_err(|e| e.to_string())
     }
 
     /// The catalogue of departments, handed back as the daemon writes it.
@@ -233,18 +234,18 @@ impl DaemonClient {
     /// decides on a team's, so a struct here would be a second copy of `team::TeamView` that could
     /// only drift from it. Whether the named team exists is answered by `job::start`, at the row.
     pub async fn list_teams(&self) -> Result<Value, String> {
-        self.request(reqwest::Method::GET, "/teams")
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())
+        answer(
+            self.request(reqwest::Method::GET, "/teams"),
+            "listing teams",
+        )
+        .await
     }
 
+    /// The new run's id. A queued one has the same id it will run under.
     pub async fn create_run(&self, project_id: &str, prompt: &str) -> Result<i64, String> {
         self.create_run_in_session(project_id, prompt, None, RunExtras::default())
             .await
+            .map(|created| created.id)
     }
 
     /// `create_run` that also names the Claude Code session launching it, when there is one, and
@@ -255,7 +256,7 @@ impl DaemonClient {
         prompt: &str,
         session_id: Option<&str>,
         extras: RunExtras,
-    ) -> Result<i64, String> {
+    ) -> Result<CreatedRun, String> {
         let projects = self.list_projects().await?;
         let mut body = resolve_run_request(&projects, project_id, prompt)?;
         body.phase = extras.phase;
@@ -265,18 +266,15 @@ impl DaemonClient {
         if let Some(session) = session_id.filter(|s| valid_session_id(s)) {
             request = request.header(LAUNCH_SESSION_HEADER, session);
         }
-        let response: Value = request
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())?;
+        let response = answer(request.json(&body), "creating a run").await?;
 
-        response["id"]
-            .as_i64()
-            .ok_or_else(|| "create run response missing id".into())
+        Ok(CreatedRun {
+            id: response["id"]
+                .as_i64()
+                .ok_or_else(|| "create run response missing id".to_owned())?,
+            queued: response["queued"].as_bool().unwrap_or(false),
+            reason: response["reason"].as_str().map(str::to_owned),
+        })
     }
 
     /// Asks for a job: several runs over one worktree, rather than one context window.
@@ -323,15 +321,8 @@ impl DaemonClient {
             body["team_id"] = Value::String(team_id.to_owned());
         }
 
-        let response: Value = self
-            .request(reqwest::Method::POST, "/jobs")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())?;
+        let request = self.request(reqwest::Method::POST, "/jobs").json(&body);
+        let response = answer(request, "creating a job").await?;
 
         response["job_id"]
             .as_i64()
@@ -339,13 +330,11 @@ impl DaemonClient {
     }
 
     pub async fn get_run(&self, id: i64) -> Result<Value, String> {
-        self.request(reqwest::Method::GET, &format!("/runs/{id}"))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())
+        answer(
+            self.request(reqwest::Method::GET, &format!("/runs/{id}")),
+            &format!("reading run {id}"),
+        )
+        .await
     }
 
     pub async fn cancel_run(&self, id: i64) -> Result<Value, String> {
@@ -354,7 +343,7 @@ impl DaemonClient {
             .send()
             .await
             .map_err(|e| e.to_string())?;
-        json_or_null(response).await
+        json_or_refusal(response, &format!("cancelling run {id}")).await
     }
 
     // Looking at a job, and stopping one. `create_job` has been on this client since jobs existed
@@ -435,7 +424,7 @@ impl DaemonClient {
             .send()
             .await
             .map_err(|e| e.to_string())?;
-        json_or_null(response).await
+        json_or_refusal(response, &format!("cancelling job {id}")).await
     }
 
     // The four project reads (spec: orchestrator eyes). Each reaches the calling person's OWN
@@ -457,13 +446,11 @@ impl DaemonClient {
             urlencoding_encode(project_id),
             urlencoding_encode(path)
         );
-        self.request(reqwest::Method::GET, &route)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())
+        answer(
+            self.request(reqwest::Method::GET, &route),
+            &format!("listing {path:?}"),
+        )
+        .await
     }
 
     /// One file's contents out of the project's own checkout.
@@ -506,13 +493,11 @@ impl DaemonClient {
             urlencoding_encode(query),
             urlencoding_encode(path)
         );
-        self.request(reqwest::Method::GET, &route)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())
+        answer(
+            self.request(reqwest::Method::GET, &route),
+            &format!("searching {path:?}"),
+        )
+        .await
     }
 
     /// The uncommitted diff of the project's own checkout. Bare text, like `project_cat` above,
@@ -552,13 +537,11 @@ impl DaemonClient {
     /// much of it a human has reviewed, and how often they agreed.
     pub async fn shadow_scoreboard(&self, project_id: &str) -> Result<Value, String> {
         let route = format!("/scoreboard?project_id={}", urlencoding_encode(project_id));
-        self.request(reqwest::Method::GET, &route)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())
+        answer(
+            self.request(reqwest::Method::GET, &route),
+            "reading the shadow scoreboard",
+        )
+        .await
     }
 
     /// The decisions of one project still waiting on a human verdict.
@@ -567,33 +550,27 @@ impl DaemonClient {
             "/shadow-decisions?project_id={}",
             urlencoding_encode(project_id)
         );
-        self.request(reqwest::Method::GET, &route)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())
+        answer(
+            self.request(reqwest::Method::GET, &route),
+            "reading the shadow queue",
+        )
+        .await
     }
 
     pub async fn list_proposals(&self) -> Result<Value, String> {
-        self.request(reqwest::Method::GET, "/proposals")
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())
+        answer(
+            self.request(reqwest::Method::GET, "/proposals"),
+            "listing proposals",
+        )
+        .await
     }
 
     pub async fn approve_proposal(&self, id: i64) -> Result<Value, String> {
-        self.request(reqwest::Method::POST, &format!("/proposals/{id}/approve"))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())
+        answer(
+            self.request(reqwest::Method::POST, &format!("/proposals/{id}/approve")),
+            &format!("approving proposal {id}"),
+        )
+        .await
     }
 
     pub async fn reject_proposal(&self, id: i64) -> Result<Value, String> {
@@ -602,7 +579,7 @@ impl DaemonClient {
             .send()
             .await
             .map_err(|e| e.to_string())?;
-        json_or_null(response).await
+        json_or_refusal(response, &format!("rejecting proposal {id}")).await
     }
 
     /// The newest models per vendor, as the daemon's catalogue serves them. A refused vendor comes
@@ -630,60 +607,52 @@ impl DaemonClient {
             .send()
             .await
             .map_err(|e| e.to_string())?;
-        let ok = response.status().is_success();
-        let body: Value = response.json().await.map_err(|e| e.to_string())?;
-        if ok {
-            Ok(body)
-        } else {
-            Err(body["error"]
-                .as_str()
-                .unwrap_or("the daemon refused the request")
-                .to_string())
+        let status = response.status();
+        if !status.is_success() {
+            let said = response.text().await.unwrap_or_default();
+            let message = serde_json::from_str::<Value>(&said)
+                .ok()
+                .and_then(|body| body["error"].as_str().map(str::to_owned));
+            return Err(message
+                .unwrap_or_else(|| refusal_message(status, &said, "listing the latest models")));
         }
+        response.json().await.map_err(|e| e.to_string())
     }
 
     pub async fn get_budget(&self) -> Result<Value, String> {
-        self.request(reqwest::Method::GET, "/autopilot/budget")
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())
+        answer(
+            self.request(reqwest::Method::GET, "/autopilot/budget"),
+            "reading the budget",
+        )
+        .await
     }
 
     /// Triage whatever mail is waiting, now. Returns what was started, not the verdicts — those
     /// arrive in the feed a few minutes later.
     pub async fn triage_email(&self) -> Result<Value, String> {
-        self.request(reqwest::Method::POST, "/email/triage")
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())
+        answer(
+            self.request(reqwest::Method::POST, "/email/triage"),
+            "triaging mail",
+        )
+        .await
     }
 
     /// What the pillar knows about: pending mail first, then the newest verdicts.
     pub async fn get_email_queue(&self) -> Result<Value, String> {
-        self.request(reqwest::Method::GET, "/email/queue")
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())
+        answer(
+            self.request(reqwest::Method::GET, "/email/queue"),
+            "reading the mail queue",
+        )
+        .await
     }
 
     /// One message in full, body included.
     pub async fn get_email(&self, id: i64) -> Result<Value, String> {
-        self.request(reqwest::Method::GET, &format!("/email/{id}"))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())
+        answer(
+            self.request(reqwest::Method::GET, &format!("/email/{id}")),
+            &format!("reading email {id}"),
+        )
+        .await
     }
 
     /// Search the web, and what this machine has already read, for one query.
@@ -729,14 +698,10 @@ impl DaemonClient {
     /// specialists choosing the same filename that naming the files from the core removes by
     /// construction.
     pub async fn read_team_file(&self, path: &str) -> Result<Value, String> {
-        self.request(reqwest::Method::POST, "/team-files/read")
-            .json(&serde_json::json!({ "path": path }))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())
+        let request = self
+            .request(reqwest::Method::POST, "/team-files/read")
+            .json(&serde_json::json!({ "path": path }));
+        answer(request, "reading a team file").await
     }
 
     /// Ask the owner for one NucleOS tool this box can serve but was not given.
@@ -1150,26 +1115,22 @@ impl DaemonClient {
     /// creating, writing, moving, deleting or downloading, so an agent cannot reach those even by
     /// mistake. The folder grew a whole file manager on the shell side; this stayed one verb.
     pub async fn list_files(&self, path: &str) -> Result<Value, String> {
-        self.request(
-            reqwest::Method::GET,
-            &format!("/files?path={}", urlencoding_encode(path)),
+        answer(
+            self.request(
+                reqwest::Method::GET,
+                &format!("/files?path={}", urlencoding_encode(path)),
+            ),
+            "listing files",
         )
-        .send()
         .await
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())
     }
 
     pub async fn get_kill(&self) -> Result<Value, String> {
-        self.request(reqwest::Method::GET, "/autopilot/kill")
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())
+        answer(
+            self.request(reqwest::Method::GET, "/autopilot/kill"),
+            "reading the kill switch",
+        )
+        .await
     }
 
     pub async fn set_kill(&self, engaged: bool) -> Result<Value, String> {
@@ -1179,8 +1140,14 @@ impl DaemonClient {
             .send()
             .await
             .map_err(|e| e.to_string())?;
-        json_or_null(response).await
+        json_or_refusal(response, "setting the kill switch").await
     }
+}
+
+/// Sends one request and reads it through [`json_or_refusal`].
+async fn answer(request: reqwest::RequestBuilder, context: &str) -> Result<Value, String> {
+    let response = request.send().await.map_err(|e| e.to_string())?;
+    json_or_refusal(response, context).await
 }
 
 /// The body of an answer, or the status it was refused with.
@@ -1304,6 +1271,14 @@ pub struct RunExtras {
     pub phase: Option<String>,
     pub engine: Option<crate::engines::choice::EngineSpec>,
     pub parent_run_id: Option<i64>,
+}
+
+/// What `POST /runs` answered. A queued run is stored and starts when there is room for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedRun {
+    pub id: i64,
+    pub queued: bool,
+    pub reason: Option<String>,
 }
 
 pub fn resolve_run_request(

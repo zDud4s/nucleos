@@ -6,9 +6,10 @@
 //! resumed in its own worktree instead, with only the new target commits merged on top.
 //!
 //! Anything that makes the session unusable (wrong runner, transcript too full, a successor, a
-//! worktree that is gone or dirty with something other than the open merge, the cap below) falls
-//! back to the cold start. A run that stopped mid-merge (`MERGE_HEAD` still the branch being
-//! resolved, only that merge's files dirty) is continued from where it stopped.
+//! worktree that is gone or dirty with something other than the open merge) falls back to the cold
+//! start, and `find` logs which. There is no cap of its own: the attempts a request may spend and
+//! the fill check bound resumption. A run that stopped mid-merge (`MERGE_HEAD` still the branch
+//! being resolved, only that merge's files dirty) is continued from where it stopped.
 
 use std::path::Path;
 
@@ -16,13 +17,11 @@ use sqlx::SqlitePool;
 
 use crate::feed::Subject;
 
-/// Continuations one conflict may be given, over all the requests that ask for the same
-/// operation. Each one still spends a resolution attempt; this only keeps a master that never
-/// stops moving from resuming the same session for ever.
-pub(super) const MAX_CONTINUATIONS: i64 = 3;
-
-/// The feed kind that marks a run as a continuation, counted against [`MAX_CONTINUATIONS`].
+/// The feed kind that marks a run as a continuation.
 const CONTINUED_KIND: &str = "vcs_resolution_continued";
+
+/// How much of the earlier run's failed gate output (its tail) a resumed session is shown.
+const GATE_TAIL_CHARS: i64 = 4000;
 
 /// The earlier resolution to continue.
 #[derive(Debug, PartialEq, Eq)]
@@ -33,6 +32,15 @@ pub(super) struct Continuation {
     pub branch: String,
     /// Whether the earlier tree is clean or stopped mid-merge.
     pub state: TreeState,
+    /// The tail of the earlier run's gate output, when that gate failed.
+    pub gate_failure: Option<String>,
+}
+
+/// Why there is nothing to continue, and the earlier run it was decided on (once one was found).
+#[derive(Debug, PartialEq, Eq)]
+struct ColdStart {
+    reason: &'static str,
+    run: Option<i64>,
 }
 
 type RunRow = (
@@ -42,27 +50,32 @@ type RunRow = (
     Option<i64>,
     Option<String>,
     Option<String>,
+    Option<String>,
+    Option<String>,
 );
 
-/// The resolution to continue for the conflict `args` of `project_id`, or `None` for a cold start.
-///
+/// The resolution to continue for the conflict `args` of `project_id`, or `None` for a cold start,
+/// whose reason is logged.
+pub(super) async fn find(pool: &SqlitePool, project_id: &str, args: &str) -> Option<Continuation> {
+    match locate(pool, project_id, args).await {
+        Ok(found) => Some(found),
+        Err(ColdStart { reason, run }) => {
+            let run = run.map_or_else(|| "none".to_owned(), |run| run.to_string());
+            tracing::info!("resolver: cold start reason={reason} run={run}");
+            None
+        }
+    }
+}
+
 /// The earlier run is found like `tree_job::land_resolver::history` finds them (the
 /// `vcs_resolution_started` feed rows), but over every request that asked for the same operation,
 /// since the conflict that comes back is often a new row for the same branches.
-pub(super) async fn find(pool: &SqlitePool, project_id: &str, args: &str) -> Option<Continuation> {
-    let continued: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM feed f JOIN vcs_requests r ON f.subject = 'vcs:' || r.id
-          WHERE f.kind = ? AND r.project_id = ? AND r.args = ?",
-    )
-    .bind(CONTINUED_KIND)
-    .bind(project_id)
-    .bind(args)
-    .fetch_one(pool)
-    .await
-    .ok()?;
-    if continued >= MAX_CONTINUATIONS {
-        return None;
-    }
+async fn locate(
+    pool: &SqlitePool,
+    project_id: &str,
+    args: &str,
+) -> Result<Continuation, ColdStart> {
+    let cold = |reason, run| ColdStart { reason, run };
     let run_id: i64 = sqlx::query_scalar(
         "SELECT f.run_id FROM feed f JOIN vcs_requests r ON f.subject = 'vcs:' || r.id
           WHERE f.kind = 'vcs_resolution_started' AND f.run_id IS NOT NULL
@@ -73,28 +86,38 @@ pub(super) async fn find(pool: &SqlitePool, project_id: &str, args: &str) -> Opt
     .bind(args)
     .fetch_optional(pool)
     .await
-    .ok()??;
-    let (status, session, fill, successor, runner, cwd): RunRow = sqlx::query_as(
+    .map_err(|_| cold("feed-read-failed", None))?
+    .ok_or_else(|| cold("no-earlier-run", None))?;
+    let run = Some(run_id);
+    let (status, session, fill, successor, runner, cwd, gate, gate_tail): RunRow = sqlx::query_as(
         "SELECT status, session_id, COALESCE(context_fill, context_peak), successor_run_id,
-                runner, cwd
+                runner, cwd, gate_status, substr(gate_output, -?)
            FROM runs WHERE id = ?",
     )
+    .bind(GATE_TAIL_CHARS)
     .bind(run_id)
     .fetch_optional(pool)
     .await
-    .ok()??;
-    let session_id = session.filter(|session| !session.is_empty())?;
-    if !matches!(status.as_str(), "completed" | "interrupted") || successor.is_some() {
-        return None;
+    .map_err(|_| cold("run-read-failed", run))?
+    .ok_or_else(|| cold("run-row-missing", run))?;
+    let session_id = session
+        .filter(|session| !session.is_empty())
+        .ok_or_else(|| cold("no-session", run))?;
+    if !matches!(status.as_str(), "completed" | "interrupted") {
+        return Err(cold("run-status", run));
+    }
+    if successor.is_some() {
+        return Err(cold("has-successor", run));
     }
     if !crate::tree_job::session_resumes_here(runner.as_deref()) {
-        return None;
+        return Err(cold("other-runner", run));
     }
     let limits = crate::node_scope::project_limits(pool, Some(project_id)).await;
-    if !crate::tree_job::fits_for_resume(fill?, limits.leaf_budget) {
-        return None;
+    let fill = fill.ok_or_else(|| cold("fill-unknown", run))?;
+    if !crate::tree_job::fits_for_resume(fill, limits.leaf_budget) {
+        return Err(cold("context-full", run));
     }
-    let cwd = cwd?;
+    let cwd = cwd.ok_or_else(|| cold("no-cwd", run))?;
     let branch: String = sqlx::query_scalar(
         "SELECT branch FROM worktrees
           WHERE owner_kind = 'run' AND removed_at IS NULL AND path = ?
@@ -103,18 +126,27 @@ pub(super) async fn find(pool: &SqlitePool, project_id: &str, args: &str) -> Opt
     .bind(&cwd)
     .fetch_optional(pool)
     .await
-    .ok()??;
+    .map_err(|_| cold("worktree-read-failed", run))?
+    .ok_or_else(|| cold("worktree-gone", run))?;
     let Ok(crate::execution::vcs::Op::Merge { source, .. }) =
         crate::execution::vcs::Op::from_stored("merge", args)
     else {
-        return None;
+        return Err(cold("not-a-merge", run));
     };
-    let state = tree_state(Path::new(&cwd), source.as_str()).await?;
-    Some(Continuation {
+    let state = tree_state(Path::new(&cwd), source.as_str())
+        .await
+        .ok_or_else(|| cold("worktree-unusable", run))?;
+    let gate_failure = (gate.as_deref() == Some("failed")).then(|| {
+        gate_tail
+            .filter(|tail| !tail.trim().is_empty())
+            .unwrap_or_else(|| "(the gate recorded no output)".to_owned())
+    });
+    Ok(Continuation {
         run_id,
         session_id,
         branch,
         state,
+        gate_failure,
     })
 }
 
@@ -182,7 +214,7 @@ async fn tree_state(path: &Path, source: &str) -> Option<TreeState> {
         .then_some(TreeState::MidMerge)
 }
 
-/// Marks a started run as a continuation, so the cap counts it.
+/// Marks a started run as a continuation in the feed.
 pub(super) async fn note_continued(pool: &SqlitePool, project_id: &str, request: i64, run: i64) {
     let _ = crate::feed::append(
         pool,
@@ -319,6 +351,7 @@ mod tests {
                 session_id: "sess-1".to_owned(),
                 branch: "nucleos/run-1".to_owned(),
                 state: TreeState::Clean,
+                gate_failure: None,
             })
         );
         // An interrupted run continues too.
@@ -369,7 +402,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_continuation_spends_an_attempt_and_is_capped() {
+    async fn earlier_continuations_do_not_stop_a_resume() {
         let pool = crate::testdb::fresh_pool().await;
         let tree = clean_tree();
         let (first, args) = escalated(&pool).await;
@@ -383,37 +416,91 @@ mod tests {
             &tree.path().join("repo"),
         )
         .await;
-        assert!(find(&pool, "proj", &args).await.is_some());
 
-        // Each continuation is a run of its own whose claim counts one attempt like any other.
-        for run in 0..MAX_CONTINUATIONS {
+        for run in 0..10 {
             note_continued(&pool, "proj", first, 100 + run).await;
         }
-        assert_eq!(
-            find(&pool, "proj", &args).await,
-            None,
-            "past the cap the conflict restarts cold"
-        );
 
-        // The attempt itself is the existing claim: one run id and one count, no second path.
-        let (fresh, _) = escalated(&pool).await;
-        sqlx::query(
-            "UPDATE vcs_requests SET resolution_run_id = 11,
-                    resolution_attempts = resolution_attempts + 1
-              WHERE id = ? AND resolution_run_id IS NULL",
+        assert!(find(&pool, "proj", &args).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn every_cold_start_names_its_reason_and_run() {
+        let pool = crate::testdb::fresh_pool().await;
+        let tree = clean_tree();
+        let (first, args) = escalated(&pool).await;
+        assert_eq!(
+            locate(&pool, "proj", &args).await,
+            Err(ColdStart {
+                reason: "no-earlier-run",
+                run: None
+            })
+        );
+        earlier_run(
+            &pool,
+            first,
+            11,
+            "completed",
+            10_000,
+            "claude",
+            &tree.path().join("repo"),
         )
-        .bind(fresh)
-        .execute(&pool)
-        .await
-        .unwrap();
-        let attempts: i64 =
-            sqlx::query_scalar("SELECT resolution_attempts FROM vcs_requests WHERE id = ?")
-                .bind(fresh)
-                .fetch_one(&pool)
+        .await;
+
+        // Each step breaks one more thing, checked before everything broken by the earlier steps.
+        for (broken, reason) in [
+            (
+                "UPDATE worktrees SET removed_at = '2026-01-01T00:00:00Z'",
+                "worktree-gone",
+            ),
+            ("UPDATE runs SET cwd = NULL", "no-cwd"),
+            ("UPDATE runs SET context_fill = 90000", "context-full"),
+            ("UPDATE runs SET context_fill = NULL", "fill-unknown"),
+            ("UPDATE runs SET runner = 'agy'", "other-runner"),
+            ("UPDATE runs SET status = 'failed'", "run-status"),
+            ("UPDATE runs SET session_id = NULL", "no-session"),
+        ] {
+            sqlx::query(broken).execute(&pool).await.unwrap();
+            assert_eq!(
+                locate(&pool, "proj", &args).await,
+                Err(ColdStart {
+                    reason,
+                    run: Some(11)
+                }),
+                "{broken}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resume_carries_the_failure_of_a_failed_gate_only() {
+        let pool = crate::testdb::fresh_pool().await;
+        let tree = clean_tree();
+        let (first, args) = escalated(&pool).await;
+        earlier_run(
+            &pool,
+            first,
+            11,
+            "completed",
+            10_000,
+            "claude",
+            &tree.path().join("repo"),
+        )
+        .await;
+
+        for (gate, expected) in [
+            ("failed", Some("test a::b failed")),
+            ("errored", None),
+            ("passed", None),
+        ] {
+            sqlx::query("UPDATE runs SET gate_status = ?, gate_output = 'test a::b failed'")
+                .bind(gate)
+                .execute(&pool)
                 .await
                 .unwrap();
-        assert_eq!(attempts, 1);
-        assert!(attempts < super::super::MAX_RESOLUTION_ATTEMPTS);
+            let found = find(&pool, "proj", &args).await.expect("still resumable");
+            assert_eq!(found.gate_failure.as_deref(), expected, "{gate}");
+        }
     }
 
     /// A repo on `master` whose merge of `feat/x` stopped on a conflict in `a.txt`, with a tracked

@@ -222,6 +222,41 @@ pub(super) async fn note_errored_release(pool: &sqlx::SqlitePool, request_id: i6
     }
 }
 
+/// An errored-gate resolution: request id, gate output, open worktree path and its base commit.
+pub(super) type ErroredRow = (i64, Option<String>, Option<String>, Option<String>);
+
+/// Splits the errored-gate resolutions into the request ids that stay attached to their run (kept)
+/// and those released with their attempt given back (errored).
+pub(super) async fn split_errored(
+    pool: &sqlx::SqlitePool,
+    errored_rows: Vec<ErroredRow>,
+) -> (Vec<i64>, Vec<i64>) {
+    let mut kept = Vec::new();
+    let mut errored = Vec::new();
+    for (id, output, path, base_sha) in errored_rows {
+        let gateable = match &path {
+            Some(path) => super::finished::finished_merge_head(
+                std::path::Path::new(path),
+                base_sha.as_deref(),
+            )
+            .await
+            .is_some(),
+            None => false,
+        };
+        // An infrastructure error (the machine was busy, not the merge wrong) is never released
+        // either way (`gate_infra`).
+        if gateable
+            || super::gate_infra::is_infra_reason(output.as_deref())
+            || errored_releases(pool, id).await >= MAX_ERRORED_RELEASES
+        {
+            kept.push(id);
+        } else {
+            errored.push(id);
+        }
+    }
+    (kept, errored)
+}
+
 /// The backoff-store key of one (request, head): `<request_id>/<head>` (kind `resolver`).
 fn retry_key(key: &(i64, String)) -> String {
     format!("{}/{}", key.0, key.1)

@@ -8,6 +8,7 @@ pub const KNOWN_STATES: &[(&str, &[&str])] = &[
     (
         "runs",
         &[
+            "queued",
             "running",
             "awaiting_approval",
             "completed",

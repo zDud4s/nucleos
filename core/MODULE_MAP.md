@@ -408,6 +408,7 @@ the contract, not a snapshot.
 | `daemon_client/browser.rs` | The browser agent verbs (`browser_open`, snapshot, act, look, handoff, close). |
 | `daemon_client/delivery.rs` | The code-delivery verbs: the git queue (`vcs_request`, `vcs_ticket`), GitHub, and verify. |
 | `daemon_client/nodes.rs` | The work-node verbs (`node_open`, `node_update`, `node_close`, `node_tree`, `node_active`) over `/nodes`. |
+| `daemon_client/refusal_tests.rs` | Tests that a non-2xx answer reaches the client's caller as status and body, and that a queued `POST /runs` answer carries its reason. |
 | `daemon_client/trees.rs` | The tree-job verbs (`tree_launch`, `tree_branch_start`,...), the spec backlog and wait-advice routes. |
 | `data_dir.rs` | Where this process's database lives (`NUCLEOS_DATA_DIR` or the default), shared by startup, the settings recovery CLI and the classifier so all look at the same file. |
 | `db/mod.rs` | Parent of `db/`: the database-backed repositories that are not tied to a feature module. |
@@ -621,6 +622,7 @@ the contract, not a snapshot.
 | `execution/runs/lineage.rs` | The chain of runs one piece of work went through, as `GET /runs/{id}` serves it, and what the chain is part of (a tree node or a job item). Only `successor_run_id` links define the chain. |
 | `execution/runs/policy.rs` | What a run is allowed: its environment, job-node MCP token, untrusted-context marks, tool policy and timeouts. |
 | `execution/runs/provisioning.rs` | What a run is handed to start from: `Provisioning` and its payloads (`JobNode`, `JobItem`, `Correction`, `TreeWorktree`). |
+| `execution/runs/queued.rs` | `POST /runs` orders with no room now: stored as `queued` rows and started oldest-first by the starter loop. |
 | `execution/runs/replica_search.rs` | The `machine` filter of `GET /runs`: another machine's run history read from the central's `replica_rows` (kind `runs`); fields the replica does not carry (prompt, route, chat, job) are empty. Absent, blank or own machine id is the native `search`. |
 | `execution/runs/resolution.rs` | `Resolution`, a merge conflict handed to an agent, and `settle_missing_target`, which settles a conflict whose target branch no longer exists. |
 | `execution/runs/resume.rs` | Resuming a run: an approved resume, a correction, a verdict, and continuing a paused run. |
@@ -719,6 +721,7 @@ the contract, not a snapshot.
 | `health/settings_row.rs` | Child of `health.rs`: the two rows that read stored settings. `llm_router` plans, grades and probes the stored `router` document; `settings` is a pure red row counting each stored document that is unreadable and served as default. |
 | `hooks.rs` | Parent of `hooks/`. The `/hooks/pretooluse-decision` handler: routes every call through `classifier::classify`, records `shadow_decisions`, enforces brakes and grants, turns `pending_approval` into a termination plus a proposal. `pause_for_approval` skips the item (mark first) for a run owning one. |
 | `hooks/asks.rs` | Questions a hook puts to a person and waits on: the ask window, the pending table and its answers. |
+| `hooks/bounded_read.rs` | The size rule of a tree node run: a `Read` without `offset`/`limit` of a file over 400 lines is denied by the node gate, with the line count; images, PDFs, notebooks and runs outside a tree are not held to it. |
 | `hooks/contexts.rs` | Decisions for the other kinds of caller: the assistant, the council and teams, and the record of a refused action. |
 | `hooks/denials.rs` | What follows a denial: counting them, stopping a prober, hard denies, parks and pausing for approval. |
 | `hooks/devtime.rs` | The devtime side of the Claude Code hooks; declares and re-exports its parts, and holds `POST /hooks/devtime-summary` (the summary alone, by cwd) and its per-project switch (off by default). |

@@ -387,10 +387,28 @@ pub async fn cancel_run(State(state): State<AppState>, Path(id): Path<i64>) -> S
     // Uncancellable: `finalize_termination` removes the handle and kills the process before it
     // writes the status, so a request dropped on that write leaves a `running` row nothing can
     // reach — the handle is gone, so a second `/cancel` answers 404 and the GC never collects it.
-    match crate::door::uncancellable(
-        async move { finalize_termination(&state, id, "cancelled").await },
-    )
+    match crate::door::uncancellable(async move {
+        // A queued run has no process and no handle: leaving the queue is all there is to stop.
+        let dequeued = sqlx::query(
+            "UPDATE runs SET status = 'cancelled', completed_at = ?
+              WHERE id = ? AND status = 'queued'",
+        )
+        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(id)
+        .execute(&state.pool)
+        .await;
+        crate::transition::record_query(&state.pool, &dequeued, id, "queued", "cancelled").await;
+        let dequeued = dequeued.map_err(|error| {
+            tracing::warn!(%error, run_id = id, "could not cancel a queued run");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+        if dequeued.rows_affected() > 0 {
+            return Ok(true);
+        }
+        Ok::<bool, StatusCode>(finalize_termination(&state, id, "cancelled").await)
+    })
     .await
+    .and_then(|answer| answer)
     {
         Ok(true) => StatusCode::OK,
         Ok(false) => StatusCode::NOT_FOUND,

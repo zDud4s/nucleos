@@ -637,7 +637,8 @@ impl NucleosTools {
                        (6 by default), at most 6 open siblings, and owned_paths may not overlap a running sibling. The \
                        owned_paths of a child must be contained in its parent's; `..` is \
                        refused. A violation \
-                       is refused with the reason. `pointers` are optional files the node starts from. \
+                       is refused with the reason. `pointers` are optional places the node starts from, each \
+                       `path:start-end` or `path:symbol`, never a bare file. \
                        Returns {id, root_id, depth}."
     )]
     pub(super) async fn node_open(

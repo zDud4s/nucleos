@@ -267,6 +267,18 @@ pub async fn node_gate(
         }
     }
     let mut answer = answer.expect("a gate call always judges at least one tool call");
+    if request.tool_name == "Read"
+        && answer.decision.decision == "allow"
+        && let Some(reason) = super::bounded_read::unbounded_read_refusal(
+            &state,
+            phase_run,
+            &request.tool_input,
+            request.cwd.as_deref(),
+        )
+        .await
+    {
+        return deny(reason);
+    }
     if answer.decision.decision == "deny" {
         answer.decision.reason =
             crate::engines::adapters::engine_facts::engine_reason(&engine, &answer.decision.reason);

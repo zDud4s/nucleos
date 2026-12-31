@@ -18,6 +18,7 @@ pub mod limit_brake;
 mod lineage;
 mod policy;
 mod provisioning;
+mod queued;
 mod replica_search;
 mod resolution;
 mod resume;
@@ -37,6 +38,7 @@ pub use self::launch_route::*;
 pub use self::lifecycle::*;
 pub use self::policy::*;
 pub use self::provisioning::*;
+pub use self::queued::run_starter_loop;
 pub use self::replica_search::{replica_search, search_for_machine};
 pub use self::resolution::Resolution;
 pub use self::resume::*;
@@ -2321,12 +2323,17 @@ pub mod tests {
 
         let quiet = serde_json::to_value(CreateRunResponse {
             id: 1,
+            queued: false,
+            reason: None,
             warnings: Vec::new(),
         })
         .unwrap();
         assert!(quiet.get("warnings").is_none(), "{quiet}");
+        assert!(quiet.get("queued").is_none(), "{quiet}");
         let loud = serde_json::to_value(CreateRunResponse {
             id: 1,
+            queued: false,
+            reason: None,
             warnings: shadow,
         })
         .unwrap();

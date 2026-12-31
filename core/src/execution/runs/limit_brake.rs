@@ -236,9 +236,14 @@ async fn check(
     // `created_at` is stored as RFC3339 text (`Utc::now().to_rfc3339()`), so a direct text compare
     // is equivalent and lets `runs_by_created (created_at, id)` (migration 0198) serve the range
     // instead of scanning the table.
+    // A queued row has not launched, nor has one that left the queue without starting (its
+    // `queued_reason` is still there). `status` is read first: `queued_reason` sits after the large
+    // columns.
     let recent: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM runs
-          WHERE COALESCE(runner, 'claude') != 'codex' AND created_at > ?",
+          WHERE COALESCE(runner, 'claude') != 'codex' AND created_at > ?
+            AND status != 'queued'
+            AND (status NOT IN ('cancelled', 'failed') OR queued_reason IS NULL)",
     )
     .bind(window_start.to_rfc3339())
     .fetch_one(pool)
@@ -862,7 +867,9 @@ mod tests {
         let pool = crate::testdb::fresh_pool().await;
         let rows = sqlx::query(
             "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM runs
-              WHERE COALESCE(runner, 'claude') != 'codex' AND created_at > ?",
+              WHERE COALESCE(runner, 'claude') != 'codex' AND created_at > ?
+                AND status != 'queued'
+                AND (status NOT IN ('cancelled', 'failed') OR queued_reason IS NULL)",
         )
         .bind(at(2026, 7, 1, 11, 0).to_rfc3339())
         .fetch_all(&pool)

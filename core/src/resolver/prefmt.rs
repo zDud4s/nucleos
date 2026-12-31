@@ -1,21 +1,24 @@
-//! Formats a resolution before its gate can see it.
+//! A merge resolution is gated, and a rustfmt-only red (one wrapped `assert_eq!`, say) is
+//! deterministic and fixable, so it must never fail a resolution. Before the run's gate, the daemon
+//! formats the crates touched since the run's base commit, through `scripts/heavy.py`, and commits
+//! what the formatter changed. The agent is not involved.
 //!
-//! A merge resolution is gated, and a rustfmt-only red (one wrapped `assert_eq!`, say) is deterministic and fixable, so it must never fail a resolution. Before
-//! the gate is (re)run, the daemon formats the crates the merge touched, through `scripts/heavy.py`,
-//! and commits the result on the resolution's branch. The agent is not involved.
+//! When the tip is the merge itself the formatting is amended into it: a resolution is landed by its
+//! two-parent tip, which a commit on top would bury. A tip that is already a fix commit gets a
+//! separate commit.
 //!
-//! The optional pre-gate sanity check (`cargo check -p <crate> --tests`, one per resolution, enabled
-//! by `NUCLEOS_RESOLVER_PRECHECK=1`) hands its errors back to the caller, which owns the agent session.
+//! The optional pre-gate sanity check (`cargo check -p <crate> --tests`, enabled by
+//! `NUCLEOS_RESOLVER_PRECHECK=1`) logs its errors.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::path::Path;
-use std::sync::Mutex;
 use std::time::Duration;
 
 const FMT_TIMEOUT: Duration = Duration::from_secs(300);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(900);
 const COMMIT_MESSAGE: &str = "nucleos: autoformat resolution";
-/// Tail of the check's output carried back to the agent.
+/// Tail of the check's output that is logged.
 const CHECK_TAIL: usize = 4000;
 
 /// A formatter invocation: `dir` relative to the worktree, then the argv run there.
@@ -40,7 +43,7 @@ fn nearest<T>(file: &str, probe: impl Fn(&str) -> Option<T>) -> Option<(String, 
     }
 }
 
-/// The formatter steps for the files a merge changed: `cargo fmt -p <package>` per Rust crate
+/// The formatter steps for the files a resolution changed: `cargo fmt -p <package>` per Rust crate
 /// (`package_of(dir)` is the package name of the manifest in `dir`) and `gofmt -w .` per Go module
 /// (`has_go_mod(dir)`). Sorted and deduplicated; other files need no formatter.
 pub(super) fn steps_for(
@@ -109,20 +112,10 @@ pub(super) fn brokered(worktree: &Path, agent: &str, argv: &[String]) -> Vec<Str
 /// What the pre-gate step did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Outcome {
-    /// A formatting commit was made on the resolution's branch.
+    /// The formatting was committed on the resolution's branch.
     pub committed: bool,
-    /// Errors of the optional `cargo check`, for the agent's own session; `None` when it was off or clean.
+    /// Errors of the optional `cargo check`; `None` when it was off or clean.
     pub check_errors: Option<String>,
-}
-
-/// Resolutions already handled in this process, so a gate that stays pending is not re-formatted
-/// on every tick.
-static DONE: Mutex<Option<HashSet<(i64, String)>>> = Mutex::new(None);
-
-/// True the first time it is asked for `key`.
-pub(super) fn first_time(key: &(i64, String)) -> bool {
-    let mut done = DONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    done.get_or_insert_with(HashSet::new).insert(key.clone())
 }
 
 async fn run(
@@ -156,40 +149,80 @@ async fn run(
     }
 }
 
-async fn changed_files(worktree: &Path) -> Vec<String> {
-    let Some(base) = super::merge_scope::merge_base_of_parents(worktree).await else {
-        return Vec::new();
-    };
+/// `git -C <worktree> <args>`: stdout on success, stderr otherwise.
+async fn git<I>(worktree: &Path, args: I) -> Result<String, String>
+where
+    I: IntoIterator,
+    I::Item: AsRef<OsStr>,
+{
     let mut command = crate::execution::worktree::git();
     command
         .arg("-C")
         .arg(worktree)
-        .args(["diff", "--name-only", &base, "HEAD"])
+        .args(args)
         .stdin(std::process::Stdio::null());
     match command.output().await {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(str::to_owned)
-            .collect(),
-        _ => Vec::new(),
+        Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        Ok(out) => Err(String::from_utf8_lossy(&out.stderr).into_owned()),
+        Err(error) => Err(error.to_string()),
     }
 }
 
-async fn dirty(worktree: &Path) -> bool {
-    let mut command = crate::execution::worktree::git();
-    command
-        .arg("-C")
-        .arg(worktree)
-        .args(["status", "--porcelain"])
-        .stdin(std::process::Stdio::null());
-    matches!(command.output().await, Ok(out) if out.status.success() && !out.stdout.is_empty())
+/// Root-relative paths named by `git diff <revs>`.
+async fn diff_names(worktree: &Path, revs: &[&str]) -> Result<BTreeSet<String>, String> {
+    let mut args = vec!["diff", "--name-only", "--no-renames", "-z"];
+    args.extend_from_slice(revs);
+    let out = git(worktree, args).await?;
+    Ok(out
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
-/// Formats what the merge in `worktree` changed and commits any diff. Fails open: a formatter that
-/// cannot run is logged and the gate decides as it always did. A worktree whose HEAD is not a
-/// two-parent merge is left alone.
-pub(super) async fn format_resolution(worktree: &Path, agent: &str) -> Outcome {
-    let files = changed_files(worktree).await;
+/// Commits `paths` and nothing else: amended into a merge tip, on top of any other.
+async fn commit_formatting(worktree: &Path, paths: &[String]) -> Result<(), String> {
+    let merge_tip = git(worktree, ["rev-parse", "-q", "--verify", "HEAD^2"])
+        .await
+        .is_ok();
+    let mut args: Vec<String> = [
+        "-c",
+        "user.name=nucleos",
+        "-c",
+        "user.email=nucleos@localhost",
+        "commit",
+        "--no-verify",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    if merge_tip {
+        args.extend(["--amend", "--no-edit"].map(str::to_owned));
+    } else {
+        args.extend(["-m", COMMIT_MESSAGE].map(str::to_owned));
+    }
+    args.extend(["--only", "--"].map(str::to_owned));
+    args.extend(paths.iter().map(|path| format!(":(top,literal){path}")));
+    git(worktree, args).await.map(drop)
+}
+
+/// Formats what changed in `worktree` since `base` and commits the formatter's diff. Fails open: a
+/// formatter that cannot run is logged and the gate decides as it always did. A worktree with an
+/// open merge is left alone.
+pub(super) async fn format_resolution(worktree: &Path, agent: &str, base: &str) -> Outcome {
+    let mut outcome = Outcome::default();
+    if git(worktree, ["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+        .await
+        .is_ok()
+    {
+        return outcome;
+    }
+    let files: Vec<String> = match diff_names(worktree, &[base, "HEAD"]).await {
+        Ok(files) => files.into_iter().collect(),
+        Err(error) => {
+            tracing::warn!(%error, "resolver: could not list the resolution's files");
+            return outcome;
+        }
+    };
     let steps = steps_for(
         &files,
         |dir| {
@@ -199,10 +232,13 @@ pub(super) async fn format_resolution(worktree: &Path, agent: &str) -> Outcome {
         },
         |dir| worktree.join(dir).join("go.mod").is_file(),
     );
-    let mut outcome = Outcome::default();
     if steps.is_empty() {
         return outcome;
     }
+    // What the agent left uncommitted is not the formatter's to commit.
+    let Ok(left_over) = diff_names(worktree, &["HEAD"]).await else {
+        return outcome;
+    };
     for step in &steps {
         // `gofmt` is not a build tool: only cargo goes through the broker.
         let argv = if step.argv[0] == "cargo" {
@@ -215,9 +251,16 @@ pub(super) async fn format_resolution(worktree: &Path, agent: &str) -> Outcome {
             return outcome;
         }
     }
-    if dirty(worktree).await {
-        match crate::execution::worktree::checkpoint_with_message(worktree, COMMIT_MESSAGE).await {
-            Ok(_) => outcome.committed = true,
+    let formatted: Vec<String> = match diff_names(worktree, &["HEAD"]).await {
+        Ok(now) => now.difference(&left_over).cloned().collect(),
+        Err(error) => {
+            tracing::warn!(%error, "resolver: could not list the formatting");
+            return outcome;
+        }
+    };
+    if !formatted.is_empty() {
+        match commit_formatting(worktree, &formatted).await {
+            Ok(()) => outcome.committed = true,
             Err(error) => tracing::warn!(%error, "resolver: could not commit the formatting"),
         }
     }
@@ -227,21 +270,28 @@ pub(super) async fn format_resolution(worktree: &Path, agent: &str) -> Outcome {
     outcome
 }
 
-/// The resolver's hook: for a resolution whose gate is red (`failed`/`errored`), formats it once
-/// per (request, head) and logs what the optional pre-gate check found.
-pub(super) async fn before_gate(
-    request_id: i64,
-    head: &str,
-    worktree: &str,
-    gate_status: &Option<String>,
-) {
-    if !matches!(gate_status.as_deref(), Some("failed" | "errored"))
-        || !first_time(&(request_id, head.to_owned()))
-    {
-        return;
-    }
+/// The hook ahead of a run's own gate: a resolution run is formatted from the commit its tree was
+/// born on, so fix commits on top of the merge are covered too. Any other run is left alone.
+pub(crate) async fn before_run_gate(pool: &sqlx::SqlitePool, run_id: i64, worktree: &Path) {
+    let found: Result<Option<(i64, String)>, sqlx::Error> = sqlx::query_as(
+        "SELECT v.id, w.base_sha FROM vcs_requests v \
+         JOIN worktrees w ON w.owner_kind = 'run' AND w.owner_id = v.resolution_run_id \
+         WHERE v.resolution_run_id = ? AND w.removed_at IS NULL AND w.base_sha IS NOT NULL \
+         LIMIT 1",
+    )
+    .bind(run_id)
+    .fetch_optional(pool)
+    .await;
+    let (request_id, base) = match found {
+        Ok(Some(found)) => found,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(run_id, %error, "resolver: could not look up the run to format");
+            return;
+        }
+    };
     let agent = format!("resolver-{request_id}");
-    let outcome = format_resolution(Path::new(worktree), &agent).await;
+    let outcome = format_resolution(worktree, &agent, &base).await;
     if let Some(errors) = outcome.check_errors {
         tracing::warn!(vcs_request_id = request_id, %errors, "resolver: pre-gate check found errors");
     }
@@ -352,11 +402,158 @@ mod tests {
         assert_ne!(argv[1], "scripts/heavy.py");
     }
 
-    #[test]
-    fn a_resolution_is_formatted_once_per_head() {
-        let key = (900_001, "abc".to_owned());
-        assert!(first_time(&key));
-        assert!(!first_time(&key));
-        assert!(first_time(&(900_001, "def".to_owned())));
+    async fn sh(repo: &Path, args: &[&str]) -> String {
+        git(repo, args)
+            .await
+            .unwrap_or_else(|error| panic!("git {args:?}: {error}"))
+            .trim()
+            .to_owned()
+    }
+
+    fn write(repo: &Path, file: &str, text: &str) {
+        let path = repo.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    async fn commit(repo: &Path, file: &str, text: &str) {
+        write(repo, file, text);
+        sh(repo, &["add", file]).await;
+        sh(repo, &["commit", "-q", "-m", file]).await;
+    }
+
+    /// A merge of a branch carrying an unformatted file; returns the base it was made on. The broker
+    /// is a stand-in that "formats" `fn  ` into `fn `, so no cargo runs.
+    async fn merged_repo(repo: &Path) -> String {
+        sh(repo, &["init", "-q", "-b", "main"]).await;
+        for (key, value) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("core.autocrlf", "false"),
+            ("commit.gpgsign", "false"),
+        ] {
+            sh(repo, &["config", key, value]).await;
+        }
+        write(repo, "Cargo.toml", "[package]\nname = \"x\"\n");
+        write(
+            repo,
+            "scripts/heavy.py",
+            concat!(
+                "import pathlib\n",
+                "root = pathlib.Path(__file__).resolve().parents[1]\n",
+                "for f in (root / 'src').glob('*.rs'):\n",
+                "    f.write_bytes(f.read_bytes().replace(b'fn  ', b'fn '))\n",
+            ),
+        );
+        sh(repo, &["add", "-A"]).await;
+        sh(repo, &["commit", "-q", "-m", "base"]).await;
+        sh(repo, &["checkout", "-q", "-b", "side"]).await;
+        commit(repo, "src/side.rs", "fn  side() {}\n").await;
+        sh(repo, &["checkout", "-q", "main"]).await;
+        commit(repo, "main.txt", "main\n").await;
+        let base = sh(repo, &["rev-parse", "HEAD"]).await;
+        sh(
+            repo,
+            &["merge", "-q", "--no-ff", "-m", "merge side", "side"],
+        )
+        .await;
+        base
+    }
+
+    /// Run 7 owns a worktree born on `base`; `resolution` says whether a merge waits on it.
+    async fn seed(pool: &sqlx::SqlitePool, repo: &Path, base: &str, resolution: bool) {
+        sqlx::query(
+            "INSERT INTO runs (id, project_id, prompt, status, mode, created_at) \
+             VALUES (7, 'proj', 'resolve it', 'completed', 'worktree', '2026-01-01T00:00:00Z')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let tree = repo.to_string_lossy().into_owned();
+        crate::execution::worktree::record(
+            pool,
+            crate::execution::worktree::Owner::Run(7),
+            "proj",
+            &tree,
+            &tree,
+            "main",
+            Some(base),
+        )
+        .await
+        .unwrap();
+        if !resolution {
+            return;
+        }
+        let resolved = crate::execution::vcs::ResolvedRepo::synthetic("proj", "C:/repo", "proj");
+        let op = crate::execution::vcs::Op::Merge {
+            source: "side".into(),
+            target: "main".into(),
+        };
+        crate::execution::vcs::submit(pool, &resolved, &op, crate::execution::vcs::Origin::Shell)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE vcs_requests SET status = 'escalated', resolution_run_id = 7")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    fn side_file(repo: &Path) -> String {
+        std::fs::read_to_string(repo.join("src/side.rs")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_unformatted_resolution_is_formatted_into_its_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let base = merged_repo(repo).await;
+        let pool = crate::testdb::fresh_pool().await;
+        seed(&pool, repo, &base, true).await;
+        write(repo, "scratch.txt", "agent leftovers\n");
+        let before = sh(repo, &["rev-parse", "HEAD"]).await;
+
+        before_run_gate(&pool, 7, repo).await;
+
+        assert_ne!(sh(repo, &["rev-parse", "HEAD"]).await, before);
+        assert_eq!(side_file(repo), "fn side() {}\n");
+        // Still the two-parent tip a resolution is landed by.
+        sh(repo, &["rev-parse", "--verify", "HEAD^2"]).await;
+        assert_eq!(sh(repo, &["status", "--porcelain"]).await, "?? scratch.txt");
+    }
+
+    #[tokio::test]
+    async fn a_fix_commit_on_the_merge_is_still_formatted() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let base = merged_repo(repo).await;
+        let pool = crate::testdb::fresh_pool().await;
+        seed(&pool, repo, &base, true).await;
+        commit(repo, "src/fix.rs", "fn  fix() {}\n").await;
+        let fix = sh(repo, &["rev-parse", "HEAD"]).await;
+
+        before_run_gate(&pool, 7, repo).await;
+
+        assert_eq!(sh(repo, &["rev-parse", "HEAD^"]).await, fix);
+        assert_eq!(
+            sh(repo, &["log", "-1", "--format=%s"]).await,
+            COMMIT_MESSAGE
+        );
+        assert_eq!(side_file(repo), "fn side() {}\n");
+        assert_eq!(sh(repo, &["status", "--porcelain"]).await, "");
+    }
+
+    #[tokio::test]
+    async fn a_run_that_resolves_nothing_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let base = merged_repo(repo).await;
+        let pool = crate::testdb::fresh_pool().await;
+        seed(&pool, repo, &base, false).await;
+        let before = sh(repo, &["rev-parse", "HEAD"]).await;
+
+        before_run_gate(&pool, 7, repo).await;
+
+        assert_eq!(sh(repo, &["rev-parse", "HEAD"]).await, before);
+        assert_eq!(side_file(repo), "fn  side() {}\n");
     }
 }

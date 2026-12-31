@@ -2,7 +2,7 @@
 
 use super::*;
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
 pub struct CreateRunRequest {
     pub prompt: String,
     #[serde(default)]
@@ -99,6 +99,12 @@ pub(super) fn default_run_mode() -> String {
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CreateRunResponse {
     pub id: i64,
+    /// The run has not started: it waits, under this id, until there is room.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
+    /// Why it waits; present only on a queued run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// Things the caller should know about the run it just made; absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -604,10 +610,12 @@ pub async fn create_run_route(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Json(req): Json<CreateRunRequest>,
-) -> Result<Json<CreateRunResponse>, (StatusCode, String)> {
+) -> Result<Json<CreateRunResponse>, (StatusCode, Json<serde_json::Value>)> {
     let pool = state.pool.clone();
     let parent_run_id = req.parent_run_id;
-    let created = create_run(State(state), Json(req)).await?;
+    let created = create_run(State(state), Json(req))
+        .await
+        .map_err(|(status, message)| refusal(status, message))?;
     tag_parent(&pool, created.0.id, parent_run_id, &headers).await;
     tag_launching_chat(&pool, created.0.id, &headers).await;
     tag_launching_session(&pool, created.0.id, &headers).await;
@@ -615,10 +623,60 @@ pub async fn create_run_route(
     Ok(created)
 }
 
-pub async fn create_run(
-    State(state): State<AppState>,
-    Json(req): Json<CreateRunRequest>,
-) -> Result<Json<CreateRunResponse>, (StatusCode, String)> {
+/// A refused `POST /runs` as `{error, code}`, and in the log: a refusal nobody recorded cannot be
+/// told apart from a request that never arrived.
+fn refusal(status: StatusCode, message: String) -> (StatusCode, Json<serde_json::Value>) {
+    let code = match status {
+        StatusCode::BAD_REQUEST => "invalid_request",
+        StatusCode::CONFLICT => "conflict",
+        StatusCode::UNPROCESSABLE_ENTITY => "unprocessable",
+        StatusCode::SERVICE_UNAVAILABLE => "unavailable",
+        _ => "internal",
+    };
+    tracing::warn!(status = status.as_u16(), code, error = %message, "POST /runs refused");
+    (
+        status,
+        Json(serde_json::json!({"error": message, "code": code})),
+    )
+}
+
+/// What an admitted order is launched with, derived from the request the same way whether it starts
+/// at once or from the queue.
+pub(super) struct Order {
+    prompt: String,
+    account_choice: Option<crate::accounts::AccountChoice>,
+    launch: Option<NodeLaunchRoute>,
+}
+
+impl Order {
+    pub(super) fn into_new_run<'a>(self, req: &'a CreateRunRequest) -> NewRun<'a> {
+        NewRun {
+            prompt: self.prompt,
+            project_id: req.project_id.clone(),
+            cwd: req.cwd.clone(),
+            mode: &req.mode,
+            steerable: req.steerable,
+            provisioning: None,
+            permission_mode: req.permission_mode,
+            account_choice: self.account_choice,
+            resume_session_id: None,
+            schema_diet: Vec::new(),
+            tree_root_id: None,
+            tree_leaf: false,
+            launch: self.launch,
+            phase: req.phase.clone(),
+            briefing: true,
+            builtin_tools: Vec::new(),
+            harness: None,
+        }
+    }
+}
+
+/// The door of `POST /runs`, asked again by the queue's starter before it launches a waiting order.
+pub(super) async fn admit(
+    state: &AppState,
+    req: &CreateRunRequest,
+) -> Result<Order, (StatusCode, String)> {
     // Checked here and not only in the tick loops, because the loops are not the only way a run
     // starts. Only the GLOBAL switch: it is the emergency stop and has no exemptions, while the
     // scoped kills, budget and WIP limit pace proactive autonomy, which a person asking is not.
@@ -714,45 +772,73 @@ pub async fn create_run(
         None
     };
 
-    // Computed before the request is moved into the run below.
-    let warnings = create_run_warnings(&req.prompt, &req.mode);
-
     // A phase run carries the phase's role block ahead of the task, identical for every engine
     // (`phase_prompt` is a no-op on a prompt that already starts with it).
     let prompt = match req.phase.as_deref() {
-        Some(phase) => crate::phase_prompt::phase_prompt(phase, &req.prompt).unwrap_or(req.prompt),
-        None => req.prompt,
+        Some(phase) => crate::phase_prompt::phase_prompt(phase, &req.prompt)
+            .unwrap_or_else(|| req.prompt.clone()),
+        None => req.prompt.clone(),
     };
+
+    Ok(Order {
+        prompt,
+        account_choice,
+        launch,
+    })
+}
+
+/// Starts the run a person (or a chat, through MCP) asked for. An order that cannot run now is never
+/// refused: it is held `queued` (`queued.rs`) and answered with its id and why it waits.
+pub async fn create_run(
+    State(state): State<AppState>,
+    Json(req): Json<CreateRunRequest>,
+) -> Result<Json<CreateRunResponse>, (StatusCode, String)> {
+    let order = admit(&state, &req).await?;
+    let warnings = create_run_warnings(&req.prompt, &req.mode);
+    let prompt = order.prompt.clone();
+    let account_choice = order.account_choice.clone();
 
     // Uncancellable: the run row is INSERTed `running` before the worktree is provisioned, so `git
     // worktree add` holds that window open for as long as git takes, and a request dropped inside
     // it would strand a `running` row with no task and no abort handle.
-    let id = crate::door::uncancellable(async move {
+    crate::door::uncancellable(async move {
         // `create_run_with` rather than `create_run_inner`, which is the same funnel with this one
         // argument fixed at `None`.
-        create_run_with(
-            &state,
-            NewRun {
-                prompt,
-                project_id: req.project_id,
-                cwd: req.cwd,
-                mode: &req.mode,
-                steerable: req.steerable,
-                provisioning: None,
-                permission_mode: req.permission_mode,
-                account_choice,
-                resume_session_id: None,
-                schema_diet: Vec::new(),
-                tree_root_id: None,
-                tree_leaf: false,
-                launch,
-                phase: req.phase.clone(),
-                briefing: true,
-                builtin_tools: Vec::new(),
-                harness: None,
-            },
-        )
-        .await
+        let error = match create_run_with(&state, order.into_new_run(&req)).await {
+            Ok(id) => {
+                return Ok(CreateRunResponse {
+                    id,
+                    queued: false,
+                    reason: None,
+                    warnings,
+                });
+            }
+            Err(error) => error,
+        };
+        if !super::queued::waits_for_room(&error) {
+            return Err((
+                crate::execution::runs::create_run_status(&error),
+                crate::execution::runs::create_run_reason(&error),
+            ));
+        }
+        let reason = super::queued::waiting_reason(&state, req.project_id.as_deref(), &error).await;
+        let id = super::queued::enqueue(&state.pool, &req, &prompt, account_choice, &reason)
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "could not queue a run that has to wait");
+                let error = CreateRunError::Db(error);
+                (
+                    crate::execution::runs::create_run_status(&error),
+                    crate::execution::runs::create_run_reason(&error),
+                )
+            })?;
+        tracing::info!(run_id = id, %reason, "run queued until there is room");
+        Ok(CreateRunResponse {
+            id,
+            queued: true,
+            reason: Some(reason),
+            warnings,
+        })
     })
     .await
     .map_err(|status| {
@@ -761,14 +847,7 @@ pub async fn create_run(
             "the run could not be created; the daemon logged why".to_owned(),
         )
     })?
-    .map_err(|error| {
-        (
-            crate::execution::runs::create_run_status(&error),
-            crate::execution::runs::create_run_reason(&error),
-        )
-    })?;
-
-    Ok(Json(CreateRunResponse { id, warnings }))
+    .map(Json)
 }
 
 /// Tags run `id` with the conversation that asked for it, when the request came from a chat turn.

@@ -28,7 +28,8 @@ Ceiling: <!-- `nodes.ceiling` from the speed profile (200000); absolute context 
 Subtree verify: <!-- `nodes.subtree_verify` (true | false), as resolved for this task -->
 
 ## Pointers
-<!-- paths with line ranges into the parent plan/spec, one per line: `<path>:<start>-<end> - why it matters`.
+<!-- paths with line ranges into the parent plan/spec, one per line: `<path>:<start>-<end> - why it matters`,
+  or `<path>:<symbol> - why it matters`. Never a bare file: a node is refused an unbounded Read of a long file.
   Never content. Read only these ranges. -->
 
 ## Constraints

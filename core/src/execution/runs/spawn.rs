@@ -616,6 +616,8 @@ pub(super) fn spawn_run(
                             match crate::resolver::premark::before_gate(&pool, id, worktree).await {
                                 Some(refused) => refused,
                                 None => {
+                                    crate::resolver::prefmt::before_run_gate(&pool, id, worktree)
+                                        .await;
                                     gate_run_with(
                                         &pool,
                                         id,
