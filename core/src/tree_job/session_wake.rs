@@ -176,6 +176,7 @@ pub async fn enqueue(
     };
     let at = stamp(now);
     // Safe to retry: one statement, and `OR IGNORE` keeps one row per `(tree, event key)`.
+    let write = crate::storage::write_db(pool);
     let inserted = crate::storage::retry_write(|| {
         sqlx::query(
             "INSERT OR IGNORE INTO session_wakes
@@ -192,7 +193,7 @@ pub async fn enqueue(
         .bind(state)
         .bind(&at)
         .bind(&at)
-        .execute(pool)
+        .execute(write.pool())
     })
     .await?;
     if inserted.rows_affected() == 0 {
@@ -433,6 +434,7 @@ async fn settle_row(
     // A lost outcome leaves the row `pending`, and a delivered message is then sent again. Safe to
     // retry: one statement, and a busy one was not applied, so the attempt is counted once.
     use crate::storage::{SETTLE_ATTEMPTS, SETTLE_PAUSE, is_busy, retry_busy};
+    let write = crate::storage::write_db(pool);
     retry_busy(SETTLE_ATTEMPTS, SETTLE_PAUSE, is_busy, || {
         sqlx::query(
             "UPDATE session_wakes
@@ -446,7 +448,7 @@ async fn settle_row(
         .bind(next_at)
         .bind(stamp(Utc::now()))
         .bind(id)
-        .execute(pool)
+        .execute(write.pool())
     })
     .await?;
     Ok(())
@@ -495,7 +497,7 @@ pub async fn deliver_pending(state: &AppState) {
                 tracing::warn!(tree = %tree_id, session, %reason, "could not wake the launching session");
                 let (summary, project) = failed_line(pool, &tree_id).await;
                 let _ = crate::feed::append(
-                    pool,
+                    crate::storage::write_db(pool).pool(),
                     project.as_deref(),
                     FAILED_FEED_KIND,
                     &summary,

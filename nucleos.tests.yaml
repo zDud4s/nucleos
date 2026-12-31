@@ -1,6 +1,41 @@
 version: 1
 tests:
   groups:
+    broker_lanes:
+      # Tree-lane sizing and report; their tests are in scripts/heavy_tests/, run by the broker line.
+      paths:
+        - scripts/heavy_lane_report.py
+        - scripts/heavy_lane_sizing.py
+      reads:
+        - scripts/heavy_lane_report.py
+        - scripts/heavy_lane_sizing.py
+        - scripts/heavy_cost.py
+        - scripts/tree_view.py
+        - scripts/heavy_tests/
+        - scripts/gates.sh
+      command: bash scripts/gates.sh broker
+      sweep: false
+    broker_lane_admit:
+      paths:
+        - scripts/heavy_lane_admit.py
+        - scripts/heavy_tests/test_heavy_lane_admit.py
+      reads:
+        - scripts/heavy_lane_admit.py
+        - scripts/heavy_lane_state.py
+        - scripts/heavy.py
+        - scripts/heavy_cost.py
+        - scripts/heavy_tests/test_heavy_lane_admit.py
+      command: python scripts/heavy_tests/test_heavy_lane_admit.py
+    broker_lane_state:
+      paths:
+        - scripts/heavy_lane_state.py
+        - scripts/heavy_tests/test_heavy_lane_state.py
+      reads:
+        - scripts/heavy_lane_state.py
+        - scripts/heavy.py
+        - scripts/heavy_cost.py
+        - scripts/heavy_tests/test_heavy_lane_state.py
+      command: python scripts/heavy_tests/test_heavy_lane_state.py
     core:
       paths:
       - core/

@@ -1,0 +1,29 @@
+{
+  "format": "Each case calls lane_count(capacity, lane_weight, vip_weight, mode, headroom) and expects [N, L_ef]; lane_weight null is absent. A case with `active` also expects lane_admits(active, N) == admits. Read by scripts/heavy_tests/test_heavy_lane_count.py and core/src/execution/lanes.rs.",
+  "cases": [
+    {"name": "fix_default_weight_capacity_4", "capacity": 4, "lane_weight": null, "vip_weight": 0, "mode": "fixed", "headroom": null, "expect": [2, 2]},
+    {"name": "fix_three_lanes_need_free_6", "capacity": 6, "lane_weight": 2, "vip_weight": 0, "mode": "fixed", "headroom": null, "expect": [3, 2]},
+    {"name": "fix_free_5_floors_to_2", "capacity": 5, "lane_weight": 2, "vip_weight": 0, "mode": "fixed", "headroom": null, "expect": [2, 2]},
+    {"name": "fix_vip_subtracted", "capacity": 6, "lane_weight": 2, "vip_weight": 2, "mode": "fixed", "headroom": null, "expect": [2, 2]},
+    {"name": "fix_weight_above_free", "capacity": 3, "lane_weight": 5, "vip_weight": 0, "mode": "fixed", "headroom": null, "expect": [1, 3]},
+    {"name": "fix_weight_zero_is_default", "capacity": 4, "lane_weight": 0, "vip_weight": 0, "mode": "fixed", "headroom": null, "expect": [2, 2]},
+    {"name": "small_free_one_unit", "capacity": 4, "lane_weight": 2, "vip_weight": 3, "mode": "fixed", "headroom": null, "expect": [1, 1]},
+    {"name": "small_free_zero", "capacity": 4, "lane_weight": 2, "vip_weight": 4, "mode": "fixed", "headroom": null, "expect": [1, 1]},
+    {"name": "small_free_vip_above_capacity", "capacity": 4, "lane_weight": 2, "vip_weight": 6, "mode": "fixed", "headroom": null, "expect": [1, 1]},
+    {"name": "small_free_capacity_zero", "capacity": 0, "lane_weight": 2, "vip_weight": 0, "mode": "fixed", "headroom": null, "expect": [1, 1]},
+    {"name": "invalid_mode_is_fixed", "capacity": 6, "lane_weight": 3, "vip_weight": 0, "mode": "turbo", "headroom": null, "expect": [2, 3]},
+    {"name": "invalid_mode_weight_zero_is_default", "capacity": 4, "lane_weight": 0, "vip_weight": 0, "mode": "", "headroom": null, "expect": [2, 2]},
+    {"name": "capacity_drop_before", "capacity": 8, "lane_weight": 2, "vip_weight": 0, "mode": "fixed", "headroom": null, "expect": [4, 2], "active": 3, "admits": true},
+    {"name": "capacity_drop_after_no_new_admission", "capacity": 4, "lane_weight": 2, "vip_weight": 0, "mode": "fixed", "headroom": null, "expect": [2, 2], "active": 3, "admits": false},
+    {"name": "capacity_drop_after_trees_finish", "capacity": 4, "lane_weight": 2, "vip_weight": 0, "mode": "fixed", "headroom": null, "expect": [2, 2], "active": 1, "admits": true},
+    {"name": "dyn_weight_1", "capacity": 4, "lane_weight": 1, "vip_weight": 0, "mode": "auto", "headroom": null, "expect": [4, 1]},
+    {"name": "dyn_weight_3", "capacity": 8, "lane_weight": 3, "vip_weight": 0, "mode": "auto", "headroom": null, "expect": [2, 3]},
+    {"name": "dyn_clamped_up_to_1", "capacity": 4, "lane_weight": 0, "vip_weight": 0, "mode": "auto", "headroom": null, "expect": [4, 1]},
+    {"name": "dyn_clamped_down_to_capacity", "capacity": 4, "lane_weight": 99, "vip_weight": 0, "mode": "auto", "headroom": null, "expect": [1, 4]},
+    {"name": "dyn_shadow_vip_subtracted", "capacity": 8, "lane_weight": 3, "vip_weight": 2, "mode": "shadow", "headroom": null, "expect": [2, 3]},
+    {"name": "dyn_small_free", "capacity": 2, "lane_weight": 2, "vip_weight": 2, "mode": "auto", "headroom": null, "expect": [1, 1]},
+    {"name": "dyn_no_prediction_is_default", "capacity": 4, "lane_weight": null, "vip_weight": 0, "mode": "auto", "headroom": null, "expect": [2, 2]},
+    {"name": "headroom_none_left_changes_nothing", "capacity": 4, "lane_weight": 2, "vip_weight": 0, "mode": "auto", "headroom": 0.0, "expect": [2, 2]},
+    {"name": "headroom_all_free_changes_nothing", "capacity": 4, "lane_weight": 2, "vip_weight": 0, "mode": "auto", "headroom": 1.0, "expect": [2, 2]}
+  ]
+}

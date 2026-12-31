@@ -2557,6 +2557,7 @@ mod tests {
         let outcome = commands::run_for_leaf(
             &cargo,
             &branch,
+            TREE,
             Path::new("scripts/heavy.py"),
             |invocation: Invocation| {
                 seen.lock().unwrap().push(invocation);
@@ -2582,6 +2583,7 @@ mod tests {
         let outcome = commands::run_for_leaf(
             &cargo,
             &never_opened,
+            TREE,
             Path::new("scripts/heavy.py"),
             |_: Invocation| {
                 *seen.lock().unwrap() += 1;

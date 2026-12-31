@@ -92,10 +92,11 @@ pub(super) async fn settle(
     else {
         return Ok(free(resumed));
     };
-    if !needs_slot(pool, &stored.manifest, parked).await {
-        return Ok(free(resumed));
-    }
+    let slot = needs_slot(pool, &stored.manifest, parked).await;
     let mut manifest: Manifest = serde_json::from_str(&resumed)?;
+    let admission = ADMISSION.lock().await;
+    // A tree that released its lane takes one back before any branch of it resumes.
+    let lane = super::lanes_admit::resume(pool, &stored, &mut manifest).await;
     let Some(branch) = manifest.branches.get_mut(&parked.name) else {
         return Ok(free(resumed));
     };
@@ -104,10 +105,11 @@ pub(super) async fn settle(
         "" => super::open::now(),
         kept => kept.to_owned(),
     };
-    let admission = ADMISSION.lock().await;
     let place = Some((since.as_str(), tree_id, parked.name.as_str()));
-    let held = cap_full(pool, &stored.manifest, parked).await
-        || queue_takes_the_slot(pool, &stored.manifest, &parked.layer, place).await;
+    let held = !lane
+        || (slot
+            && (cap_full(pool, &stored.manifest, parked).await
+                || queue_takes_the_slot(pool, &stored.manifest, &parked.layer, place).await));
     if held {
         let mut record = parked.park.clone().unwrap_or_else(|| json!({}));
         record[QUEUED] = json!({
@@ -117,7 +119,7 @@ pub(super) async fn settle(
         });
         branch.state = PARKED.to_owned();
         branch.park = Some(record);
-    } else {
+    } else if slot {
         reserve(branch);
     }
     Ok(Settled {
@@ -174,6 +176,10 @@ async fn admit_one(state: &AppState, job_id: &str, name: &str) -> Result<(), Str
             && (cap_full(pool, &job.manifest, parked).await
                 || queue_takes_the_slot(pool, &job.manifest, &parked.layer, place).await)
         {
+            return Ok(());
+        }
+        let stored = job.clone();
+        if !super::lanes_admit::resume(pool, &stored, &mut job.manifest).await {
             return Ok(());
         }
         let Some(branch) = job.manifest.branches.get_mut(name) else {

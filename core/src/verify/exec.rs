@@ -778,6 +778,13 @@ fn start_marker(
     Some((marker, guard))
 }
 
+/// The env naming the tree whose branch or root `worktree` is, for the broker; `None` otherwise.
+async fn tree_env(pool: &SqlitePool, worktree: &str) -> Option<(String, String)> {
+    use crate::tree_job::slots::{TREE_ID_ENV, worktree_tree_id};
+    let tree = worktree_tree_id(pool, worktree).await?;
+    Some((TREE_ID_ENV.to_owned(), tree))
+}
+
 /// Runs one claimed unit to its terminal row. The reservation is released when it drops.
 async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Reservation) {
     let broker_wait = unit_broker_wait(
@@ -834,6 +841,7 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
             "-1".to_owned(),
         ));
     }
+    env.extend(tree_env(&executor.pool, &claimed.worktree).await);
     let project = claimed.project_id.as_deref();
     env.extend(heavy_reserve::env(&executor.pool, project, broker_wait.is_some()).await);
     let (argv, via_broker) = unit_argv_for(
@@ -3306,6 +3314,37 @@ mod tests {
             let argv = prefix_in_plain_worktree(&caller.requested_by("full"));
             assert!(!argv.iter().any(|a| a == "--prio"), "{caller:?}: {argv:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_tree_worktree_carries_its_tree_id_into_the_unit_env() {
+        use crate::tree_job::model::{Branch, Manifest};
+        use crate::tree_job::store::{self, TreeJob};
+        let pool = test_pool().await;
+        let mut manifest = Manifest::new("job-1", "feature", "goal", "root", &[]);
+        for (name, worktree) in [("api", "C:/p/trees/api"), ("root", "C:/p/trees/root")] {
+            let mut branch = Branch::new(name, &[], "core", None);
+            branch.worktree = Some(worktree.to_owned());
+            manifest.branches.insert(name.to_owned(), branch);
+        }
+        let job = TreeJob {
+            id: "job-1".to_owned(),
+            root_node_id: "root".to_owned(),
+            project_id: None,
+            feature_branch: None,
+            goal: "goal".to_owned(),
+            state: "open".to_owned(),
+            manifest,
+            contract: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        store::save(&pool, &job).await.unwrap();
+
+        let named = Some(("NUCLEOS_TREE_ID".to_owned(), "job-1".to_owned()));
+        assert_eq!(tree_env(&pool, "C:/p/trees/api").await, named);
+        assert_eq!(tree_env(&pool, "C:/p/trees/root/").await, named);
+        assert_eq!(tree_env(&pool, "C:/p/trees/other").await, None);
     }
 
     #[test]

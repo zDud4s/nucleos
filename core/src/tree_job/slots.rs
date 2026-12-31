@@ -616,6 +616,26 @@ pub(crate) async fn worktree_is_vip(pool: &sqlx::SqlitePool, worktree: &str) -> 
     })
 }
 
+/// The env var that names the tree a run belongs to, so the broker keys its queue by tree.
+pub(crate) const TREE_ID_ENV: &str = "NUCLEOS_TREE_ID";
+
+/// The id of the unfinished tree job that has a branch, the root's included, checked out at
+/// `worktree`. `None` for any other path and on a storage error.
+pub(crate) async fn worktree_tree_id(pool: &sqlx::SqlitePool, worktree: &str) -> Option<String> {
+    let wanted = normalize_root(worktree);
+    let jobs = store::list_non_terminal(pool).await.ok()?;
+    jobs.into_iter()
+        .find(|job| {
+            job.manifest.branches.values().any(|branch| {
+                branch
+                    .worktree
+                    .as_deref()
+                    .is_some_and(|path| normalize_root(path) == wanted)
+            })
+        })
+        .map(|job| job.id)
+}
+
 /// Adds the project-wide cap to an admission: at the cap a code branch is refused with a reason
 /// that starts with `max_live_branches_global`. It is a wait: a leaf of any tree that ends
 /// frees it, unless something else already refused it for good. A docs branch takes

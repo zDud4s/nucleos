@@ -26,11 +26,13 @@ ROOT = Path(__file__).resolve().parents[2]
 HEAVY = ROOT / "scripts" / "heavy.py"
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import heavy  # noqa: E402
 import heavy_cost  # noqa: E402
 
 PASS_ARGV = [sys.executable, "-c", "pass"]
 SLEEP_ARGV = [sys.executable, "-c", "import time; time.sleep(3)"]
-SLEEPER = [sys.executable, "-c", "import time; time.sleep(120)"]
+# A fixture holder must outlive the test however loaded the machine is; the cleanup kills it.
+SLEEPER = [sys.executable, "-c", "import time; time.sleep(86400)"]
 GOOD = {"n": 10, "mem_mb": 500.0, "run_s": 20.0, "cores": 1.0, "light": True}
 PROBE = {"logical": 12, "total_mb": 16000, "avail_mb": 8000, "busy_cores": 2}
 
@@ -62,6 +64,7 @@ class Base(unittest.TestCase):
         self.state = Path(self.tmp) / "state"
         self.state.mkdir(parents=True, exist_ok=True)
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.ctimes: dict[int, int] = {}  # creation times of the live sleepers
 
     # -- fixtures ---------------------------------------------------------------------------
 
@@ -69,7 +72,16 @@ class Base(unittest.TestCase):
         p = subprocess.Popen(SLEEPER)
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
+        self.ctimes[p.pid] = heavy.proc_identity(p.pid)[1]
         return p
+
+    def holder_record(self, pid: int, **fields) -> str:
+        """A holder record as the broker writes it, with the creation time of a live sleeper.
+        Without one the broker compares the process start with the file's mtime (the legacy
+        pid-reuse rule), so the verdict would hang on the clocks of the machine."""
+        if self.ctimes.get(pid) is not None:
+            fields["ctime"] = self.ctimes[pid]
+        return json.dumps({"pid": pid, **fields})
 
     def dead_pid(self) -> int:
         p = subprocess.Popen(PASS_ARGV)
@@ -82,13 +94,13 @@ class Base(unittest.TestCase):
         held = self.state / "held"
         held.mkdir(parents=True, exist_ok=True)
         (held / str(p.pid)).write_text(
-            json.dumps({"pid": p.pid, "weight": 4, "cls": "other|-|-|a|c"}), encoding="utf-8")
+            self.holder_record(p.pid, weight=4, cls="other|-|-|a|c"), encoding="utf-8")
         return p
 
     def light_holder(self, pid: int, cls: str = "other|-|-|a|c") -> None:
         d = self.state / "light"
         d.mkdir(parents=True, exist_ok=True)
-        (d / str(pid)).write_text(json.dumps({"pid": pid, "cls": cls}), encoding="utf-8")
+        (d / str(pid)).write_text(self.holder_record(pid, cls=cls), encoding="utf-8")
 
     def clear_light_holders(self) -> None:
         for f in (self.state / "light").glob("*"):
@@ -120,7 +132,10 @@ class Base(unittest.TestCase):
         return sorted(f.name for f in (self.state / "held").glob("*"))
 
     def assertWaits(self, cp: subprocess.CompletedProcess) -> None:
-        self.assertEqual(cp.returncode, 75, cp.stdout + cp.stderr)
+        # A wrong admission can be silent on stderr: a broker that failed open only leaves a
+        # `broker_error` row, and a reaped holder is only visible as gone from held/.
+        self.assertEqual(cp.returncode, 75, f"{cp.stdout}{cp.stderr}\nheld: {self.held_names()}\n"
+                         f"log: {read_jsonl(self.state / 'log.jsonl')}")
         self.assertEqual(self.log_rows(), [])  # nothing ran
 
 

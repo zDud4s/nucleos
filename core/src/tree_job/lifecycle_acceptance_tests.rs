@@ -137,7 +137,8 @@ fn only_the_closed_command_list_runs_and_the_rest_parks_with_a_decision() {
         Ok(allowed) => allowed,
         Err(parked) => panic!("parked: {}", parked.needs),
     };
-    let invocation = match heavy_invocation(&allowed, &branch, Path::new("C:/n/scripts/heavy.py")) {
+    let heavy = Path::new("C:/n/scripts/heavy.py");
+    let invocation = match heavy_invocation(&allowed, &branch, "job-1", heavy) {
         Ok(invocation) => invocation,
         Err(parked) => panic!("parked: {}", parked.needs),
     };

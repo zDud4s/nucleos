@@ -209,9 +209,13 @@ const UPDATE_OPTIMISTIC_ATTEMPTS: usize = 3;
 /// write that got in between leaves it unmatched and the read is repeated. After
 /// [`UPDATE_OPTIMISTIC_ATTEMPTS`] lost races the read is done inside the transaction instead.
 pub async fn update(pool: &SqlitePool, job: &TreeJob) -> Result<(), StoreError> {
-    let manifest = serde_json::to_string(&job.manifest)?;
-    // What the row held, to tell whether this write frees room. Unreadable: the sweep covers it.
+    // What the row held, to tell whether this write ends the tree or frees room. Unreadable: the
+    // sweep covers the room, and the tree goes without an end time.
     let before = load(pool, &job.id).await.ok().flatten();
+    let stamped = before
+        .as_ref()
+        .and_then(|before| super::timing::stamped(before, job));
+    let manifest = serde_json::to_string(stamped.as_ref().unwrap_or(&job.manifest))?;
     let mut written = false;
     for _ in 0..UPDATE_OPTIMISTIC_ATTEMPTS {
         let stored: Option<(String, Option<i64>)> = sqlx::query_as(

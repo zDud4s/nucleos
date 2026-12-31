@@ -441,10 +441,12 @@ pub enum RunOutcome {
 /// between branches is what the broker slots exist to avoid; `go` needs none. A branch with no
 /// worktree (a docs branch) cannot run anything. Not pure: the env also carries the relocated tool
 /// caches (`resources::caches`), read from this process's environment and dropped when the
-/// worktree's `.nucleos/workflow/project.json` opts out.
+/// worktree's `.nucleos/workflow/project.json` opts out. The env also names the tree job `tree_id`
+/// so the broker queues its requests together.
 pub fn heavy_invocation(
     allowed: &Allowed,
     branch: &Branch,
+    tree_id: &str,
     heavy: &std::path::Path,
 ) -> Result<Invocation, Parked> {
     let command = allowed.argv.join(" ");
@@ -468,6 +470,10 @@ pub fn heavy_invocation(
     }
     env.extend(crate::resources::caches::process_relocation_env());
     crate::resources::caches::apply_project_opt_out(&mut env, std::path::Path::new(worktree));
+    env.push((
+        crate::tree_job::slots::TREE_ID_ENV.to_owned(),
+        tree_id.to_owned(),
+    ));
     let mut args = vec![
         heavy.to_string_lossy().into_owned(),
         "--agent".to_owned(),
@@ -494,6 +500,7 @@ pub fn heavy_invocation(
 pub async fn run_for_leaf<F, Fut>(
     commands: &[String],
     branch: &Branch,
+    tree_id: &str,
     heavy: &std::path::Path,
     mut run: F,
 ) -> RunOutcome
@@ -504,7 +511,7 @@ where
     let mut invocations = Vec::with_capacity(commands.len());
     for cmd in commands {
         let planned = validate(cmd, &branch.paths)
-            .and_then(|allowed| heavy_invocation(&allowed, branch, heavy));
+            .and_then(|allowed| heavy_invocation(&allowed, branch, tree_id, heavy));
         match planned {
             Ok(invocation) => invocations.push(invocation),
             Err(parked) => return RunOutcome::Parked(parked),
@@ -984,6 +991,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     const HEAVY_PY: &str = "C:/nucleos/scripts/heavy.py";
+    const TREE_ID: &str = "job-1";
     const WORKTREE: &str = "C:/trees/leaf";
     const TARGET_DIR: &str = "C:/targets/leaf";
     /// Wide globs on purpose, so these tests do not lean on the `-p` containment rule above.
@@ -1011,13 +1019,13 @@ mod tests {
 
     fn invocation_for(cmd: &str, branch: &Branch) -> Invocation {
         let allowed = check(cmd, LEAF_GLOBS).expect("the command is inside the leaf's globs");
-        heavy_invocation(&allowed, branch, Path::new(HEAVY_PY))
+        heavy_invocation(&allowed, branch, TREE_ID, Path::new(HEAVY_PY))
             .expect("the leaf can run this command")
     }
 
     fn assert_invocation_parks(cmd: &str, branch: &Branch) {
         let allowed = check(cmd, LEAF_GLOBS).expect("the command is inside the leaf's globs");
-        match heavy_invocation(&allowed, branch, Path::new(HEAVY_PY)) {
+        match heavy_invocation(&allowed, branch, TREE_ID, Path::new(HEAVY_PY)) {
             Ok(_) => panic!("{cmd:?} must park on this branch"),
             Err(parked) => assert!(
                 !parked.needs.trim().is_empty(),
@@ -1068,6 +1076,7 @@ mod tests {
         let outcome = run_for_leaf(
             &commands,
             branch,
+            TREE_ID,
             Path::new(HEAVY_PY),
             |invocation: Invocation| {
                 assert!(
@@ -1202,6 +1211,19 @@ mod tests {
                 "{:?}",
                 invocation.env
             );
+        }
+    }
+
+    #[test]
+    fn heavy_invocation_env_names_the_tree() {
+        for cmd in [CARGO_CMD, GO_CMD] {
+            let env = invocation_for(cmd, &leaf_branch()).env;
+            let tree: Vec<&str> = env
+                .iter()
+                .filter(|(key, _)| key == "NUCLEOS_TREE_ID")
+                .map(|(_, value)| value.as_str())
+                .collect();
+            assert_eq!(tree, [TREE_ID], "{env:?}");
         }
     }
 

@@ -136,6 +136,7 @@ pub(super) type Park = (String, String);
 pub async fn tick(state: &AppState) {
     // Closes the decisions nothing can act on any more; it also runs on the first tick after start.
     super::obsolete::sweep_logged(&state.pool).await;
+    super::lanes_admit::heartbeat(state).await;
     let jobs = match store::list_non_terminal(&state.pool).await {
         Ok(jobs) => jobs,
         Err(error) => {

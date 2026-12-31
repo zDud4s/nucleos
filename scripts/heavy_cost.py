@@ -1779,6 +1779,54 @@ def fits(held_recs: list[dict], head_rec: dict, p: dict, costs: dict) -> tuple[b
     return ok, detail
 
 
+# ------------------------------------------------------------------------------------------------
+# Tree lanes (spec 2026-12-19-faixas-de-arvore-no-broker-design, D1/D2/D5/D8).
+# One pure function gives the number of lanes and the weight each one reserves. It is shared BY
+# CONTRACT with the Rust daemon (core/src/execution/lanes.rs) through
+# core/tests/vectors/lanes.json (read by both test suites):
+#   C_f   = max(0, capacity - vip_weight)     VIP/postgate weight comes out first
+#   L     = lane_weight (LANE_WEIGHT_DEFAULT when absent or unusable)
+#   L_ef  = min(L, C_f)
+#   N     = max(1, floor(C_f / L_ef))         C_f < 1 => N = 1, L_ef = 1: never zero lanes
+# `mode` says where lane_weight came from. `fixed` (and anything unknown): the configured size, a
+# value below 1 meaning the default. `auto` and `shadow`: the predicted L_dyn, clamped to
+# [1, capacity]. The function never chooses which pair is used: a broker in shadow takes the
+# deciding pair from `fixed` and the logged one from `shadow`.
+# `headroom` is accepted and changes nothing: `capacity` is already the effective capacity(),
+# which carries the measured slack, and applying it again would count the same pressure twice.
+# The result only sizes NEW admissions (lane_admits): a capacity drop never evicts an active tree.
+# ------------------------------------------------------------------------------------------------
+LANE_WEIGHT_DEFAULT = 2
+LANE_DYNAMIC_MODES = ("auto", "shadow")
+
+
+def _lane_int(v, default):
+    return v if isinstance(v, int) and not isinstance(v, bool) else default
+
+
+def lane_count(capacity, lane_weight=LANE_WEIGHT_DEFAULT, vip_weight=0, mode="fixed",
+               headroom=None) -> tuple[int, int]:
+    """(lane count N, effective lane weight L_ef); both at least 1. Never raises."""
+    cap = max(0, _lane_int(capacity, 0))
+    c_f = max(0, cap - max(0, _lane_int(vip_weight, 0)))
+    weight = _lane_int(lane_weight, None)
+    if weight is None:
+        weight = LANE_WEIGHT_DEFAULT
+    elif mode in LANE_DYNAMIC_MODES:
+        weight = max(1, min(weight, cap))
+    elif weight < 1:
+        weight = LANE_WEIGHT_DEFAULT
+    if c_f < 1:
+        return 1, 1
+    l_ef = min(weight, c_f)
+    return max(1, c_f // l_ef), l_ef
+
+
+def lane_admits(active: int, lanes: int) -> bool:
+    """Whether one more tree may take a lane. Trees already active are never counted out."""
+    return active < lanes
+
+
 # ----------------------------------------------------------------------------- jsonl
 
 

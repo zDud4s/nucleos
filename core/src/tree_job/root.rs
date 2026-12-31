@@ -175,7 +175,12 @@ pub(super) const BUSY_START_CAP: u64 = 20;
 /// A failure is recorded on the job (`ROOT_START_KEY`), so the sweep starts the root again
 /// (`retry_failed_starts`) instead of leaving an open job that nothing moves.
 pub async fn start(state: &AppState, job: &TreeJob) -> Result<i64, String> {
+    // A tree starts only with a lane; a refusal is its own `lane_wait` record, not an attempt.
+    super::lanes_admit::admit_root(&state.pool, &job.id).await?;
     let outcome = start_steps(state, job).await;
+    if outcome.is_err() {
+        super::lanes_admit::release_failed_start(&state.pool, &job.id).await;
+    }
     // A refused root is demand: it keeps the project's reserve held until the retry.
     if let (Err(failure), Some(project_id)) = (&outcome, job.project_id.as_deref())
         && failure.wait

@@ -1009,14 +1009,15 @@ pub async fn answer_dropping(
     // The last live branch dropped leaves nothing to land: the job finishes held, as the driver
     // would once its root reported, instead of staying open with its ticket claim for ever.
     let finished = super::driver::is_empty_tree(&job.manifest);
+    let at = now();
     if finished {
         job.manifest.state = super::model::JOB_TERMINAL_STATE.to_owned();
         job.manifest
             .extra
             .insert("landing".to_owned(), Value::String("held".to_owned()));
+        super::timing::stamp(&mut job.manifest, &at);
     }
     let manifest = serde_json::to_string(&job.manifest).map_err(StoreError::from)?;
-    let at = now();
 
     let mut tx = pool.begin().await?;
     let claimed = sqlx::query(
@@ -1681,6 +1682,11 @@ mod tests {
         assert_eq!(job.state, "finished");
         assert_eq!(job.manifest.state, "finished");
         assert_eq!(job.manifest.extra["landing"], serde_json::json!("held"));
+        let answered_at = stored(&pool, &parked.id).await.at;
+        assert_eq!(
+            job.manifest.extra["ended_at"],
+            serde_json::json!(answered_at)
+        );
     }
 
     #[tokio::test]

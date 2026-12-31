@@ -8,6 +8,7 @@ pub mod concurrency;
 pub mod git_exec;
 pub mod job;
 pub mod land;
+pub mod lanes;
 pub mod output_filter;
 pub mod release_activation;
 pub mod run_diff;

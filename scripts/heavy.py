@@ -1202,14 +1202,44 @@ def _queue_order(items: list[tuple[Path, dict]], state: Path | None = None, aliv
 
     def key(it: tuple[Path, dict]) -> tuple:
         prio, arrival = keyed[id(it)]
-        if arrival > 0 and now - arrival > TREE_STARVE_S * 1e9:
-            return (prio, 0, 0, arrival, arrival)
         age = ages.get(str(it[1].get("tree") or ""), arrival)
-        return (prio, 1, 0 if final(it[1]) else 1, age, arrival)
+        normal = (prio, 1, 0 if final(it[1]) else 1, age, arrival)
+        starved = arrival > 0 and now - arrival > TREE_STARVE_S * 1e9
+        old = (prio, 0, 0, arrival, arrival) if starved else normal
+        if view is None:
+            return old
+        if prio < 0:  # VIP / postgate: above every class, never limited by a lane
+            return (0, *old)
+        # With lanes the class comes before the (aged, inherited) priority, so neither ever
+        # crosses classes, and TREE_STARVE_S only reorders class 2.
+        passed, cls, rank = view.order_key(it[1])
+        return (1, passed, cls, rank, *(old if cls == 2 else normal))
 
     keyed = {id(it): base(it) for it in items}
+    view = _lanes(state, items, alive=alive) if state is not None else None
     order = sorted(items, key=lambda it: (key(it), it[0].name))
     return order if state is None else _apply_reserve(order, keyed, state, alive)
+
+
+def _lanes(directory: Path, queued: list, held: list | None = None, alive=None):
+    """The tree-lane view of this moment (heavy_lane_admit), or None: admission as without lanes."""
+    mod = _sibling_mod("heavy_lane_admit")
+    try:
+        if mod is None or mod.state_mod.read_active(directory) is None:
+            return None
+        if held is None:
+            held = _entries(directory / "held", reap=False, alive=alive)
+        return mod.load(directory, [r for _, r in _fast_split(held)[0]],
+                        [r for _, r in queued], capacity())
+    except Exception:
+        return None
+
+
+def _take_grant(rec: dict, granted: dict) -> None:
+    """Copy onto `rec` what the Mutex holder decided when it admitted it (batch grant)."""
+    for key in ("adm", "tree_class", "lent", "lent_from"):
+        if granted.get(key) is not None:
+            rec[key] = granted[key]
 
 
 TREE_STARVE_S = 1200.0  # a waiter this old is served in arrival order, whatever its tree or class
@@ -1264,6 +1294,12 @@ def _git_branch(cwd: str) -> str:
     except (OSError, subprocess.SubprocessError):
         return ""
     return "" if out == "HEAD" else out
+
+
+def _request_tree(branch: str) -> str | None:
+    """The request's tree id: NUCLEOS_TREE_ID, else the one in a `tree/<id>/<leaf>` branch, so
+    leaf, branch gate and final gate requests of one tree share it."""
+    return os.environ.get("NUCLEOS_TREE_ID") or _branch_tree_id(branch) or None
 
 
 def _branch_tree_id(branch: str) -> str | None:
@@ -1471,6 +1507,36 @@ def _sibling_mod(name: str):
         return __import__(name)
     except Exception:
         return None
+
+
+def _lane_beat(directory: Path, own: dict | None = None, **kw) -> None:
+    """Refresh the lane files when they are due (heavy_lane_state); changes no admission."""
+    mod = _sibling_mod("heavy_lane_state")
+    if mod is not None:
+        mod.beat(directory, capacity=capacity, own=own,
+                 records=lambda sub: [r for _, r in _entries(directory / sub, reap=False)], **kw)
+
+
+_LANE_REQ: dict = {}  # this process's request until its log row is written: rec, t_enq, t_start
+
+
+def _lane_row(row: dict, directory: Path | None = None) -> dict | None:
+    """Put the D5 lane fields in the request's log row; returns its record, once."""
+    req = dict(_LANE_REQ)
+    _LANE_REQ.clear()
+    mod = _sibling_mod("heavy_lane_state") if req else None
+    if mod is None:
+        return None
+    try:
+        end = int(time.time() * 1000)
+        admit = _sibling_mod("heavy_lane_admit")
+        if admit is not None and directory is not None and req["rec"].get("lent"):
+            admit.finish(directory, req["rec"], req.get("t_start"), end,
+                         [r for _, r in _entries(directory / "queue", reap=False)])
+        mod.record_fields(req["rec"], row, req["t_enq"], req.get("t_start"), end)
+    except Exception:
+        return None
+    return req["rec"]
 
 
 def _lock_busy(directory: Path, rec: dict) -> bool:
@@ -1731,7 +1797,8 @@ def _fast_fits(hc, rec: dict, regular: list, fast_running: int, pr, dk) -> bool:
 
 
 def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int, dyn: bool,
-                     pr: dict | None, dk: dict | None, held_ents: list | None = None) -> int:
+                     pr: dict | None, dk: dict | None, held_ents: list | None = None,
+                     view=None) -> int:
     """Called by the Mutex holder right after it admitted the head: admit the entries behind it,
     in queue order, for as long as they fit (static capacity, then dynamic_fit with the held
     count and probe updated for each grant, which also applies the disk rule). The first that does
@@ -1778,7 +1845,8 @@ def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int,
                 ok, adm = hc.dynamic_fit(n, p, 0.0, hc.dynamic_max_jobs(p), True, disk=dk,
                                          held_pred_cores=hc.held_pred_cores(reserve),
                                          head_cls=r.get("cls"),
-                                         suites_held=hc.held_suites(reserve),
+                                         suites_held=(view.suites_held(r, hc.held_suites(reserve))
+                                                      if view else hc.held_suites(reserve)),
                                          reserved_mb=hc.held_reserved_mb(reserve),
                                          head_pred_mem_mb=r.get("pred_mem_mb"),
                                          head_pred_cores=r.get("pred_cores"),
@@ -1790,6 +1858,8 @@ def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int,
         frec = dict(r)
         frec.pop("adm", None)
         frec["grant"] = f.name  # the entry it replaces: the waiter recognises its own grant
+        if view is not None and not view.admit(frec)[0]:
+            break
         if adm:
             frec["adm"] = adm
         frec["admitted_at"] = time.time()
@@ -1826,6 +1896,8 @@ def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int,
         granted += 1
         n += 1
         reserve.append((hpath, frec))
+        if view is not None:
+            view.add_held(frec)
         w += wt
         if isinstance(p, dict):
             # The probe predates this grant: charge one job budget so a batch cannot admit
@@ -2082,8 +2154,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                 return False, 0.0
             # The entry may have been written at enqueue (dedup) and granted since.
             if (g := _granted(held_dir, me, rec, qfile.name)) is not None:
-                if g.get("adm"):
-                    rec["adm"] = g["adm"]
+                _take_grant(rec, g)
                 admitted = True
                 return True, 0.0
             qfile.write_text(json.dumps(rec), encoding="utf-8")
@@ -2095,6 +2166,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
             fast = False  # first fast entry, with the reserved slot free
             if shadow is not None:
                 shadow.tick()
+            _lane_beat(directory, own=rec)
             # Lock-free look first: a waiter that is not the head, or a head that does not
             # fit, has nothing to write, so it must not take the Mutex (8+ waiters polling
             # through it convoyed). A torn or missing record only makes this look wrong; the
@@ -2116,8 +2188,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                             # (its batch grant) when my held record exists, else wiped state.
                             g = _granted(held_dir, me, rec, qfile.name)
                             if g is not None:
-                                if g.get("adm"):
-                                    rec["adm"] = g["adm"]
+                                _take_grant(rec, g)
                                 queued = False
                                 admitted = True
                                 return True, time.time() - t0
@@ -2168,6 +2239,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                 held_ents, fast_ents = _fast_split(all_held)
                 mx.mark("entries")
                 order = _queue_order(q_ents, directory, _alive_c)
+                view = _lanes(directory, q_ents, all_held)
                 mx.mark("order")
                 held_recs = [r for _, r in held_ents]
                 held = sum(int(r.get("weight") or 1) for r in held_recs)
@@ -2183,8 +2255,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                 if position == 0 and (g := _granted(held_dir, me, rec, qfile.name)) is not None:
                     # Admitted on my behalf (batch grant) and the lock-free look could not read
                     # my held record: re-queueing would double the claim.
-                    if g.get("adm"):
-                        rec["adm"] = g["adm"]
+                    _take_grant(rec, g)
                     queued = False
                     admitted = True
                     return True, time.time() - t0
@@ -2257,7 +2328,8 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                                     len(held_recs), pr, since, hc.dynamic_max_jobs(pr),
                                     static_fit, disk=dk, held_pred_cores=held_pred,
                                     head_cls=rec.get("cls"),
-                                    suites_held=hc.held_suites(held_ents),
+                                    suites_held=(view.suites_held(rec, hc.held_suites(held_ents))
+                                                 if view else hc.held_suites(held_ents)),
                                     reserved_mb=hc.held_reserved_mb(held_ents),
                                     head_pred_mem_mb=rec.get("pred_mem_mb"),
                                     head_pred_cores=rec.get("pred_cores"),
@@ -2292,6 +2364,17 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                                 denials.note(rec.get("cls"), adm)
                             except Exception:
                                 pass
+                    if fit and view is not None:  # the tree-lane reservation gates last
+                        try:
+                            fit, lane_why = view.admit(rec)
+                        except Exception:
+                            pass  # fail-open: `fit` stays True
+                        if not fit:
+                            rec.pop("adm", None)
+                            hold = lane_why
+                            if [lane_why] != last_why and _note_wait_why(
+                                    directory, qfile, rec, [lane_why]):
+                                last_why = [lane_why]
                     if (not fit and fast and (probed or not dyn)
                             and _fast_fits(hc, rec, held_ents, len(fast_ents), pr, dk)):
                         fit, hold = True, None
@@ -2323,10 +2406,12 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                             try:
                                 # order[1:] is not behind a bypassing or fast-lane waiter
                                 if not bypass_pos and rec.get("lane") != LANE_FAST:
+                                    if view is not None:
+                                        view.add_held(rec)
                                     _grant_followers(
                                         hc, directory, order, len(held_recs) + 1,
                                         held + int(rec["weight"]), dyn and probed, pr, dk,
-                                        list(held_ents) + [(held_dir / str(me), rec)])
+                                        list(held_ents) + [(held_dir / str(me), rec)], view)
                             except Exception:
                                 pass  # the head is admitted either way
                             mx.mark("batch")
@@ -2381,8 +2466,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                     except OSError:
                         g = _granted(held_dir, me, rec, qfile.name)
                 if g is not None:
-                    if g.get("adm"):
-                        rec["adm"] = g["adm"]
+                    _take_grant(rec, g)
                     queued = False
                     admitted = True
                     return True, time.time() - t0
@@ -2685,6 +2769,7 @@ def acquire_lock(directory: Path, h: str, rec: dict, wait_cap: float,
 
     try:
         while True:
+            _lane_beat(directory, own=rec)
             # Read the history OUTSIDE the broker-wide Mutex: log.jsonl can be large and every
             # other broker call waits on that Mutex. A raw peek (no liveness reap) is enough
             # to key the estimate; the holder is re-read under the Mutex and trusted there.
@@ -3874,6 +3959,7 @@ def _watch_held_peak(directory: Path, job, stop: threading.Event, extra: dict | 
         if guard is not None:
             guard.tick()  # never raises
         _anomaly_trigger(directory, {})  # a pass can run while a long job runs; one stat when fresh
+        _lane_beat(directory)
         if stop.wait(interval):
             return
 
@@ -5729,6 +5815,7 @@ def append_log(row: dict, directory: Path) -> None:
     if _SRC_STATE is not None:
         row.setdefault("src_state", _SRC_STATE)
     row.setdefault("slots", target_slots())
+    lane_rec = _lane_row(row, directory)
     try:
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / "log.jsonl"
@@ -5736,6 +5823,8 @@ def append_log(row: dict, directory: Path) -> None:
         _append_bytes(path, data)
     except Exception as exc:
         sys.stderr.write(f"heavy: could not write the log: {exc}\n")
+    if lane_rec is not None and lane_rec.get("tree"):
+        _lane_beat(directory, touch=lane_rec["tree"], done_pid=os.getpid())
 
 
 class DenialLog:
@@ -6118,6 +6207,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
     nested = bool(os.environ.get("NUCLEOS_HEAVY_TOKEN"))
     in_held = bool(os.environ.get("NUCLEOS_HEAVY_HELD"))
     t_start = time.time()
+    _LANE_REQ.clear()
     fp = None  # (crate dir, target dir, fingerprint) once computed
     hit = False
     light = False  # admitted through the light lane (light/<pid>, no token)
@@ -6164,9 +6254,16 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         rec = {
             "pid": os.getpid(), "ctime": ctime, "weight": weight, "prio": prio,
             "agent": agent, "worktree": os.getcwd(), "argv": argv, "branch": branch or None,
-            "tree": _branch_tree_id(branch) or os.environ.get("NUCLEOS_TREE_ID") or None,
+            "tree": _request_tree(branch),
         }
         rec.update(_gate_reserve())
+        _LANE_REQ.update(rec=rec, t_enq=int(t_start * 1000))
+        lane_admit = _sibling_mod("heavy_lane_admit")
+        if lane_admit is not None:  # before the beat below records this request
+            lane_admit.mark_request(directory, rec, [
+                r for sub in ("queue", "held")
+                for _, r in _entries(directory / sub, reap=False)])
+        _lane_beat(directory, own=rec, touch=rec["tree"])
         # Claude Code exports its session id to every command it runs; heavy_watch turns it
         # into the session's title. Absent for a terminal, the daemon's own gates, CI.
         session = os.environ.get("CLAUDE_CODE_SESSION_ID")
@@ -6431,6 +6528,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                                      wait_slot=wait_slot + time.time() - t_sw)
                         return EXIT_QUEUE_TIMEOUT
                     NOTICE.queued("heavy: queued, waiting for a free cargo target slot\n")
+                    _lane_beat(directory, own=rec)
                     time.sleep(poll)
                 wait_slot += time.time() - t_sw
             wait_token = max(0.0, time.time() - t_q - lock_waited)
@@ -6587,6 +6685,8 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         if stop is not None:
             return stop
         tail = OutputTail()
+        if _LANE_REQ:
+            _LANE_REQ["t_start"] = int(time.time() * 1000)
         try:
             code, stats = run_child(argv, env, None, tap=tail.feed)
         except OSError as exc2:
@@ -6612,6 +6712,8 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         _release_all(directory, lock_hash, holding, lease)
         return stop
     t_run = time.time()
+    if _LANE_REQ:
+        _LANE_REQ["t_start"] = int(t_run * 1000)
     drop_at: list[float] = []
     try:
         yield_check = None
@@ -7139,6 +7241,16 @@ def _auto_status_lines(d: Path) -> list[str]:
     return out
 
 
+def cmd_lanes_probe() -> int:
+    """`--lanes-probe`: rewrite the lane files once (the daemon runs it when they are stale).
+    Always exit 0."""
+    try:
+        _lane_beat(state_dir(), force=True)
+    except Exception:
+        pass
+    return 0
+
+
 def cmd_probe() -> int:
     """One-shot: sample the machine, write headroom.json, print it. Fail-open: always exit 0, a
     failed sample writes nothing (the old snapshot goes stale and every number is fixed)."""
@@ -7171,6 +7283,15 @@ def cmd_status() -> int:
     print(f"held: {len(held)}  weight: {sum(int(r.get('weight') or 1) for _, r in held)}")
     for f, rec in held:
         print(_line(rec, f"age={_age(f)}"))
+    mod = _sibling_mod("heavy_lane_state")
+    if mod is not None:
+        try:
+            print("\n".join(mod.status_lines(d)))
+            admit = _sibling_mod("heavy_lane_admit")
+            if admit is not None:
+                print(admit.status_line(d))
+        except Exception as exc:
+            print(f"lanes: unreadable ({exc})")
     try:
         # Read the cached sample only; status never samples the disk itself.
         hc = _cost_mod()
@@ -7527,6 +7648,8 @@ def main(argv: list[str]) -> int:
             return cmd_status_json() if argv[1:] == ["--json"] else cmd_status()
         if argv and argv[0] == "probe":
             return cmd_probe()
+        if argv and argv[0] == "--lanes-probe":
+            return cmd_lanes_probe()
         if argv and argv[0] == "report":
             return cmd_report(argv[1:])
         if argv and argv[0] == "warm":

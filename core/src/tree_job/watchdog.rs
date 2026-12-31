@@ -75,6 +75,10 @@ pub(super) fn backoff(failures: i64) -> Duration {
 /// before its next try. Only an admission refusal waits (the cause, a full disk say, does not go
 /// away in a tick); any other failure is retried at once.
 pub(super) fn root_start_waits(record: &Value) -> bool {
+    // A lane wait is asked again on every sweep: the queue order decides, not a backoff.
+    if record["reason"] == super::lanes_admit::WAIT_REASON {
+        return false;
+    }
     // `wait` is the typed mark `root::note_start` writes; the text is for older records.
     let refused = record["wait"].as_bool() == Some(true)
         || record["error"]

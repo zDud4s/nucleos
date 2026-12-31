@@ -565,6 +565,7 @@ pub(super) async fn get_tree(
         "open_decisions": open_decisions,
         "ladder": ladder,
     });
+    super::timing::add_to(&mut status);
     // Present only while some project reserves capacity.
     if let Some(capacity) = crate::execution::capacity_reserve::capacity(&state.pool).await {
         status["capacity"] = json!(capacity);
@@ -3789,6 +3790,38 @@ mod tests {
         assert_eq!(body["goal"], json!("Ship it"));
         assert_eq!(body["manifest"]["tree_id"], json!(JOB));
         assert_eq!(body["manifest"]["branches"][BRANCH]["node_id"], json!(NODE));
+    }
+
+    #[tokio::test]
+    async fn get_tree_adds_the_end_and_lane_numbers_beside_created_at() {
+        let state = test_state().await;
+        seed_one_branch(&state.pool, "queued").await;
+        let uri = format!("/trees/{JOB}");
+
+        let (status, live) = get(&app(&state), &uri).await;
+        assert_eq!(status, StatusCode::OK, "{live:?}");
+        for name in [
+            "ended_at",
+            "lane_count_used",
+            "lane_count_broker",
+            "lane_wait_s",
+        ] {
+            assert_eq!(live.get(name), Some(&Value::Null), "{name}");
+        }
+
+        let mut job = loaded(&state.pool, JOB).await;
+        job.state = "finished".to_owned();
+        job.updated_at = "2026-12-21T10:00:00+00:00".to_owned();
+        job.manifest
+            .extra
+            .insert("lane_wait_s".to_owned(), json!(41));
+        store::update(&state.pool, &job).await.unwrap();
+
+        let (status, ended) = get(&app(&state), &uri).await;
+        assert_eq!(status, StatusCode::OK, "{ended:?}");
+        assert_eq!(ended["created_at"], live["created_at"]);
+        assert_eq!(ended["ended_at"], json!("2026-12-21T10:00:00+00:00"));
+        assert_eq!(ended["lane_wait_s"], json!(41));
     }
 
     #[tokio::test]
