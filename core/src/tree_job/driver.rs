@@ -178,11 +178,26 @@ pub(super) async fn advance_job_with_gate(state: &AppState, job_id: &str, gate: 
     advance(state, job_id, Some(gate)).await;
 }
 
+/// Starts the gate of one branch through the driver's own path; a no-op while one runs. Answers
+/// `false` when there is no gate to start (no verify executor installed).
+pub(super) fn start_gate(
+    state: &AppState,
+    gate: Option<&GateFn>,
+    job_id: &str,
+    branch: &str,
+) -> bool {
+    let Some(gate) = gate else {
+        return false;
+    };
+    spawn_gate(state, gate, job_id, branch);
+    true
+}
+
 /// The gate over the verify queue, or `None` (with a warning) while no executor is installed.
 ///
 /// It runs `gate_job_scope` itself rather than `landing::gate_branch`: that one persists the whole
 /// job without the job's lock, and the driver records the verdict under it.
-fn production_gate(state: &AppState) -> Option<GateFn> {
+pub(super) fn production_gate(state: &AppState) -> Option<GateFn> {
     let Some(executor) = crate::verify::installed() else {
         tracing::warn!("tree driver has no verify executor installed: branches are not gated");
         return None;

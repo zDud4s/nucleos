@@ -528,8 +528,9 @@ async fn has_launch_key(pool: &sqlx::SqlitePool, node_id: &str, key: &str) -> Re
 /// - a root or branch top with no final report and a stored launch is started again under
 ///   `orphan-dead-{run}` (the budget gate is honoured);
 /// - a branch top with a final report is left alone while its gate is in flight (state "gating",
-///   "green", or "building"/"fixing"/"reviewing", where the driver starts the gate itself, or a
-///   gate task running here);
+///   "green", or "building"/"fixing"/"reviewing", or a gate task running here); in those last three
+///   states a `done` report with no gate ticket held also starts the gate through the driver's path
+///   (`settle_final_report`);
 /// - a branch top whose final report nothing consumed (e.g. "red"), or whose relaunch left it dead
 ///   again, is parked with a question for the owner;
 /// - a leaf, or a node with no stored launch, fails and the owner is asked why.
@@ -593,11 +594,17 @@ async fn settle_dead_run(
         // waits for its merge: the driver takes it from here, nothing is wrong. A branch still
         // "building"/"fixing"/"reviewing" is where the driver starts the gate itself on a done
         // report (it keeps that state while the gate runs, possibly hours in the broker queue).
-        if matches!(
-            branch.state.as_str(),
-            "gating" | "green" | "building" | "fixing" | "reviewing"
-        ) || super::driver::gate_in_flight(&job.id, &branch.name)
+        if matches!(branch.state.as_str(), "gating" | "green")
+            || super::driver::gate_in_flight(&job.id, &branch.name)
         {
+            return Ok(());
+        }
+        if matches!(branch.state.as_str(), "building" | "fixing" | "reviewing") {
+            // With no executor there is no gate to start: the branch is left to the driver.
+            if standing && let Some(gate) = super::driver::production_gate(state) {
+                return settle_final_report(state, job, node_id, run_id, Some(branch), Some(&gate))
+                    .await;
+            }
             return Ok(());
         }
         // A run whose own report is `done` is acted on as an answer to the question would act: the
@@ -719,6 +726,40 @@ async fn settle_dead_run(
         Err(error) if super::pause::is_hold(&error) => Ok(()),
         Err(error) => record_failure(pool, &job.id, node_id, &error).await,
     }
+}
+
+/// A branch top whose run ended with a final report that the driver has not moved on from. While
+/// its gate is queued, running or finished but unrecorded the branch waits on the verify queue (a
+/// gate may take over half an hour), so nothing is done. With no gate in flight the gate is started
+/// through the driver's path; the owner is asked only when it cannot be.
+pub(super) async fn settle_final_report(
+    state: &AppState,
+    job: &super::store::TreeJob,
+    node_id: &str,
+    run_id: &str,
+    branch: Option<&super::model::Branch>,
+    gate: Option<&super::driver::GateFn>,
+) -> Result<(), String> {
+    if let Some(branch) = branch {
+        if super::driver::gate_in_flight(&job.id, &branch.name) {
+            return Ok(());
+        }
+        // A ticket not done is queued or running; a done one holds a verdict the driver has yet to
+        // record.
+        if !super::slots::held_tickets(&state.pool, branch)
+            .await
+            .is_empty()
+        {
+            return Ok(());
+        }
+        if super::driver::start_gate(state, gate, &job.id, &branch.name) {
+            return Ok(());
+        }
+    }
+    let why = format!(
+        "its run {run_id} ended with a final report that nothing acted on, and the node was never closed"
+    );
+    end_and_ask(&state.pool, job, node_id, &why, false).await
 }
 
 /// Asks the owner, then (when `fail`) fails the node. A leaf cannot be parked, so the question goes
@@ -1443,6 +1484,96 @@ mod tests {
             .unwrap()
     }
 
+    /// A verify ticket: queued (one unit, never run) or, with `queued` false, done (empty plan).
+    async fn gate_ticket(state: &AppState, queued: bool) -> i64 {
+        use crate::verify::{runs, store as verify_store};
+        let ticket = verify_store::insert_request(
+            &state.pool,
+            &verify_store::NewRequest {
+                project_id: "p",
+                worktree: "wt",
+                kind: "test",
+                scope: "scope",
+                base: None,
+                priority: 1,
+                caller: "test",
+                note: None,
+                unclaimed: &[],
+            },
+        )
+        .await
+        .unwrap();
+        if queued {
+            let run = runs::enqueue(
+                &state.pool,
+                &runs::Request {
+                    project_id: None,
+                    worktree: "wt".to_owned(),
+                    scope: "scope".to_owned(),
+                    origin: "test".to_owned(),
+                    origin_id: None,
+                    requested_by: "test".to_owned(),
+                    group_name: Some("core".to_owned()),
+                    kind: Some("test".to_owned()),
+                    argv: vec!["true".to_owned()],
+                    fingerprint: None,
+                    priority: 1,
+                    weight: 1,
+                    timeout_ms: 1000,
+                },
+                0,
+            )
+            .await
+            .unwrap();
+            verify_store::set_plan(
+                &state.pool,
+                ticket,
+                &[verify_store::PlannedUnit {
+                    group: Some("core".to_owned()),
+                    argv: vec!["true".to_owned()],
+                    why: "test".to_owned(),
+                    fingerprint: None,
+                    cacheable: false,
+                    run_id: Some(run.id),
+                    cached_from: None,
+                    skipped: None,
+                }],
+            )
+            .await
+            .unwrap();
+        }
+        ticket
+    }
+
+    /// Settles the seeded branch's final report with the given gate; answers the open decisions.
+    async fn settle_with(
+        state: &AppState,
+        ticket: Option<i64>,
+        gate: Option<&crate::tree_job::driver::GateFn>,
+    ) -> i64 {
+        let mut job = store::load(&state.pool, JOB).await.unwrap().unwrap();
+        if let Some(ticket) = ticket {
+            job.manifest
+                .branches
+                .get_mut("branch")
+                .unwrap()
+                .extra
+                .insert(
+                    "gate_ticket".to_owned(),
+                    serde_json::json!({ "ticket": ticket }),
+                );
+            store::update(&state.pool, &job).await.unwrap();
+        }
+        let branch = job.manifest.branches["branch"].clone();
+        settle_final_report(state, &job, NODE, "7", Some(&branch), gate)
+            .await
+            .unwrap();
+        sqlx::query_scalar("SELECT COUNT(*) FROM decisions WHERE status = 'open'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn a_dead_run_with_a_report_and_the_gate_in_flight_raises_no_decision_and_no_relaunch() {
         for branch_state in ["gating", "green", "building", "fixing", "reviewing"] {
@@ -1708,6 +1839,57 @@ mod tests {
                 .unwrap();
 
         assert_eq!(answered.relaunched, None);
+    }
+
+    #[tokio::test]
+    async fn a_done_report_with_a_queued_gate_ticket_is_not_parked() {
+        let state = state().await;
+        seed_node(&state, Some(7)).await;
+        let ticket = gate_ticket(&state, true).await;
+        let gate = crate::tree_job::driver::tests::FakeGate::answering(vec![]);
+
+        let open = settle_with(&state, Some(ticket), Some(&gate.gate())).await;
+
+        assert_eq!(open, 0);
+        assert_eq!(branch_state(&state).await, "building");
+        assert!(gate.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_done_report_with_a_finished_but_unrecorded_gate_ticket_is_not_parked() {
+        let state = state().await;
+        seed_node(&state, Some(7)).await;
+        let ticket = gate_ticket(&state, false).await;
+        let gate = crate::tree_job::driver::tests::FakeGate::answering(vec![]);
+
+        let open = settle_with(&state, Some(ticket), Some(&gate.gate())).await;
+
+        assert_eq!(open, 0);
+        assert_eq!(branch_state(&state).await, "building");
+        assert!(gate.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_done_report_with_no_gate_in_flight_starts_the_gate_not_a_decision() {
+        let state = state().await;
+        seed_node(&state, Some(7)).await;
+        let gate = crate::tree_job::driver::tests::FakeGate::answering(vec![]);
+
+        let open = settle_with(&state, None, Some(&gate.gate())).await;
+
+        assert_eq!(open, 0);
+        crate::tree_job::driver::tests::wait_calls(&gate, 1).await;
+        assert_eq!(gate.calls(), vec![(JOB.to_owned(), "branch".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn a_done_report_with_no_gate_and_none_to_start_asks_the_owner() {
+        let state = state().await;
+        seed_node(&state, Some(7)).await;
+
+        let open = settle_with(&state, None, None).await;
+
+        assert_eq!(open, 1);
     }
 
     #[test]

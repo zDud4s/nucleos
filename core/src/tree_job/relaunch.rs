@@ -1066,6 +1066,37 @@ pub(super) async fn relaunch_after_answer(
             return None;
         }
     }
+    // A node that already reported `done` is finished: resuming its branch hands it to the driver's
+    // gate, not to a new run (the same refusal as `wrap`'s dead-run-without-report case).
+    // The exception is a node the driver's ladder relaunched last (fix, final fix or rescue): its
+    // `done` is the fix's, and an answered fix-cap park asks for a fresh allowance of runs.
+    let ladder_launch: Result<Option<String>, _> = sqlx::query_scalar(
+        "SELECT key FROM tree_launches WHERE node_id = ? ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(node)
+    .fetch_optional(pool)
+    .await;
+    let by_ladder = match ladder_launch {
+        Ok(key) => key.is_some_and(|key| {
+            [FIX_PREFIX, FINAL_FIX_PREFIX, RESCUE_PREFIX]
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+        }),
+        Err(error) => {
+            note_skipped(pool, &mut skipped, node, error.to_string()).await;
+            return None;
+        }
+    };
+    if !by_ladder {
+        match super::driver::has_standing_done_report(pool, node).await {
+            Ok(false) => {}
+            Ok(true) => return None,
+            Err(error) => {
+                note_skipped(pool, &mut skipped, node, error).await;
+                return None;
+            }
+        }
+    }
     // The base launch, not the latest: a wrap or fix suffix of an earlier relaunch is not carried
     // into the answer's prompt, while an earlier answer (a `decision-` launch) is.
     let launch = match base_launch(pool, node).await {
@@ -1280,6 +1311,101 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(started, 1);
+    }
+
+    /// A node with a standing `done` report is finished: answering a resume for it launches no run.
+    #[tokio::test]
+    async fn an_answer_for_a_node_with_a_standing_done_report_launches_no_run() {
+        let (state, runner) = crate::execution::runs::testkit::test_state_with_runner(
+            Some(Duration::from_secs(60)),
+            Duration::from_secs(600),
+        )
+        .await;
+        runner.canned.lock().unwrap().as_mut().unwrap().session_id = None;
+        let pool = &state.pool;
+
+        let mut manifest = Manifest::new(JOB, "feat/relaunch", "Answer it", "C:/nowhere", &[]);
+        let mut branch = Branch::new("branch", &["core/src/**".to_owned()], "core", None);
+        branch.state = "building".to_owned();
+        branch.node_id = Some(NODE.to_owned());
+        manifest.branches.insert(branch.name.clone(), branch);
+        store::save(
+            pool,
+            &TreeJob {
+                id: JOB.to_owned(),
+                root_node_id: ROOT.to_owned(),
+                project_id: None,
+                feature_branch: Some("feat/relaunch".to_owned()),
+                goal: "Answer it".to_owned(),
+                state: "open".to_owned(),
+                manifest,
+                contract: None,
+                created_at: CREATED.to_owned(),
+                updated_at: CREATED.to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO runs (id, prompt, status, created_at) VALUES (71, 'p', 'interrupted', ?)",
+        )
+        .bind(CREATED)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO work_nodes (id, root_id, depth, kind, title, goal, status, run_id, \
+                                     tree_job_id, created_at, updated_at) \
+             VALUES (?, ?, 1, 'orchestrator', 'title', 'goal', 'running', '71', ?, ?, ?)",
+        )
+        .bind(NODE)
+        .bind(ROOT)
+        .bind(JOB)
+        .bind(CREATED)
+        .bind(CREATED)
+        .execute(pool)
+        .await
+        .unwrap();
+        save_launch(
+            pool,
+            &StoredLaunch {
+                node_id: NODE.to_owned(),
+                key: "initial".to_owned(),
+                prompt: "original prompt".to_owned(),
+                project_id: None,
+                cwd: None,
+                mode: "shadow".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO tree_transitions (node_id, transition, key, result, created_at) \
+             VALUES (?, 'report', '71', 'done', ?)",
+        )
+        .bind(NODE)
+        .bind(CREATED)
+        .execute(pool)
+        .await
+        .unwrap();
+        let asked = decisions::park(pool, JOB, NODE, "which way?")
+            .await
+            .unwrap();
+
+        let answered = answer_and_relaunch(&state, &asked.id, "left", "shell")
+            .await
+            .unwrap();
+
+        assert_eq!(answered.relaunched, None, "a done node starts no run");
+        let started: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tree_transitions WHERE node_id = ? AND transition = 'launch' AND key = ?",
+        )
+        .bind(NODE)
+        .bind(format!("decision-{}", asked.id))
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(started, 0);
     }
 
     /// A building branch whose `running` node lost its run (72, `interrupted`, $5 spent) to a

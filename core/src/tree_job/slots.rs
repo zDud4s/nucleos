@@ -498,6 +498,17 @@ async fn node_has_live_run(pool: &sqlx::SqlitePool, node_id: &str) -> bool {
 /// fill the cap while nothing starts), and neither does one with nothing queued or running (its
 /// units vanished or were never planned), which no run would ever finish.
 async fn gate_in_flight(pool: &sqlx::SqlitePool, branch: &Branch) -> bool {
+    held_tickets(pool, branch)
+        .await
+        .into_iter()
+        .any(|(done, running)| !done && running)
+}
+
+/// The gate tickets `branch` holds that the verify queue still knows, as `(done, running)`: whether
+/// the ticket finished and whether any of its units runs now. Read-only (`classify: false`):
+/// classifying would let a mere count inherit results.
+pub(super) async fn held_tickets(pool: &sqlx::SqlitePool, branch: &Branch) -> Vec<(bool, bool)> {
+    let mut out = Vec::new();
     for key in super::gate::TICKET_KEYS {
         let Some(id) = branch
             .extra
@@ -507,15 +518,14 @@ async fn gate_in_flight(pool: &sqlx::SqlitePool, branch: &Branch) -> bool {
         else {
             continue;
         };
-        // Read-only: classifying would let a mere count inherit results.
         if let Ok(Some((ticket, _))) = crate::verify::read_ticket_with(pool, None, id, false).await
-            && !ticket.done
-            && crate::verify::broker_wait::holds_slot(pool, &ticket).await
         {
-            return true;
+            let executing =
+                !ticket.done && crate::verify::broker_wait::holds_slot(pool, &ticket).await;
+            out.push((ticket.done, executing));
         }
     }
-    false
+    out
 }
 
 /// Whether `branch` was just opened and still waits for its node: its slot is already taken.
