@@ -20,23 +20,29 @@ use crate::execution::admission::{AdmissionBook, VerifyGrant};
 use crate::gate::ArgvOutcome;
 use crate::tests_map::{self, MapState};
 #[cfg(test)]
+use crate::verify::broker::MAX_QUEUE_TIMEOUT_REQUEUES;
+#[cfg(test)]
 use crate::verify::broker::broker_queue_wait_secs;
-use crate::verify::broker::{MAX_QUEUE_TIMEOUT_REQUEUES, unit_argv_for, unit_broker_wait};
+use crate::verify::broker::{
+    broker_free_slots, runs_gates_script, unit_argv_for, unit_broker_wait,
+};
+use crate::verify::broker_slots;
 #[cfg(test)]
 use crate::verify::exit_status::{
-    BROKER_QUEUE_TIMEOUT_EXIT, BROKER_SPAWN_FAILED_EXIT, BROKER_STALLED_EXIT, is_infra_exit_code,
-};
-use crate::verify::exit_status::{
-    infra_reason, infra_tail, is_broker_queue_timeout, status_of, stop_status, tail_of,
+    BROKER_QUEUE_TIMEOUT_EXIT, BROKER_SPAWN_FAILED_EXIT, BROKER_STALLED_EXIT, infra_reason,
+    infra_tail, is_broker_queue_timeout, is_infra_exit_code, status_of, stop_status, tail_of,
 };
 use crate::verify::runs::{self as verify_runs, Claimed, Request, State, Submitted};
 use crate::verify::{live, resolve};
 use crate::verify_sched::{self, Candidate};
 use crate::warm;
 
+mod conclude;
+mod detached;
 mod gate_anomaly;
 mod gate_reserve;
 mod heavy_reserve;
+pub(super) mod job;
 mod orphan_reaper;
 mod stall;
 mod warm_sweep;
@@ -49,6 +55,9 @@ const POLL: Duration = Duration::from_millis(500);
 /// Fallback cadence when nothing is in flight. Every enqueue (`submit`) and every unit finish
 /// (`Reservation::drop`) wakes the worker, so this only covers a missed wake.
 const IDLE_POLL: Duration = Duration::from_secs(30);
+/// Cadence while units wait for a broker slot: a command that is not a verification can free one,
+/// and nothing wakes the worker for it.
+const BROKER_POLL: Duration = Duration::from_secs(2);
 /// How often the orphan reaper runs on its own, whatever `start_ready` is doing.
 const REAP_EVERY: Duration = Duration::from_secs(60);
 const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
@@ -134,6 +143,8 @@ struct InFlight {
     /// Consecutive broker queue-timeout requeues per row, bounded by `MAX_QUEUE_TIMEOUT_REQUEUES`.
     /// Kept in memory: a restart forgets it, and restarts are bounded by `MAX_INTERRUPTIONS`.
     queue_timeouts: HashMap<i64, u32>,
+    /// Brokered units on their way to the broker, and whether any waits for it.
+    admission: broker_slots::Admission,
 }
 
 pub struct Executor {
@@ -162,6 +173,9 @@ pub struct Executor {
     /// The most brokered units (see [`unit_broker_wait`]) in flight at once, see
     /// [`broker_ceiling_for`]. Units that are not brokered keep the configured cap.
     broker_ceiling: usize,
+    /// How the broker's free slots are read, set once at startup
+    /// ([`Self::share_broker_status`]); unset gates nothing.
+    broker_source: OnceLock<broker_slots::Source>,
 }
 
 /// The safety ceiling on units handed to the broker at once: twice the logical cores, so a flood
@@ -252,6 +266,7 @@ impl Drop for Reservation {
             if self.brokered {
                 state.brokered_units = state.brokered_units.saturating_sub(1);
                 gate_reserve::remove(&mut state.brokered_by_project, &self.project);
+                state.admission.release(self.id);
             } else {
                 state.used -= self.weight;
                 state.units = state.units.saturating_sub(1);
@@ -350,6 +365,7 @@ impl Executor {
             broker_ceiling: broker_ceiling_for(
                 std::thread::available_parallelism().map_or(16, std::num::NonZeroUsize::get),
             ),
+            broker_source: OnceLock::new(),
         })
     }
 
@@ -368,6 +384,16 @@ impl Executor {
     pub fn share_budget(&self, book: Arc<AdmissionBook>) {
         book.set_verify_wake(self.wake.clone());
         let _ = self.admission.set(book);
+    }
+
+    /// How the broker's state (`heavy.py status --json`) is asked for, `None` when it cannot be.
+    /// The probe comes from outside: what reads it lives above this library.
+    pub fn share_broker_status<F, Fut>(&self, probe: F)
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Option<serde_json::Value>> + Send + 'static,
+    {
+        let _ = self.broker_source.set(broker_slots::source_of(probe));
     }
 
     /// Short critical sections only; never held across an `.await`.
@@ -548,6 +574,16 @@ impl Executor {
                 .map(|q| q.id)
                 .collect();
             let reserved = gate_reserve::configured(&self.pool).await;
+            let urgent = if queued.is_empty() {
+                HashSet::new()
+            } else {
+                broker_slots::urgent_units(&self.pool).await
+            };
+            // Asked before the lock is taken, and only when a brokered unit is waiting.
+            let slots = match self.broker_source.get() {
+                Some(source) if !brokered_ids.is_empty() => broker_free_slots(source).await,
+                _ => None,
+            };
             // Pick and reserve under one short lock, so two passes never overcommit.
             let picked = 'pick: {
                 let mut state = self.lock();
@@ -555,12 +591,24 @@ impl Executor {
                 let max_units = self.limits.max_concurrent_units();
                 let normal_open = state.units < max_units;
                 let broker_open = state.brokered_units < self.broker_ceiling;
+                if let Some(slots) = &slots {
+                    state.admission.observe(slots);
+                }
+                let free_slots = slots.as_ref().map(|slots| state.admission.free(slots));
+                state.admission.waiting = free_slots == Some(0) && !brokered_ids.is_empty();
                 if broker_open && !brokered_ids.is_empty() {
-                    // Everything fits behind the broker: `pick` only decides the order (priority,
-                    // aging, per-project fairness). A brokered unit starts before a local one.
+                    // With room in the broker everything fits: `pick` only decides the order (tier,
+                    // priority, aging, per-project fairness). A brokered unit starts before a
+                    // local one.
                     let candidates: Vec<Candidate> = queued
                         .iter()
                         .filter(|q| brokered_ids.contains(&q.id))
+                        .filter(|q| {
+                            free_slots != Some(0)
+                                || state
+                                    .admission
+                                    .may_bypass(runs_gates_script(&q.argv), urgent.contains(&q.id))
+                        })
                         .map(|q| Candidate {
                             id: q.id,
                             project: q.project_id.as_deref(),
@@ -578,18 +626,21 @@ impl Executor {
                         verify_runs::PRIORITY_FIX_REGATE,
                     );
                     gate_reserve::log_held(&filtered.held);
-                    if let Some(id) = verify_sched::pick(
-                        &filtered.eligible,
+                    if let Some(id) = broker_slots::pick_tiered(
+                        &broker_slots::tiers(filtered.eligible, &urgent),
                         i64::MAX,
                         &state.last_start,
                         now_ms(),
                         aging_ms,
                     ) {
                         state.brokered_units += 1;
-                        let project = queued
-                            .iter()
-                            .find(|q| q.id == id)
-                            .and_then(|q| q.project_id.clone());
+                        let chosen = queued.iter().find(|q| q.id == id);
+                        state.admission.hand_over(
+                            id,
+                            chosen.is_some_and(|q| runs_gates_script(&q.argv)),
+                            urgent.contains(&id),
+                        );
+                        let project = chosen.and_then(|q| q.project_id.clone());
                         gate_reserve::add(&mut state.brokered_by_project, &project);
                         break 'pick Some((id, 0, project, None, true));
                     }
@@ -634,7 +685,7 @@ impl Executor {
                     verify_runs::PRIORITY_FIX_REGATE,
                 );
                 gate_reserve::log_held(&filtered.held);
-                let candidates = filtered.eligible;
+                let candidates = broker_slots::tiers(filtered.eligible, &urgent);
                 let own_free = capacity - state.used;
                 // With a shared book a unit also needs the runs' budget to have room.
                 let free = match book {
@@ -642,7 +693,7 @@ impl Executor {
                     None => own_free,
                 };
                 let pick = |free: i64, last_start: &HashMap<Option<String>, u64>| {
-                    verify_sched::pick(&candidates, free, last_start, now_ms(), aging_ms)
+                    broker_slots::pick_tiered(&candidates, free, last_start, now_ms(), aging_ms)
                         .and_then(|id| queued.iter().find(|q| q.id == id))
                 };
                 let chosen = pick(free, &state.last_start);
@@ -871,6 +922,14 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
             }
         }
     }
+    // `gates.sh` calls the broker without `--agent`: this names those calls after the unit, so
+    // the broker's status shows the unit has arrived.
+    if reservation.brokered {
+        env.push((
+            "NUCLEOS_HEAVY_AGENT".to_owned(),
+            broker_slots::agent_name(claimed.id),
+        ));
+    }
     env.extend(executor.warm_env(&claimed).await);
     env.extend(executor.gate_env(&claimed).await);
     env.extend(crate::verify::skip_clippy::env(&executor.pool, claimed.id).await);
@@ -917,57 +976,27 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
         claimed.id,
         vip,
     );
-    let mut timeout_ms = if claimed.timeout_ms > 0 {
-        u64::try_from(claimed.timeout_ms).unwrap_or(u64::MAX)
-    } else {
-        executor.limits.unit_timeout_seconds().saturating_mul(1000)
-    };
-    let history = verify_runs::durations_like(&executor.pool, claimed.id)
-        .await
-        .unwrap_or_default();
-    let watch = Arc::new(stall::StallWatch::new(
-        stall::limits(
-            executor.config.stall_window_seconds,
-            Duration::from_millis(timeout_ms),
-            history,
-        ),
-        executor
-            .machine_root
-            .as_deref()
-            .and_then(|root| stall::open_log(root, claimed.id, &argv, &claimed.worktree)),
-        std::time::Instant::now(),
-    ));
-    watch.set_command(crate::verify::broker_wait::track(
-        &claimed.worktree,
-        claimed.id,
-    ));
-    // The finished logs of `gates.sh` are what a running step is compared with.
-    watch.set_gate_logs(
-        crate::tree_job::open::dev_home()
-            .join("scratch")
-            .join("gate-logs"),
-    );
-    if let Some(wait) = broker_wait {
-        // Queue time inside the broker is not the unit's own run time (`broker_queue_wait_secs`).
-        timeout_ms = timeout_ms.saturating_add(wait.saturating_mul(1000));
+    let plan = detached::plan(&executor, &claimed, &argv, broker_wait).await;
+    // A brokered unit runs as a detached job, so a restart of the daemon does not run it again.
+    if broker_wait.is_some() {
+        let kept = detached::run(
+            &executor,
+            &claimed,
+            reservation,
+            &argv,
+            &env,
+            &plan,
+            via_broker,
+        );
+        let Some(given_back) = kept.await else {
+            return;
+        };
+        reservation = given_back;
     }
-    // Post-merge and idle-probe units run in the owner's integration checkout (queue gate); every
-    // other unit measures a run's own worktree.
-    let mode = match claimed.requested_by.as_str() {
-        verify_runs::REQUESTED_BY_POSTGATE | verify_runs::REQUESTED_BY_PROBE => {
-            crate::sandbox::RunMode::QueueGate
-        }
-        _ => crate::sandbox::RunMode::RunGate,
-    };
-    // The unit's timeout is the runner's own; this hard deadline (timeout + grace) catches a runner
-    // that hangs past it, so a row never stays `running` for ever. A queue-gate unit is judged by
-    // the stall watch instead, so only the backstop applies to it.
-    let wall = if matches!(mode, crate::sandbox::RunMode::QueueGate) {
-        QUEUE_GATE_WALL_CAP
-    } else {
-        Duration::from_millis(timeout_ms)
-    };
+    let detached::Plan { watch, mode, wall } = plan;
     let started = Instant::now();
+    // This hard deadline (timeout + grace) catches a runner that hangs past its own timeout, so a
+    // row never stays `running` for ever.
     let run = tokio::time::timeout(
         wall.saturating_add(HARD_DEADLINE_GRACE),
         crate::sandbox::gate::run_argv_watched(
@@ -1000,132 +1029,16 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
             error: None,
         },
     };
-    // A unit the daemon killed for a stall or for pace alone is `infra` (nothing measured) and never
-    // retried here, so a loaded machine cannot loop it; a stop on failing tests stays `failed`
-    // (`exit_status::stop_status`). Old rows kept the stop as `failed`: the post-land gate still
-    // reads those from their tail (`postgate_worker::stall::was_stalled`).
-    let stalled = watch.verdict();
-    if outcome.timed_out {
-        tracing::warn!(
-            id = claimed.id,
-            secs = outcome.duration.as_secs(),
-            stalled = stalled.as_deref().unwrap_or(""),
-            "verify executor: unit timed out"
-        );
-    }
-    let timeouts = {
-        let mut state = executor.lock();
-        if broker_wait.is_some() && is_broker_queue_timeout(&outcome) {
-            let count = state.queue_timeouts.entry(claimed.id).or_insert(0);
-            *count += 1;
-            *count
-        } else {
-            state.queue_timeouts.remove(&claimed.id);
-            0
-        }
-    };
-    if timeouts > MAX_QUEUE_TIMEOUT_REQUEUES {
-        executor.lock().queue_timeouts.remove(&claimed.id);
-        tracing::warn!(
-            id = claimed.id,
-            "verify executor: broker queue timeouts exhausted; surfacing the exit code"
-        );
-    } else if timeouts > 0 {
-        // The broker's queue wait ran out before it admitted the unit: nothing was measured, and
-        // the unit was never at fault. Back to the queue (keeping its place and its retry budget)
-        // rather than an errored row, up to `MAX_QUEUE_TIMEOUT_REQUEUES` times in a row.
-        match verify_runs::requeue_queue_timeout(&executor.writes(), claimed.id).await {
-            Ok(true) => {
-                tracing::warn!(
-                    id = claimed.id,
-                    "verify executor: broker queue timeout; unit requeued"
-                );
-                drop(reservation);
-                return;
-            }
-            Ok(false) => {}
-            Err(error) => tracing::warn!(
-                %error,
-                id = claimed.id,
-                "verify executor: cannot requeue a broker queue timeout"
-            ),
-        }
-    }
-    if stalled.is_none()
-        && let Some(reason) = infra_reason(&outcome)
-    {
-        // An infrastructure failure measured nothing about the code: not red, no fix round. It goes
-        // back to the queue a bounded number of times, then surfaces as an errored unit.
-        match verify_runs::requeue_infra(&executor.writes(), claimed.id).await {
-            Ok(true) => {
-                tracing::warn!(
-                    id = claimed.id,
-                    %reason,
-                    "verify executor: infrastructure failure; unit requeued for a retry"
-                );
-                drop(reservation);
-                return;
-            }
-            Ok(false) => tracing::warn!(
-                id = claimed.id,
-                %reason,
-                "verify executor: infrastructure failure; retries exhausted, surfacing an infra error"
-            ),
-            Err(error) => tracing::warn!(
-                %error,
-                id = claimed.id,
-                "verify executor: cannot requeue an infrastructure failure"
-            ),
-        }
-    }
-    // A gate script (`scripts/gates.sh`) hands its steps to the broker itself, so `broker_wait` says
-    // "behind a broker" for it too, where `via_broker` (a prefix) does not.
-    let (status, exit_code) = match &stalled {
-        Some(reason) => stop_status(reason),
-        None => status_of(&outcome, via_broker || broker_wait.is_some()),
-    };
-    let tail = match &stalled {
-        // At both ends: the row keeps only the last characters.
-        Some(reason) => format!("{reason}\n{}\n{reason}", outcome.tail),
-        None if status == verify_runs::STATUS_INFRA => infra_tail(exit_code, &tail_of(&outcome)),
-        None => tail_of(&outcome),
-    };
-    watch.finish_log(stalled.as_deref().unwrap_or(status));
-    tracing::info!(
-        id = claimed.id,
-        status,
-        exit_code = exit_code.unwrap_or(-1),
-        duration_ms = i64::try_from(outcome.duration.as_millis()).unwrap_or(i64::MAX),
-        "verify executor: unit finished"
-    );
-    // The full output is still in `outcome.tail` here; `finish` keeps only 4000 characters of it. The
-    // ids are written BEFORE `finish` makes the row terminal: a reader that sees `failed` must already
-    // find them, or it would classify the unit as "no ids".
-    if status == verify_runs::STATUS_FAILED
-        && let Some(failures) = crate::verify::failures::extract(&outcome.tail)
-        && let Err(error) =
-            verify_runs::set_failed_tests(&executor.writes(), claimed.id, &failures).await
-    {
-        tracing::warn!(%error, id = claimed.id, "verify executor: cannot record the failed test ids");
-    }
-    let duration_ms = i64::try_from(outcome.duration.as_millis()).unwrap_or(i64::MAX);
-    if let Err(error) = crate::verify::finish_retry::finish(
-        &executor.writes(),
+    conclude::conclude(
+        &executor,
         claimed.id,
-        status,
-        exit_code,
-        duration_ms,
-        (!tail.is_empty()).then_some(tail.as_str()),
+        reservation,
+        outcome,
+        &watch,
+        broker_wait.is_some(),
+        via_broker,
     )
-    .await
-    {
-        tracing::warn!(
-            %error,
-            id = claimed.id,
-            "verify executor: cannot record a finished unit"
-        );
-    }
-    drop(reservation);
+    .await;
 }
 
 impl Executor {
@@ -1139,11 +1052,13 @@ impl Executor {
     }
 
     /// How long the worker may sleep before looking again: `POLL` while anything is in flight or
-    /// being removed, `IDLE_POLL` otherwise.
+    /// being removed, `BROKER_POLL` while units wait for a broker slot, `IDLE_POLL` otherwise.
     fn poll_interval(&self) -> Duration {
         let state = self.lock();
         if state.used > 0 || !state.removing.is_empty() {
             POLL
+        } else if state.admission.waiting {
+            BROKER_POLL
         } else {
             IDLE_POLL
         }
@@ -1182,7 +1097,9 @@ pub async fn run_executor(executor: Arc<Executor>) {
     let mut reap = tokio::time::interval_at(tokio::time::Instant::now() + REAP_EVERY, REAP_EVERY);
     reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Rows queued before this worker existed (e.g. requeued after a restart) start now, not
-    // after the first idle poll.
+    // after the first idle poll. Jobs that outlived the last daemon are taken back before it, so
+    // they hold their slots and dirs when it counts them.
+    detached::reattach(&executor).await;
     executor.start_ready().await;
     loop {
         let interval = executor.poll_interval();
@@ -2057,6 +1974,67 @@ mod tests {
         wait_terminal(&ex, ids[2]).await;
     }
 
+    /// Makes `ex` read a broker that reports one free target slot and lists nothing.
+    fn one_free_slot(ex: &Executor) {
+        ex.share_broker_status(|| async {
+            Some(
+                serde_json::json!({"capacity": 8, "held_weight": 0, "queue": 0,
+                                    "slots": {"total": 4, "free": 1}}),
+            )
+        });
+    }
+
+    #[tokio::test]
+    async fn units_beyond_free_broker_slots_stay_queued() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let ex = brokered_executor("sleep 1", root.path(), None).await;
+        one_free_slot(&ex);
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            ids.push(
+                ex.submit(request(wt.path(), &["git", "--version"], None, 1))
+                    .await
+                    .unwrap()
+                    .id,
+            );
+        }
+
+        assert_eq!(ex.start_ready().await, 1);
+        assert_eq!(
+            ex.start_ready().await,
+            0,
+            "the unit on its way to the broker holds the free slot"
+        );
+        for id in &ids[1..] {
+            let state = ex.get(*id).await.unwrap().unwrap();
+            assert_eq!(state.status, verify_runs::STATUS_QUEUED);
+        }
+        wait_terminal(&ex, ids[0]).await;
+    }
+
+    #[tokio::test]
+    async fn the_postmerge_gate_is_admitted_before_tree_scope_units() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let ex = brokered_executor("sleep 1", root.path(), None).await;
+        one_free_slot(&ex);
+        let tree = ex
+            .submit(request(wt.path(), &["git", "--version"], None, 1))
+            .await
+            .unwrap()
+            .id;
+        let mut postgate = request(wt.path(), &["git", "--version"], None, 1);
+        postgate.requested_by = "postgate".to_owned();
+        postgate.priority = verify_runs::PRIORITY_POSTGATE;
+        let postgate = ex.submit(postgate).await.unwrap().id;
+
+        assert_eq!(ex.start_ready().await, 1);
+        let state = ex.get(tree).await.unwrap().unwrap();
+        assert_eq!(state.status, verify_runs::STATUS_QUEUED);
+        wait_terminal(&ex, postgate).await;
+    }
+
     #[tokio::test]
     async fn a_broker_queue_timeout_requeues_the_unit() {
         let root = tempfile::tempdir().unwrap();
@@ -2082,6 +2060,86 @@ mod tests {
         assert_eq!(state.status, verify_runs::STATUS_QUEUED);
         assert_eq!(state.exit_code, None);
         assert_eq!(state.interruptions, 0, "a queue timeout spends no retry");
+    }
+
+    /// What a daemon that then dies leaves behind: a `running` row and the detached job it started,
+    /// running `script` through the broker prefix. `ex` is the daemon that comes up after it.
+    async fn left_running(ex: &Arc<Executor>, root: &Path, wt: &Path) -> (i64, PathBuf) {
+        let id = ex
+            .submit(request(wt, &["git", "--version"], None, 0))
+            .await
+            .unwrap()
+            .id;
+        let claimed = verify_runs::claim(&ex.pool, id).await.unwrap().unwrap();
+        let base = job::new_base(root, id).unwrap();
+        verify_runs::set_job(&ex.pool, id, &base.to_string_lossy())
+            .await
+            .unwrap();
+        let (argv, _) = unit_argv_for(&ex.config.broker_prefix, &claimed.argv, wt, id, false);
+        job::spawn(&base, &argv, wt, &[]).await.unwrap();
+        (id, base)
+    }
+
+    /// How many times the script of [`left_running`] started.
+    fn starts(wt: &Path) -> usize {
+        std::fs::read_to_string(wt.join("starts"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_restart_reattaches_to_a_running_broker_job() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let script = "echo x >> starts; while [ ! -f go ]; do sleep 0.1; done; echo finished-late";
+        let ex = brokered_executor(script, root.path(), None).await;
+        let (id, _) = left_running(&ex, root.path(), wt.path()).await;
+
+        assert_eq!(
+            verify_runs::requeue_interrupted(&ex.pool).await.unwrap(),
+            (0, 0)
+        );
+        detached::reattach(&ex).await;
+        {
+            let state = ex.lock();
+            assert!(state.live.contains(&id), "the reaper must see it as live");
+            assert_eq!(state.brokered_units, 1, "it holds its broker slot");
+        }
+        std::fs::write(wt.path().join("go"), "").unwrap();
+
+        let state = wait_terminal(&ex, id).await;
+        assert_eq!(state.status, verify_runs::STATUS_PASSED);
+        assert!(state.output_tail.unwrap().contains("finished-late"));
+        assert_eq!(starts(wt.path()), 1, "the unit was not started again");
+    }
+
+    #[tokio::test]
+    async fn a_restart_adopts_a_job_that_finished_while_down() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let script = "echo x >> starts; echo finished-while-down; exit 3";
+        let ex = brokered_executor(script, root.path(), None).await;
+        let (id, base) = left_running(&ex, root.path(), wt.path()).await;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !matches!(job::state(&base), job::State::Finished(_)) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the job did not finish");
+
+        assert_eq!(
+            verify_runs::requeue_interrupted(&ex.pool).await.unwrap(),
+            (0, 0)
+        );
+        detached::reattach(&ex).await;
+
+        let state = wait_terminal(&ex, id).await;
+        assert_eq!(state.status, verify_runs::STATUS_FAILED);
+        assert_eq!(state.exit_code, Some(3));
+        assert!(state.output_tail.unwrap().contains("finished-while-down"));
+        assert_eq!(starts(wt.path()), 1, "the unit was not started again");
     }
 
     #[test]

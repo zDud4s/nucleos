@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+pub(super) use crate::verify::broker_slots::broker_free_slots;
 use crate::verify::exec::weight_of;
 
 /// The queue wait assumed for a broker with no explicit `--wait-max`: one day, effectively unbounded.
@@ -111,7 +112,7 @@ pub(super) fn broker_queue_wait_secs(prefix: &[String]) -> u64 {
 /// True when `argv` runs the repository's gate script. `scripts/gates.sh` hands every cargo, go and
 /// npm step to `scripts/heavy.py` itself (`heavy_run`, `hold-worktree`), so such a unit is behind the
 /// broker without any prefix.
-fn runs_gates_script(argv: &[String]) -> bool {
+pub(super) fn runs_gates_script(argv: &[String]) -> bool {
     argv.iter()
         .any(|word| word.replace('\\', "/").ends_with("scripts/gates.sh"))
 }

@@ -9,6 +9,7 @@
 //!
 //! The other half is `git_exec::verify_resolution`, which refuses a resolution that threw work away.
 
+mod answered;
 mod continuation;
 mod discards;
 mod excused_land;
@@ -25,12 +26,14 @@ mod parent_red;
 mod prefmt;
 pub(crate) mod premark;
 mod prompt;
+mod rearm;
 mod refusal_store;
 mod skips;
 
 pub use landing_lookup::{escalated_request_id, escalated_target, landing_is_a_resolution};
 
 use crate::state::AppState;
+pub use answered::{escalated_request_id, escalated_target, landing_is_a_resolution};
 pub use discards::DISCARDED_UNKNOWN;
 use discards::record_discards;
 use finished::{
@@ -127,6 +130,7 @@ async fn full_tick(state: &AppState, refused: &mut Refusals, moot_cursor: &MootC
     // half-landed request. They keep their own inner deadlines.
     cancel_settled(state).await;
     step_with_timeout("release_unfinished", release_unfinished(&state.pool)).await;
+    step_with_timeout("rearm_advanced", rearm::rearm_advanced(&state.pool)).await;
     step_with_timeout("open_conflict_tickets", open_conflict_tickets(&state.pool)).await;
     launch_once(state).await;
     land_finished(&state.pool, refused).await;

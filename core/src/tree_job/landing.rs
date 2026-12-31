@@ -886,6 +886,32 @@ pub fn check_may_land(manifest: &Manifest) -> Result<(), LandingError> {
     Ok(())
 }
 
+/// Brings the feature branch up to date with the integration branch before it asks to land. Fail-open:
+/// what cannot be absorbed (a conflict) is still submitted, so the queue escalates it to the resolver.
+async fn absorb_target(pool: &SqlitePool, repo: &ResolvedRepo, feature: &str, deadline: Instant) {
+    let root = repo.root();
+    let target = crate::execution::land::integration_branch(
+        pool,
+        repo.project_id(),
+        Path::new(root),
+        deadline,
+    )
+    .await;
+    // With no target `land::submit` refuses and says why.
+    let Ok(target) = target else { return };
+    let target: &str = target.as_str();
+    // Merging into an already-landed (squashed) branch would give it a new tip with no landing
+    // trailer, which hides from `land::submit` that the work landed.
+    let landed =
+        crate::execution::git_exec::is_landed(Path::new(root), feature, target, deadline).await;
+    if !matches!(landed, Ok(false)) {
+        return;
+    }
+    if let Err(error) = super::feature_fresh::bring_up_to_date(root, feature, target).await {
+        tracing::warn!(%feature, ?error, "the tree could not absorb its target before landing");
+    }
+}
+
 /// Admits the landing of the feature branch into the project's integration branch through
 /// `land::submit` and records its id, which a second call answers without queuing again. Admission
 /// is not landing: the job stays live until `settle_land` sees the queue succeed. A refusal from
@@ -903,6 +929,7 @@ pub async fn land_job(
         return Ok(id);
     }
     check_may_land(&job.manifest)?;
+    absorb_target(pool, repo, &job.manifest.feature_branch, deadline).await;
 
     let admitted = crate::execution::land::submit(
         pool,
@@ -2905,6 +2932,42 @@ mod tests {
         );
         assert!(!job.manifest.extra.contains_key("land_refusal"));
         assert_eq!(request_count(&h.pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_tree_absorbs_the_target_before_its_land_request() {
+        let _lock = test_env_lock();
+        let (_container, repo) = repo_with_a_feature_to_land("nucleos-landing-absorb-");
+        commit_file(
+            &repo,
+            "target.txt",
+            "the target moved on\n",
+            "target advance",
+        );
+        let master = sha_of(&repo, "master");
+        let h = harness(&repo).await;
+        let mut job = saved_job(
+            &h.pool,
+            manifest_for_repo(&repo, vec![branch_at("api", "merged")]),
+        )
+        .await;
+
+        land_job(
+            &h.pool,
+            &h.resolved,
+            &mut job,
+            land_deadline(),
+            Origin::Daemon,
+        )
+        .await
+        .unwrap();
+
+        // Admitted and not yet run: the feature already holds the target.
+        assert!(git_in(
+            &repo,
+            &["merge-base", "--is-ancestor", &master, "feat/tree"]
+        ));
+        assert_eq!(request_count(&h.pool).await, 1);
     }
 
     #[tokio::test]

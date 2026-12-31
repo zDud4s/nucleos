@@ -169,7 +169,11 @@ describe("installing", () => {
 
     const prompt = vi.fn(async () => undefined);
     const event = Object.assign(new Event("beforeinstallprompt", { cancelable: true }), { prompt });
-    act(() => void window.dispatchEvent(event));
+    // The field can be on screen before the effect that listens has run, so offer the event until it is heard.
+    await waitFor(() => {
+      window.dispatchEvent(event);
+      expect(screen.getByRole("button", { name: "Instalar" })).toBeTruthy();
+    });
     expect(event.defaultPrevented).toBe(true);
 
     fireEvent.click(screen.getByRole("button", { name: "Instalar" }));
