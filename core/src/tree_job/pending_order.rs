@@ -35,7 +35,7 @@ const CAPACITY_PREFIX: &str = "capacity:";
 const MAX_DETAIL_CHARS: usize = 400;
 
 /// The place of a record in the project-wide queue, see [`queue_key`].
-type QueueKey<'a> = (bool, i64, &'a str, &'a str, u64, &'a str, &'a str);
+pub(super) type QueueKey<'a> = (bool, i64, &'a str, &'a str, u64, &'a str, &'a str);
 
 /// PURE: the place of a record in the project-wide queue: VIP trees first (`!vip` sorts them
 /// ahead), then the owner rank of the tree (`rank`, lower first; an unranked tree sorts after every

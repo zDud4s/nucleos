@@ -14,6 +14,7 @@ use sqlx::SqlitePool;
 use super::http::job_lock;
 use super::lanes_files::{self as files, Config, Trees};
 use super::model::{JOB_TERMINAL_STATE, Manifest};
+use super::pending_order::{QueueKey, queue_key};
 use super::root::ROOT_BRANCH;
 use super::slots::ADMISSION;
 use super::store::{self, TreeJob};
@@ -87,14 +88,19 @@ fn waiter_class(job: &TreeJob, trees: &Trees) -> Option<u8> {
     (start["reason"] == WAIT_REASON || start["error"] == WAIT_REASON).then_some(UNSTARTED)
 }
 
-/// Queue order: resumed first, then creation, then the owner's priority.
-fn order(job: &TreeJob, class: u8) -> (u8, &str, i64, &str) {
-    (
-        class,
-        job.created_at.as_str(),
+/// Queue order: resumed first, then the pending queue's own [`queue_key`] (VIP, owner rank,
+/// creation, id). A lane waiter has no start record, so the record fields of the key are equal.
+fn order(job: &TreeJob, class: u8) -> (u8, QueueKey<'_>) {
+    const NO_RECORD: &Value = &Value::Null;
+    let key = queue_key(
+        super::slots::is_vip(&job.manifest),
         super::queue_order::sort_rank(&job.manifest),
-        job.id.as_str(),
-    )
+        &job.created_at,
+        &job.id,
+        "",
+        NO_RECORD,
+    );
+    (class, key)
 }
 
 /// Whether `job`, queuing in `class`, gets a lane now: a free one is left after the holders and
