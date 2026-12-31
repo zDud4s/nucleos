@@ -91,9 +91,23 @@ pub fn scope_outcome(ticket: &Ticket) -> ScopeVerdict {
     if !ticket.done {
         // Units that already finished red keep their tails in the reason, so a real failure is not
         // lost behind the unfinished remainder (the resolver tells infra from a real red by it).
+        // A unit waiting on a probe has finished running but is not settled yet.
+        let probing = ticket
+            .units
+            .iter()
+            .filter(|unit| unit.pending.is_some())
+            .count();
+        let progress = &ticket.progress;
+        let mut running = format!("{} running", progress.running.len());
+        if !progress.running.is_empty() {
+            running = format!("{running} [{}]", progress.running.join(", "));
+        }
         let mut reason = format!(
-            "scope verification did not finish in time ({} of {} units still queued)",
-            ticket.progress.queued, ticket.progress.total
+            "scope verification did not finish in time ({} of {} units unfinished: \
+             {} still queued, {running}, {probing} waiting on a probe)",
+            progress.total.saturating_sub(progress.finished) + probing,
+            progress.total,
+            progress.queued,
         );
         let failed: Vec<&verify_plan::UnitReport> = ticket
             .units
@@ -267,14 +281,15 @@ pub struct PendingScope {
     pub tree: Option<String>,
     /// Whether the plan came from a map the daemon could vouch for at submit time.
     pub trusted: bool,
-    /// When (epoch ms) a unit first left the queue; `None` while the whole ticket is still queued.
+    /// When (epoch ms) a unit was first seen out of the queue; `None` while the whole ticket is
+    /// still queued. It tells a capacity wait from a measurement; it never ends the gate.
     pub started_ms: Option<i64>,
 }
 
 /// What one poll of a [`PendingScope`] found.
 #[derive(Debug)]
 pub enum ScopePoll {
-    /// Not answered yet; carries the ticket with its clock updated, to be stored again.
+    /// Not answered yet; carries the pending scope, to be stored again.
     Pending(PendingScope),
     Done(ScopeVerdict),
 }
@@ -373,27 +388,21 @@ pub async fn submit_caller_scope(
         .map_err(|()| ScopeVerdict::Unavailable)
 }
 
-/// Polls a stored scope ticket until it answers. Queue time never counts: only `run_limit` measured
-/// from the first unit leaving the queue can end it, exactly as in `poll_job_scope`.
+/// Polls a stored scope ticket until it answers. No elapsed time ends it: each running unit is
+/// bounded by its own timeout and each probe wait by the budgets of the proof, so the ticket ends
+/// by itself, exactly as in `poll_job_scope`.
 pub async fn poll_scope_until_done(
     executor: &Arc<Executor>,
     mut pending: PendingScope,
     worktree: &Path,
-    run_limit: Duration,
+    _run_limit: Duration,
 ) -> ScopeVerdict {
     use crate::gate::GateOutcome;
 
     let mut unread_slices = 0u32;
     loop {
         let ticket = pending.ticket;
-        let (poll, read) = poll_slice(
-            executor,
-            pending,
-            worktree,
-            Duration::from_secs(30),
-            run_limit,
-        )
-        .await;
+        let (poll, read) = poll_slice(executor, pending, worktree, Duration::from_secs(30)).await;
         match poll {
             ScopePoll::Done(verdict) => return verdict,
             ScopePoll::Pending(next) => pending = next,
@@ -414,21 +423,34 @@ pub async fn poll_scope_until_done(
 /// it gives up: a busy database clears in a few, a broken one never does.
 const MAX_UNREAD_SLICES: u32 = 20;
 
-/// Reads a job's stored scope ticket for up to `slice` and says whether it answered. Queue time never
-/// ends the gate: the `run_limit` clock starts when the first unit leaves the queue and is kept in
-/// `started_ms`, so a ticket still fully queued stays `Pending` for as long as it takes. A ticket that
-/// cannot be read on this tick (a busy database) stays `Pending` too; a missing one is an
-/// `Errored` outcome.
+/// Reads a job's stored scope ticket for up to `slice` and says whether it answered. No elapsed
+/// time ends the gate: a ticket that is not done stays `Pending` for as long as its units and
+/// probes take. A ticket that cannot be read on this tick (a busy database) stays `Pending` too; a
+/// missing one is an `Errored` outcome.
 pub async fn poll_job_scope(
     executor: &Arc<Executor>,
     pending: PendingScope,
     worktree: &Path,
     slice: Duration,
-    run_limit: Duration,
+    _run_limit: Duration,
 ) -> ScopePoll {
-    poll_slice(executor, pending, worktree, slice, run_limit)
-        .await
-        .0
+    poll_slice(executor, pending, worktree, slice).await.0
+}
+
+/// What one reading of `ticket` at `now_ms` makes of a pending scope: its verdict once the ticket is
+/// done, `None` until then however long it has been. Only `started_ms` is updated.
+pub(super) fn poll_step(
+    pending: &mut PendingScope,
+    ticket: &Ticket,
+    now_ms: i64,
+) -> Option<ScopeVerdict> {
+    if ticket.done {
+        return Some(scope_outcome(ticket));
+    }
+    if ticket.progress.finished > 0 || !ticket.progress.running.is_empty() {
+        pending.started_ms.get_or_insert(now_ms);
+    }
+    None
 }
 
 /// [`poll_job_scope`], also saying whether the ticket could be read at least once during the slice.
@@ -437,7 +459,6 @@ async fn poll_slice(
     mut pending: PendingScope,
     worktree: &Path,
     slice: Duration,
-    run_limit: Duration,
 ) -> (ScopePoll, bool) {
     use crate::gate::GateOutcome;
 
@@ -447,17 +468,9 @@ async fn poll_slice(
         match read_ticket_with(&executor.pool, Some(executor), pending.ticket, true).await {
             Ok(Some((ticket, _))) => {
                 read = true;
-                if ticket.done {
+                if let Some(verdict) = poll_step(&mut pending, &ticket, now_ms()) {
                     confirm_done(executor, &pending, &ticket, worktree).await;
-                    return (ScopePoll::Done(scope_outcome(&ticket)), true);
-                }
-                if ticket.progress.finished > 0 || !ticket.progress.running.is_empty() {
-                    let now = now_ms();
-                    let since = *pending.started_ms.get_or_insert(now);
-                    let ran = u128::try_from(now.saturating_sub(since)).unwrap_or(0);
-                    if ran >= run_limit.as_millis() {
-                        return (ScopePoll::Done(scope_outcome(&ticket)), true);
-                    }
+                    return (ScopePoll::Done(verdict), true);
                 }
             }
             Ok(None) => {

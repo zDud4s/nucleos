@@ -1757,8 +1757,99 @@ tests:
         match scope_outcome(&pending) {
             ScopeVerdict::Measured(GateOutcome::Errored { reason }) => {
                 assert!(
-                    reason.contains("2 of 3 units still queued"),
+                    reason.contains("2 of 3 units unfinished: 2 still queued, 0 running"),
                     "the reason must say how much was still queued: {reason}"
+                );
+            }
+            other => panic!("expected Errored, got {other:?}"),
+        }
+    }
+
+    /// Epoch-ms distance well past the gate timeout, for a mock clock that starts at zero.
+    fn past_the_gate_timeout() -> i64 {
+        i64::try_from(crate::state::DEFAULT_GATE_TIMEOUT.as_millis()).unwrap() * 10
+    }
+
+    fn pending_scope() -> PendingScope {
+        PendingScope {
+            ticket: 1,
+            tree: None,
+            trusted: false,
+            started_ms: None,
+        }
+    }
+
+    #[test]
+    fn a_scope_gate_queued_past_the_gate_timeout_is_not_cut() {
+        let mut pending = pending_scope();
+        let mut reading = ticket(
+            false,
+            None,
+            vec![
+                unit(Some("core"), "running", None, None),
+                unit(Some("py"), "queued", None, None),
+            ],
+        );
+        reading.progress.finished = 0;
+        reading.progress.queued = 1;
+        reading.progress.running = vec!["core".to_owned()];
+        assert!(scope_gate::poll_step(&mut pending, &reading, 0).is_none());
+
+        reading.progress.finished = 1;
+        reading.progress.running = Vec::new();
+        assert!(
+            scope_gate::poll_step(&mut pending, &reading, past_the_gate_timeout()).is_none(),
+            "queue time of a later unit must not end the gate"
+        );
+        assert_eq!(pending.started_ms, Some(0));
+    }
+
+    #[test]
+    fn a_cached_unit_beside_queued_ones_does_not_cut_the_scope_gate() {
+        let mut pending = pending_scope();
+        let mut reading = ticket(
+            false,
+            None,
+            vec![
+                unit(Some("docs"), "skipped_cached", None, None),
+                unit(Some("core"), "queued", None, None),
+            ],
+        );
+        reading.progress.finished = 1;
+        reading.progress.queued = 1;
+        assert!(scope_gate::poll_step(&mut pending, &reading, 0).is_none());
+        assert!(
+            scope_gate::poll_step(&mut pending, &reading, past_the_gate_timeout()).is_none(),
+            "a cached unit must not start a clock that ends the gate"
+        );
+    }
+
+    #[test]
+    fn an_unfinished_scope_gate_reason_counts_running_and_probe_waiting_units() {
+        use crate::gate::GateOutcome;
+
+        let mut probed = unit(Some("ui"), "failed", Some(1), None);
+        probed.pending = Some("probe #7".to_owned());
+        let mut reading = ticket(
+            false,
+            None,
+            vec![
+                unit(Some("core"), "running", None, None),
+                unit(Some("py"), "queued", None, None),
+                probed,
+            ],
+        );
+        reading.progress.finished = 1;
+        reading.progress.queued = 1;
+        reading.progress.running = vec!["core".to_owned()];
+        match scope_outcome(&reading) {
+            ScopeVerdict::Measured(GateOutcome::Errored { reason }) => {
+                assert!(
+                    reason.contains(
+                        "3 of 3 units unfinished: 1 still queued, 1 running [core], \
+                         1 waiting on a probe"
+                    ),
+                    "{reason}"
                 );
             }
             other => panic!("expected Errored, got {other:?}"),

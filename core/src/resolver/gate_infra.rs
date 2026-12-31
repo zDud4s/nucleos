@@ -39,7 +39,7 @@ const BACKOFF_BASE: chrono::Duration = chrono::Duration::seconds(30);
 const BACKOFF_CAP: chrono::Duration = chrono::Duration::seconds(600);
 
 /// Words of an errored gate's reason that name infrastructure, not the merge: the scope
-/// verification ran out of time with units still queued, the gate command hit its timeout, or a gate
+/// verification did not finish its units, the gate command hit its timeout, or a gate
 /// script in the worktree differs from the project root's, or the database was starved (pool
 /// timeout, locked file). Compared in lower case.
 const INFRA_MARKERS: [&str; 5] = [

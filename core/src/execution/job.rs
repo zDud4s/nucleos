@@ -10446,7 +10446,7 @@ tests:
             .unwrap()
     }
 
-    /// A ticket still fully queued past the running-time limit does not end the job: the pass is
+    /// A ticket still fully queued past the gate timeout does not end the job: the pass is
     /// pending, the item is untouched, the ticket id is stored, and later ticks poll the same ticket
     /// instead of submitting another.
     #[tokio::test]
@@ -10507,9 +10507,10 @@ tests:
         assert_eq!(stored_scope_gate(&f.pool, f.job.id).await, None);
     }
 
-    /// Units that started running and then outlast the limit still end the item as errored.
+    /// Units that started running and then outlast the old ticket-wide timeout do not error the item:
+    /// no elapsed time ends the gate, so it keeps waiting for the units' own outcome.
     #[tokio::test]
-    async fn a_scope_ticket_running_past_the_timeout_still_errors() {
+    async fn a_scope_ticket_running_past_the_old_ticket_timeout_is_not_errored() {
         let f = scope_job_opts(true, "gate_command: git --version\n", false).await;
         let zero = std::time::Duration::ZERO;
         gate_item_timed(&f.state, &f.job, 0, 2, Some(f.executor.clone()), zero, zero).await;
@@ -10520,8 +10521,8 @@ tests:
 
         gate_item_timed(&f.state, &f.job, 0, 2, Some(f.executor.clone()), zero, zero).await;
 
-        assert_eq!(item_statuses(&f.pool, f.job.id).await[0], "gate_errored");
-        assert_eq!(stored_scope_gate(&f.pool, f.job.id).await, None);
+        assert_eq!(item_statuses(&f.pool, f.job.id).await[0], "implemented");
+        assert!(stored_scope_gate(&f.pool, f.job.id).await.is_some());
     }
 
     const SCOPED_FINAL_RULES: &str =

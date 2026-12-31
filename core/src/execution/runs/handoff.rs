@@ -804,8 +804,8 @@ pub(super) async fn gate_run_with(
         .await
         .unwrap_or(false);
         if trusted {
-            // Queue time never counts: only the run time of the units, from the first one leaving
-            // the queue, can end the wait with an errored outcome.
+            // No elapsed time ends this wait: each unit is bounded by its own timeout, so the
+            // gate answers when the ticket is done.
             let verdict = match crate::verify::submit_caller_scope(
                 &executor,
                 crate::verify::Caller::Run(run_id),

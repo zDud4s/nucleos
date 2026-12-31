@@ -307,7 +307,7 @@ pub(super) async fn gate_item_with(
     .await
 }
 
-/// `gate_item_with` with the scope poll slice and the running-time limit chosen by the caller.
+/// `gate_item_with` with the scope poll slice and the gate limit chosen by the caller.
 pub(super) async fn gate_item_timed(
     state: &AppState,
     job: &JobRow,
@@ -387,9 +387,8 @@ pub(super) async fn gate_item_timed(
         if matches!(job_is_live(pool, job.id).await, Ok(false)) {
             return Pass::Stopped;
         }
-        // Queue time never ends the item: the ticket is submitted once and kept on the job row, a tick
-        // that finds it unanswered returns without blocking the serial job tick, and the timeout runs
-        // only from the first unit that left the queue.
+        // No elapsed time ends the item: the ticket is submitted once and kept on the job row, and a
+        // tick that finds it unanswered returns without blocking the serial job tick.
         let stored = match load_scope_gate(pool, job.id).await {
             Some(stored) if stored.ordinal == ordinal => Some(stored.pending),
             _ => None,
