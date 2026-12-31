@@ -143,7 +143,9 @@ breaks the GNU linker, so point `RUSTUP_HOME` and `CARGO_HOME` at a space-free d
   `-p nucleos-base <name>` for a module under `crates/nucleos-base/src`, `--lib <name>` for one in the
   core library (every other module but those below), `-p nucleos-app <name>` for one of the moved modules (`hooks`,
   `fleet`, `devtime`, `analytics`, `analytics_pipeline`, `price_refresh`, `verify_cli`, `presets`,
-  `assistant`, `channels::{commands, ingest, media}`, `consolidate`, `map` but `map::intent`),
+  `assistant`, `channels::{commands, ingest, media}`, `consolidate`, `map` but `map::intent`,
+  `memory_budget`, `release_cli`, `restart_cli`, `task_metrics`, `unique_keys_bootstrap`,
+  `unique_keys_recipes`, `voice_router`),
   `-p nucleos-http <name>` for one in `http.rs` or `route_index`,
   `-p nucleos-daemon <name>` for one in `main.rs`, `cli.rs` or `startup.rs` — each builds only that test binary.
 - `cargo build` · `cargo fmt --all` (check: `cargo fmt --all -- --check`) · `cargo clippy --all-targets`

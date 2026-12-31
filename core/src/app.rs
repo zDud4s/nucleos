@@ -24,6 +24,7 @@ pub mod fleet;
 pub mod hooks;
 // Shadows the library's `map`, which holds only `intent`; `map.rs` re-exports that one.
 pub mod map;
+pub mod memory_budget;
 // The operations view's read API (`/ops/*`); `http.rs` merges `ops::routes()` into `protected`.
 pub mod ops;
 pub mod presets;
@@ -32,7 +33,13 @@ pub mod price_refresh;
 // `work_nodes` went back down on 2026-10-31: the lib's `tree_job`, `spec_backlog` and `conductor`
 // need it, so this module re-exports it from `nucleos_core`.
 pub mod relay;
+pub mod release_cli;
+pub mod restart_cli;
+pub mod task_metrics;
+pub mod unique_keys_bootstrap;
+pub mod unique_keys_recipes;
 pub mod verify_cli;
+pub mod voice_router;
 pub use nucleos_core::work_nodes;
 
 /// The channel hub as the rest of the program sees it: everything `nucleos-core` keeps under
