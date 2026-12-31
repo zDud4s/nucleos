@@ -72,8 +72,8 @@ class Beat(Base):
         got = self.read("lanes.json")
         self.assertEqual((got["v"], got["ts"], got["mode"]), (1, 1000.0, "fixed"))
         self.assertEqual((got["capacity"], got["vip_weight"]), (4, 2))
-        self.assertEqual((got["lane_weight"], got["lane_count"]), (2, 1))
-        self.assertEqual(got["shadow"], {"lane_weight": 2, "lane_count": 1})
+        self.assertEqual((got["lane_weight"], got["lane_count"]), (1, 2))
+        self.assertEqual(got["shadow"], {"lane_weight": 1, "lane_count": 2})
         trees = self.read("lane_trees.json")
         self.assertEqual((trees["lend_idle_s"], trees["lane_idle_s"]), (120, 1800))
         self.assertEqual(trees["trees"], {"T1": {"last_request": 1000.0, "busy": True}})
@@ -156,7 +156,7 @@ class Status(Base):
         self.beat(now=1000.0)
         self.active(1000.0, waiting=3)
         text = "\n".join(lanes.status_lines(self.dir, now=1010.0))
-        self.assertIn("2 x weight 2", text)  # capacity 4, no VIP
+        self.assertIn("4 x weight 1", text)  # capacity 4, no VIP
         self.assertIn("tree T1: idle 10s", text)
         self.assertIn("tree queue: 3 waiting", text)
 

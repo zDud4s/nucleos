@@ -3,10 +3,11 @@
 `load` answers None whenever lanes_active.json is missing, unreadable or older than
 heavy_lane_state.STALE_S, or on any failure: heavy.py then behaves exactly as it did before lanes.
 
-Classes: 0 = a tree with a lane whose held weight plus the request fits its lane(s); 1 = a tree
-with a lane above that reservation; 2 = no lane (a request without a tree included). Class 0 needs
-only held_total + w <= capacity; classes 1 and 2 also have to leave every other tree's unused
-reservation free, unless the job is short enough to borrow an idle one. VIP is never limited, and
+Classes: 0 = a tree with a lane whose held weight plus the request fits its lane(s), or that holds
+nothing and asks for no more than an ordinary job's weight; 1 = a tree with a lane above that;
+2 = no lane (a request without a tree included). Class 0 needs only held_total + w <= capacity;
+classes 1 and 2 also have to leave every other tree's unused reservation free, unless the job is
+short enough to borrow an idle one. VIP is never limited, and
 nothing here ever kills, freezes or evicts.
 """
 
@@ -105,7 +106,7 @@ class Lanes:
         self.capacity = capacity
         self.held = [dict(r) for r in held]
         lanes = state_mod._load(state_dir / "lanes.json") or {}
-        weight = lanes.get("lane_weight", heavy_cost.LANE_WEIGHT_DEFAULT)
+        weight = lanes.get("lane_weight", heavy_cost.TREE_LANE_WEIGHT)
         self.lane_count, self.lane_weight = heavy_cost.lane_count(
             capacity, weight, state_mod.vip_weight(self.held), "fixed")
         lend_idle_s, lane_idle_s = _settings(state_dir)
@@ -156,6 +157,10 @@ class Lanes:
         extra = self._extra_lanes()
         over = sum(max(0, self._held_of(t) - self.lane_weight) for t in self.owners if t != tree)
         budget = self.lane_weight + max(0, extra * self.lane_weight - over)
+        # An idle lane always runs one ordinary job, however narrow the lane: otherwise trees
+        # with one-unit lanes reserve against each other and no two-unit job is ever admitted.
+        if not self._held_of(tree):
+            budget = max(budget, heavy_cost.LANE_WEIGHT_DEFAULT)
         if self._held_of(tree) + _weight(rec) > budget:
             return 1
         # One full suite per lane.

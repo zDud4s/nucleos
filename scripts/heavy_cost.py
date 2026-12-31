@@ -1786,6 +1786,10 @@ def fits(held_recs: list[dict], head_rec: dict, p: dict, costs: dict) -> tuple[b
 # core/tests/vectors/lanes.json (read by both test suites):
 #   C_f   = max(0, capacity - vip_weight)     VIP/postgate weight comes out first
 #   L     = lane_weight (LANE_WEIGHT_DEFAULT when absent or unusable)
+# The broker configures TREE_LANE_WEIGHT, not the function's default: one unit per lane, so
+# capacity 4 gives four lanes. It reaches the daemon through `lane_weight` in lanes.json. An
+# ordinary job (LANE_WEIGHT_DEFAULT units) is heavier than such a lane and still runs: see
+# heavy_lane_admit.Lanes.classify.
 #   L_ef  = min(L, C_f)
 #   N     = max(1, floor(C_f / L_ef))         C_f < 1 => N = 1, L_ef = 1: never zero lanes
 # `mode` says where lane_weight came from. `fixed` (and anything unknown): the configured size, a
@@ -1797,6 +1801,7 @@ def fits(held_recs: list[dict], head_rec: dict, p: dict, costs: dict) -> tuple[b
 # The result only sizes NEW admissions (lane_admits): a capacity drop never evicts an active tree.
 # ------------------------------------------------------------------------------------------------
 LANE_WEIGHT_DEFAULT = 2
+TREE_LANE_WEIGHT = 1
 LANE_DYNAMIC_MODES = ("auto", "shadow")
 
 

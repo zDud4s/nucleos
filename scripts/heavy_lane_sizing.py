@@ -31,7 +31,7 @@ import heavy_cost as hc  # noqa: E402
 
 MODE_ENV = "NUCLEOS_HEAVY_LANE_WEIGHT_MODE"
 MODES = ("fixed", "auto", "shadow")
-FIXED_L = hc.LANE_WEIGHT_DEFAULT
+FIXED_L = hc.TREE_LANE_WEIGHT
 
 LEND_IDLE_FALLBACK_S = 120
 LANE_IDLE_FALLBACK_S = 1800
@@ -264,7 +264,7 @@ def _summary(state_dir: Path, now: float, fresh: bool = False) -> dict:
 
 
 def dynamic_weight(summary: dict, active_ids: set, capacity: int, now: float) -> int:
-    """clamp(ceil(p75(D_T) of the last 30 finished trees), 1, capacity); 2 with no history."""
+    """clamp(ceil(p75(D_T) of the last 30 finished trees), 1, capacity); FIXED_L with no history."""
     done = sorted(
         (t["last"], t["d"]) for tree, t in summary["trees"].items()
         if tree not in active_ids and t["d"] is not None and t["last"] >= now - HISTORY_S)

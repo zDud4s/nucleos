@@ -91,7 +91,7 @@ def sizing(state_dir: Path, *, capacity: int, vip: int, active: dict | None, now
             "lend_idle_s": got["lend_idle_s"], "lane_idle_s": got["lane_idle_s"],
         }
     except Exception:
-        n, l_ef = count(heavy_cost.LANE_WEIGHT_DEFAULT, "fixed")
+        n, l_ef = count(heavy_cost.TREE_LANE_WEIGHT, "fixed")
         return {
             "mode": "fixed", "lane_weight": l_ef, "lane_count": n,
             "shadow": {"lane_weight": l_ef, "lane_count": n},

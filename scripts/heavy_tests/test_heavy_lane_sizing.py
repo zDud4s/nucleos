@@ -65,17 +65,17 @@ class Base(unittest.TestCase):
 class Compute(Base):
     def test_no_history_is_fixed_with_fallbacks(self):
         got = self.compute()
-        self.assertEqual(got, {"mode": "fixed", "lane_weight": 2,
-                               "shadow": {"lane_weight": 2, "lane_count": 2},
+        self.assertEqual(got, {"mode": "fixed", "lane_weight": 1,
+                               "shadow": {"lane_weight": 1, "lane_count": 4},
                                "lend_idle_s": 120, "lane_idle_s": 1800})
 
     def test_dynamic_weight_counts_class_0_only_and_decides_only_in_auto(self):
         self.log(self.big_trees())
         got = self.compute()
-        self.assertEqual((got["mode"], got["lane_weight"]), ("fixed", 2))
+        self.assertEqual((got["mode"], got["lane_weight"]), ("fixed", 1))
         self.assertEqual(got["shadow"], {"lane_weight": 3, "lane_count": 1})
         os.environ[sizing.MODE_ENV] = "shadow"
-        self.assertEqual(self.compute()["lane_weight"], 2)
+        self.assertEqual(self.compute()["lane_weight"], 1)
         os.environ[sizing.MODE_ENV] = "auto"
         self.assertEqual(self.compute()["lane_weight"], 3)
 
@@ -89,7 +89,7 @@ class Compute(Base):
         os.environ[sizing.MODE_ENV] = "auto"
         with mock.patch.object(sizing, "_summary", side_effect=OSError):
             got = self.compute()
-        self.assertEqual((got["mode"], got["lane_weight"]), ("fixed", 2))
+        self.assertEqual((got["mode"], got["lane_weight"]), ("fixed", 1))
 
     def test_idle_thresholds_are_p90_and_p95_of_the_gaps(self):
         rows, at = [], NOW - 80_000
@@ -109,7 +109,7 @@ class Compute(Base):
     def test_the_summary_is_cached(self):
         self.compute()
         self.log(self.big_trees())
-        self.assertEqual(self.compute(now=NOW + 5)["shadow"]["lane_weight"], 2)
+        self.assertEqual(self.compute(now=NOW + 5)["shadow"]["lane_weight"], 1)
         later = NOW + sizing.CACHE_MAX_AGE_S + 1
         self.assertEqual(self.compute(now=later)["shadow"]["lane_weight"], 3)
 
@@ -124,7 +124,7 @@ class Shadow(Base):
         rows = self.shadow()
         self.assertEqual([r["event"] for r in rows], ["admitted", "finished"])
         self.assertEqual((rows[1]["D_observed"], rows[1]["duration_s"]), (2, 110.0))
-        self.assertEqual((rows[1]["fixed_n"], rows[1]["dyn_n"], rows[1]["D_predicted"]), (2, 2, 2))
+        self.assertEqual((rows[1]["fixed_n"], rows[1]["dyn_n"], rows[1]["D_predicted"]), (4, 4, 1))
 
     def test_a_held_lock_writes_nothing(self):
         (self.dir / sizing.LOCK_FILE).write_text("", encoding="utf-8")
@@ -147,7 +147,7 @@ class Canary(Base):
         self.compute()
         self.log([row("a", NOW + i, NOW + i + 200, NOW + i + 210) for i in range(1, 25)])
         got = self.compute(now=NOW + 600)
-        self.assertEqual((got["mode"], got["lane_weight"]), ("fixed", 2))
+        self.assertEqual((got["mode"], got["lane_weight"]), ("fixed", 1))
         self.assertEqual(self.compute(now=NOW + 30 * 86400)["mode"], "fixed")
 
     def test_longer_trees_revert(self):

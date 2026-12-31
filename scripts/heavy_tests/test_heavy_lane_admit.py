@@ -26,6 +26,8 @@ def rec(tree=None, weight=1, cls="short", prio=1, **extra):
 
 
 class Base(unittest.TestCase):
+    LANE_WEIGHT = 2  # None: no lanes.json, so the configured TREE_LANE_WEIGHT
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -44,6 +46,9 @@ class Base(unittest.TestCase):
         for cls, seconds, count in (("short", 10, 20), ("long", 400, 20), ("few", 10, 19)):
             rows += [json.dumps({"cls": cls, "t_start": 0, "t_end": seconds * 1000})] * count
         (self.dir / "log.jsonl").write_text("\n".join(rows) + "\n", encoding="utf-8")
+        if self.LANE_WEIGHT:
+            (self.dir / "lanes.json").write_text(json.dumps({"lane_weight": self.LANE_WEIGHT}),
+                                                 encoding="utf-8")
 
     def active(self, idle: dict, waiting=0, ts=None):
         """lanes_active.json: {tree id: seconds since its last request}."""
@@ -149,6 +154,39 @@ class Capacity(Base):
         view = self.lanes(capacity=1)
         self.assertEqual((view.lane_count, view.lane_weight), (1, 1))
         self.assertTrue(view.check(rec("A"))["ok"])
+
+
+class NarrowLanes(Base):
+    """The configured lanes: four of one unit at capacity 4."""
+
+    LANE_WEIGHT = None
+    TREES = {"A": 0, "B": 0, "C": 0, "D": 0}
+
+    def test_capacity_4_has_four_lanes(self):
+        self.active(self.TREES)
+        view = self.lanes()
+        self.assertEqual((view.lane_count, view.lane_weight), (4, 1))
+        self.assertEqual(len(view.owners), 4)
+
+    def test_queued_ordinary_jobs_run_while_capacity_allows(self):
+        self.active(self.TREES, waiting=1)
+        queued = [rec(t, weight=2, cls="long") for t in self.TREES]
+        view = self.lanes(queued=queued)
+        for request in queued[:2]:
+            self.assertTrue(view.admit(request)[0])
+            self.assertEqual(request["tree_class"], 0)
+            view.add_held(request)
+        self.assertFalse(view.check(queued[2])["ok"])  # capacity, not the reservations
+
+    def test_a_second_job_of_a_tree_leaves_the_other_lanes_free(self):
+        self.active(self.TREES, waiting=1)
+        view = self.lanes(held=[rec("A", weight=1)])
+        self.assertEqual(view.classify(rec("A", weight=1)), 1)
+        self.assertFalse(view.check(rec("A", weight=1, cls="long"))["ok"])
+
+    def test_a_job_above_the_ordinary_weight_gets_no_floor(self):
+        self.active(self.TREES, waiting=1)
+        self.assertEqual(self.lanes().classify(rec("A", weight=3)), 1)
 
 
 class Lending(Base):
