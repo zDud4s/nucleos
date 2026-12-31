@@ -26,6 +26,7 @@ pub mod gate_trunk;
 pub mod handoff;
 pub mod inspect;
 pub mod instance_lock;
+mod interrupt;
 pub mod join;
 pub mod keep_awake;
 pub mod logging;

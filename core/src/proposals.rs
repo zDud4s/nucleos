@@ -735,11 +735,18 @@ const PENDING_RECRUIT_WHERE: &str = "p.status = 'pending' AND p.kind = 'agent-re
 ///
 /// The list's joins are all LEFT onto primary keys, so they neither filter nor multiply rows.
 pub async fn count_pending_recruits(pool: &SqlitePool) -> sqlx::Result<usize> {
-    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT COUNT(*) FROM proposals p WHERE {PENDING_RECRUIT_WHERE}"
-    )))
-    .fetch_one(pool)
-    .await?;
+    count_waiting(pool, "", PENDING_RECRUIT_WHERE).await
+}
+
+/// The statement behind the waiting counts, apart so the plan tests read the text the readers run.
+fn waiting_count_sql(join: &str, waiting: &str) -> String {
+    format!("SELECT COUNT(*) FROM proposals p {join} WHERE {waiting}")
+}
+
+async fn count_waiting(pool: &SqlitePool, join: &str, waiting: &str) -> sqlx::Result<usize> {
+    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(waiting_count_sql(join, waiting)))
+        .fetch_one(pool)
+        .await?;
     Ok(count as usize)
 }
 
@@ -831,15 +838,10 @@ const PENDING_TEAM_ACTION_WHERE: &str = "p.status = 'pending' AND p.kind = 'team
 /// and the list's length counts that repeat; this keeps that one join so the two agree. The other
 /// joins land on primary keys and neither filter nor multiply rows.
 pub async fn count_pending_team_actions(pool: &SqlitePool) -> sqlx::Result<usize> {
-    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT COUNT(*) FROM proposals p
-         LEFT JOIN team_actions a ON a.proposal_id = p.id
-         WHERE {PENDING_TEAM_ACTION_WHERE}"
-    )))
-    .fetch_one(pool)
-    .await?;
-    Ok(count as usize)
+    count_waiting(pool, TEAM_ACTION_JOIN, PENDING_TEAM_ACTION_WHERE).await
 }
+
+const TEAM_ACTION_JOIN: &str = "LEFT JOIN team_actions a ON a.proposal_id = p.id";
 
 /// Whether a message already has a calendar proposal waiting on a decision.
 ///
@@ -876,12 +878,7 @@ const PENDING_APPROVAL_WHERE: &str = "p.status = 'pending' AND p.kind = 'action-
 /// How many approvals are waiting — the badge's number. The list's only join is a LEFT onto
 /// `runs` by primary key, so it neither filters nor multiplies rows, and the JSON work is skipped.
 pub async fn count_pending(pool: &SqlitePool) -> sqlx::Result<usize> {
-    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT COUNT(*) FROM proposals p WHERE {PENDING_APPROVAL_WHERE}"
-    )))
-    .fetch_one(pool)
-    .await?;
-    Ok(count as usize)
+    count_waiting(pool, "", PENDING_APPROVAL_WHERE).await
 }
 
 pub async fn list_pending(pool: &SqlitePool) -> sqlx::Result<Vec<Proposal>> {
@@ -2731,6 +2728,71 @@ mod tests {
         let recruits = list_pending_recruits(&pool, None).await.unwrap().len();
         assert_eq!(recruits, 2);
         assert_eq!(count_pending_recruits(&pool).await.unwrap(), recruits);
+    }
+
+    /// The badge counts may cost as much as what is waiting, never as much as what was decided.
+    #[tokio::test]
+    async fn the_waiting_counts_do_not_walk_the_history() {
+        let pool = test_pool().await;
+        seed_department(&pool).await;
+        raw_proposal(&pool, "action-approval", "pending").await;
+        raw_proposal(&pool, "agent-recruit", "pending").await;
+        team_action(&pool, None).await;
+
+        for sql in [
+            waiting_count_sql("", PENDING_APPROVAL_WHERE),
+            waiting_count_sql("", PENDING_RECRUIT_WHERE),
+            waiting_count_sql(TEAM_ACTION_JOIN, PENDING_TEAM_ACTION_WHERE),
+        ] {
+            crate::wip::probe::assert_no_history_scan(&pool, &sql).await;
+        }
+
+        add_decided_history(&pool, 10).await;
+        // The first run also pays for preparing each statement, which sqlx then caches.
+        waiting_count_steps(&pool).await;
+        let before = waiting_count_steps(&pool).await;
+        add_decided_history(&pool, 990).await;
+        let after = waiting_count_steps(&pool).await;
+        assert!(before.iter().all(|steps| *steps > 0));
+        assert_eq!(after, before);
+    }
+
+    async fn waiting_count_steps(pool: &sqlx::SqlitePool) -> [u64; 3] {
+        use crate::wip::probe::steps;
+        [
+            steps(pool, async { count_pending(pool).await.unwrap() }).await,
+            steps(pool, async { count_pending_recruits(pool).await.unwrap() }).await,
+            steps(pool, async {
+                count_pending_team_actions(pool).await.unwrap()
+            })
+            .await,
+        ]
+    }
+
+    /// Decided proposals of the three counted kinds, and an action row for each decided department one.
+    async fn add_decided_history(pool: &sqlx::SqlitePool, count: i64) {
+        for kind in ["action-approval", "agent-recruit", "team-action"] {
+            sqlx::query(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+                 INSERT INTO proposals (kind, status, reasoning, created_at)
+                 SELECT ?, 'approved', 'old', '2026-01-01T00:00:00Z' FROM n",
+            )
+            .bind(count)
+            .bind(kind)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO team_actions
+               (team_run_id, ordinal, kind, payload, why, proposal_id, state, created_at)
+             SELECT 'tr-1', NULL, 'send_email', '{}', 'why', p.id, 'sent', '2026-01-01T00:00:00Z'
+             FROM proposals p WHERE p.kind = 'team-action' AND p.status = 'approved'
+               AND NOT EXISTS (SELECT 1 FROM team_actions a WHERE a.proposal_id = p.id)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

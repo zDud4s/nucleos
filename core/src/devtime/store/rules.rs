@@ -731,30 +731,143 @@ pub struct RuleCaseCounts {
     pub total: i64,
 }
 
+/// The whole-history computation: the answer until the counters are seeded, and their reference.
+const RULE_CASES_FULL: &str = "SELECT f.rule_id AS rule_id,
+        COALESCE(SUM(CASE WHEN f.confidence = 'exact' THEN 1 ELSE 0 END), 0) AS exact,
+        COALESCE(SUM(CASE WHEN f.confidence <> 'exact' AND b.finding_key IS NOT NULL
+                          THEN 1 ELSE 0 END), 0) AS inferred_marked,
+        COALESCE(SUM(CASE WHEN b.verdict = 'not_rework' THEN 1 ELSE 0 END), 0) AS not_rework,
+        COUNT(*) AS total
+    FROM devtime_findings f
+    LEFT JOIN devtime_feedback b ON b.finding_key = f.finding_key
+    WHERE (?1 IS NULL OR f.started_at >= ?1)
+    GROUP BY f.rule_id
+    ORDER BY f.rule_id";
+
+/// The days after `?1`'s day come from `devtime_rule_case_days`; `?1`'s own day, only partly inside
+/// the window, is read from the findings. `?1 = ''` is no window. A `?1` shorter than a day has no
+/// partial day, so its range is empty.
+const RULE_CASES_COUNTED: &str = "SELECT rule_id, SUM(exact) AS exact,
+        SUM(inferred_marked) AS inferred_marked, SUM(not_rework) AS not_rework, SUM(total) AS total
+    FROM (
+        SELECT rule_id, exact, inferred_marked, not_rework, total
+        FROM devtime_rule_case_days
+        WHERE day > substr(?1, 1, 10)
+        UNION ALL
+        SELECT f.rule_id, f.confidence = 'exact',
+               f.confidence <> 'exact' AND b.finding_key IS NOT NULL,
+               b.verdict IS 'not_rework', 1
+        FROM devtime_findings f
+        LEFT JOIN devtime_feedback b ON b.finding_key = f.finding_key
+        WHERE f.started_at >= ?1
+          AND f.started_at < CASE WHEN length(?1) >= 10
+                                  THEN substr(?1, 1, 10) || char(1114111) ELSE ?1 END
+    )
+    GROUP BY rule_id
+    HAVING SUM(total) > 0
+    ORDER BY rule_id";
+
+const RULE_CASES_SEEDED: &str =
+    "SELECT 1 FROM devtime_rule_case_seed WHERE id = 1 AND seeded_at IS NOT NULL";
+
+/// The first day after `?1` (`''` = from the start) that has a finding.
+const RULE_CASES_NEXT_DAY: &str = "SELECT substr(started_at, 1, 10) FROM devtime_findings
+    WHERE started_at >= CASE WHEN ?1 = '' THEN '' ELSE ?1 || char(1114111) END
+    ORDER BY started_at
+    LIMIT 1";
+
+/// Drops what the triggers alone counted for the days after `?1` up to `?2`, before they are refilled.
+const RULE_CASES_CLEAR_DAYS: &str =
+    "DELETE FROM devtime_rule_case_days WHERE day > ?1 AND day <= ?2";
+
+const RULE_CASES_FILL_DAY: &str = "INSERT INTO devtime_rule_case_days
+        (day, rule_id, total, exact, inferred_marked, not_rework)
+    SELECT ?1, f.rule_id, COUNT(*), SUM(f.confidence = 'exact'),
+           SUM(f.confidence <> 'exact' AND b.finding_key IS NOT NULL),
+           SUM(b.verdict IS 'not_rework')
+    FROM devtime_findings f
+    LEFT JOIN devtime_feedback b ON b.finding_key = f.finding_key
+    WHERE f.started_at >= ?1 AND f.started_at < ?1 || char(1114111)
+    GROUP BY f.rule_id";
+
 /// Per rule, over the findings that exist now: a mark whose finding was recomputed away is kept in
 /// `devtime_feedback` for history but is no longer a case, so the join runs from the findings.
+///
+/// Reads the counters that the triggers of migration `devtime_rule_case_days` maintain, plus the
+/// one day `since` cuts; before the seed backfill is done, it computes over the whole history.
 pub async fn rule_case_counts(
     pool: &SqlitePool,
     since: Option<&str>,
 ) -> sqlx::Result<Vec<RuleCaseCounts>> {
-    sqlx::query_as::<_, RuleCaseCounts>(
-        "SELECT f.rule_id AS rule_id,
-                COALESCE(SUM(CASE WHEN f.confidence = 'exact' THEN 1 ELSE 0 END), 0) AS exact,
-                COALESCE(SUM(CASE WHEN f.confidence <> 'exact' AND b.finding_key IS NOT NULL
-                                  THEN 1 ELSE 0 END), 0) AS inferred_marked,
-                COALESCE(SUM(CASE WHEN b.verdict = 'not_rework' THEN 1 ELSE 0 END), 0)
-                    AS not_rework,
-                COUNT(*) AS total
-         FROM devtime_findings f
-         LEFT JOIN devtime_feedback b ON b.finding_key = f.finding_key
-         WHERE (? IS NULL OR f.started_at >= ?)
-         GROUP BY f.rule_id
-         ORDER BY f.rule_id",
+    let seeded = sqlx::query(RULE_CASES_SEEDED)
+        .fetch_optional(pool)
+        .await?
+        .is_some();
+    let query = if seeded {
+        sqlx::query_as::<_, RuleCaseCounts>(RULE_CASES_COUNTED).bind(since.unwrap_or(""))
+    } else {
+        sqlx::query_as::<_, RuleCaseCounts>(RULE_CASES_FULL).bind(since)
+    };
+    query.fetch_all(pool).await
+}
+
+/// Registers the seed of `devtime_rule_case_days` with the background backfill runner.
+pub fn register_rule_case_backfill() {
+    crate::backfill::register("devtime_rule_case_days_seed", |pool| async move {
+        seed_rule_case_days(&pool).await
+    });
+}
+
+/// One batch of the seed: fills the counters of one day, in one write transaction with the progress
+/// it records. `Ok(0)` once every day is filled.
+async fn seed_rule_case_days(pool: &SqlitePool) -> sqlx::Result<u64> {
+    let mut tx = crate::storage::begin_write(pool).await?;
+    sqlx::query(
+        "INSERT INTO devtime_rule_case_seed (id, next_after) VALUES (1, '')
+         ON CONFLICT (id) DO NOTHING",
     )
-    .bind(since)
-    .bind(since)
-    .fetch_all(pool)
-    .await
+    .execute(&mut *tx)
+    .await?;
+    let (after, seeded_at): (String, Option<String>) =
+        sqlx::query_as("SELECT next_after, seeded_at FROM devtime_rule_case_seed WHERE id = 1")
+            .fetch_one(&mut *tx)
+            .await?;
+    if seeded_at.is_some() {
+        return Ok(0);
+    }
+    let day: Option<String> = sqlx::query_scalar(RULE_CASES_NEXT_DAY)
+        .bind(&after)
+        .fetch_optional(&mut *tx)
+        .await?;
+    match day {
+        Some(day) => {
+            sqlx::query(RULE_CASES_CLEAR_DAYS)
+                .bind(&after)
+                .bind(&day)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(RULE_CASES_FILL_DAY)
+                .bind(&day)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE devtime_rule_case_seed SET next_after = ? WHERE id = 1")
+                .bind(&day)
+                .execute(&mut *tx)
+                .await?;
+        }
+        None => {
+            sqlx::query("DELETE FROM devtime_rule_case_days WHERE day > ?")
+                .bind(&after)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE devtime_rule_case_seed SET seeded_at = ? WHERE id = 1")
+                .bind(now())
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(1)
 }
 
 /// How many sessions fired each rule, out of the sessions that have at least one attempt (a session
@@ -818,4 +931,388 @@ pub async fn turn_stats_rows(
     .bind(since)
     .fetch_all(pool)
     .await
+}
+
+#[cfg(test)]
+mod rule_case_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use sqlx::{Connection, Row, SqlitePool};
+
+    use super::*;
+
+    const INSERT: &str = "INSERT INTO devtime_findings (finding_key, project_id, session_id,
+        scope, rule_id, rule_version, level, waste, lever, confidence, lane, started_at, ended_at,
+        cost_ms, rules_version, parser_version)
+        VALUES (?1, 'p1', 's1', 'session', ?2, 1, 'l', 'w', 'v', ?3, 'main', ?4, ?4, 0, 'r', 1)";
+    const REPLACE: &str = "INSERT OR REPLACE INTO devtime_findings (finding_key, project_id,
+        session_id, scope, rule_id, rule_version, level, waste, lever, confidence, lane,
+        started_at, ended_at, cost_ms, rules_version, parser_version)
+        VALUES (?1, 'p1', 's1', 'session', ?2, 1, 'l', 'w', 'v', ?3, 'main', ?4, ?4, 0, 'r', 1)";
+    const UPSERT: &str = "INSERT INTO devtime_findings (finding_key, project_id, session_id,
+        scope, rule_id, rule_version, level, waste, lever, confidence, lane, started_at, ended_at,
+        cost_ms, rules_version, parser_version)
+        VALUES (?1, 'p1', 's1', 'session', ?2, 1, 'l', 'w', 'v', ?3, 'main', ?4, ?4, 0, 'r', 1)
+        ON CONFLICT (finding_key) DO UPDATE SET rule_id = excluded.rule_id,
+            confidence = excluded.confidence, started_at = excluded.started_at";
+    const UPSERT_NOTHING: &str = "INSERT INTO devtime_findings (finding_key, project_id,
+        session_id, scope, rule_id, rule_version, level, waste, lever, confidence, lane,
+        started_at, ended_at, cost_ms, rules_version, parser_version)
+        VALUES (?1, 'p1', 's1', 'session', ?2, 1, 'l', 'w', 'v', ?3, 'main', ?4, ?4, 0, 'r', 1)
+        ON CONFLICT (finding_key) DO NOTHING";
+    const MARK: &str = "INSERT INTO devtime_feedback (finding_key, rule_id, verdict, marked_at)
+        VALUES (?1, 'A1', ?2, '2026-01-01T00:00:00.000Z')
+        ON CONFLICT (finding_key) DO UPDATE SET verdict = excluded.verdict";
+
+    const SINCES: [Option<&str>; 9] = [
+        None,
+        Some(""),
+        Some("2026-03-01"),
+        Some("2026-03-02"),
+        Some("2026-03-02T10:00:00.000Z"),
+        Some("2026-03-02T10:00:00.001Z"),
+        Some("2026-03-02T23:59:59.999Z"),
+        Some("2026"),
+        Some("2999"),
+    ];
+
+    async fn run(pool: &SqlitePool, sql: &'static str, binds: &[&str]) {
+        let mut query = sqlx::query(sql);
+        for bind in binds {
+            query = query.bind(bind.to_string());
+        }
+        query.execute(pool).await.unwrap();
+    }
+
+    async fn seed_all(pool: &SqlitePool) {
+        while seed_rule_case_days(pool).await.unwrap() > 0 {}
+    }
+
+    async fn full(pool: &SqlitePool, since: Option<&str>) -> Vec<RuleCaseCounts> {
+        sqlx::query_as(RULE_CASES_FULL)
+            .bind(since)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    type Bucket = (String, String, i64, i64, i64, i64);
+
+    /// The counters are exactly the fold of the two tables, and every answer matches.
+    async fn assert_exact(pool: &SqlitePool, step: &str) {
+        let kept: Vec<Bucket> = sqlx::query_as(
+            "SELECT day, rule_id, total, exact, inferred_marked, not_rework
+             FROM devtime_rule_case_days ORDER BY day, rule_id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let folded: Vec<Bucket> = sqlx::query_as(
+            "SELECT substr(f.started_at, 1, 10) AS day, f.rule_id, COUNT(*),
+                    SUM(f.confidence = 'exact'),
+                    SUM(f.confidence <> 'exact' AND b.finding_key IS NOT NULL),
+                    SUM(b.verdict IS 'not_rework')
+             FROM devtime_findings f
+             LEFT JOIN devtime_feedback b ON b.finding_key = f.finding_key
+             GROUP BY day, f.rule_id ORDER BY day, f.rule_id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(kept, folded, "counters after: {step}");
+        for since in SINCES {
+            assert_eq!(
+                rule_case_counts(pool, since).await.unwrap(),
+                full(pool, since).await,
+                "since {since:?} after: {step}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn triggers_keep_the_counters_exact_on_every_write_path() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_all(&pool).await;
+        let d1 = "2026-03-01T09:00:00.000Z";
+        let d2 = "2026-03-02T10:00:00.000Z";
+        let d3 = "2026-03-03T11:00:00.000Z";
+        let steps: [(&str, &'static str, Vec<&str>); 20] = [
+            ("insert exact", INSERT, vec!["k1", "A1", "exact", d1]),
+            ("mark after finding", MARK, vec!["k1", "not_rework"]),
+            ("insert inferred", INSERT, vec!["k2", "A1", "inferred", d2]),
+            ("mark inferred", MARK, vec!["k2", "rework"]),
+            ("mark before finding", MARK, vec!["k9", "not_rework"]),
+            (
+                "finding after mark",
+                INSERT,
+                vec!["k9", "B2", "inferred", d2],
+            ),
+            ("finding upsert", UPSERT, vec!["k2", "B2", "exact", d3]),
+            (
+                "upsert that does nothing",
+                UPSERT_NOTHING,
+                vec!["k1", "B2", "inferred", d3],
+            ),
+            ("insert after it", INSERT, vec!["k3", "A1", "inferred", d1]),
+            (
+                "confidence update",
+                "UPDATE devtime_findings SET confidence = 'inferred' WHERE finding_key = ?1",
+                vec!["k2"],
+            ),
+            ("mark upsert", MARK, vec!["k2", "not_rework"]),
+            (
+                "mark update",
+                "UPDATE devtime_feedback SET verdict = 'rework' WHERE finding_key = ?1",
+                vec!["k9"],
+            ),
+            ("finding replace", REPLACE, vec!["k1", "B2", "inferred", d3]),
+            (
+                "mark replace",
+                "INSERT OR REPLACE INTO devtime_feedback
+                    (finding_key, rule_id, verdict, marked_at) VALUES (?1, 'A1', ?2, '')",
+                vec!["k9", "not_rework"],
+            ),
+            (
+                "mark moves to another finding",
+                "UPDATE devtime_feedback SET finding_key = ?2 WHERE finding_key = ?1",
+                vec!["k1", "k3"],
+            ),
+            (
+                "finding key changes",
+                "UPDATE devtime_findings SET finding_key = ?2 WHERE finding_key = ?1",
+                vec!["k3", "k4"],
+            ),
+            (
+                "mark delete",
+                "DELETE FROM devtime_feedback WHERE finding_key = ?1",
+                vec!["k2"],
+            ),
+            (
+                "finding delete",
+                "DELETE FROM devtime_findings WHERE finding_key = ?1",
+                vec!["k9"],
+            ),
+            ("finding returns", INSERT, vec!["k9", "B2", "inferred", d1]),
+            (
+                "delete all findings",
+                "DELETE FROM devtime_findings",
+                vec![],
+            ),
+        ];
+        for (step, sql, binds) in steps {
+            run(&pool, sql, &binds).await;
+            assert_exact(&pool, step).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn replace_with_recursive_triggers_is_not_counted_twice() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_all(&pool).await;
+        run(
+            &pool,
+            INSERT,
+            &["k1", "A1", "exact", "2026-03-01T09:00:00.000Z"],
+        )
+        .await;
+        run(&pool, MARK, &["k1", "not_rework"]).await;
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::query("PRAGMA recursive_triggers = ON")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query(REPLACE)
+            .bind("k1")
+            .bind("B2")
+            .bind("inferred")
+            .bind("2026-03-02T10:00:00.000Z")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA recursive_triggers = OFF")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        assert_exact(&pool, "recursive replace").await;
+    }
+
+    #[tokio::test]
+    async fn the_seed_answers_like_the_full_computation_with_writes_between_batches() {
+        let pool = crate::testdb::fresh_pool().await;
+        for (key, confidence, at) in [
+            ("a", "exact", "2026-03-01T09:00:00.000Z"),
+            ("b", "inferred", "2026-03-02T09:59:59.999Z"),
+            ("c", "inferred", "2026-03-02T10:00:00.000Z"),
+            ("d", "exact", "2026-03-03T00:00:00.000Z"),
+        ] {
+            run(&pool, INSERT, &[key, "A1", confidence, at]).await;
+        }
+        run(&pool, MARK, &["c", "not_rework"]).await;
+        // As if these rows were older than the triggers.
+        run(&pool, "DELETE FROM devtime_rule_case_days", &[]).await;
+        let unseeded = rule_case_counts(&pool, None).await.unwrap();
+        assert_eq!(unseeded[0].total, 4);
+
+        assert_eq!(seed_rule_case_days(&pool).await.unwrap(), 1);
+        // One day done, two to go: a write on each side of the cursor.
+        run(
+            &pool,
+            INSERT,
+            &["e", "B2", "inferred", "2026-03-01T12:00:00.000Z"],
+        )
+        .await;
+        run(
+            &pool,
+            INSERT,
+            &["f", "B2", "exact", "2026-03-03T12:00:00.000Z"],
+        )
+        .await;
+        run(
+            &pool,
+            "DELETE FROM devtime_findings WHERE finding_key = ?1",
+            &["d"],
+        )
+        .await;
+        assert_eq!(
+            rule_case_counts(&pool, None).await.unwrap(),
+            full(&pool, None).await
+        );
+        seed_all(&pool).await;
+
+        assert_eq!(seed_rule_case_days(&pool).await.unwrap(), 0);
+        let marker = sqlx::query(RULE_CASES_SEEDED)
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+        assert!(marker.is_some());
+        assert_exact(&pool, "seed").await;
+    }
+
+    #[tokio::test]
+    async fn no_counted_statement_scans_a_history_table() {
+        let pool = crate::testdb::fresh_pool().await;
+        for sql in [
+            RULE_CASES_SEEDED,
+            RULE_CASES_COUNTED,
+            RULE_CASES_NEXT_DAY,
+            RULE_CASES_CLEAR_DAYS,
+            RULE_CASES_FILL_DAY,
+        ] {
+            let explain = sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}"));
+            let plan: Vec<String> = sqlx::query(explain)
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.get("detail"))
+                .collect();
+            for line in &plan {
+                for table in [
+                    "f",
+                    "b",
+                    "devtime_findings",
+                    "devtime_feedback",
+                    "devtime_rule_case_days",
+                ] {
+                    assert!(
+                        !format!("{line} ").starts_with(&format!("SCAN {table} ")),
+                        "{sql}\n{plan:#?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The virtual machine instructions one statement takes, its changes rolled back.
+    async fn vm_steps(pool: &SqlitePool, sql: &'static str, binds: &[&str]) -> u64 {
+        let mut conn = pool.acquire().await.unwrap();
+        let steps = Arc::new(AtomicU64::new(0));
+        let counter = steps.clone();
+        conn.lock_handle()
+            .await
+            .unwrap()
+            .set_progress_handler(1, move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                true
+            });
+        let mut tx = conn.begin().await.unwrap();
+        let mut query = sqlx::query(sql);
+        for bind in binds {
+            query = query.bind(bind.to_string());
+        }
+        query.fetch_all(&mut *tx).await.unwrap();
+        tx.rollback().await.unwrap();
+        conn.lock_handle()
+            .await
+            .unwrap()
+            .set_progress_handler(0, || true);
+        steps.load(Ordering::Relaxed)
+    }
+
+    /// `rows` marked findings spread over ten days of history, keys starting at `from`.
+    async fn history(pool: &SqlitePool, from: i64, rows: i64) {
+        for sql in [
+            "WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+             INSERT INTO devtime_findings (finding_key, project_id, session_id, scope, rule_id,
+                rule_version, level, waste, lever, confidence, lane, started_at, ended_at,
+                cost_ms, rules_version, parser_version)
+             SELECT 'h' || i, 'p1', 's1', 'session', 'A1', 1, 'l', 'w', 'v', 'inferred', 'main',
+                printf('2026-01-%02dT00:00:00.000Z', 1 + i % 10), '', 0, 'r', 1 FROM n",
+            "WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+             INSERT INTO devtime_feedback (finding_key, rule_id, verdict, marked_at)
+             SELECT 'h' || i, 'A1', 'rework', '' FROM n",
+        ] {
+            sqlx::query(sql)
+                .bind(from)
+                .bind(from + rows - 1)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn step_counts_stay_flat_as_history_grows() {
+        let pool = crate::testdb::fresh_pool().await;
+        let boundary = "2026-03-02T10:00:00.000Z";
+        history(&pool, 0, 100).await;
+        run(&pool, INSERT, &["x", "A1", "exact", boundary]).await;
+        run(
+            &pool,
+            INSERT,
+            &["y", "A1", "exact", "2026-03-03T10:00:00.000Z"],
+        )
+        .await;
+        seed_all(&pool).await;
+
+        let statements: [(&'static str, Vec<&str>); 6] = [
+            (RULE_CASES_SEEDED, vec![]),
+            (RULE_CASES_COUNTED, vec![""]),
+            (RULE_CASES_COUNTED, vec![boundary]),
+            (RULE_CASES_NEXT_DAY, vec!["2026-03-02"]),
+            (RULE_CASES_CLEAR_DAYS, vec!["2026-03-02", "2026-03-03"]),
+            (RULE_CASES_FILL_DAY, vec!["2026-03-04"]),
+        ];
+        let mut before = Vec::new();
+        for (sql, binds) in &statements {
+            before.push(vm_steps(&pool, sql, binds).await);
+        }
+        let full_before = vm_steps(&pool, RULE_CASES_FULL, &[""]).await;
+
+        history(&pool, 100, 9_900).await;
+
+        for ((sql, binds), before) in statements.iter().zip(before) {
+            let after = vm_steps(&pool, sql, binds).await;
+            assert!(before > 0, "{sql}");
+            assert!(
+                after <= before + before / 10 + 16,
+                "{before} -> {after}: {sql}"
+            );
+        }
+        // The measure does see growth: the whole-history computation pays for every row.
+        assert!(vm_steps(&pool, RULE_CASES_FULL, &[""]).await > full_before * 10);
+        assert_exact(&pool, "grown").await;
+    }
 }

@@ -567,6 +567,10 @@ pub(super) fn transcript_retention_days() -> i64 {
 /// How many `run_events` rows one DELETE of the transcript prune removes.
 pub(super) const PRUNE_BATCH: u64 = 500;
 
+/// How many runs one write of the prune empties or marks. Fewer than [`PRUNE_BATCH`]: a run's
+/// transcript columns can hold megabytes, and freeing them happens under the write lock.
+const PRUNE_RUN_CHUNK: u64 = 50;
+
 /// What one retention pass removed.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct PrunedTranscripts {
@@ -590,8 +594,9 @@ pub async fn prune_transcripts(
         .map(|(pruned, _)| pruned)
 }
 
-/// [`prune_transcripts`] with the batch size explicit; also answers how many write statements ran
-/// (events and runs together), which is what lets a test prove the work was split.
+/// [`prune_transcripts`] with the batch size explicit; also answers how many write statements
+/// removed or emptied something (events and runs together), which is what lets a test prove the
+/// work was split.
 pub(super) async fn prune_transcripts_in_batches(
     pool: &sqlx::SqlitePool,
     retain_days: i64,
@@ -652,6 +657,11 @@ pub async fn prune_bulk_transcripts(
 }
 
 /// The shared body. `modes` empty means every mode; otherwise only runs of those modes.
+///
+/// The candidates are read outside any write and every write names its rows by primary key, on the
+/// single writer, a chunk at a time. A pruned run is stamped `transcript_pruned_at` and leaves the
+/// index the candidates come from, so a pass with nothing to do takes no write lock; the triggers
+/// of the `runs_transcript_pruned` migration clear the stamp if the run gains transcript again.
 pub(super) async fn prune_scope_in_batches(
     pool: &sqlx::SqlitePool,
     retain_days: i64,
@@ -674,8 +684,8 @@ pub(super) async fn prune_scope_in_batches(
     let placeholders = vec!["?"; TERMINAL_RUN_STATUSES.len()].join(", ");
     // `COALESCE(completed_at, created_at)` because a terminal row with no completion stamp is a row
     // some older path left half-written; ageing it from when it was created is what keeps it from
-    // being immortal. Written as `OR (... IS NULL AND ...)` rather than a COALESCE so the
-    // `runs_by_completed` / `runs_by_created` indexes can serve it; it binds the cutoff twice.
+    // being immortal. Written as `OR (... IS NULL AND ...)` rather than a COALESCE, and split into
+    // two arms in the candidate read, so `runs_transcript_unpruned` serves each as a range.
     // A mode filter, when asked for, goes last so its binds follow the two cutoffs.
     let mode_filter = |alias: &str| {
         if modes.is_empty() {
@@ -700,68 +710,140 @@ pub(super) async fn prune_scope_in_batches(
         )
     };
 
-    // `AssertSqlSafe` because sqlx otherwise takes only `&'static str`; only a row of `?` is
-    // interpolated. Events go first, so a crash in the gap leaves work to redo rather than a run
-    // claiming events it does not have. In batches so the write lock is not held for a backlog.
-    let batch_sql = format!(
-        "DELETE FROM run_events
-          WHERE id IN (SELECT e.id FROM run_events e JOIN runs r ON r.id = e.run_id
-                        WHERE {} LIMIT {batch})",
-        past_the_window("r.")
+    // `AssertSqlSafe` because sqlx otherwise takes only `&'static str`; only rows of `?` are
+    // interpolated.
+    let arm = |range: &str| {
+        format!(
+            "SELECT id FROM runs INDEXED BY runs_transcript_unpruned
+              WHERE transcript_pruned_at IS NULL AND {range} AND status IN ({placeholders}){}",
+            mode_filter("")
+        )
+    };
+    let candidate_sql = format!(
+        "{} UNION ALL {}",
+        arm("completed_at < ?"),
+        arm("completed_at IS NULL AND created_at < ?")
     );
-    let mut events = 0;
-    loop {
-        let mut delete = sqlx::query(sqlx::AssertSqlSafe(batch_sql.clone()));
+    let mut read = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(candidate_sql));
+    for _arm in 0..2 {
+        read = read.bind(&cutoff);
         for status in TERMINAL_RUN_STATUSES {
-            delete = delete.bind(status);
+            read = read.bind(status);
         }
-        delete = delete.bind(&cutoff).bind(&cutoff);
         for mode in modes {
-            delete = delete.bind(*mode);
+            read = read.bind(*mode);
         }
-        let removed = delete.execute(pool).await?.rows_affected();
-        events += removed;
-        statements += 1;
-        if removed < batch {
-            break;
-        }
-        tokio::task::yield_now().await;
     }
-    let past_the_window = past_the_window("");
+    let candidates = read.fetch_all(pool).await?;
 
-    // The `IS NOT NULL` guard is what makes the count mean something: without it every sweep
-    // rewrites every old row for ever and reports them all as freshly pruned. Assistant turns are
-    // exempt from this half: their `stdout` is the reply the chat history is rebuilt from.
-    // Batched like the events above; the guard shrinks the selection each pass, so the loop ends.
-    let update_sql = format!(
-        "UPDATE runs SET stdout = NULL, stderr = NULL, stdout_ref = NULL, stderr_ref = NULL, gate_output = NULL
-          WHERE id IN (SELECT id FROM runs
-                        WHERE {past_the_window}
-                          AND (mode IS NULL OR mode <> 'assistant')
-                          AND (stdout IS NOT NULL OR stderr IS NOT NULL OR gate_output IS NOT NULL
-                               OR stdout_ref IS NOT NULL OR stderr_ref IS NOT NULL)
-                        LIMIT {batch})"
-    );
-    let mut runs = 0;
-    loop {
-        let mut update = sqlx::query(sqlx::AssertSqlSafe(update_sql.clone()));
-        for status in TERMINAL_RUN_STATUSES {
-            update = update.bind(status);
+    let writer = crate::storage::write_db(pool);
+    let stamp = now.to_rfc3339();
+    let (mut events, mut runs) = (0, 0);
+    // Events go first, so a crash in the gap leaves work to redo rather than a run claiming events
+    // it does not have. Each write checks the window again: the run may have moved since the read.
+    for chunk in candidates.chunks(batch.min(PRUNE_RUN_CHUNK) as usize) {
+        let ids = vec!["?"; chunk.len()].join(", ");
+        let event_sql = format!("SELECT id FROM run_events WHERE run_id IN ({ids}) LIMIT {batch}");
+        loop {
+            let mut read = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(event_sql.clone()));
+            for id in chunk {
+                read = read.bind(id);
+            }
+            let found = read.fetch_all(pool).await?;
+            if found.is_empty() {
+                break;
+            }
+            let delete_sql = format!(
+                "DELETE FROM run_events
+                  WHERE id IN ({}) AND EXISTS (SELECT 1 FROM runs r
+                        WHERE r.id = run_events.run_id AND {})",
+                vec!["?"; found.len()].join(", "),
+                past_the_window("r.")
+            );
+            let removed = crate::storage::retry_write(|| {
+                prune_write(writer.pool(), &delete_sql, None, &found, &cutoff, modes)
+            })
+            .await?;
+            events += removed;
+            statements += u64::from(removed > 0);
+            tokio::task::yield_now().await;
+            // Nothing removed means the runs left the window; reading again would not end.
+            if removed == 0 || (found.len() as u64) < batch {
+                break;
+            }
         }
-        update = update.bind(&cutoff).bind(&cutoff);
-        for mode in modes {
-            update = update.bind(*mode);
-        }
-        let cleared = update.execute(pool).await?.rows_affected();
+
+        // The `IS NOT NULL` guard is what makes the count mean something: a run with nothing to
+        // empty is not reported as pruned. Assistant turns are exempt from this half: their
+        // `stdout` is the reply the chat history is rebuilt from.
+        let clear_sql = format!(
+            "UPDATE runs SET stdout = NULL, stderr = NULL, stdout_ref = NULL, stderr_ref = NULL, gate_output = NULL
+              WHERE id IN ({ids}) AND {}
+                AND (mode IS NULL OR mode <> 'assistant')
+                AND (stdout IS NOT NULL OR stderr IS NOT NULL OR gate_output IS NOT NULL
+                     OR stdout_ref IS NOT NULL OR stderr_ref IS NOT NULL)",
+            past_the_window("")
+        );
+        let cleared = crate::storage::retry_write(|| {
+            prune_write(writer.pool(), &clear_sql, None, chunk, &cutoff, modes)
+        })
+        .await?;
         runs += cleared;
-        statements += 1;
-        if cleared < batch {
-            break;
-        }
+        statements += u64::from(cleared > 0);
+
+        // Only a run with nothing left is marked: what arrived since the statements above waits for
+        // the next pass.
+        let mark_sql = format!(
+            "UPDATE runs SET transcript_pruned_at = ?
+              WHERE id IN ({ids}) AND {}
+                AND NOT EXISTS (SELECT 1 FROM run_events e WHERE e.run_id = runs.id)
+                AND (mode IS 'assistant'
+                     OR (stdout IS NULL AND stderr IS NULL AND gate_output IS NULL
+                         AND stdout_ref IS NULL AND stderr_ref IS NULL))",
+            past_the_window("")
+        );
+        crate::storage::retry_write(|| {
+            prune_write(
+                writer.pool(),
+                &mark_sql,
+                Some(&stamp),
+                chunk,
+                &cutoff,
+                modes,
+            )
+        })
+        .await?;
         tokio::task::yield_now().await;
     }
 
     Ok((PrunedTranscripts { runs, events }, statements))
+}
+
+/// One write of the prune. Binds, in order: `stamp` if any, the row ids, then what the window
+/// predicate takes (the terminal statuses, the cutoff twice, the modes).
+async fn prune_write(
+    writer: &sqlx::SqlitePool,
+    sql: &str,
+    stamp: Option<&str>,
+    ids: &[i64],
+    cutoff: &str,
+    modes: &[&str],
+) -> sqlx::Result<u64> {
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()));
+    if let Some(stamp) = stamp {
+        query = query.bind(stamp);
+    }
+    for id in ids {
+        query = query.bind(id);
+    }
+    for status in TERMINAL_RUN_STATUSES {
+        query = query.bind(status);
+    }
+    query = query.bind(cutoff).bind(cutoff);
+    for mode in modes {
+        query = query.bind(*mode);
+    }
+    Ok(query.execute(writer).await?.rows_affected())
 }
 
 /// How often retention runs while the daemon is up. Hourly rather than tied to a read, for the
@@ -1373,13 +1455,13 @@ mod prune_batch_tests {
         let running = insert_run(&pool, "running", "2020-01-01T00:00:00+00:00", None).await;
         let assistant = insert_run(&pool, "completed", old_at, Some("assistant")).await;
 
-        // Batch of 3: 9 old event rows -> 3 full DELETEs + 1 empty; 8 runs -> 3 + 3 + 2 = 3 UPDATEs.
+        // Batch of 3: 9 old runs in 3 chunks, each one DELETE of 3 events and one UPDATE.
         let (pruned, statements) = prune_transcripts_in_batches(&pool, 30, now, 3)
             .await
             .unwrap();
 
         assert_eq!(pruned, PrunedTranscripts { runs: 8, events: 9 });
-        assert_eq!(statements, 7, "the work must have run as several batches");
+        assert_eq!(statements, 6, "the work must have run as several batches");
         for id in old {
             assert_eq!(state_of(&pool, id).await, (None, 0));
         }

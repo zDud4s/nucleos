@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use sqlx::sqlite::{SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::SqlitePool;
 
 /// A write transaction (or an autocommit write through a measured helper) that takes longer than
 /// this is logged at WARN with its caller.
@@ -488,8 +488,8 @@ const STALL_COOLDOWN: Duration = Duration::from_secs(300);
 ///
 /// An autocommit write (`.execute(pool)`) acquires inside its own future, so the caller cannot see
 /// when the connection arrived. sqlx runs a pool's `before_acquire` / `after_connect` hooks on the
-/// acquiring task, so [`observe_acquires`] notes the moment in a task-local that [`measured_write`]
-/// sets around the future. Outside it the hooks do nothing.
+/// acquiring task, so [`mark_acquired`] notes the moment in a task-local that [`measured_write`]
+/// sets around the future. Outside it that call does nothing.
 #[derive(Debug, Default)]
 struct AcquireProbe {
     /// When the first connection was handed out.
@@ -502,29 +502,14 @@ tokio::task_local! {
     static PROBE: Arc<AcquireProbe>;
 }
 
-fn mark_acquired() {
+/// Lets [`measured_write`] see when a pool hands out a connection. Called by the hooks of
+/// [`crate::storage::interruptible`]: `after_connect` covers a connection opened for the caller,
+/// `before_acquire` an idle one.
+pub(crate) fn mark_acquired() {
     // An error means nobody is probing this task.
     let _ = PROBE.try_with(|probe| {
         probe.acquired.get_or_init(Instant::now);
     });
-}
-
-/// Adds the hooks that let [`measured_write`] see when this pool hands out a connection.
-/// `after_connect` covers a connection opened for the caller, `before_acquire` an idle one.
-pub(super) fn observe_acquires(options: SqlitePoolOptions) -> SqlitePoolOptions {
-    options
-        .after_connect(|_connection, _meta| {
-            Box::pin(async {
-                mark_acquired();
-                Ok(())
-            })
-        })
-        .before_acquire(|_connection, _meta| {
-            Box::pin(async {
-                mark_acquired();
-                Ok(true)
-            })
-        })
 }
 
 /// Where the time of one measured write went.
@@ -930,7 +915,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_observed_pool_reports_both_a_new_and_an_idle_connection() {
-        let pool = observe_acquires(SqlitePoolOptions::new().max_connections(1))
+        let options = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1);
+        let pool = crate::storage::interruptible(options)
             .connect_lazy("sqlite::memory:")
             .unwrap();
         for _ in 0..2 {

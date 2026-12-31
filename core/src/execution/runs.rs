@@ -708,6 +708,122 @@ pub mod tests {
         );
     }
 
+    /// Opens the split layout on its own file, so a test can hold or starve the write lock.
+    async fn split_retention_pool() -> (tempfile::TempDir, std::path::PathBuf, sqlx::SqlitePool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("retention.db");
+        let pool = crate::storage::open_split_for_test(&path, std::time::Duration::from_secs(60))
+            .await
+            .unwrap();
+        (dir, path, pool)
+    }
+
+    /// Already pruned history, a run inside the window and one still going: a pass over them must
+    /// not write, or an idle daemon takes the write lock every hour to remove nothing.
+    #[tokio::test]
+    async fn an_empty_retention_pass_takes_no_write_lock() {
+        let (_dir, path, pool) = split_retention_pool().await;
+        let now = chrono::DateTime::parse_from_rfc3339("2026-08-08T12:00:00+00:00")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        run_with_a_transcript(&pool, "completed", "2026-01-01T00:00:00+00:00").await;
+        prune_transcripts(&pool, 30, now).await.unwrap();
+        run_with_a_transcript(&pool, "completed", "2026-08-07T00:00:00+00:00").await;
+        run_with_a_transcript(&pool, "running", "2020-01-01T00:00:00+00:00").await;
+
+        let other = crate::storage::open_background(&path).await.unwrap();
+        let lock = other.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query("PRAGMA busy_timeout = 0")
+            .execute(crate::storage::write_db(&pool).pool())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            prune_transcripts(&pool, 30, now).await.unwrap(),
+            PrunedTranscripts::default()
+        );
+
+        lock.rollback().await.unwrap();
+        other.close().await;
+        crate::storage::close_pools(&pool).await;
+    }
+
+    /// With no `busy_timeout` at all, a write queued on the single writer while a backlog is
+    /// pruned still lands: retention takes the lock nowhere else.
+    #[tokio::test]
+    async fn a_concurrent_write_succeeds_during_retention() {
+        let (_dir, _path, pool) = split_retention_pool().await;
+        let now = chrono::DateTime::parse_from_rfc3339("2026-08-08T12:00:00+00:00")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        for _ in 0..120 {
+            run_with_a_transcript(&pool, "completed", "2026-01-01T00:00:00+00:00").await;
+        }
+        let live = run_with_a_transcript(&pool, "running", "2026-08-07T00:00:00+00:00").await;
+        let writer = crate::storage::write_db(&pool);
+        sqlx::query("PRAGMA busy_timeout = 0")
+            .execute(writer.pool())
+            .await
+            .unwrap();
+
+        let (pruned, ()) = tokio::join!(prune_transcripts(&pool, 30, now), async {
+            for turn in 0..40 {
+                sqlx::query("UPDATE runs SET num_turns = ? WHERE id = ?")
+                    .bind(turn)
+                    .bind(live)
+                    .execute(writer.pool())
+                    .await
+                    .unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+
+        assert_eq!(
+            pruned.unwrap(),
+            PrunedTranscripts {
+                runs: 120,
+                events: 120
+            }
+        );
+        crate::storage::close_pools(&pool).await;
+    }
+
+    /// The mark left on a pruned run must not make it immortal: transcript that arrives afterwards
+    /// is pruned by the next pass.
+    #[tokio::test]
+    async fn a_pruned_run_that_gains_transcript_is_pruned_again() {
+        let pool = retention_pool().await;
+        let now = chrono::DateTime::parse_from_rfc3339("2026-08-08T12:00:00+00:00")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let id = run_with_a_transcript(&pool, "completed", "2026-01-01T00:00:00+00:00").await;
+        prune_transcripts(&pool, 30, now).await.unwrap();
+
+        sqlx::query(
+            "INSERT INTO run_events (run_id, seq, kind, payload, created_at)
+             VALUES (?, 1, 'assistant', 'late', '2026-01-02T00:00:00+00:00')",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            prune_transcripts(&pool, 30, now).await.unwrap(),
+            PrunedTranscripts { runs: 0, events: 1 }
+        );
+
+        sqlx::query("UPDATE runs SET gate_output = 'late verdict' WHERE id = ?")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            prune_transcripts(&pool, 30, now).await.unwrap(),
+            PrunedTranscripts { runs: 1, events: 0 }
+        );
+        assert_eq!(transcript_of(&pool, id).await, (None, 0));
+    }
+
     #[tokio::test]
     async fn the_hourly_loop_runs_the_net() {
         let state = test_state().await;

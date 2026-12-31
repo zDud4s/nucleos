@@ -139,8 +139,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(accounts::routes())
         .merge(admin::routes())
         .merge(agents::routes())
-        .merge(analytics::routes())
-        .merge(analytics_pipeline::routes())
+        .merge(dashboard_routes(&state))
         .merge(brains::routes())
         .merge(crate::channels::routes())
         .merge(chat_edit::routes())
@@ -148,7 +147,6 @@ pub fn build_router(state: AppState) -> Router {
         .merge(chat_turns::routes())
         .merge(chats::routes())
         .merge(commands::routes())
-        .merge(context_fit::routes())
         .merge(decision_events::routes())
         .merge(tree_diff::routes())
         .merge(email::routes())
@@ -187,7 +185,6 @@ pub fn build_router(state: AppState) -> Router {
         .merge(team::routes())
         .merge(themes::routes())
         .merge(brain_folders::routes())
-        .merge(tree_overview::routes())
         .merge(archive::routes())
         .merge(crate::tree_job::http::routes())
         .merge(crate::tree_job::open::routes())
@@ -210,12 +207,52 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             require_token,
         ))
+        // Outermost, so the token check's own queries carry the label too.
+        .route_layer(axum::middleware::from_fn(label_pool_holds))
         .with_state(state);
 
     Router::new()
         .route("/health", get(health))
         .merge(protected)
         .layer(cors)
+}
+
+/// The dashboard and analytics routes. The pool of their state is the small read pool
+/// (`storage::read_db`), so a slow page waits behind other pages and never in front of a hook or a
+/// tree launch. Their few POSTs share the state; `storage::write_db` still finds the write side.
+fn dashboard_routes(state: &AppState) -> Router<AppState> {
+    let mut reads = state.clone();
+    reads.pool = crate::storage::read_db(&state.pool);
+    Router::new()
+        .merge(analytics::routes())
+        .merge(analytics_pipeline::routes())
+        .merge(context_fit::routes())
+        .merge(tree_overview::routes())
+        .route_layer(axum::middleware::from_fn(stop_abandoned_reads))
+        .with_state(reads)
+}
+
+/// A GET whose client went away stops its queries instead of finishing them for nobody.
+async fn stop_abandoned_reads(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if request.method() == axum::http::Method::GET {
+        crate::storage::interrupt_on_drop(next.run(request)).await
+    } else {
+        next.run(request).await
+    }
+}
+
+/// Names the route in the log line of a pool slot held long: the method and the route template,
+/// never the requested path or its parameters.
+async fn label_pool_holds(
+    matched: axum::extract::MatchedPath,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let site = format!("{} {}", request.method(), matched.as_str());
+    crate::storage::holding(site, next.run(request)).await
 }
 
 /// The response header that names the daemon's version. Lowercase because `HeaderName::from_static`

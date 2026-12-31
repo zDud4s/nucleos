@@ -254,9 +254,11 @@ async fn daemon_main() -> std::process::ExitCode {
     // Data backfills run here, in bounded batches after startup, never in a migration (migrations
     // carry DDL only). Register each with `backfill::register(name, batch_fn)` above this line.
     nucleos_core::fts_kinds::register();
+    nucleos_core::wip::register_backfill();
     nucleos_core::governance::shadow::register_backfills();
     nucleos_core::brain_folders::register_backfill();
     nucleos_core::tree_job::decisions_backfill::register_backfill();
+    nucleos_app::devtime::store::register_rule_case_backfill();
     nucleos_core::task_claims::tree_binding::register_backfill();
     tokio::spawn(nucleos_core::backfill::run_registered(pool.clone()));
 

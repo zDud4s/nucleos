@@ -5,6 +5,9 @@ use std::path::Path;
 
 pub mod load;
 
+use crate::interrupt::interruptible_logged;
+pub use crate::interrupt::{holding, interrupt_on_drop, interruptible};
+
 /// The daemon's schema, embedded once. Every caller — `open` below, `testdb` and the tests that
 /// migrate a pool of their own — goes through this one static instead of expanding
 /// `sqlx::migrate!()` where it stands: each expansion embeds every migration again, and a bare
@@ -90,12 +93,16 @@ const TEMP_STORE: &str = "MEMORY";
 /// daemon runs.
 pub const WAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 
-/// How many connections the shared pool (the one `open` returns) may hold. In WAL mode readers run
-/// concurrently with each other and with the single writer, and measured bursts of hooks, handlers
-/// and background tasks exceed five at once. Twelve connections times the 16 MiB `CACHE_SIZE_KIB`
-/// page cache is 192 MiB in the worst case (208 MiB with the [`open_background`] connection); the
-/// mmap region is shared and costs no extra RAM.
+/// How many connections the shared pool (the one `open` returns) and the read pool ([`read_db`])
+/// may hold between them. In WAL mode readers run concurrently with each other and with the single
+/// writer, and measured bursts of hooks, handlers and background tasks exceed five at once. Twelve
+/// connections times the 16 MiB `CACHE_SIZE_KIB` page cache is 192 MiB in the worst case (208 MiB
+/// with the [`open_background`] connection); the mmap region is shared and costs no extra RAM.
 pub const POOL_MAX_CONNECTIONS: u32 = 12;
+
+/// Connections of the read pool of the dashboard and analytics routes, taken out of
+/// [`POOL_MAX_CONNECTIONS`]: slow page reads starve each other, never the hooks or a tree launch.
+pub const READ_POOL_CONNECTIONS: u32 = 4;
 
 /// How long a caller of the shared pool waits for a free connection before getting
 /// `sqlx::Error::PoolTimedOut`. Kept below the hook budget (`HOOK_BUDGET` 15 s minus
@@ -170,6 +177,8 @@ struct OpenSpec {
     write_acquire_timeout: std::time::Duration,
     keep_warm: bool,
     layout: PoolLayout,
+    /// Whether [`READ_POOL_CONNECTIONS`] go to a read pool of their own.
+    read_pool: bool,
 }
 
 /// The connect options every pool on the daemon's database shares; only the busy_timeout differs.
@@ -193,7 +202,8 @@ fn connect_options(db_path: &Path, busy_timeout: std::time::Duration) -> SqliteC
         .pragma("temp_store", TEMP_STORE)
 }
 
-/// Opens the daemon's database and runs the migrations. Returns the shared pool; unless the
+/// Opens the daemon's database and runs the migrations. Returns the shared pool, and opens beside
+/// it the read pool [`read_db`] finds (the two share [`POOL_MAX_CONNECTIONS`]); unless the
 /// rollback switch [`SHARED_WRITES_ENV`] is set, a dedicated single write connection is opened too
 /// and registered for the database file, where [`begin_write`], [`write_db`] and [`truncate_wal`]
 /// find it from the shared pool.
@@ -215,6 +225,7 @@ pub async fn open_with_layout(
             write_acquire_timeout: crate::write_latency::global().config().max_wait,
             keep_warm: true,
             layout,
+            read_pool: true,
         },
     )
     .await
@@ -302,14 +313,45 @@ async fn open_spec(db_path: &Path, spec: OpenSpec) -> Result<SqlitePool, sqlx::E
         }
         PoolLayout::Shared => None,
     };
-    let pool = retry_on_busy(|| {
-        load::observe_acquires(SqlitePoolOptions::new())
-            .max_connections(POOL_MAX_CONNECTIONS)
-            .min_connections(if spec.keep_warm {
-                POOL_MAX_CONNECTIONS
-            } else {
-                0
-            })
+    let shared_connections = if spec.read_pool {
+        POOL_MAX_CONNECTIONS - READ_POOL_CONNECTIONS
+    } else {
+        POOL_MAX_CONNECTIONS
+    };
+    let pool = open_reading_pool(db_path, &spec, "shared", shared_connections).await?;
+    if write.is_none() {
+        crate::storage::MIGRATOR.run(&pool).await?;
+    }
+    if spec.keep_warm {
+        prewarm(&pool, shared_connections).await;
+    }
+    if spec.read_pool {
+        let read = open_reading_pool(db_path, &spec, "read", READ_POOL_CONNECTIONS).await?;
+        if spec.keep_warm {
+            prewarm(&read, READ_POOL_CONNECTIONS).await;
+        }
+        READ_POOLS.register(&pool, read);
+    }
+    if let Some(write) = write {
+        if spec.keep_warm {
+            prewarm(&write, 1).await;
+        }
+        WRITE_POOLS.register(&pool, write);
+    }
+    Ok(pool)
+}
+
+/// The shared pool or the read pool: the same setup, `connections` of them.
+async fn open_reading_pool(
+    db_path: &Path,
+    spec: &OpenSpec,
+    label: &'static str,
+    connections: u32,
+) -> Result<SqlitePool, sqlx::Error> {
+    retry_on_busy(|| {
+        interruptible_logged(SqlitePoolOptions::new(), label)
+            .max_connections(connections)
+            .min_connections(if spec.keep_warm { connections } else { 0 })
             .acquire_timeout(spec.acquire_timeout)
             // Connections are kept for the daemon's life. sqlx's defaults retire an idle one after
             // ten minutes and any one after thirty; the replacement pays `PRAGMA journal_mode =
@@ -318,20 +360,7 @@ async fn open_spec(db_path: &Path, spec: OpenSpec) -> Result<SqlitePool, sqlx::E
             .max_lifetime(None)
             .connect_with(connect_options(db_path, BUSY_TIMEOUT))
     })
-    .await?;
-    if write.is_none() {
-        crate::storage::MIGRATOR.run(&pool).await?;
-    }
-    if spec.keep_warm {
-        prewarm(&pool, POOL_MAX_CONNECTIONS).await;
-    }
-    if let Some(write) = write {
-        if spec.keep_warm {
-            prewarm(&write, 1).await;
-        }
-        register_write_pool(&pool, write);
-    }
-    Ok(pool)
+    .await
 }
 
 /// The dedicated write pool: ONE connection, so the writers of this process queue FIFO on sqlx's
@@ -339,7 +368,7 @@ async fn open_spec(db_path: &Path, spec: OpenSpec) -> Result<SqlitePool, sqlx::E
 /// [`WRITE_ACQUIRE_TIMEOUT`] as the wait bound.
 async fn open_write_pool(db_path: &Path, spec: &OpenSpec) -> Result<SqlitePool, sqlx::Error> {
     retry_on_busy(|| {
-        load::observe_acquires(SqlitePoolOptions::new())
+        interruptible_logged(SqlitePoolOptions::new(), WRITE_POOL_LABEL)
             .max_connections(1)
             .min_connections(u32::from(spec.keep_warm))
             .acquire_timeout(spec.write_acquire_timeout)
@@ -350,55 +379,84 @@ async fn open_write_pool(db_path: &Path, spec: &OpenSpec) -> Result<SqlitePool, 
     .await
 }
 
-type WriteRegistry = std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, SqlitePool>>;
-
-/// The dedicated write pools of this process, one per database file. Keyed by file name like the
+/// The pools that stand beside a shared pool, one per database file. Keyed by file name like the
 /// write gate, so a caller that holds only the shared pool (or a clone, or a single-connection
-/// pool on the same file) finds the write side without a new argument.
-fn write_registry() -> &'static WriteRegistry {
-    static REGISTRY: std::sync::OnceLock<WriteRegistry> = std::sync::OnceLock::new();
-    REGISTRY.get_or_init(Default::default)
-}
+/// pool on the same file) finds them without a new argument.
+struct Companions(std::sync::OnceLock<CompanionMap>);
 
-fn lock_registry()
--> std::sync::MutexGuard<'static, std::collections::HashMap<std::path::PathBuf, SqlitePool>> {
-    write_registry()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+type CompanionMap = std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, SqlitePool>>;
 
-/// Registers `write` for the file of `shared`, and closes it when `shared` is closed.
-fn register_write_pool(shared: &SqlitePool, write: SqlitePool) {
-    let key = write.connect_options().get_filename().to_path_buf();
-    lock_registry().insert(key.clone(), write.clone());
-    let closing = shared.close_event();
-    tokio::spawn(async move {
-        closing.await;
-        {
-            // Only this pool's own entry: a reopen of the same file registered a newer one.
-            let mut registry = lock_registry();
-            let still_ours = registry.get(&key).is_some_and(|current| {
-                std::sync::Arc::ptr_eq(&current.connect_options(), &write.connect_options())
-            });
-            if still_ours {
-                registry.remove(&key);
+/// The dedicated write pools of this process.
+static WRITE_POOLS: Companions = Companions(std::sync::OnceLock::new());
+
+/// The read pools of this process.
+static READ_POOLS: Companions = Companions(std::sync::OnceLock::new());
+
+impl Companions {
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<std::path::PathBuf, SqlitePool>> {
+        self.0
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Registers `companion` for the file of `shared`, and closes it when `shared` is closed.
+    fn register(&'static self, shared: &SqlitePool, companion: SqlitePool) {
+        let key = companion.connect_options().get_filename().to_path_buf();
+        self.lock().insert(key.clone(), companion.clone());
+        let closing = shared.close_event();
+        tokio::spawn(async move {
+            closing.await;
+            {
+                // Only this pool's own entry: a reopen of the same file registered a newer one.
+                let mut registry = self.lock();
+                let still_ours = registry.get(&key).is_some_and(|current| {
+                    std::sync::Arc::ptr_eq(&current.connect_options(), &companion.connect_options())
+                });
+                if still_ours {
+                    registry.remove(&key);
+                }
             }
+            companion.close().await;
+        });
+    }
+
+    /// The open companion of `pool`'s database. `None` when `pool` is closed.
+    fn find(&self, pool: &SqlitePool) -> Option<SqlitePool> {
+        if pool.is_closed() {
+            return None;
         }
-        write.close().await;
-    });
+        let key = pool.connect_options().get_filename().to_path_buf();
+        let companion = self.lock().get(&key)?.clone();
+        (!companion.is_closed()).then_some(companion)
+    }
+
+    /// Takes the companion of `shared`'s database out of the registry and closes it.
+    async fn close(&self, shared: &SqlitePool) {
+        if let Some(companion) = self.find(shared) {
+            let key = companion.connect_options().get_filename().to_path_buf();
+            self.lock().remove(&key);
+            companion.close().await;
+        }
+    }
+}
+
+/// The pool dashboard and analytics reads run on: the read pool of `shared`'s database, or `shared`
+/// itself when there is none (every `open_for_test` pool).
+pub fn read_db(shared: &SqlitePool) -> SqlitePool {
+    // A single-connection pool of its own on the same file keeps its own connection.
+    if shared.options().get_max_connections() == 1 {
+        return shared.clone();
+    }
+    READ_POOLS.find(shared).unwrap_or_else(|| shared.clone())
 }
 
 /// The dedicated write pool on the same database file as `pool`, if one is open and `pool` is not
 /// closed. `None` in the shared layout (and for every `open_for_test` pool).
 fn dedicated_write_pool(pool: &SqlitePool) -> Option<SqlitePool> {
-    if pool.is_closed() {
-        return None;
-    }
-    let key = pool.connect_options().get_filename().to_path_buf();
-    let write = lock_registry().get(&key)?.clone();
-    if write.is_closed() {
-        return None;
-    }
+    let write = WRITE_POOLS.find(pool)?;
     // A single-connection pool of its own on the same file (devtime ingest, maintenance) keeps its
     // own connection: routing its writers into the shared queue would defeat its isolation. The
     // write pool itself is the one single-connection pool that maps to itself.
@@ -446,13 +504,12 @@ pub fn write_db(shared: &SqlitePool) -> WriteDb {
     }
 }
 
-/// Closes the dedicated write pool of `shared`'s database (if any) and then `shared`: the write
-/// connection is released before a test drops its directory.
+/// Closes the read pool and the dedicated write pool of `shared`'s database (if any) and then
+/// `shared`: their connections are released before a test drops its directory.
 pub async fn close_pools(shared: &SqlitePool) {
-    if let Some(write) = dedicated_write_pool(shared) {
-        let key = write.connect_options().get_filename().to_path_buf();
-        lock_registry().remove(&key);
-        write.close().await;
+    READ_POOLS.close(shared).await;
+    if dedicated_write_pool(shared).is_some() {
+        WRITE_POOLS.close(shared).await;
     }
     shared.close().await;
 }
@@ -475,6 +532,7 @@ pub async fn open_for_test(db_path: &Path) -> Result<SqlitePool, sqlx::Error> {
             write_acquire_timeout: TEST_POOL_ACQUIRE_TIMEOUT,
             keep_warm: false,
             layout: PoolLayout::Shared,
+            read_pool: false,
         },
     )
     .await
@@ -494,6 +552,7 @@ pub async fn open_split_for_test(
             write_acquire_timeout,
             keep_warm: false,
             layout: PoolLayout::Split,
+            read_pool: false,
         },
     )
     .await
@@ -505,7 +564,7 @@ pub async fn open_split_for_test(
 /// Every call opens a new connection: a maintenance task opens its own rather than sharing
 /// another writer's. It runs no migrations: [`open`] must already have run on the same `db_path`.
 pub async fn open_background(db_path: &Path) -> Result<SqlitePool, sqlx::Error> {
-    load::observe_acquires(SqlitePoolOptions::new())
+    interruptible(SqlitePoolOptions::new())
         .max_connections(1)
         .connect_with(connect_options(db_path, BACKGROUND_BUSY_TIMEOUT))
         .await
@@ -1276,7 +1335,10 @@ mod tests {
     async fn open_sets_the_shared_pool_limits() {
         let dir = tempfile::tempdir().unwrap();
         let pool = open(&dir.path().join("t.db")).await.unwrap();
-        assert_eq!(pool.options().get_max_connections(), POOL_MAX_CONNECTIONS);
+        assert_eq!(
+            pool.options().get_max_connections(),
+            POOL_MAX_CONNECTIONS - READ_POOL_CONNECTIONS
+        );
         assert_eq!(pool.options().get_acquire_timeout(), POOL_ACQUIRE_TIMEOUT);
         assert_eq!(pool.options().get_idle_timeout(), None);
         assert_eq!(pool.options().get_max_lifetime(), None);
@@ -1321,9 +1383,54 @@ mod tests {
     async fn open_prewarms_every_connection_of_the_shared_pool() {
         let dir = tempfile::tempdir().unwrap();
         let pool = open(&dir.path().join("t.db")).await.unwrap();
-        assert_eq!(pool.options().get_min_connections(), POOL_MAX_CONNECTIONS);
-        assert_eq!(pool.size(), POOL_MAX_CONNECTIONS);
+        let connections = POOL_MAX_CONNECTIONS - READ_POOL_CONNECTIONS;
+        assert_eq!(pool.options().get_min_connections(), connections);
+        assert_eq!(pool.size(), connections);
+        assert_eq!(read_db(&pool).size(), READ_POOL_CONNECTIONS);
         close_pools(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn a_saturated_read_pool_does_not_block_tree_launch_or_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = open_with_layout(&dir.path().join("read.db"), PoolLayout::Split)
+            .await
+            .unwrap();
+        let reads = read_db(&pool);
+        assert_eq!(
+            reads.options().get_max_connections() + pool.options().get_max_connections(),
+            POOL_MAX_CONNECTIONS,
+            "the read pool is taken out of the total, not added to it"
+        );
+        let mut held = Vec::new();
+        for _ in 0..READ_POOL_CONNECTIONS {
+            held.push(reads.acquire().await.unwrap());
+        }
+        assert!(reads.try_acquire().is_none(), "the read pool is saturated");
+
+        // What a hook and a tree launch do: a read on the shared pool, then a write transaction.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let one: i64 = sqlx::query_scalar("SELECT 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(one, 1);
+            let mut launch = begin_write(&pool).await.unwrap();
+            sqlx::query("CREATE TABLE launched (x INTEGER)")
+                .execute(&mut *launch)
+                .await
+                .unwrap();
+            launch.commit().await.unwrap();
+        })
+        .await
+        .expect("the shared pool waited behind the read pool");
+
+        drop(held);
+        close_pools(&pool).await;
+        assert!(
+            reads.is_closed(),
+            "the read pool closes with the shared one"
+        );
     }
 
     #[tokio::test]
@@ -2982,12 +3089,17 @@ mod tests {
         let (release_tx, release_rx) = tokio::sync::watch::channel(false);
         let ready = std::sync::Arc::new(tokio::sync::Barrier::new(BURST_READERS + 1));
         let mut readers = tokio::task::JoinSet::new();
-        for _ in 0..BURST_READERS {
-            let shared = shared.clone();
+        for reader in 0..BURST_READERS {
+            // Every connection of both reading pools: the shared one first, the rest reads.
+            let pool = if reader < shared.options().get_max_connections() as usize {
+                shared.clone()
+            } else {
+                read_db(&shared)
+            };
             let ready = ready.clone();
             let mut release = release_rx.clone();
             readers.spawn(async move {
-                let mut tx = shared.begin().await.unwrap();
+                let mut tx = pool.begin().await.unwrap();
                 let _: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM burst")
                     .fetch_one(&mut *tx)
                     .await

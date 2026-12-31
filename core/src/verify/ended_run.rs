@@ -25,27 +25,56 @@ fn live_wake_sql() -> String {
     )
 }
 
-/// Ends every `queued` unit of a ticket asked for by a run that is gone, ended without finishing,
-/// or completed and no longer wakeable. Returns `(unit id, ticket id)` of each unit ended.
-pub(super) async fn cancel_ended_run_queued(pool: &SqlitePool) -> sqlx::Result<Vec<(i64, i64)>> {
+/// The queued units to end. Shared by the read and the write so they cannot drift. Binds, in order:
+/// origin, then each ended status. A completed run counts as ended only once a wake row exists for
+/// the ticket (a completed run with none is left to its reader, as before).
+///
+/// Driven from the queued units, each looking its ticket up by id, so the cost follows the live set
+/// and not the ticket history. The scalar subquery is deliberate: SQLite may turn an `EXISTS` into a
+/// join and put `verify_requests` on the outer side.
+fn ended_filter_sql() -> String {
     let placeholders = vec!["?"; ENDED_RUN_STATUSES.len()].join(", ");
     let live = live_wake_sql();
-    // Shared by the read and the write so they cannot drift. Binds, in order: origin, then each
-    // ended status. A completed run counts as ended only once a wake row exists for the ticket
-    // (a completed run with none is left to its reader, as before).
-    let filter = format!(
-        "WHERE status = 'queued' AND origin = ? AND origin_id IN ( \
-           SELECT q.id FROM verify_requests q WHERE q.caller LIKE 'run:%' \
+    format!(
+        "WHERE status = 'queued' AND origin = ? AND IFNULL(( \
+           SELECT 1 FROM verify_requests q WHERE q.id = verify_runs.origin_id \
+           AND q.caller LIKE 'run:%' \
            AND NOT {live} \
            AND NOT EXISTS (SELECT 1 FROM runs r \
                            WHERE r.id = CAST(substr(q.caller, 5) AS INTEGER) \
                            AND r.status NOT IN ({placeholders}) \
                            AND NOT (r.status = 'completed' AND EXISTS ( \
-                               SELECT 1 FROM verify_wakes x WHERE x.ticket_id = q.id))))"
-    );
-    let probe = format!("SELECT EXISTS (SELECT 1 FROM verify_runs {filter})");
-    // Audited: `probe` only interpolates constants and a run of `?` placeholders; every value is bound.
-    let mut query = sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(probe)).bind(ORIGIN_VERIFY);
+                               SELECT 1 FROM verify_wakes x WHERE x.ticket_id = q.id)))), 0)"
+    )
+}
+
+/// Whether any unit is to be ended, so the common pass takes no write lock.
+pub(super) fn probe_sql() -> String {
+    format!(
+        "SELECT EXISTS (SELECT 1 FROM verify_runs INDEXED BY verify_runs_queued {})",
+        ended_filter_sql()
+    )
+}
+
+/// Ends them. Binds the finish time first, then what the filter binds.
+pub(super) fn update_sql() -> String {
+    format!(
+        "UPDATE verify_runs INDEXED BY verify_runs_queued SET status = 'errored', finished_at = ?, \
+         output_tail = 'orphaned: the run that asked for this verification (run ' || \
+         CAST(substr((SELECT caller FROM verify_requests WHERE id = verify_runs.origin_id), 5) \
+         AS INTEGER) || ') has ended or no longer exists, so nobody can read the result' \
+         {} RETURNING id, origin_id",
+        ended_filter_sql()
+    )
+}
+
+/// Ends every `queued` unit of a ticket asked for by a run that is gone, ended without finishing,
+/// or completed and no longer wakeable. Returns `(unit id, ticket id)` of each unit ended.
+pub(super) async fn cancel_ended_run_queued(pool: &SqlitePool) -> sqlx::Result<Vec<(i64, i64)>> {
+    // Audited: `probe_sql` only interpolates constants and a run of `?` placeholders; every value is
+    // bound.
+    let mut query =
+        sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(probe_sql())).bind(ORIGIN_VERIFY);
     for status in ENDED_RUN_STATUSES {
         query = query.bind(*status);
     }
@@ -53,16 +82,9 @@ pub(super) async fn cancel_ended_run_queued(pool: &SqlitePool) -> sqlx::Result<V
         return Ok(Vec::new());
     }
 
-    let sql = format!(
-        "UPDATE verify_runs SET status = 'errored', finished_at = ?, \
-         output_tail = 'orphaned: the run that asked for this verification (run ' || \
-         CAST(substr((SELECT caller FROM verify_requests WHERE id = verify_runs.origin_id), 5) \
-         AS INTEGER) || ') has ended or no longer exists, so nobody can read the result' \
-         {filter} RETURNING id, origin_id"
-    );
-    // Audited: `sql` only interpolates constants and a run of `?` placeholders; every value is bound.
+    // Audited: as `probe_sql` above.
     let mut tx = crate::storage::begin_write(pool).await?;
-    let mut query = sqlx::query_as::<_, (i64, i64)>(sqlx::AssertSqlSafe(sql))
+    let mut query = sqlx::query_as::<_, (i64, i64)>(sqlx::AssertSqlSafe(update_sql()))
         .bind(chrono::Utc::now().to_rfc3339())
         .bind(ORIGIN_VERIFY);
     for status in ENDED_RUN_STATUSES {

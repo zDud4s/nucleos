@@ -22,7 +22,7 @@ pub mod http;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
 /// Longest text of an agent-written entry, and of each owner-summary field, in characters.
 pub const TEXT_MAX: usize = 300;
@@ -269,6 +269,12 @@ fn entry_from(r: Row) -> sqlx::Result<Entry> {
 /// same statement as the insert; a lost race trips the `(tree_job_id, seq)` unique index rather
 /// than duplicating. The text is stored as given: length rules are [`validate_agent_entry`]'s.
 pub async fn append(pool: &SqlitePool, fact: Fact<'_>) -> sqlx::Result<Entry> {
+    let mut conn = pool.acquire().await?;
+    append_on(&mut conn, fact).await
+}
+
+/// [`append`] on a connection the caller holds, so the fact can share its transaction.
+async fn append_on(conn: &mut SqliteConnection, fact: Fact<'_>) -> sqlx::Result<Entry> {
     let row: Row = sqlx::query_as(
         "INSERT INTO tree_journal (tree_job_id, branch, node_id, seq, at, kind, author, text, payload) \
          VALUES (?1, ?2, ?3, \
@@ -284,7 +290,7 @@ pub async fn append(pool: &SqlitePool, fact: Fact<'_>) -> sqlx::Result<Entry> {
     .bind(fact.author)
     .bind(fact.text)
     .bind(fact.payload.map(Value::to_string))
-    .fetch_one(pool)
+    .fetch_one(conn)
     .await?;
     entry_from(row)
 }

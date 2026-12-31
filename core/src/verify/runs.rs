@@ -686,17 +686,19 @@ pub async fn cancel_orphaned_queued(pool: &SqlitePool) -> sqlx::Result<Vec<(i64,
     Ok(ended_rows)
 }
 
+/// Driven from the queued units: `CROSS JOIN` keeps the ticket history on the inner side.
+const MISSING_WORKTREE_CANDIDATES_SQL: &str = "SELECT v.id, v.origin_id, q.worktree \
+    FROM verify_runs v INDEXED BY verify_runs_queued \
+    CROSS JOIN verify_requests q ON q.id = v.origin_id \
+    WHERE v.status = 'queued' AND v.origin = ? \
+    AND NOT EXISTS (SELECT 1 FROM verify_wakes w WHERE w.ticket_id = q.id \
+                    AND w.state = 'pending')";
+
 async fn cancel_missing_worktree_queued(pool: &SqlitePool) -> sqlx::Result<Vec<(i64, i64)>> {
-    let candidates: Vec<(i64, i64, String)> = sqlx::query_as(
-        "SELECT v.id, v.origin_id, q.worktree FROM verify_runs v \
-         JOIN verify_requests q ON q.id = v.origin_id \
-         WHERE v.status = 'queued' AND v.origin = ? \
-         AND NOT EXISTS (SELECT 1 FROM verify_wakes w WHERE w.ticket_id = q.id \
-                         AND w.state = 'pending')",
-    )
-    .bind(ORIGIN_VERIFY)
-    .fetch_all(pool)
-    .await?;
+    let candidates: Vec<(i64, i64, String)> = sqlx::query_as(MISSING_WORKTREE_CANDIDATES_SQL)
+        .bind(ORIGIN_VERIFY)
+        .fetch_all(pool)
+        .await?;
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
@@ -1134,65 +1136,74 @@ impl QueueRow {
     }
 }
 
-/// The columns and the two filters every shape of the queue listing shares. `?1` project, `?2`
-/// worktree, `?3` limit.
-macro_rules! queue_select {
-    ($status:literal, $order:expr) => {
-        concat!(
-            "SELECT id, origin, origin_id, project_id, worktree, requested_by, group_name, kind, \
-             argv, status, started_at, finished_at, timeout_ms, exit_code, duration_ms \
-             FROM verify_runs \
-             WHERE (?1 IS NULL OR project_id = ?1) AND (?2 IS NULL OR worktree = ?2)",
-            $status,
-            $order,
-            " LIMIT ?3"
-        )
-    };
-}
+const QUEUE_COLUMNS: &str = "id, origin, origin_id, project_id, worktree, requested_by, \
+    group_name, kind, argv, status, started_at, finished_at, timeout_ms, exit_code, duration_ms";
 
-/// Running first, then queued (both oldest first), then the rest newest first.
-macro_rules! queue_ranked {
-    ($status:literal) => {
-        queue_select!(
-            $status,
-            " ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, \
-             CASE WHEN status IN ('running', 'queued') THEN id ELSE -id END"
-        )
-    };
-}
+/// Matches, term for term, the `WHERE` of the `verify_runs_done_*` indexes.
+const FINISHED: &str = "status NOT IN ('running', 'queued')";
 
-// One statement per filter shape: the live statuses are written literally because SQLite only picks
-// a partial index whose predicate the query visibly implies.
-const QUEUE_LIVE_SQL: &str = queue_ranked!(" AND status IN ('queued', 'running')");
-const QUEUE_RUNNING_SQL: &str = queue_ranked!(" AND status = 'running'");
-const QUEUE_QUEUED_SQL: &str = queue_ranked!(" AND status = 'queued'");
-const QUEUE_ALL_SQL: &str = queue_ranked!("");
-/// A terminal status (`?4`): all rows rank the same, so newest first is a backwards walk of the
-/// primary key that stops at the limit. No index covers these statuses.
-const QUEUE_STATUS_SQL: &str = queue_select!(" AND status = ?4", " ORDER BY id DESC");
-
-/// The statement for `filter`, and the status to bind as `?4` when it takes one.
-fn queue_sql(filter: &QueueFilter) -> (&'static str, Option<&str>) {
-    match filter.status.as_deref() {
-        Some("running") => (QUEUE_RUNNING_SQL, None),
-        Some("queued") => (QUEUE_QUEUED_SQL, None),
-        Some(other) => (QUEUE_STATUS_SQL, Some(other)),
-        None if filter.include_finished => (QUEUE_ALL_SQL, None),
-        None => (QUEUE_LIVE_SQL, None),
+/// The queue statement of one filter shape: one arm per set of rows listed, each pinned to the index
+/// that keeps its cost flat as `verify_runs` grows. Which of `?1` project, `?2` worktree and `?3`
+/// status appear depends on the shape; `?4` is the limit. Only constants are interpolated.
+fn queue_sql(filter: &QueueFilter) -> String {
+    let by_project = filter.project_id.is_some();
+    let by_worktree = filter.worktree.is_some();
+    let mut scope = String::new();
+    if by_project {
+        scope.push_str(" AND project_id = ?1");
     }
+    if by_worktree {
+        scope.push_str(" AND worktree = ?2");
+    }
+    let arm = |index: &str, condition: &str, order: &str| {
+        format!(
+            "SELECT * FROM (SELECT {QUEUE_COLUMNS} FROM verify_runs {index} \
+             WHERE {condition}{scope} ORDER BY id {order} LIMIT ?4)"
+        )
+    };
+    let running = || {
+        arm(
+            "INDEXED BY verify_runs_running",
+            "status = 'running'",
+            "ASC",
+        )
+    };
+    let queued = || arm("INDEXED BY verify_runs_queued", "status = 'queued'", "ASC");
+    let arms = match filter.status.as_deref() {
+        Some(STATUS_RUNNING) => vec![running()],
+        Some(STATUS_QUEUED) => vec![queued()],
+        Some(_) => {
+            let index = match (by_worktree, by_project) {
+                (true, _) => "INDEXED BY verify_runs_done_worktree_status",
+                (false, true) => "INDEXED BY verify_runs_done_project_status",
+                (false, false) => "INDEXED BY verify_runs_done_status",
+            };
+            vec![arm(index, &format!("status = ?3 AND {FINISHED}"), "DESC")]
+        }
+        None if filter.include_finished => {
+            // Unfiltered, the newest finished rows are the end of the table: a rowid range.
+            let (index, range) = match (by_worktree, by_project) {
+                (true, _) => ("INDEXED BY verify_runs_done_worktree", ""),
+                (false, true) => ("INDEXED BY verify_runs_done_project", ""),
+                (false, false) => ("NOT INDEXED", "id >= -9223372036854775808 AND "),
+            };
+            let finished = arm(index, &format!("{range}{FINISHED}"), "DESC");
+            vec![running(), queued(), finished]
+        }
+        None => vec![running(), queued()],
+    };
+    format!(
+        "SELECT * FROM ({}) \
+         ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, \
+         CASE WHEN status IN ('running', 'queued') THEN id ELSE -id END LIMIT ?4",
+        arms.join(" UNION ALL ")
+    )
 }
 
 /// Units for the queue view: running first, then queued (both oldest first), then, if asked, the
 /// finished ones newest first. Bounded by `filter.limit` (1..=200).
 pub async fn queue(pool: &SqlitePool, filter: &QueueFilter) -> sqlx::Result<Vec<QueueRow>> {
-    let (sql, status) = queue_sql(filter);
-    let mut query = sqlx::query_as::<sqlx::Sqlite, _>(sql)
-        .bind(&filter.project_id)
-        .bind(&filter.worktree)
-        .bind(filter.limit.clamp(1, 201));
-    if let Some(status) = status {
-        query = query.bind(status);
-    }
+    // Audited: `queue_sql` interpolates only constants; every value is bound.
     #[allow(clippy::type_complexity)]
     let rows: Vec<(
         i64,
@@ -1210,7 +1221,13 @@ pub async fn queue(pool: &SqlitePool, filter: &QueueFilter) -> sqlx::Result<Vec<
         Option<i64>,
         Option<i64>,
         Option<i64>,
-    )> = query.fetch_all(pool).await?;
+    )> = sqlx::query_as(sqlx::AssertSqlSafe(queue_sql(filter)))
+        .bind(&filter.project_id)
+        .bind(&filter.worktree)
+        .bind(&filter.status)
+        .bind(filter.limit.clamp(1, 201))
+        .fetch_all(pool)
+        .await?;
     Ok(rows
         .into_iter()
         .map(|r| QueueRow {
@@ -1261,33 +1278,249 @@ mod tests {
         }
     }
 
+    /// Every filter shape the queue view has, over values `seed_history` writes.
+    fn queue_shapes(limit: i64) -> Vec<QueueFilter> {
+        let statuses = [None, Some("queued"), Some("running"), Some("passed")];
+        let mut shapes = Vec::new();
+        for project_id in [None, Some("alpha")] {
+            for worktree in [None, Some("/wt/a")] {
+                for status in statuses {
+                    for include_finished in [false, true] {
+                        shapes.push(QueueFilter {
+                            project_id: project_id.map(str::to_owned),
+                            worktree: worktree.map(str::to_owned),
+                            status: status.map(str::to_owned),
+                            include_finished,
+                            limit,
+                        });
+                    }
+                }
+            }
+        }
+        shapes
+    }
+
+    /// `count` finished units, spread over two projects and two statuses, and as many tickets
+    /// asked for by a run.
+    async fn seed_history(conn: &mut sqlx::SqliteConnection, count: i64) {
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?) \
+             INSERT INTO verify_runs (project_id, worktree, scope, origin, origin_id, \
+             requested_by, argv, status) \
+             SELECT CASE i % 2 WHEN 0 THEN 'alpha' ELSE 'beta' END, \
+             CASE i % 2 WHEN 0 THEN '/wt/a' ELSE '/wt/b' END, 'full', 'verify', i, 'agent', \
+             '[]', CASE (i / 2) % 2 WHEN 0 THEN 'passed' ELSE 'failed' END FROM n",
+        )
+        .bind(count)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?) \
+             INSERT INTO verify_requests (project_id, worktree, kind, scope, priority, caller, \
+             created_at) SELECT 'alpha', '/wt/a', 'test', 'own', 0, 'run:' || i, \
+             '2026-11-03T00:00:00Z' FROM n",
+        )
+        .bind(count)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
+
+    /// Queued and running units in both projects, none of which the ended-run sweep ends.
+    async fn seed_live(pool: &SqlitePool) {
+        for status in [STATUS_QUEUED, STATUS_RUNNING] {
+            for (project, worktree) in [("alpha", "/wt/a"), ("beta", "/wt/b")] {
+                let (_, unit) =
+                    seed_ticket_unit(pool, "owner", &format!("{status}{project}")).await;
+                sqlx::query(
+                    "UPDATE verify_runs SET status = ?, project_id = ?, worktree = ? WHERE id = ?",
+                )
+                .bind(status)
+                .bind(project)
+                .bind(worktree)
+                .bind(unit)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+        }
+    }
+
+    /// No step of the plan of `sql` scans a table: only a compound's own result or a constant row.
+    async fn assert_no_table_scan(pool: &SqlitePool, sql: &str) {
+        let plan: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        assert!(
+            plan.iter().all(|step| {
+                !step.3.starts_with("SCAN ")
+                    || step.3.starts_with("SCAN (")
+                    || step.3.starts_with("SCAN CONSTANT ROW")
+            }),
+            "{sql}: {plan:?}"
+        );
+    }
+
+    /// VM steps of each queue shape, then of the two ended-run statements and the missing-worktree
+    /// candidates, as counted by the connection's progress handler.
+    async fn hot_read_steps(
+        conn: &mut sqlx::SqliteConnection,
+        steps: &std::sync::atomic::AtomicU64,
+    ) -> Vec<(String, u64)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut counted = Vec::new();
+        for filter in queue_shapes(5) {
+            steps.store(0, Relaxed);
+            sqlx::query(sqlx::AssertSqlSafe(queue_sql(&filter)))
+                .bind(&filter.project_id)
+                .bind(&filter.worktree)
+                .bind(&filter.status)
+                .bind(filter.limit)
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+            counted.push((format!("{filter:?}"), steps.load(Relaxed)));
+        }
+        let ended = crate::execution::runs::ENDED_RUN_STATUSES;
+        steps.store(0, Relaxed);
+        let mut probe = sqlx::query(sqlx::AssertSqlSafe(crate::verify::ended_run::probe_sql()))
+            .bind(ORIGIN_VERIFY);
+        for status in ended {
+            probe = probe.bind(*status);
+        }
+        probe.fetch_all(&mut *conn).await.unwrap();
+        counted.push(("probe".to_owned(), steps.load(Relaxed)));
+
+        steps.store(0, Relaxed);
+        let mut update = sqlx::query(sqlx::AssertSqlSafe(crate::verify::ended_run::update_sql()))
+            .bind("2026-11-03T00:00:00Z")
+            .bind(ORIGIN_VERIFY);
+        for status in ended {
+            update = update.bind(*status);
+        }
+        assert!(update.fetch_all(&mut *conn).await.unwrap().is_empty());
+        counted.push(("update".to_owned(), steps.load(Relaxed)));
+
+        steps.store(0, Relaxed);
+        sqlx::query(MISSING_WORKTREE_CANDIDATES_SQL)
+            .bind(ORIGIN_VERIFY)
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+        counted.push(("worktree".to_owned(), steps.load(Relaxed)));
+        counted
+    }
+
+    #[tokio::test]
+    async fn the_hot_queue_reads_never_scan_a_table() {
+        let pool = test_pool().await;
+        for filter in queue_shapes(5) {
+            assert_no_table_scan(&pool, &queue_sql(&filter)).await;
+        }
+        for sql in [
+            crate::verify::ended_run::probe_sql(),
+            crate::verify::ended_run::update_sql(),
+            MISSING_WORKTREE_CANDIDATES_SQL.to_owned(),
+        ] {
+            assert_no_table_scan(&pool, &sql).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_hot_queue_reads_cost_the_same_with_a_hundred_times_the_history() {
+        let pool = test_pool().await;
+        seed_live(&pool).await;
+        let mut conn = pool.acquire().await.unwrap();
+        seed_history(&mut conn, 40).await;
+        let steps = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counter = steps.clone();
+        conn.lock_handle()
+            .await
+            .unwrap()
+            .set_progress_handler(1, move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                true
+            });
+        // Once unmeasured, so loading the schema is not counted as the first statement's work.
+        hot_read_steps(&mut conn, &steps).await;
+        let before = hot_read_steps(&mut conn, &steps).await;
+        seed_history(&mut conn, 3_960).await;
+        let after = hot_read_steps(&mut conn, &steps).await;
+        for ((what, small), (_, large)) in before.iter().zip(&after) {
+            assert!(*small > 0, "{what}: nothing was counted");
+            assert!(*large <= small + 50, "{what}: {small} steps, then {large}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_queue_shape_lists_what_the_single_filtered_query_listed() {
+        let pool = test_pool().await;
+        let mut conn = pool.acquire().await.unwrap();
+        seed_history(&mut conn, 12).await;
+        drop(conn);
+        seed_live(&pool).await;
+        for limit in [1, 3, 200] {
+            for filter in queue_shapes(limit) {
+                let expected: Vec<i64> = sqlx::query_scalar(
+                    "SELECT id FROM verify_runs \
+                     WHERE (?1 IS NULL OR project_id = ?1) AND (?2 IS NULL OR worktree = ?2) \
+                     AND (CASE WHEN ?3 IS NOT NULL THEN status = ?3 WHEN ?4 THEN 1 \
+                          ELSE status IN ('queued', 'running') END) \
+                     ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, \
+                     CASE WHEN status IN ('running', 'queued') THEN id ELSE -id END LIMIT ?5",
+                )
+                .bind(&filter.project_id)
+                .bind(&filter.worktree)
+                .bind(&filter.status)
+                .bind(filter.include_finished)
+                .bind(filter.limit)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                let listed: Vec<i64> = queue(&pool, &filter)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.id)
+                    .collect();
+                assert_eq!(listed, expected, "{filter:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn the_queue_listings_use_the_partial_indexes() {
         let pool = test_pool().await;
-        for (status, index) in [
-            (None, "verify_runs_live"),
-            (Some("running"), "verify_runs_running"),
-            (Some("queued"), "verify_runs_queued_order"),
+        for (status, indexes) in [
+            (None, &["verify_runs_running", "verify_runs_queued"][..]),
+            (Some("running"), &["verify_runs_running"][..]),
+            (Some("queued"), &["verify_runs_queued"][..]),
         ] {
             let filter = QueueFilter {
                 status: status.map(str::to_owned),
                 limit: 10,
                 ..QueueFilter::default()
             };
-            let (sql, _) = queue_sql(&filter);
+            let sql = queue_sql(&filter);
             let plan: Vec<(i64, i64, i64, String)> =
                 sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                    .bind(None::<String>)
                     .bind(None::<String>)
                     .bind(None::<String>)
                     .bind(10_i64)
                     .fetch_all(&pool)
                     .await
                     .unwrap();
-            assert!(
-                plan.iter()
-                    .any(|step| step.3.contains(&format!("INDEX {index}"))),
-                "{status:?}: {plan:?}"
-            );
+            for index in indexes {
+                assert!(
+                    plan.iter()
+                        .any(|step| step.3.contains(&format!("INDEX {index}"))),
+                    "{status:?}: {plan:?}"
+                );
+            }
         }
     }
 

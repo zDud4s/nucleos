@@ -101,15 +101,28 @@ pub async fn global_wip_limit(pool: &SqlitePool) -> sqlx::Result<Option<i64>> {
 /// and without this line the skipped item's arithmetic comes back: job 26 on 2026-09-13 recorded six
 /// refusals, and at the default limit of 3 one such night would close the project's autonomy for
 /// work the system was stopped from doing.
+///
+/// **Read from `proposal_pending_counts`, not from the rows.** Pending `skipped-item` and
+/// `refused-action` rows are never decided, so counting `proposals` walked a history that only grows.
+/// The counters are kept per project and kind by triggers (migration 20261228052559), and the
+/// exclusions are applied here, on the read, so this stays their one spelling. Until the seed has
+/// written its marker the counters are partial and the second branch counts the rows; SQLite runs
+/// only the branch the `CASE` takes.
 macro_rules! open_proposals_term {
     ($project:literal) => {
         concat!(
-            "(SELECT COUNT(*) FROM proposals
+            "(CASE WHEN EXISTS (SELECT 1 FROM proposal_pending_counts_seed)
+     THEN (SELECT COALESCE(SUM(pending), 0) FROM proposal_pending_counts
+     WHERE scope_project = ",
+            $project,
+            " AND kind <> 'skipped-item' AND kind <> 'fleet-exclusion'
+       AND kind <> 'refused-action')
+     ELSE (SELECT COUNT(*) FROM proposals
      WHERE project_id = ",
             $project,
             " AND status = 'pending'
        AND kind <> 'skipped-item' AND kind <> 'fleet-exclusion'
-       AND kind <> 'refused-action')"
+       AND kind <> 'refused-action') END)"
         )
     };
 }
@@ -131,6 +144,46 @@ macro_rules! open_shadow_decisions_term {
 }
 
 pub(crate) use {open_proposals_term, open_shadow_decisions_term};
+
+/// Name of the backfill that seeds `proposal_pending_counts` (see `backfill::register`).
+pub const PENDING_COUNTS_SEED_BACKFILL: &str = "proposal_pending_counts_seed";
+
+/// Registers the seed with the background backfill runner (call before `run_registered`).
+pub fn register_backfill() {
+    crate::backfill::register(PENDING_COUNTS_SEED_BACKFILL, |pool| async move {
+        pending_counts_seed(&pool).await
+    });
+}
+
+/// One backfill batch: rebuilds `proposal_pending_counts` from the pending rows and writes the seed
+/// marker, in ONE transaction (the triggers keep it exact from then on). `Ok(1)` the batch that
+/// seeded, `Ok(0)` once the marker exists. A crash rolls the whole transaction back.
+pub async fn pending_counts_seed(pool: &SqlitePool) -> sqlx::Result<u64> {
+    let mut tx = crate::storage::begin_write(pool).await?;
+    let marked = sqlx::query(
+        "INSERT OR IGNORE INTO proposal_pending_counts_seed (id, seeded_at) VALUES (1, ?)",
+    )
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if marked == 0 {
+        return Ok(0);
+    }
+    sqlx::query("DELETE FROM proposal_pending_counts")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO proposal_pending_counts (scope_project, kind, pending)
+         SELECT project_id, kind, COUNT(*) FROM proposals
+         WHERE status = 'pending' AND project_id IS NOT NULL
+         GROUP BY project_id, kind",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(1)
+}
 
 /// What a project has waiting on the human right now.
 ///
@@ -214,9 +267,242 @@ pub async fn wip_permits_new_run(pool: &SqlitePool, project_id: &str) -> WipDeci
     WipDecision::Allow
 }
 
+/// What the plan and step tests of the proposal counts share (here and in `proposals.rs`).
+#[cfg(test)]
+pub(crate) mod probe {
+    use sqlx::{Row, SqlitePool};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Fails when the plan walks anything but the seed marker, or builds an index on the spot.
+    pub(crate) async fn assert_no_history_scan(pool: &SqlitePool, sql: &str) {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+            .fetch_all(pool)
+            .await
+            .unwrap();
+        assert!(!rows.is_empty(), "no plan for {sql}");
+        let plan: Vec<String> = rows.iter().map(|row| row.get("detail")).collect();
+        for step in &plan {
+            // `state` is the roster's outer walk over the projects, not a history table.
+            let allowed = [
+                "SCAN CONSTANT ROW",
+                "SCAN proposal_pending_counts_seed",
+                "SCAN state",
+            ];
+            assert!(
+                !step.starts_with("SCAN ") || allowed.iter().any(|ok| step.starts_with(ok)),
+                "scan in {plan:?}"
+            );
+            assert!(!step.contains("AUTOMATIC"), "automatic index in {plan:?}");
+        }
+    }
+
+    /// The virtual-machine instructions `run` costs on `pool`, which must hold one connection.
+    pub(crate) async fn steps<T>(pool: &SqlitePool, run: impl Future<Output = T>) -> u64 {
+        let count = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&count);
+        let mut connection = pool.acquire().await.unwrap();
+        connection
+            .lock_handle()
+            .await
+            .unwrap()
+            .set_progress_handler(1, move || {
+                seen.fetch_add(1, Ordering::Relaxed);
+                true
+            });
+        drop(connection);
+        run.await;
+        let mut connection = pool.acquire().await.unwrap();
+        connection
+            .lock_handle()
+            .await
+            .unwrap()
+            .remove_progress_handler();
+        count.load(Ordering::Relaxed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Finished and never-decided rows: what piles up in `proposals` and must not be walked.
+    async fn add_history(pool: &SqlitePool, project_id: &str, count: i64) {
+        for (kind, status) in [
+            ("skipped-item", "pending"),
+            ("refused-action", "pending"),
+            ("action-approval", "approved"),
+        ] {
+            sqlx::query(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+                 INSERT INTO proposals (kind, status, project_id, reasoning, created_at)
+                 SELECT ?, ?, ?, 'old', '2026-01-01T00:00:00Z' FROM n",
+            )
+            .bind(count)
+            .bind(kind)
+            .bind(status)
+            .bind(project_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn term(pool: &SqlitePool, project_id: &str) -> i64 {
+        sqlx::query_scalar(concat!("SELECT ", open_proposals_term!("?1")))
+            .bind(project_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// The answer the counters must reproduce, spelled independently of the macro's counter branch.
+    async fn counted_from_rows(pool: &SqlitePool, project_id: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM proposals
+             WHERE project_id = ? AND status = 'pending'
+               AND kind NOT IN ('skipped-item', 'fleet-exclusion', 'refused-action')",
+        )
+        .bind(project_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Every counter row equals a fresh count of the rows, and no other row exists.
+    async fn assert_counters_exact(pool: &SqlitePool) {
+        let counters: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT scope_project, kind, pending FROM proposal_pending_counts ORDER BY 1, 2",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT project_id, kind, COUNT(*) FROM proposals
+             WHERE status = 'pending' AND project_id IS NOT NULL GROUP BY 1, 2 ORDER BY 1, 2",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(counters, rows);
+    }
+
+    #[tokio::test]
+    async fn the_seeded_counters_answer_what_the_rows_answer() {
+        let pool = test_pool().await;
+        add_pending_proposals(&pool, "project-a", 3).await;
+        sqlx::query(
+            "INSERT INTO proposals (kind, status, project_id, reasoning, created_at)
+             VALUES ('calendar-event', 'pending', 'project-b', 'r', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        add_history(&pool, "project-a", 5).await;
+        add_pending_exclusions(&pool, "project-a", 2).await;
+
+        let mut unseeded = Vec::new();
+        for project in ["project-a", "project-b", "project-none"] {
+            unseeded.push(term(&pool, project).await);
+        }
+        assert_eq!(unseeded, [3, 1, 0]);
+
+        assert_eq!(pending_counts_seed(&pool).await.unwrap(), 1);
+        assert_eq!(pending_counts_seed(&pool).await.unwrap(), 0);
+
+        let mut seeded = Vec::new();
+        for project in ["project-a", "project-b", "project-none"] {
+            seeded.push(term(&pool, project).await);
+        }
+        assert_eq!(seeded, unseeded);
+        assert_counters_exact(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn the_triggers_keep_the_counters_exact() {
+        let pool = test_pool().await;
+        assert_eq!(pending_counts_seed(&pool).await.unwrap(), 1);
+        add_pending_proposals(&pool, "project-a", 3).await;
+        add_history(&pool, "project-a", 2).await;
+        sqlx::query(
+            "INSERT INTO proposals (kind, status, project_id, reasoning, created_at)
+             VALUES ('contact-merge', 'pending', NULL, 'r', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_counters_exact(&pool).await;
+
+        for change in [
+            "UPDATE proposals SET status = 'approved' WHERE id = 1",
+            "UPDATE proposals SET status = 'pending' WHERE id = 1",
+            "UPDATE proposals SET status = 'pending' WHERE kind = 'action-approval'",
+            "UPDATE proposals SET kind = 'skipped-item' WHERE id = 2",
+            "UPDATE proposals SET project_id = 'project-b' WHERE id = 3",
+            "UPDATE proposals SET project_id = NULL WHERE id = 3",
+            "UPDATE proposals SET project_id = 'project-b' WHERE project_id IS NULL",
+            "DELETE FROM proposals WHERE id = 1",
+            "DELETE FROM proposals WHERE status <> 'pending'",
+        ] {
+            sqlx::query(change).execute(&pool).await.unwrap();
+            assert_counters_exact(&pool).await;
+            for project in ["project-a", "project-b"] {
+                assert_eq!(
+                    term(&pool, project).await,
+                    counted_from_rows(&pool, project).await,
+                    "{change}"
+                );
+            }
+        }
+
+        sqlx::query("DELETE FROM proposals")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM proposal_pending_counts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "a project with nothing pending keeps no row");
+    }
+
+    #[tokio::test]
+    async fn the_waiting_term_does_not_walk_the_history() {
+        let pool = test_pool().await;
+        add_project(&pool, "project-a").await;
+        add_pending_proposals(&pool, "project-a", 3).await;
+        add_history(&pool, "project-a", 10).await;
+
+        probe::assert_no_history_scan(&pool, concat!("SELECT ", open_proposals_term!("?1"))).await;
+        probe::assert_no_history_scan(
+            &pool,
+            concat!(
+                "SELECT ",
+                open_proposals_term!("state.project_id"),
+                " FROM autopilot_state state"
+            ),
+        )
+        .await;
+
+        pending_counts_seed(&pool).await.unwrap();
+        // The first run also pays for preparing the statement, which sqlx then caches.
+        term(&pool, "project-a").await;
+        let seeded_small = probe::steps(&pool, term(&pool, "project-a")).await;
+        add_history(&pool, "project-a", 990).await;
+        let seeded_large = probe::steps(&pool, term(&pool, "project-a")).await;
+        assert!(seeded_small > 0);
+        assert_eq!(seeded_large, seeded_small);
+        assert_eq!(term(&pool, "project-a").await, 3);
+
+        // Without the marker the rows are counted and the cost follows the history, which shows the
+        // probe measures it.
+        sqlx::query("DELETE FROM proposal_pending_counts_seed")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let unseeded = probe::steps(&pool, term(&pool, "project-a")).await;
+        assert!(unseeded > seeded_large * 10);
+    }
 
     async fn test_pool() -> SqlitePool {
         crate::testdb::fresh_pool().await
