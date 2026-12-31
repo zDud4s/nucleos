@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The docs under core/ take no part in the crate narrowing of scripts/gate-diff.sh.
+"""The crate narrowing of scripts/gate-diff.sh: which paths gate which workspace crates.
 
 Hermetic: gate-diff.sh and gates.sh are copied into a temporary directory with a few module roots
 and no Cargo workspace, the changed paths come from NUCLEOS_GATE_PATHS_FILE, the repo checks are
@@ -38,6 +38,15 @@ def posix_bash() -> str:
     raise RuntimeError("Git bash not found; set GIT_BASH")
 
 
+# One module per root, so that each crate has a source file of its own.
+ROOTS = {
+    "lib.rs": "pub mod seed;\n",
+    "app.rs": "mod fleet;\n",
+    "http_lib.rs": "mod http;\n",
+    "main.rs": "mod cli;\n",
+}
+
+
 def gate_diff(paths, *args):
     """Runs gate-diff.sh over `paths`; returns (output, cargo calls, repo checks run)."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -53,7 +62,8 @@ def gate_diff(paths, *args):
                 f"with open({checks.as_posix()!r}, 'a') as log:\n    log.write('{name}\\n')\n",
                 encoding="utf-8",
             )
-        (repo / "core" / "src" / "main.rs").write_text("mod cli;\n", encoding="utf-8")
+        for name, text in ROOTS.items():
+            (repo / "core" / "src" / name).write_text(text, encoding="utf-8")
         for name in ("main", "home", "tmp"):
             (root / name).mkdir()
         changed = root / "paths.txt"
@@ -107,6 +117,53 @@ class DocsOnly(unittest.TestCase):
     def test_a_module_map_plus_one_crate_change_selects_that_crate_only(self):
         out, _, _ = gate_diff(["core/MODULE_MAP.md", "core/src/cli.rs"], "--dry-run")
         self.assertIn("gate-diff: core crates: nucleos-daemon\n", out)
+
+
+DAEMON = "nucleos-daemon"
+HTTP = "nucleos-http " + DAEMON
+APP = "nucleos-app " + HTTP
+CORE = "nucleos-core " + APP
+
+
+class Narrowing(unittest.TestCase):
+    def assert_crates(self, path, crates):
+        with self.subTest(path=path):
+            out, _, _ = gate_diff([path], "--dry-run")
+            self.assertIn(f"gate-diff: core crates: {crates}\n", out)
+
+    def test_a_root_above_lib_gates_its_crate_and_those_above(self):
+        self.assert_crates("core/src/app.rs", APP)
+        self.assert_crates("core/src/http_lib.rs", HTTP)
+        self.assert_crates("core/src/main.rs", DAEMON)
+
+    def test_a_file_with_a_proven_reader_gates_from_that_crate_up(self):
+        for path in (
+            "core/assets/agents/reviewer.md",
+            "core/assets/autopilot/graph.yaml",
+            "core/assets/nucleos-dev/dispatch.md",
+            "core/assets/nucleos-dev/scripts/check.py",
+            "core/hooks/ask_daemon.py",
+            "core/hooks/stop_timer.py",
+            "core/hooks/devtime_session.py",
+            "core/tests/vectors/capacity_auto.json",
+        ):
+            self.assert_crates(path, CORE)
+
+    def test_lib_manifests_lockfile_migrations_and_unread_files_gate_every_crate(self):
+        for path in (
+            "core/src/lib.rs",
+            "Cargo.toml",
+            "Cargo.lock",
+            "core/Cargo.toml",
+            "core/crates/nucleos-base/Cargo.toml",
+            "core/migrations/0001_init.sql",
+            "core/assets/unread.txt",
+            "core/hooks/test_ask_daemon.py",
+            "core/tests/vectors/unread.json",
+        ):
+            with self.subTest(path=path):
+                out, _, _ = gate_diff([path], "--dry-run")
+                self.assertIn("gate-diff: core crates: all four (", out)
 
 
 class Broker(unittest.TestCase):

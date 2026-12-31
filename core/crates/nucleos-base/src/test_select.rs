@@ -39,6 +39,11 @@ pub struct Selection {
     pub full: bool,
 }
 
+/// The module map and the tests that read it (`core/tests/module_map.rs`, compiled into the
+/// daemon's unit tests by `core/src/test_wiring.rs`). Built in, see [`filtered`].
+const MODULE_MAP: &str = "core/MODULE_MAP.md";
+const MODULE_MAP_EXPR: &str = "test(/^test_wiring::module_map::/)";
+
 /// The units `changed` needs, in this order:
 /// 1. a path in `full_sweep` runs every group's `command`;
 /// 2. a path a group claims activates that group — before `no_test` is consulted;
@@ -58,6 +63,7 @@ pub struct Selection {
 /// leaves land evidence pass `false`: they measure the whole group. A group whose `select` is the
 /// gate script (`gates.sh core --filter {filter}`) keeps fmt, clippy and the invariants in a
 /// filtered run; only its test step is narrowed, and a filter that matches no test stays red.
+/// Such a group also has one built-in filter: `core/MODULE_MAP.md` runs the tests that read it.
 pub fn select(
     map: &TestsMap,
     changed: &[String],
@@ -132,14 +138,24 @@ pub fn select(
 /// The group's `select` filled with the union of the filters its claimed paths hit, or `None`
 /// when the group has no filters or some path hits none (the caller then runs `command`). The
 /// union is one argv word, each expression parenthesised when there are several.
+///
+/// [`MODULE_MAP`] hits [`MODULE_MAP_EXPR`] without being declared, but only for a `select` that is
+/// `scripts/gates.sh core`: that runs the daemon's tests whatever crates it narrows to, and runs no
+/// test step at all for a docs-only diff. Any other command may not build those tests.
 fn filtered(group: &Group, claimed: &[String]) -> Option<Vec<String>> {
     let template = group.select.as_deref()?;
     if group.filters.is_empty() {
         return None;
     }
+    let words = crate::gate::split_command(template).ok()?;
+    let gate_script = words
+        .windows(2)
+        .any(|pair| pair == ["scripts/gates.sh", "core"]);
     let mut exprs: Vec<&str> = Vec::new();
+    let mut module_map = false;
     for path in claimed {
-        let mut hit = false;
+        let mut hit = gate_script && path == MODULE_MAP;
+        module_map |= hit;
         for filter in &group.filters {
             if filter.paths.iter().any(|pattern| matches(pattern, path)) {
                 hit = true;
@@ -160,6 +176,9 @@ fn filtered(group: &Group, claimed: &[String]) -> Option<Vec<String>> {
             .iter()
             .position(|filter| filter.expr.trim() == *expr)
     });
+    if module_map && !exprs.contains(&MODULE_MAP_EXPR) {
+        exprs.push(MODULE_MAP_EXPR);
+    }
     let union = match exprs.as_slice() {
         [one] => (*one).to_string(),
         many => many
@@ -169,7 +188,7 @@ fn filtered(group: &Group, claimed: &[String]) -> Option<Vec<String>> {
             .join(" | "),
     };
     let mut argv = Vec::new();
-    for word in crate::gate::split_command(template).ok()? {
+    for word in words {
         argv.push(if word == FILTER { union.clone() } else { word });
     }
     Some(argv)
@@ -581,6 +600,83 @@ tests:
         assert_eq!(on.units[0].argv, ["go", "test", "./..."]);
     }
 
+    const GATED: &str = "version: 1
+tests:
+  groups:
+    core:
+      paths: [core/, Cargo.toml, Cargo.lock]
+      command: bash scripts/gates.sh core
+      select: bash scripts/gates.sh core --filter {filter}
+      filters:
+        - paths: [core/src/channels/**]
+          expr: 'test(/^channels::/)'
+";
+
+    fn gated_map() -> TestsMap {
+        parse(GATED).unwrap()
+    }
+
+    #[test]
+    fn the_module_map_joins_the_union_with_the_tests_that_read_it() {
+        let argv = run(
+            &gated_map(),
+            &["core/MODULE_MAP.md", "core/src/channels/mod.rs"],
+            true,
+        );
+        assert_eq!(
+            argv,
+            [
+                "bash",
+                "scripts/gates.sh",
+                "core",
+                "--filter",
+                "(test(/^channels::/)) | (test(/^test_wiring::module_map::/))"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_module_map_alone_runs_only_the_tests_that_read_it() {
+        let argv = run(&gated_map(), &["core/MODULE_MAP.md"], true);
+        assert_eq!(
+            argv.last().map(String::as_str),
+            Some("test(/^test_wiring::module_map::/)")
+        );
+    }
+
+    #[test]
+    fn the_module_map_does_not_narrow_past_a_path_outside_every_filter() {
+        for other in [
+            "core/src/lib.rs",
+            "core/Cargo.toml",
+            "Cargo.lock",
+            "core/migrations/0001_a.sql",
+        ] {
+            let argv = run(&gated_map(), &["core/MODULE_MAP.md", other], true);
+            assert_eq!(argv, ["bash", "scripts/gates.sh", "core"], "{other}");
+        }
+    }
+
+    #[test]
+    fn the_land_path_runs_the_whole_command_for_the_module_map() {
+        let argv = run(
+            &gated_map(),
+            &["core/MODULE_MAP.md", "core/src/channels/mod.rs"],
+            false,
+        );
+        assert_eq!(argv, ["bash", "scripts/gates.sh", "core"]);
+    }
+
+    #[test]
+    fn a_select_that_is_not_the_gate_script_has_no_built_in_filter() {
+        let argv = run(
+            &filtered_map(),
+            &["core/MODULE_MAP.md", "core/src/channels/mod.rs"],
+            true,
+        );
+        assert_eq!(argv, ["cargo", "nextest", "run", "-p", "nucleos-core"]);
+    }
+
     /// The nextest test-groups a filter's `serial` may name, from the repository's own config.
     fn nextest_groups(text: &str) -> Vec<String> {
         text.lines()
@@ -602,14 +698,15 @@ tests:
             crate::tests_map::MapState::Valid(map) => map,
             other => panic!("{}: {other:?}", crate::tests_map::MAP_FILE),
         };
-        let changed = ["core/src/models/openai_compatible.rs"];
+        let changed = ["core/MODULE_MAP.md", "core/src/models/openai_compatible.rs"];
         let selection = select(&map, &paths(&changed), &all_fillable(&changed), true);
         assert!(!selection.full);
         let groups: Vec<&str> = selection.units.iter().map(|u| u.group.as_str()).collect();
-        assert_eq!(groups, ["core", "hooks"], "{:?}", selection.units);
+        // The shell group builds the docs site, which reads the module map.
+        assert_eq!(groups, ["core", "hooks", "shell"], "{:?}", selection.units);
         assert_eq!(
             selection.units[0].argv.last().map(String::as_str),
-            Some("test(/^models::/)"),
+            Some("(test(/^models::/)) | (test(/^test_wiring::module_map::/))"),
             "{:?}",
             selection.units[0].argv
         );

@@ -26,7 +26,7 @@
 #
 # When `core` is selected it is also narrowed to the workspace crates the change reaches (printed as
 # `gate-diff: core crates: ...`, under --dry-run too) and handed to gates.sh as NUCLEOS_GATE_CRATES;
-# see "Which of the four core crates" below for how a path is mapped to a crate.
+# see "Which of the five core crates" below for how a path is mapped to a crate.
 set -uo pipefail
 
 dry=0 provision=0 only="" gates="scripts/gates.sh"
@@ -128,9 +128,13 @@ fi
 # file an `include_str!`/`include_bytes!` names is also an input of the including file's crate.
 # The same `#[path]` fact owns core/tests: its file-reading guards are pulled into the daemon's unit
 # tests by core/src/main.rs, so a change to one gates nucleos-daemon alone.
-# Whatever is not confidently one crate (a root itself, a manifest, the lockfile, toolchain,
-# .config/, core/hooks, core/assets, a core/tests file no `#[path]` names, migrations, any unknown
-# path, the no-merge-base fallback, an `all` trigger) gates all four.
+# The roots app.rs, http_lib.rs and main.rs are their own crate's. core/assets/{agents,autopilot,
+# nucleos-dev}, the hook scripts Rust embeds and the capacity test vector belong to the lowest crate
+# that reads them (see owners_of). lib.rs, a manifest, the lockfile, the toolchain, .config/, any
+# other core/hooks or core/assets file, any other core/tests file no `#[path]` names, migrations
+# (sqlx::migrate! is in nucleos-base), any unknown path, the no-merge-base fallback and an `all`
+# trigger gate all five (printed as `all four`, the string the readers of this line match).
+# This narrows branch gates only: the post-land integration gate runs every crate.
 # The docs under core/ are no crate's: a change to nothing else prints `core crates: none`, and
 # gates.sh then runs its cheap repo checks and no cargo step.
 gate_crates_all="nucleos-base nucleos-core nucleos-app nucleos-http nucleos-daemon"
@@ -153,7 +157,7 @@ norm_path() {
 
 # root_modules <root.rs> <crate>: one "<key> <crate>" line per module the root declares at its top
 # level, or one level down inside an inline `mod m { ... }` (as `m/<child>`). A `#[path]` on such a
-# declaration names the file instead (dropped when it leaves core/src: those paths gate all four).
+# declaration names the file instead (dropped when it leaves core/src: those paths gate all five).
 root_modules() {
   awk -v crate="$2" '
     function modname(s) {
@@ -198,6 +202,15 @@ owners_of() {
     core/src/main.rs) owners="nucleos-daemon"; return ;;
     core/build.rs) owners="nucleos-core"; return ;;
     core/crates/nucleos-base/src/*|core/crates/nucleos-base/tests/*) owners="nucleos-base"; return ;;
+    # Files that are no module: the owner is the LOWEST crate that reads them, by include_str!,
+    # core/build.rs or a path at run time (tests count); the closure below adds the crates above.
+    # A new reader in a crate below the one named here must lower the owner.
+    # assets: core/build.rs, agents/install.rs, seed.rs, phase_prompt.rs.
+    core/assets/agents/*|core/assets/autopilot/*|core/assets/nucleos-dev/*) owners="nucleos-core"; return ;;
+    # hooks: governance/autopilot.rs and its submodules embed these three.
+    core/hooks/ask_daemon.py|core/hooks/stop_timer.py|core/hooks/devtime_session.py) owners="nucleos-core"; return ;;
+    # execution/capacity_auto/tests.rs.
+    core/tests/vectors/capacity_auto.json) owners="nucleos-core"; return ;;
     # A core/tests file compiles only where a `#[path]` pulls it in (no package auto-discovers
     # tests: autotests = false), so its owner is that declarer's crate; unnamed = unknown.
     core/tests/*) owners="${path_owner[$p]:-}"; return ;;
@@ -244,11 +257,11 @@ if [ -n "${why[core]:-}" ] && [ -z "${crates_all_reason:-}" ]; then
       # Docs only: no crate compiles them, so they take no part in the narrowing. They still select
       # core (scripts/check_invariants.py reads the module map there), shell and hooks above.
       core/MODULE_MAP.md|core/MODULE_MAP_SUMMARY.md|core/AGENTS.md) continue ;;
-      core/src/lib.rs|core/src/app.rs|core/src/http_lib.rs|core/src/main.rs|*Cargo.toml|Cargo.lock) crates_all_reason="$p is not one crate's"; break ;;
+      core/src/lib.rs|*Cargo.toml|Cargo.lock) crates_all_reason="$p is not one crate's"; break ;;
     esac
     owners_of "$p"
-    # Unknown by declaration = all four, even if something includes it (core/hooks, core/assets,
-    # migrations are read by modules of several crates, and at run time by more).
+    # No owner = all five, even if something includes it: an include does not show the run-time
+    # readers (migrations).
     if [ -z "$owners" ]; then crates_all_reason="$p is not one crate's"; break; fi
     for o in ${incl_owner[$p]:-}; do case " $owners " in *" $o "*) ;; *) owners="$owners $o" ;; esac; done
     sel="$sel $owners"
