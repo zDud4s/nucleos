@@ -6,6 +6,7 @@ starved for ever by a steady stream of prio-0 arrivals. Pure ordering tests, no 
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import tempfile
 import time
@@ -87,16 +88,107 @@ class TreeAgeTests(QueueAgingTests):
         final = self.entry(1, 10, 2, tree="t2", branch="spec/x")
         self.assertEqual(self.order(leaf, final), [2, 1])
 
-    def test_starved_waiter_served_in_arrival_order(self) -> None:
-        stale = self.entry(0, self.heavy.TREE_STARVE_S + 60, 1, tree="young")
-        old_final = self.entry(0, 100, 2, tree="old", branch="spec/x")
-        self.assertEqual(self.order(old_final, stale), [1, 2])
-        fresh = self.entry(0, self.heavy.TREE_STARVE_S - 60, 1, tree="young")
-        self.assertEqual(self.order(old_final, fresh), [2, 1])
-
     def test_branch_tree_id(self) -> None:
         self.assertEqual(self.heavy._branch_tree_id("tree/abc/leaf-1"), "abc")
         self.assertIsNone(self.heavy._branch_tree_id("spec/abc"))
+
+
+HOUR = 3600
+
+
+class FinishFirstTests(TreeAgeTests):
+    """A backlog where every waiter is hours old: the tree nearest to closing goes first, and
+    the bounded overtake count keeps the oldest waiter from starving."""
+
+    def rank(self, **trees) -> None:
+        """tree=(open_branches, active_since_ms)"""
+        doc = {"written_ms": 1, "trees": {
+            t: {"open_branches": n, "active_since_ms": since} for t, (n, since) in trees.items()}}
+        (self.tmp / "tree_rank.json").write_text(json.dumps(doc), encoding="utf-8")
+
+    def gate(self, tree: str, hours: float, pid: int, **rec):
+        rec.setdefault("branch", f"tree/{tree}/leaf{pid}")
+        return self.entry(1, hours * HOUR, pid, tree=tree, **rec)
+
+    def backlog(self) -> list:
+        return [self.gate("wide", 5, 1), self.gate("mid", 4, 2), self.gate("near", 3, 3)]
+
+    def admit(self, queue: list) -> int:
+        order = self.heavy._queue_order(queue, self.tmp)
+        self.heavy._note_admission(self.tmp, order, order[0][0].name)
+        queue.remove(order[0])
+        return order[0][1]["pid"]
+
+    def test_fewest_open_branches_first_however_old_the_backlog(self) -> None:
+        self.rank(wide=(5, 10), mid=(3, 10), near=(1, 10))
+        self.assertEqual(self.order(*self.backlog()), [3, 2, 1])
+
+    def test_equal_open_branches_oldest_active_tree_first(self) -> None:
+        self.rank(wide=(2, 30), mid=(2, 10), near=(2, 20))
+        self.assertEqual(self.order(*self.backlog()), [2, 3, 1])
+
+    def test_no_rank_file_orders_by_tree_first_seen(self) -> None:
+        self.assertEqual(self.order(*self.backlog()), [1, 2, 3])
+        (self.tmp / "tree_seen.json").write_text(
+            json.dumps({"near": 1, "mid": 2, "wide": 3}), encoding="utf-8")
+        self.assertEqual(self.order(*self.backlog()), [3, 2, 1])
+
+    def test_malformed_rank_file_is_ignored(self) -> None:
+        for bad in ("", "{", "[]", "null", '{"trees": []}', '{"trees": {"near": 3}}',
+                    '{"trees": {"near": {"open_branches": -1, "active_since_ms": 1}}}',
+                    '{"trees": {"near": {"open_branches": "x", "active_since_ms": 1}}}',
+                    '{"trees": {"near": {"open_branches": 0}}}'):
+            with self.subTest(bad=bad):
+                (self.tmp / "tree_rank.json").write_text(bad, encoding="utf-8")
+                self.assertEqual(self.order(*self.backlog()), [1, 2, 3])
+
+    def test_unlisted_tree_follows_the_listed_ones(self) -> None:
+        self.rank(near=(9, 10))
+        self.assertEqual(self.order(*self.backlog()), [3, 1, 2])
+
+    def test_root_and_feature_gates_take_their_trees_rank(self) -> None:
+        self.rank(**{"wip-2026-12-29": (1, 10), "other": (0, 10)})
+        leaf = self.gate("wip-2026-12-29", 5, 1)
+        root = self.gate("wip-2026-12-29", 1, 2, branch="tree/wip-2026-12-29/root")
+        feat = self.entry(1, HOUR, 3, branch="feat/wip")
+        other = self.gate("other", 1, 4)
+        self.assertEqual(self.order(leaf, root, feat, other), [4, 2, 3, 1])
+
+    def test_run_branch_is_not_a_closing_gate(self) -> None:
+        self.rank(near=(1, 10))
+        run = self.entry(1, 5 * HOUR, 1, branch="nucleos/run-7")
+        self.assertEqual(self.order(run, self.gate("near", 1, 2)), [2, 1])
+
+    def test_oldest_waiter_is_passed_a_bounded_number_of_times(self) -> None:
+        self.rank(wide=(5, 10), near=(1, 10))
+        queue = [self.gate("wide", 9, 1)]
+        queue += [self.gate("near", 8 - i * 0.1, 10 + i) for i in range(8)]
+        served = [self.admit(queue) for _ in range(5)]
+        self.assertEqual(served.index(1), self.heavy.OVERTAKE_MAX)
+
+    def test_backlog_does_not_collapse_to_arrival_order(self) -> None:
+        self.rank(wide=(5, 10), near=(1, 10))
+        queue = [self.gate("wide", 9 - i * 0.1, 1 + i) for i in range(6)]
+        queue += [self.gate("near", 5 - i * 0.1, 10 + i) for i in range(12)]
+        served = [self.admit(queue) for _ in range(12)]
+        self.assertEqual(served, [10, 11, 12, 1, 13, 14, 15, 2, 16, 17, 18, 3])
+
+    def test_reading_the_order_advances_no_count(self) -> None:
+        self.rank(wide=(5, 10), near=(1, 10))
+        queue = [self.gate("wide", 9, 1), self.gate("near", 8, 2)]
+        for _ in range(10):
+            self.assertEqual(self.order(*queue), [2, 1])
+        self.assertFalse((self.tmp / "overtaken.json").exists())
+
+    def test_small_jobs_do_not_count_against_a_waiting_suite(self) -> None:
+        suite = "cargo|nextest|nucleos-base+nucleos-core|a|c"
+        self.rank(wide=(5, 10), near=(1, 10))
+        queue = [self.gate("wide", 9, 1, cls=suite)]
+        queue += [self.gate("near", 8 - i * 0.1, 10 + i) for i in range(6)]
+        for _ in range(6):
+            self.admit(queue)
+        queue.append(self.gate("near", 1, 20, cls=suite))
+        self.assertEqual(self.order(*queue), [20, 1])
 
 
 if __name__ == "__main__":

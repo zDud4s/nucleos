@@ -51,7 +51,7 @@ class BundleFiles(unittest.TestCase):
         table = yaml.safe_load((WORKFLOW / "speed.yaml").read_text(encoding="utf-8"))
         self.assertEqual(table["tree"], {
             "floor_gb": 15, "max_live_branches": 4, "max_live_branches_global": 4, "max_live_leaves": 4,
-            "seed_gb_per_layer": 8,
+            "max_active_trees": 5, "seed_gb_per_layer": 8,
             "lock_wait_minutes": 10, "stale_minutes": 30, "report_max_lines": 60})
         for leaked in ("floor_gb", "max_depth", "stale_minutes"):
             self.assertNotIn(leaked, table)

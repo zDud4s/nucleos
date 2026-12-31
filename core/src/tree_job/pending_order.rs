@@ -134,6 +134,10 @@ async fn eligible_older(pool: &SqlitePool, job: &TreeJob, mine: QueueKey<'_>) ->
     else {
         return 0;
     };
+    // A tree the limit on active trees holds back takes no slot, so nothing yields to it.
+    if super::active_limit::refusal(pool, job).await.is_some() {
+        return 0;
+    }
     let mut count = 0;
     for (name, record) in fifo_order(pending) {
         if queue_key(vip, rank, &job.created_at, &job.id, name, record) >= mine {

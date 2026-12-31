@@ -1171,10 +1171,9 @@ def _apply_reserve(order: list, keyed: dict, state: Path, alive=None) -> list:
     return sorted(order, key=lambda it: band[id(it)])  # stable: order kept inside a band
 
 
-def _queue_order(items: list[tuple[Path, dict]], state: Path | None = None, alive=None
-                 ) -> list[tuple[Path, dict]]:
-    """Admission order of the queue entries. With `state`, priority inheritance and the gate
-    reserve (`_apply_reserve`) are read from it."""
+def _prio_arrival(items: list[tuple[Path, dict]], state: Path | None = None, alive=None
+                  ) -> dict[int, tuple[int, int]]:
+    """id(entry) -> (effective priority, arrival epoch_ns): priority inheritance, then aging."""
     eff = _effective_prios(state, items, alive) if state is not None else {}
     try:  # not `_env_float`: it reads "0" as unset, and 0 must turn aging off
         step = float(os.environ.get("NUCLEOS_HEAVY_QUEUE_AGE_S", ""))
@@ -1190,33 +1189,157 @@ def _queue_order(items: list[tuple[Path, dict]], state: Path | None = None, aliv
             prio = max(0, prio - int(max(0, now - arrival) / 1e9 // step))
         return prio, arrival
 
-    # Oldest spec first: inside one effective priority, a waiter older than TREE_STARVE_S is served
-    # in arrival order (so a young tree is never starved); the rest go final gates (a request on a
-    # feature/spec branch, not `tree/<id>/<leaf>`) before leaf gates, then by the age of their tree
-    # (first time the broker saw it), then by arrival.
-    ages = _tree_ages(state, items)
+    return {id(it): base(it) for it in items}
 
-    def final(rec: dict) -> bool:
-        br = str(rec.get("branch") or "")
-        return bool(br) and not br.startswith("tree/")
+
+def _queue_kind(rec: dict) -> str:
+    """"suite" or "other": overtakes are counted per kind, because a small job admitted past a
+    suite held by the suite cap takes nothing that suite is waiting for. Never raises."""
+    try:
+        return "suite" if _cost_mod().is_suite_class(rec.get("cls")) else "other"
+    except Exception:
+        return "other"
+
+
+def _tree_ranks(state: Path | None) -> dict[str, tuple[int, int]]:
+    """Tree id -> (open branches, active since epoch_ns) from `<state>/tree_rank.json`, written by
+    the daemon. A missing or malformed file is empty and a malformed tree is not listed: those
+    trees are ordered by `_tree_ages`. Never raises."""
+    if state is None:
+        return {}
+    try:
+        doc = json.loads((state / "tree_rank.json").read_text(encoding="utf-8"))
+        entries = list(doc["trees"].items())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return {}
+    out: dict[str, tuple[int, int]] = {}
+    for tree, v in entries:
+        try:
+            n, since = int(v["open_branches"]), int(v["active_since_ms"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if n >= 0 and since >= 0:
+            out[str(tree)] = (n, since * 1_000_000)
+    return out
+
+
+def _feature_tree(branch: str, ranks: dict) -> str:
+    """The listed tree a `feat/`, `fix/` or `spec/` branch named `<x>` belongs to ("" when none):
+    tree `<x>`, or its dated id `<x>-YYYY-MM-DD[letter]` (the branch may drop the date)."""
+    kind, _, name = branch.partition("/")
+    if kind not in ("feat", "fix", "spec") or not name:
+        return ""
+    if name in ranks:
+        return name
+    dated = re.compile(re.escape(name) + r"-\d{4}-\d{2}-\d{2}[a-z]?")
+    return max((t for t in ranks if dated.fullmatch(t)), default="")
+
+
+def _overtaken(state: Path | None) -> dict[str, int]:
+    """Kind -> admissions that went past the oldest waiter of that kind since it was last served
+    (`<state>/overtaken.json`). Empty on any problem. Never raises."""
+    if state is None:
+        return {}
+    try:
+        raw = json.loads((state / "overtaken.json").read_text(encoding="utf-8"))
+        return {k: int(v) for k, v in raw.items()}
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+        return {}
+
+
+def _note_admission(state: Path, order: list, name: str, alive=None) -> bool:
+    """Count the admission of the queue entry `name`, taken from `order`, against the oldest
+    waiter of its kind and effective priority; serving that oldest one resets the count. Call it
+    under the Mutex, for a real admission only: reading the order never advances anything. True
+    when the oldest waiter is now due, so the order in hand is stale. VIP admissions are outside
+    the count. Best-effort; never raises."""
+    try:
+        keyed = _prio_arrival(order, state, alive)
+        mine = next(it for it in order if it[0].name == name)
+        prio, arrival = keyed[id(mine)]
+        if prio <= VIP_PRIO:
+            return False
+        kind = _queue_kind(mine[1])
+        passed = any(keyed[id(it)][0] == prio and keyed[id(it)][1] < arrival
+                     and _queue_kind(it[1]) == kind for it in order)
+        counts = _overtaken(state)
+        old = counts.get(kind, 0)
+        counts[kind] = old + 1 if passed else 0
+        if counts[kind] != old:
+            tmp = state / f"overtaken.{os.getpid()}.tmp"
+            tmp.write_text(json.dumps(counts), encoding="utf-8")
+            os.replace(tmp, state / "overtaken.json")
+        return counts[kind] >= OVERTAKE_MAX
+    except Exception:
+        return False
+
+
+def _queue_order(items: list[tuple[Path, dict]], state: Path | None = None, alive=None
+                 ) -> list[tuple[Path, dict]]:
+    """Admission order of the queue entries. With `state`, priority inheritance, the tree ranks,
+    the overtake counts and the gate reserve (`_apply_reserve`) are read from it; nothing here
+    advances a count.
+
+    Finish-first: inside one effective priority the gate of the tree nearest to closing goes
+    first (fewest open branches, then the longest active; `_tree_ranks`). A tree that is not
+    listed follows the listed ones, by the age the broker first saw it (`_tree_ages`). Inside a
+    tree the gate of its root or feature branch precedes its leaf gates, then arrival. A feature
+    branch of no listed tree counts as 0 open branches: it is closing something (without a rank
+    file every feature gate therefore stays ahead of the leaf gates). A `nucleos/run-*` branch
+    is not a feature branch.
+
+    Starvation: once OVERTAKE_MAX admissions of a kind went past its oldest waiter
+    (`_note_admission`), that waiter goes first in its priority. So the oldest waiter is passed
+    at most OVERTAKE_MAX times, and one with p older waiters is served within
+    (p + 1) * (OVERTAKE_MAX + 1) admissions of its kind. A bounded count, not an age limit: in a
+    backlog of hours every waiter is past any age limit, which made the whole queue FIFO. Here
+    arrival order keeps one admission in OVERTAKE_MAX + 1 however long the backlog is.
+
+    Aging (QUEUE_AGE_STEP_S) stays ahead of all this: it only moves a waiter between priorities,
+    so under backlog gates meet at priority 0 and the tree decides; a fresh priority 1 gate joins
+    them after one step. The head reserve follows whoever is first here, and a due oldest waiter
+    that has queued long enough holds it at once.
+
+    With tree lanes (`_lanes`) the lane class comes first, everything above orders inside a class,
+    and the overtake count only promotes a class 2 waiter."""
+    keyed = _prio_arrival(items, state, alive)
+    ages = _tree_ages(state, items)
+    ranks = _tree_ranks(state)
 
     def key(it: tuple[Path, dict]) -> tuple:
         prio, arrival = keyed[id(it)]
-        age = ages.get(str(it[1].get("tree") or ""), arrival)
-        normal = (prio, 1, 0 if final(it[1]) else 1, age, arrival)
-        starved = arrival > 0 and now - arrival > TREE_STARVE_S * 1e9
-        old = (prio, 0, 0, arrival, arrival) if starved else normal
+        br = str(it[1].get("branch") or "")
+        tree = str(it[1].get("tree") or "") or _feature_tree(br, ranks)
+        feature = bool(br) and not br.startswith(("tree/", "nucleos/"))
+        final = feature or (br.startswith("tree/") and br.endswith("/root"))
+        if tree in ranks:
+            n, age = ranks[tree]
+        else:
+            n = 0 if feature else 1 << 62
+            age = ages.get(tree, arrival)
+        normal = (prio, 1, n, age, 0 if final else 1, arrival)
+        old = (prio, 0, arrival) if id(it) in first else normal  # `first`: the due waiters
         if view is None:
             return old
         if prio < 0:  # VIP / postgate: above every class, never limited by a lane
             return (0, *old)
         # With lanes the class comes before the (aged, inherited) priority, so neither ever
-        # crosses classes, and TREE_STARVE_S only reorders class 2.
-        passed, cls, rank = view.order_key(it[1])
+        # crosses classes, and the overtake count only reorders class 2.
+        passed, cls, rank = lane_keys[id(it)]
         return (1, passed, cls, rank, *(old if cls == 2 else normal))
 
-    keyed = {id(it): base(it) for it in items}
     view = _lanes(state, items, alive=alive) if state is not None else None
+    lane_keys = {id(it): view.order_key(it[1]) for it in items} if view is not None else {}
+    counts = _overtaken(state)
+    due: dict[tuple[int, str], tuple[int, str, int]] = {}
+    for it in items:
+        prio, arrival = keyed[id(it)]
+        kind = _queue_kind(it[1])
+        if (prio > VIP_PRIO and counts.get(kind, 0) >= OVERTAKE_MAX
+                and (view is None or lane_keys[id(it)][1] == 2)):
+            cand = (arrival, it[0].name, id(it))
+            due[prio, kind] = min(due.get((prio, kind), cand), cand)
+    first = {c[2] for c in due.values()}
     order = sorted(items, key=lambda it: (key(it), it[0].name))
     return order if state is None else _apply_reserve(order, keyed, state, alive)
 
@@ -1242,7 +1365,9 @@ def _take_grant(rec: dict, granted: dict) -> None:
             rec[key] = granted[key]
 
 
-TREE_STARVE_S = 1200.0  # a waiter this old is served in arrival order, whatever its tree or class
+# Admissions of a kind that may pass its oldest waiter before that one goes first: as many as the
+# default suite cap, so one admission in four is by arrival.
+OVERTAKE_MAX = 3
 TREE_SEEN_RETENTION_S = 7 * 86400.0  # a tree key unseen this long is forgotten
 
 
@@ -1828,6 +1953,7 @@ def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int,
                 (directory / "probe.json").read_text(encoding="utf-8"))["ts"])
         except (OSError, ValueError, KeyError, TypeError):
             sample_ts = None
+    waiting = list(order[1:])  # the head is admitted: it waits no more
     for f, r in order[1:]:
         if granted >= limit:
             break
@@ -1895,6 +2021,8 @@ def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int,
             except OSError:
                 pass
             break
+        due = _note_admission(directory, waiting, f.name)
+        waiting = [it for it in waiting if it[0].name != f.name]
         granted += 1
         n += 1
         reserve.append((hpath, frec))
@@ -1908,6 +2036,8 @@ def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int,
                 p["avail_mb"] = p["avail_mb"] - hc.JOB_BUDGET_MB
             if isinstance(p.get("busy_cores"), (int, float)):
                 p["busy_cores"] = p["busy_cores"] + 1
+        if due:
+            break  # the oldest waiter is due: the rest of this order is stale
     if granted and sample_ts is not None and isinstance(p, dict):
         # The next head reads probe.json: hand it the charged figures, not the stale sample,
         # under the original timestamp so the sample still expires on schedule.
@@ -2406,8 +2536,11 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                             queued = False
                             admitted = True
                             try:
+                                # The fast lane is its own slot: it passes nobody.
+                                due = (rec.get("lane") != LANE_FAST
+                                       and _note_admission(directory, order, qfile.name, _alive_c))
                                 # order[1:] is not behind a bypassing or fast-lane waiter
-                                if not bypass_pos and rec.get("lane") != LANE_FAST:
+                                if not due and not bypass_pos and rec.get("lane") != LANE_FAST:
                                     if view is not None:
                                         view.add_held(rec)
                                     _grant_followers(

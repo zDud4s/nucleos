@@ -144,6 +144,8 @@ pub async fn tick(state: &AppState) {
             return;
         }
     };
+    // Read by the heavy-command broker; every project's trees, paused ones too.
+    super::tree_rank::refresh(&jobs);
     let gate = production_gate(state);
     // A paused project's jobs hold: nothing is advanced or marked.
     let jobs = super::pause::unpaused(&state.pool, jobs).await;

@@ -329,6 +329,7 @@ async fn retry_pending_start(
         // Answered branches waiting for a slot come first, however old this start is.
         let admission =
             super::resume_queue::yield_to_queued(pool, &job.manifest, name, layer, admission).await;
+        let admission = super::active_limit::apply(pool, job, admission).await;
         if !admission.admit {
             // A record from before congestion waits (it has a decision, or crashed before it) asks
             // now, once. A congestion record never asks anybody.

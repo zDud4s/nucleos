@@ -579,6 +579,11 @@ pub async fn open_branch(
     }
 
     if branch.layer == DOCS_LAYER {
+        let _admission = super::slots::ADMISSION.lock().await;
+        if let Some(reason) = super::active_limit::refusal(pool, &job).await {
+            return Err(OpenError::NotAdmitted(vec![reason]));
+        }
+        super::active_limit::mark_started(&mut job);
         let docs = job
             .manifest
             .branches
@@ -643,6 +648,8 @@ pub async fn open_branch(
         admission,
     )
     .await;
+    // The root's start is the tree's first: the limit on active trees refuses it too.
+    let admission = super::active_limit::apply(pool, &job, admission).await;
     if !admission.admit {
         return Err(OpenError::NotAdmitted(admission.reasons));
     }
@@ -769,6 +776,7 @@ pub async fn open_branch(
     let base_sha = git(&path_text(&worktree), &["rev-parse", "HEAD"])
         .await
         .ok();
+    super::active_limit::mark_started(&mut job);
     let code = job
         .manifest
         .branches

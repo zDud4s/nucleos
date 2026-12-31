@@ -75,6 +75,10 @@ tree:
   # Live leaves allowed across ALL of the project's trees (default 4). A leaf over it waits like one
   # over max_live_branches; automatic launches defer; the owner's tree_launch counts but is never refused.
   max_live_leaves: 4
+  # ACTIVE trees allowed in the project (default 5). A tree is active from its first branch until it
+  # finishes; parked, decision-blocked and waiting_after trees do not count. It only holds back new
+  # trees: it never stops running work.
+  max_active_trees: 5
   seed_gb_per_layer: 8
   lock_wait_minutes: 10
   stale_minutes: 30

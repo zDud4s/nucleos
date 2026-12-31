@@ -417,13 +417,14 @@ mod tests {
             "tree.max_live_branches",
             "tree.max_live_branches_global",
             "tree.floor_gb",
+            "tree.max_active_trees",
             "parallel_execute.max_workers",
             "parallel_execute.max_units",
             "parallel_execute.max_wave_seconds",
         ] {
             assert!(names.contains(&expected), "missing {expected}");
         }
-        assert_eq!(decls.len(), 6);
+        assert_eq!(decls.len(), 7);
         for d in &decls {
             assert!(d.file == "project.yaml" || d.file == "models.yaml");
             if let Some(default) = &d.default {

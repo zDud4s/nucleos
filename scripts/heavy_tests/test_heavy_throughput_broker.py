@@ -151,7 +151,7 @@ class Fairness(Base):
     def setUp(self):
         super().setUp()
         os.environ["NUCLEOS_HEAVY_QUEUE_AGE_S"] = "0"  # no aging: only priority and rank count
-        self.base = time.time_ns() - 60 * S  # younger than TREE_STARVE_S
+        self.base = time.time_ns() - 60 * S
 
     def order(self, *items) -> list[int]:
         out = heavy._queue_order(list(items), self.tmp)
