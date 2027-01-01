@@ -15,8 +15,9 @@ use sqlx::{SqliteConnection, SqlitePool};
 use super::entries::{Entry, EntryKind, InsertOutcome, insert_remote_in};
 use super::files::{self, CONTEXT_FILE_KIND, FileVersion, MAX_FILE_BYTES, sha256_hex};
 use super::paths::safe_rel_path;
-use super::view;
+use super::{lessons, view};
 use crate::central::outbox::CONTEXT_ENTRY_KIND;
+use crate::central::registry;
 use crate::central::role::{self, Role};
 use crate::central::sender::{Central, PushError};
 
@@ -198,6 +199,10 @@ pub(crate) async fn pull_pages(
         tx.commit().await.map_err(storage)?;
         cursor = last;
     }
+    if applied > 0 {
+        // A pulled lesson is searchable by meaning as soon as it is embedded.
+        crate::embed::nudge();
+    }
     Ok(PullReport {
         applied,
         head,
@@ -234,6 +239,16 @@ async fn apply_item(
                 return Ok(true);
             }
             files::insert_pulled(conn, &version, item.central_seq, item.fork).await
+        }
+        lessons::LESSON_KIND => {
+            lessons::apply(
+                conn,
+                own,
+                &item.slug,
+                &item.origin_machine_id,
+                &item.payload,
+            )
+            .await
         }
         // A kind a newer central logs: the cursor moves past it.
         _ => Ok(false),
@@ -343,6 +358,45 @@ pub(crate) async fn settle_slug(
     Ok(())
 }
 
+/// The same step on the central, which has no client: its own files are versioned into its log, and
+/// what the nodes pushed becomes files, memory and lessons here.
+pub async fn central_step(pool: &SqlitePool) {
+    if let Err(error) = files::scan_all(pool).await {
+        tracing::warn!(?error, "scanning the state dirs failed");
+    }
+    settle_central(pool).await;
+}
+
+async fn settle_central(pool: &SqlitePool) {
+    let slugs: Vec<String> =
+        match sqlx::query_scalar("SELECT project_id FROM autopilot_state ORDER BY project_id")
+            .fetch_all(pool)
+            .await
+        {
+            Ok(slugs) => slugs,
+            Err(error) => {
+                tracing::warn!(%error, "reading the local projects failed");
+                return;
+            }
+        };
+    for slug in slugs {
+        if let Err(error) = settle_slug(pool, &slug, None).await {
+            tracing::warn!(%error, slug, "settling the local context failed");
+        }
+        let consumed = match registry::uid_for_local_project(pool, &slug).await {
+            Ok(Some(uid)) => lessons::consume(pool, &slug, &uid).await.map(|_| ()),
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = consumed {
+            tracing::warn!(%error, slug, "reading the shared lessons failed");
+        }
+    }
+    if let Err(error) = lessons::publish(pool).await {
+        tracing::warn!(%error, "publishing the confirmed lessons failed");
+    }
+}
+
 /// The sender's whole context step, once per tick: version what changed on disk (`scan_all`, so the
 /// outbox holds it before the push), pull every followed project and settle each local project.
 /// Nothing here fails the tick. The pull stops at the first unreachable answer so a down central
@@ -352,7 +406,14 @@ pub async fn context_step(pool: &SqlitePool, central: &dyn Central) {
         tracing::warn!(?error, "scanning the state dirs failed");
     }
     if matches!(role::get(pool).await, Ok(Role::Central)) {
+        settle_central(pool).await;
         return;
+    }
+    if let Err(error) = lessons::rewind_once(pool).await {
+        tracing::warn!(%error, "reading the shared lessons from the start failed");
+    }
+    if let Err(error) = lessons::publish(pool).await {
+        tracing::warn!(%error, "publishing the confirmed lessons failed");
     }
     let uids = match followed(pool).await {
         Ok(uids) => uids,

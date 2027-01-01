@@ -213,10 +213,13 @@ the contract, not a snapshot.
 | `central/context/file_sync.rs` | Replication of context file versions: fork classification, append on the central, ingest with path, size and secret checks, and writing replicated heads to disk. |
 | `central/context/files.rs` | Versions the state-dir files (plans, specs, loops, notes, spikes, handoffs) as append-only rows: scanning disk for changes and storing pulled versions. |
 | `central/context/legacy.rs` | Parses `- YYYY-MM-DD [topic] fact` lines and decision blocks into entries (`parse_lines`, `split_header`) and imports them with deterministic ids, stable `created_at` and secret quarantine (`import_text`). |
+| `central/context/lessons.rs` | Shared lessons: publishes the confirmed project lessons of the brain, withdraws the ones no longer in force, and applies those of other machines (`publish`, `ingest`, `apply`, `consume`). |
 | `central/context/log.rs` | The central's `context_log` (migration 0334): `log_insert`, the one writer of the append-only log a node pulls from (entries now, file versions later); `item_id` is unique, so a replay is a no-op. |
 | `central/context/paths.rs` | Path safety for replicated files (I9): `safe_rel_path` (normalizes `\`, refuses traversal, absolute, drive, UNC, `:`, reserved device names, trailing dot or space, a first segment outside `SYNCED_DIRS`) and `safe_join` (also refuses symlink or junction components). |
 | `central/context/pull.rs` | The node's pull of a project's context from the central with a cursor, plus the central's paging side. Nothing pulled is queued back in the outbox. |
 | `central/context/pull/tests.rs` | Test-only: the context pull (paging, own-origin skip, cursor, no-echo, pending duplicates of the head). |
+| `central/context/pull/tests/lessons.rs` | Test-only: shared lessons end to end between nodes and the central. |
+| `central/context/quality.rs` | Quality of the shared context: topic vocabulary, repeated facts (`already_said`, `distinct`), and text that names a home folder. |
 | `central/context/view.rs` | Generates `memory.md`, `decisions.md` and `memory-archive.md` from the live and superseded entries: `render`, and `ensure` (imports drift, renders, writes only what differs through a temp file and a rename, stores the written hash in `schema_meta` `context.view_hash.<project>.<file>`). |
 | `central/gate.rs` | The protocol gate: `refusal` (node, linked, stored verdict `Outdated`), `gated` routes, the `refuse_outdated` middleware (409 `protocol_outdated`), and `refusal_on` for `concurrency` (`NoRoom::ProtocolOutdated`). Reads the stored verdict only; no network. |
 | `central/handoff.rs` | Changing the central machine: exports the project and rules bundle, imports it on the new central and demotes the old one. No automatic election. |
@@ -876,6 +879,7 @@ the contract, not a snapshot.
 | `knowledge/related.rs` | Which lessons resemble which, computed at request time from the stored embeddings (same model only, live rows, no observations); behind `GET /knowledge/related` and `/knowledge/{id}/related`. Writes nothing. |
 | `knowledge/rework.rs` | Rework ledger records (root cause, fix, lesson) become episodic trial lessons without a model, one per cause, reinforced when the cause recurs in another task. |
 | `knowledge/select.rs` | Pure knowledge scoring, selection, and rendering. |
+| `knowledge/shared.rs` | Which lessons may leave this machine (`shareable`) and how a lesson confirmed elsewhere enters or leaves the store (`adopt_shared_in`, `end_shared_in`). |
 | `knowledge/signature.rs` | Failure signature generation and normalisation helpers. |
 | `knowledge/store.rs` | Knowledge-store reads and closing working rows. |
 | `knowledge/vocab.rs` | Silver vocabulary of knowledge rows: decision kinds, sources, statuses, approval values, `generator=spec`, the `docs.gold` setting and the settings with their defaults. |

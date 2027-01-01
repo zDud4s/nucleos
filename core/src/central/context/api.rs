@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
 use super::entries::{self, AppendError, Entry, EntryKind};
-use super::view;
+use super::{quality, view};
 use crate::auth::Scope;
 use crate::execution::git_exec::OPERATION_TIMEOUT;
 use crate::state::AppState;
@@ -135,6 +135,35 @@ fn listed(e: &Entry) -> Value {
     })
 }
 
+/// The quality rules of a memory fact: short, about the project rather than one person's machine,
+/// and under a tag the project declared (an unknown one is never found by the phase that needs it).
+fn check_fact(state_dir: &Path, topic: &str, body: &str) -> Result<(), Failure> {
+    let refuse = |message: String| Err((StatusCode::UNPROCESSABLE_ENTITY, message));
+    if body.chars().count() > quality::MAX_MEMORY_CHARS {
+        return refuse(format!(
+            "a memory fact has at most {} characters: say one thing, or split it",
+            quality::MAX_MEMORY_CHARS
+        ));
+    }
+    if quality::names_a_home(body) {
+        return refuse(
+            "the fact names a home folder, which is wrong on every other machine: use a path \
+             relative to the project"
+                .to_owned(),
+        );
+    }
+    let declared = std::fs::read_to_string(state_dir.join(view::MEMORY_FILE))
+        .map(|text| quality::vocabulary(&text))
+        .unwrap_or_default();
+    if !declared.is_empty() && !declared.iter().any(|tag| tag == topic) {
+        return refuse(format!(
+            "topic `{topic}` is not in the project's vocabulary: {}",
+            declared.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 /// Runs one validated operation against a project whose files live in `state_dir`.
 pub async fn apply(
     pool: &SqlitePool,
@@ -185,6 +214,17 @@ pub async fn apply(
         return Err((StatusCode::CONFLICT, reason));
     }
     let supersedes = supersedes.unwrap_or_default();
+    if kind == EntryKind::Memory {
+        check_fact(state_dir, &topic, &body)?;
+    }
+    if supersedes.is_empty() {
+        let live = entries::live(pool, project_id, kind)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if let Some(same) = quality::already_said(&live, kind, &topic, &body) {
+            return Ok(json!({ "entry_id": same.entry_id, "already_known": true }));
+        }
+    }
     let entry = entries::append(pool, project_id, kind, &topic, &body, &supersedes)
         .await
         .map_err(append_failure)?;
@@ -292,6 +332,54 @@ mod tests {
         .unwrap();
         assert_eq!(listed[0]["entry_id"], id);
         assert_eq!(listed[0]["body"], "uses sqlite");
+    }
+
+    #[tokio::test]
+    async fn a_fact_already_known_is_not_written_twice() {
+        let pool = crate::testdb::fresh_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let first = apply(&pool, "p", dir.path(), &memory("db", "uses sqlite"))
+            .await
+            .unwrap();
+        let again = apply(&pool, "p", dir.path(), &memory("db", "Uses  SQLite."))
+            .await
+            .unwrap();
+        assert_eq!(again["entry_id"], first["entry_id"]);
+        assert_eq!(again["already_known"], true);
+        apply(&pool, "p", dir.path(), &decision("")).await.unwrap();
+        let same = apply(&pool, "p", dir.path(), &decision("")).await.unwrap();
+        assert_eq!(same["already_known"], true);
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM context_entries")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 2);
+    }
+
+    #[tokio::test]
+    async fn a_fact_that_would_not_serve_the_others_is_refused() {
+        let pool = crate::testdb::fresh_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("memory.md"),
+            "# M\n\n## Topic vocabulary\n\n```\nbuild\n```\n\n```\n(none)\n```\n\n## Entries\n",
+        )
+        .unwrap();
+        for (op, says) in [
+            (memory("misc", "x"), "vocabulary: build"),
+            (memory("build", "see C:/Users/ana/app"), "home folder"),
+            (memory("build", &"x".repeat(401)), "400 characters"),
+        ] {
+            let (status, message) = apply(&pool, "p", dir.path(), &op).await.unwrap_err();
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(message.contains(says), "{message}");
+        }
+        apply(&pool, "p", dir.path(), &memory("build", "uses cargo"))
+            .await
+            .unwrap();
+        // The vocabulary survives the render, so the rule holds for the next write too.
+        let refused = apply(&pool, "p", dir.path(), &memory("misc", "y")).await;
+        assert!(refused.is_err());
     }
 
     #[tokio::test]
