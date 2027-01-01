@@ -1622,67 +1622,6 @@ mod tests {
         assert!(open_decisions(&state).await > 0);
     }
 
-    /// A verify ticket: queued (one unit, never run) or, with `queued` false, done (empty plan).
-    async fn gate_ticket(state: &AppState, queued: bool) -> i64 {
-        use crate::verify::{runs, store as verify_store};
-        let ticket = verify_store::insert_request(
-            &state.pool,
-            &verify_store::NewRequest {
-                project_id: "p",
-                worktree: "wt",
-                kind: "test",
-                scope: "scope",
-                base: None,
-                priority: 1,
-                caller: "test",
-                note: None,
-                unclaimed: &[],
-            },
-        )
-        .await
-        .unwrap();
-        if queued {
-            let run = runs::enqueue(
-                &state.pool,
-                &runs::Request {
-                    project_id: None,
-                    worktree: "wt".to_owned(),
-                    scope: "scope".to_owned(),
-                    origin: "test".to_owned(),
-                    origin_id: None,
-                    requested_by: "test".to_owned(),
-                    group_name: Some("core".to_owned()),
-                    kind: Some("test".to_owned()),
-                    argv: vec!["true".to_owned()],
-                    fingerprint: None,
-                    priority: 1,
-                    weight: 1,
-                    timeout_ms: 1000,
-                },
-                0,
-            )
-            .await
-            .unwrap();
-            verify_store::set_plan(
-                &state.pool,
-                ticket,
-                &[verify_store::PlannedUnit {
-                    group: Some("core".to_owned()),
-                    argv: vec!["true".to_owned()],
-                    why: "test".to_owned(),
-                    fingerprint: None,
-                    cacheable: false,
-                    run_id: Some(run.id),
-                    cached_from: None,
-                    skipped: None,
-                }],
-            )
-            .await
-            .unwrap();
-        }
-        ticket
-    }
-
     /// A gate may queue for a long time, and a finished one may not be recorded yet: neither is a
     /// report that nothing acted on.
     #[tokio::test]

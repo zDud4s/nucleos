@@ -1264,6 +1264,7 @@ the contract, not a snapshot.
 | `tree_job/driver/red_streak.rs` | Three gate reds in a row with one failure signature (fixer runs that end with no new commit count as reds) park the branch once with a triage question (no fixer relaunch); `note` words the streak for the watchdog's dead-run question. |
 | `tree_job/driver/regate.rs` | Gates a `red` branch again when its head moved since the gate measured it (once per head; not while its run is live or a merge is queued). |
 | `tree_job/driver/regate_tests.rs` | Test-only: a new head on a red branch is gated once; a live run holds it. |
+| `tree_job/driver/report.rs` | What a node's runs reported, as the driver reads it: `node_report`, the standing `done` report, closing a node with its report and handoff file, and whether the root is done. |
 | `tree_job/driver/resync.rs` | A live branch takes its base (parent or feature branch) through the VCS queue: held on an inherited red once the base is green, on `tree_merge_base`, or on a red outside its diff with a stale base; then it is re-gated. Conflicts, integration ones included, go to the resolver. |
 | `tree_job/driver/resync_tests.rs` | Test-only: the resync queued once, none while the base is red, no loop, re-gate after the merge and the conflict resolver, over a real repository. |
 | `tree_job/engine.rs` | Stub, not implemented yet (wave 5): the branch state machine and the grouping of branches by width and path overlap. |

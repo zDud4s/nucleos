@@ -40,7 +40,7 @@ use super::model::{JOB_TERMINAL_STATE, Manifest};
 #[cfg(test)]
 use super::no_change::NO_CHANGE_KEY;
 use super::no_change::parked_as_no_change;
-use super::open::{FIX_PREFIX, relaunch_node, run_is_live};
+use super::open::{FIX_PREFIX, relaunch_node};
 use super::pending_start::has_pending_starts;
 use super::relaunch::{BUDGET_UNREADABLE, BudgetGate, budget_gate, refusal_question};
 use super::rescue;
@@ -52,9 +52,11 @@ use crate::gate::GateOutcome;
 use crate::state::AppState;
 use crate::tree_cost::budget::{self as tree_budget, Permit};
 use crate::verify::ScopeVerdict;
-use crate::work_nodes::{self, CLOSE_STATUSES, CloseArgs, NodeLimits};
+use crate::work_nodes;
 pub(super) use gate_task::in_flight as gate_in_flight;
 use gate_task::spawn_gate;
+use report::root_is_done;
+pub(super) use report::{close_with_report, has_standing_done_report, node_report};
 
 mod catchup;
 mod conflict;
@@ -66,6 +68,7 @@ pub(super) mod red_streak;
 mod regate;
 #[cfg(test)]
 mod regate_tests;
+mod report;
 use conflict::{conflict_attempts, park_if_unclaimed};
 #[cfg(test)]
 mod blocked_base_tests;
@@ -489,77 +492,6 @@ async fn branch_step(
         "green" => merge(state, job, name, parks).await,
         _ => Ok(()),
     }
-}
-
-/// The report of a node's latest run.
-pub(super) struct NodeReport {
-    run_id: Option<String>,
-    pub(super) live: bool,
-    /// The result of the `report` transition keyed by the run, when there is one.
-    result: Option<String>,
-}
-
-/// Whether the node has a `done` report, from any of its runs, that still stands: one recorded after
-/// the latest `decision-*` launch. The report is keyed by the run that gave it, so a successor run
-/// replacing the node's current run hides it from a lookup by the current run alone.
-///
-/// Conservative on purpose: an owner's answer (a `decision-*` launch) asked for more work, so a
-/// report older than it is never final. Writes are ordered by `rowid` of `tree_transitions` (launch
-/// and report rows share the table), not by a clock. There is no "last reopen" marker to read, so the
-/// latest decision launch is the only boundary.
-pub(super) async fn has_standing_done_report(
-    pool: &SqlitePool,
-    node_id: &str,
-) -> Result<bool, String> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM tree_transitions \
-         WHERE node_id = ? AND transition = 'report' AND result = 'done' \
-           AND rowid > COALESCE((SELECT MAX(rowid) FROM tree_transitions \
-                                 WHERE node_id = ? AND transition = 'launch' AND key LIKE ?), 0))",
-    )
-    .bind(node_id)
-    .bind(node_id)
-    .bind(format!("{}%", super::relaunch::DECISION_PREFIX))
-    .fetch_one(pool)
-    .await
-    .map_err(|e| e.to_string())
-}
-
-pub(super) async fn node_report(pool: &SqlitePool, node_id: &str) -> Result<NodeReport, String> {
-    let run: Option<Option<String>> =
-        sqlx::query_scalar("SELECT run_id FROM work_nodes WHERE id = ?")
-            .bind(node_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-    let Some(run_id) = run.flatten() else {
-        return Ok(NodeReport {
-            run_id: None,
-            live: false,
-            result: None,
-        });
-    };
-    let live = run_is_live(pool, &run_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut result: Option<String> = sqlx::query_scalar(
-        "SELECT result FROM tree_transitions WHERE node_id = ? AND transition = 'report' AND key = ?",
-    )
-    .bind(node_id)
-    .bind(&run_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    // A successor run (died-, rescue-, ...) that ended without reporting does not undo a `done`
-    // an earlier run of the node already gave.
-    if result.is_none() && !live && has_standing_done_report(pool, node_id).await? {
-        result = Some("done".to_owned());
-    }
-    Ok(NodeReport {
-        run_id: Some(run_id),
-        live,
-        result,
-    })
 }
 
 pub(super) fn now() -> String {
@@ -1192,50 +1124,7 @@ async fn merge(
     Ok(())
 }
 
-// ---- closing nodes -----------------------------------------------------------------------------
-
-/// Closes the node with the report its latest run left and the handoff file recorded for it, when it
-/// is open, its run is over and both exist. `Ok(false)` when there was nothing to close.
-pub(super) async fn close_with_report(pool: &SqlitePool, node_id: &str) -> Result<bool, String> {
-    let node = work_nodes::get(pool, node_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    if node.closed_at.is_some() {
-        return Ok(false);
-    }
-    let Some(report) = (node_report(pool, node_id).await?).result else {
-        return Ok(false);
-    };
-    if node_report(pool, node_id).await?.live || !CLOSE_STATUSES.contains(&report.as_str()) {
-        return Ok(false);
-    }
-    let Some(handoff) = node.handoff_path.filter(|path| Path::new(path).is_file()) else {
-        return Ok(false);
-    };
-    let args = CloseArgs {
-        summary: format!("Closed by the tree driver with the node's {report} report."),
-        status: report,
-        handoff_path: handoff,
-    };
-    work_nodes::close(pool, node_id, &NodeLimits::default(), &args)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(true)
-}
-
 // ---- landing -----------------------------------------------------------------------------------
-
-/// The root is done when it is closed as `done`, or its run is over and reported `done`.
-async fn root_is_done(pool: &SqlitePool, root_id: &str) -> Result<bool, String> {
-    let node = work_nodes::get(pool, root_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    if node.closed_at.is_some() {
-        return Ok(node.status == "done");
-    }
-    let report = node_report(pool, root_id).await?;
-    Ok(!report.live && report.result.as_deref() == Some("done"))
-}
 
 /// PURE: a tree with nothing to land. No start is pending, no branch was merged and every branch is
 /// `dropped` or a `done` docs branch, so nothing is in flight, parked or failed. `check_may_land` refuses such a
