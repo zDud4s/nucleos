@@ -86,6 +86,12 @@ jobs:
         with:
           tool: cargo-nextest
 
+      # gate_threads.py leaves room for other suites on the same machine. Here there is only this one.
+      - name: One test thread per CPU
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then cpus="$(sysctl -n hw.ncpu)"; else cpus="$(nproc)"; fi
+          echo "NUCLEOS_GATE_TEST_THREADS=$cpus" >> "$GITHUB_ENV"
+
       # Every failed test in one run: a platform-only failure is otherwise found one push at a time.
       - run: bash scripts/gates.sh core
         env:
