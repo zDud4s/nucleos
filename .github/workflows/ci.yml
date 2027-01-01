@@ -116,7 +116,10 @@ jobs:
       # tests, not the scripts: `test_tree_plan.py` uses `pytest.mark` and `pytest.raises`.
       - run: python -m pip install pyyaml==6.0.3 pytest==9.2.0
 
+      # Every red step in one run: these steps are short, and most are independent of each other.
       - run: bash scripts/gates.sh hooks
+        env:
+          NUCLEOS_GATE_KEEP_GOING: "1"
 
   # The build broker (`scripts/heavy.py` and its PreToolUse hook): Windows only, the one platform
   # it runs on, and a job of its own because its tests take about six minutes of real waiting.
