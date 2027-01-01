@@ -3,7 +3,7 @@
 //!
 //! Every tool is part of every key, also for a group that does not use it: a command such as
 //! `bash scripts/gates.sh core` does not say what it runs, and a wrong guess would reuse a green
-//! that no longer holds. Nothing here is remembered: a reading costs a fraction of a second, and a
+//! that proves nothing. Nothing here is remembered: a reading costs a fraction of a second, and a
 //! remembered one would serve an old green right after an upgrade.
 
 use std::collections::BTreeMap;
