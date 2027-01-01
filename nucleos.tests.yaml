@@ -627,3 +627,4 @@ tests:
   - THREAT_MODEL.md
   - PLATFORM_SUPPORT.md
   - REMOTE_ACCESS.md
+  - nucleos.derived.yaml
