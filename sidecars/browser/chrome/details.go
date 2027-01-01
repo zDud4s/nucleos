@@ -24,6 +24,9 @@ var blockDetails = map[browser.Consequence]string{
 	browser.ConsequencePageRequest:   "the fence stopped a request the page's script made",
 }
 
+// observedDuringAct ends the detail of an act refused by a block.
+const observedDuringAct = "; observed during this act"
+
 // blockDetail is the sentence for a block. The original is consulted only for which of the fixed
 // sentences applies: whether a person taking the wheel would help.
 func blockDetail(consequence browser.Consequence, original string) string {

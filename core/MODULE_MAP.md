@@ -195,6 +195,7 @@ the contract, not a snapshot.
 | `browser/local_origins.rs` | The per-project `local_origins` setting (loopback origins agent browsers may open), its validation and the owner decision filed on a loopback refusal. |
 | `browser/owner_tabs.rs` | In-memory state for agents working in the owner's tabs: bindings, one lease per tab, idle expiry and pause. Mark a tab human before telling the sidecar to detach. |
 | `browser/owner_tabs_routes.rs` | HTTP routes for owner tabs: bind/unbind, listing and pause/resume for the shell UI, and the agent verbs routed to the leased owner tab by sidecar attach on `target_id`. Route and JSON names are documented in its top doc comment. |
+| `browser/owner_tabs_routes_verb_tests.rs` | Tests only, a child of `owner_tabs_routes.rs`: the order of a verb and the navigations held around it, through the route and a fake sidecar. |
 | `browser/owner_verdicts.rs` | What the owner's answer to a held cross-site navigation does to a verb's answer: `site_denied` / `site_pending` refusals of an act, `stopped` entries for earlier navigations, the `navigation` note. Pure; asking and answering the sidecar stays in `owner_tabs_routes.rs`. |
 | `browser/panel.rs` | Who owns a browsing session and whether that owner is still there, and delivery of text typed in the browser panel to the owning chat or run. |
 | `browser/route_embedded.rs` | Routes `browser_open` and `browser_close` to the shell's embedded browser, falling back to headless on any failure. A session never migrates between the two paths. |

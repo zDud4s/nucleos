@@ -207,7 +207,7 @@ func actHandler(driver browser.Driver) http.HandlerFunc {
 			// A driver that answers neither done nor properly refused has a bug, and passing it on
 			// would tell the agent nothing at all.
 			log.Printf("driver returned an invalid act result: %+v", result)
-			http.Error(w, "driver returned an invalid result", http.StatusBadGateway)
+			writeDriverError(w, "act", errors.New("driver returned an invalid result"))
 			return
 		}
 		// 200 even when refused. See the package comment.

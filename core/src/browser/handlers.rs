@@ -709,4 +709,111 @@ mod tests {
         assert_eq!(explicit_project(None).ok(), Some(None));
         assert_eq!(explicit_project(Some("acme")).ok(), Some(Some("acme")));
     }
+
+    /// Clicks in a visible session of `acme` whose sidecar answers every act with `answer`, and
+    /// returns what was pushed to the panel.
+    async fn act_answered(
+        db: &crate::storage::TempDb,
+        answer: serde_json::Value,
+    ) -> Vec<serde_json::Value> {
+        use axum::routing::post;
+
+        let pushed: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
+        let seen = pushed.clone();
+        let app = axum::Router::new()
+            .route(
+                "/act",
+                post(move || {
+                    let answer = answer.clone();
+                    async move { axum::Json(answer) }
+                }),
+            )
+            .route(
+                "/panel/push",
+                post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    seen.lock().unwrap().push(body);
+                    async { StatusCode::NO_CONTENT }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let state = crate::browser::owner_tabs_routes::verb_tests::state_with(db, &address);
+        let id = insert_person_window(
+            &db.pool,
+            "acme",
+            "https://example.com/",
+            "2026-01-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE browser_sessions SET mode = 'agent', sidecar_id = 's1', visible = 1 \
+             WHERE id = ?",
+        )
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        let response = post_act(
+            State(state),
+            axum::Json(ActBody {
+                session_id: id,
+                kind: "click".into(),
+                element_ref: "e1".into(),
+                text: String::new(),
+                filename: String::new(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        pushed.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_refusal_after_the_gesture_is_shown_in_the_panel() {
+        let db = crate::storage::TempDb::new().await;
+        let pushed = act_answered(
+            &db,
+            serde_json::json!({
+                "outcome": "refused",
+                "performed": "yes",
+                "refusal": { "consequence": "page-request", "detail": "d", "next": "none" },
+            }),
+        )
+        .await;
+        assert_eq!(pushed.len(), 1, "{pushed:?}");
+        assert_eq!(pushed[0]["message"]["text"], "browser: click e1 (refused)");
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_loopback_refusal_asks_the_owner_about_the_origin_it_names() {
+        let _installed = crate::settings::testing::install(crate::settings::Settings::new());
+        let db = crate::storage::TempDb::new().await;
+        act_answered(
+            &db,
+            serde_json::json!({
+                "outcome": "refused",
+                "performed": "no",
+                "refusal": {
+                    "consequence": "loopback",
+                    "detail": "d",
+                    "next": "none",
+                    "origin": "http://localhost:5173",
+                },
+            }),
+        )
+        .await;
+        let asked: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM decisions WHERE status = 'open'")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(asked, ["loopback:acme:http://localhost:5173"]);
+        db.close().await;
+    }
 }

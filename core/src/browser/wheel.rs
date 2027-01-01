@@ -1150,6 +1150,22 @@ mod tests {
                                 .lock()
                                 .unwrap()
                                 .push(format!("open-body {}", String::from_utf8_lossy(&body)));
+                            if String::from_utf8_lossy(&body).contains("/refused") {
+                                return axum::Json(serde_json::json!({
+                                    "id": "s1",
+                                    "mode": "agent",
+                                    "requested_url": "https://jira.example.org/refused",
+                                    "final_url": "https://jira.example.org/refused",
+                                    "title": "",
+                                    "closed": true,
+                                    "refusal": {
+                                        "consequence": "loopback",
+                                        "detail": "led to a loopback address",
+                                        "next": "none",
+                                    },
+                                }))
+                                .into_response();
+                            }
                             return axum::Json(serde_json::json!({
                                 "id": "s1",
                                 "mode": "agent",
@@ -1676,6 +1692,31 @@ mod tests {
                 .is_empty(),
             "a refusal must not leave a row offering a handover"
         );
+        db.close().await;
+    }
+
+    /// An open the sidecar refused and closed answers with the reason (409), not with a window.
+    #[tokio::test]
+    async fn a_refused_window_open_answers_with_the_reason() {
+        let (db, state, _seen) = wheeled(vec![], false).await;
+        crate::attention::record_heartbeat(
+            &state.pool,
+            &crate::attention::AttentionScope::Global,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+
+        let refused =
+            open_window_with_agent(&state, "nucleos", "https://jira.example.org/refused").await;
+
+        match refused {
+            Err(WheelError::WrongState(reason)) => {
+                assert!(reason.contains("led to a loopback address"), "{reason}")
+            }
+            Err(_) => panic!("expected the wrong-state refusal"),
+            Ok(_) => panic!("a refused open has no window"),
+        }
         db.close().await;
     }
 

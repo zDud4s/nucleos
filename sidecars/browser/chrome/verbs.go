@@ -66,7 +66,7 @@ func pressableNames() string {
 }
 
 // press sends one key, to the focused element or to a named one.
-func (d *Driver) press(ctx context.Context, entry *session, on cdp.SessionID, objectID, name string) (*browser.Refusal, error) {
+func (d *Driver) press(ctx context.Context, entry *session, on cdp.SessionID, objectID, name string, arm func()) (*browser.Refusal, error) {
 	stroke, ok := pressable[strings.ToLower(strings.TrimSpace(name))]
 	if !ok {
 		return &browser.Refusal{
@@ -86,6 +86,7 @@ func (d *Driver) press(ctx context.Context, entry *session, on cdp.SessionID, ob
 	if refusal := d.panelFocusGuard(ctx, entry, browser.ActionPress, on); refusal != nil {
 		return refusal, nil
 	}
+	arm()
 	return nil, d.keyStroke(ctx, on, stroke)
 }
 
@@ -120,16 +121,16 @@ func (d *Driver) keyStroke(ctx context.Context, on cdp.SessionID, stroke keystro
 
 // chooseScript picks an option by what a person would call it, and tells the caller what happened.
 //
-// It reports the options it found when it cannot match, so the agent need not guess again blind. It
-// matches on the label, the trimmed text and the value, since a snapshot shows one of them.
+// It matches on the label, the trimmed text and the value, since a snapshot shows one of them. A
+// disabled option, its own or through its optgroup, is never chosen. Only a verdict comes back.
 const chooseScript = `function(want) {
 	if (this.tagName !== 'SELECT') { return 'not-a-select:' + this.tagName.toLowerCase(); }
 	const options = Array.from(this.options);
-	const found = options.find(o =>
+	const named = options.filter(o =>
 		o.label === want || o.text.trim() === want || o.value === want);
-	if (!found) {
-		return 'no-such-option:' + options.map(o => o.text.trim()).filter(Boolean).join(' | ');
-	}
+	if (named.length === 0) { return 'no-such-option'; }
+	const found = named.find(o => !o.matches(':disabled'));
+	if (!found) { return 'disabled-option'; }
 	this.value = found.value;
 	this.dispatchEvent(new Event('input', {bubbles: true}));
 	this.dispatchEvent(new Event('change', {bubbles: true}));
@@ -169,11 +170,17 @@ func (d *Driver) choose(ctx context.Context, on cdp.SessionID, objectID, want st
 			Consequence: browser.ConsequenceNotApplicable,
 			Detail:      "that is not a dropdown; open it with a click and pick from what appears",
 		}, nil, nil
-	case strings.HasPrefix(outcome, "no-such-option:"):
+	case outcome == "no-such-option":
+		// The options are the page's text, so they are not listed here.
 		return &browser.Refusal{
 			Consequence: browser.ConsequenceNotApplicable,
-			Detail: fmt.Sprintf("no option called %q; it offers: %s",
-				want, strings.TrimPrefix(outcome, "no-such-option:")),
+			Detail: fmt.Sprintf("no option called %q; take a snapshot to see what the dropdown offers",
+				want),
+		}, nil, nil
+	case outcome == "disabled-option":
+		return &browser.Refusal{
+			Consequence: browser.ConsequenceNotApplicable,
+			Detail:      "that option is disabled; something on the page has to enable it first",
 		}, nil, nil
 	default:
 		return nil, nil, fmt.Errorf("chrome: the page answered %q to a select", outcome)
@@ -202,11 +209,14 @@ func (d *Driver) scrollPage(ctx context.Context, on cdp.SessionID, direction str
 			Next:        browser.NextNone,
 		}, nil
 	}
-	_, err := d.gesture(ctx, on, "Runtime.evaluate", map[string]any{
+	result, err := d.gesture(ctx, on, "Runtime.evaluate", map[string]any{
 		"expression":    expression,
 		"returnByValue": true,
 	})
-	return nil, err
+	if err != nil {
+		return nil, err
+	}
+	return nil, threw(result)
 }
 
 // goBack returns to the previous page in this session's history.

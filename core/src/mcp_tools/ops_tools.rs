@@ -157,7 +157,9 @@ impl NucleosTools {
                        snapshot. type PASTES - it fires no keystroke - so a box that submits \
                        on Enter needs a press after it, and a page that reacts only to \
                        keydown needs press. A disabled element (or aria-disabled) is refused \
-                       for click, type, select, upload and press with a ref. \
+                       for click, type, select, upload and press with a ref. When an act is \
+                       refused because a layer covers the element, `press` Escape with no ref \
+                       may close it. \
                        upload attaches a file to a file input: `text` is the file's CONTENTS and \
                        `filename` is what it is called. You WRITE the file here - there is no way \
                        to attach one that is already on this machine, and asking for a path will \
@@ -929,6 +931,18 @@ mod tests {
             with_wait_hint(&ide, done.clone()),
             done,
             "a finished ticket carries no wait_with"
+        );
+    }
+
+    /// The browser descriptions tell the agent how to get past a layer and what a refused open is.
+    #[test]
+    fn browser_descriptions_say_what_a_refusal_leaves() {
+        let act = description_of("browser_act");
+        assert!(act.contains("`press` Escape with no ref"), "{act}");
+        let open = description_of("browser_open");
+        assert!(
+            open.contains("already closed") && open.contains("`next: none`"),
+            "{open}"
         );
     }
 

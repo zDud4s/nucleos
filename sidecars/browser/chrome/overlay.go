@@ -72,7 +72,10 @@ const layerHelpers = `
 // two). It counts only if it is in the top layer or covers at least one control outside itself, so
 // an application drawn inside one full-window fixed container has no overlay.
 const overlayScript = `function() {` + layerHelpers + `
-  const controls = 'a[href], button, input, select, textarea, [role=button], [role=link], [role=checkbox]';
+  const controls = 'a[href], button, input, select, textarea, summary, ' +
+    '[contenteditable]:not([contenteditable=false]), [tabindex]:not([tabindex="-1"]), ' +
+    '[role=button], [role=link], [role=checkbox], [role=textbox], [role=combobox], [role=menuitem], ' +
+    '[role=tab], [role=switch], [role=radio], [role=option]';
   const groupOf = (layer) => {
     const group = [layer];
     const own = layer.getBoundingClientRect();
@@ -88,16 +91,31 @@ const overlayScript = `function() {` + layerHelpers + `
   const coversOutside = (group) => {
     const doc = group[0].ownerDocument;
     const win = doc.defaultView;
-    const roots = [doc];
+    // Each root carries where its viewport starts in the layer's, so a control inside a frame of
+    // this process is asked about at the point the layer would cover it.
+    const roots = [{root: doc, left: 0, top: 0}];
     let asked = 0;
     while (roots.length > 0) {
-      for (const node of roots.shift().querySelectorAll('*')) {
+      const {root, left, top} = roots.shift();
+      for (const node of root.querySelectorAll('*')) {
         if (node.tagName === 'NUCLEOS-PANEL') { continue; }
-        if (node.shadowRoot) { roots.push(node.shadowRoot); }
-        if (!node.matches(controls) || group.some((member) => holds(member, node))) { continue; }
+        if (node.shadowRoot) { roots.push({root: node.shadowRoot, left, top}); }
+        if (node.tagName === 'IFRAME' && node.contentDocument &&
+            !group.some((member) => holds(member, node))) {
+          const box = node.getBoundingClientRect();
+          const style = node.ownerDocument.defaultView.getComputedStyle(node);
+          roots.push({
+            root: node.contentDocument,
+            left: left + box.left + node.clientLeft + parseFloat(style.paddingLeft),
+            top: top + box.top + node.clientTop + parseFloat(style.paddingTop),
+          });
+        }
+        // What the layer is inside of is not something it covers.
+        if (!node.matches(controls) ||
+            group.some((member) => holds(member, node) || holds(node, member))) { continue; }
         const rect = node.getBoundingClientRect();
-        const x = rect.left + rect.width / 2;
-        const y = rect.top + rect.height / 2;
+        const x = left + rect.left + rect.width / 2;
+        const y = top + rect.top + rect.height / 2;
         if (rect.width <= 0 || rect.height <= 0 || x < 0 || y < 0 || x >= win.innerWidth ||
             y >= win.innerHeight) { continue; }
         if (++asked > 500) { return false; }
@@ -111,7 +129,8 @@ const overlayScript = `function() {` + layerHelpers + `
     for (let node = from; node; node = up(node)) {
       if (!isLayer(node) || (target && holds(node, target))) { continue; }
       const group = groupOf(node);
-      if (topLayer(node) || coversOutside(group)) { return group; }
+      // A layer over the target of a refusal covers a control by that fact, whatever its kind.
+      if (target || topLayer(node) || coversOutside(group)) { return group; }
     }
     return [];
   };

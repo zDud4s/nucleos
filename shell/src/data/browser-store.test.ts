@@ -104,6 +104,19 @@ describe("handleAgentOpen", () => {
     expect(getBrowserState().agentNotice.p).toBe("nope");
     expect(invoke.mock.calls.some((c) => c[0] === "browser_tab_close")).toBe(true);
   });
+
+  it("closes the tab when its close arrives before the ack", async () => {
+    let release!: (v: { session_id: string }) => void;
+    emb.embeddedAck.mockReturnValue(new Promise((r) => (release = r)));
+    const open = handleAgentOpen({ request_id: "r1", kind: "open", project: "p", url: "u" });
+    await vi.advanceTimersByTimeAsync(0);
+    handleAgentClose({ session_id: "s1" });
+    release({ session_id: "s1" });
+    await open;
+    expect(getBrowserState().tabMap.p.tabs).toHaveLength(0);
+    expect(getBrowserState().created.size).toBe(0);
+    expect(invoke.mock.calls.some((c) => c[0] === "browser_tab_close")).toBe(true);
+  });
 });
 
 describe("handleAgentClose", () => {

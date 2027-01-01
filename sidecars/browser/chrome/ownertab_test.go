@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -432,5 +433,85 @@ func TestNonOwnerDriverRefusesOwnerCalls(t *testing.T) {
 	}
 	if err := driver.AnswerOwnerNavigation(context.Background(), "s1", "n1", true); !errors.Is(err, browser.ErrNotOwnerSession) {
 		t.Errorf("err = %v, want ErrNotOwnerSession", err)
+	}
+}
+
+// ownerWithRef is an owner tab whose snapshot showed one button, e1.
+func ownerWithRef(t *testing.T) (*cdptest.Browser, *Driver, browser.SessionID) {
+	t.Helper()
+	fake, driver, id := attachedOwner(t)
+	driver.settleWithin = 30 * time.Millisecond
+	driver.mu.Lock()
+	giveRef(fake, driver.sessions[id], nodeKey{session: "SE1", backend: 42})
+	driver.mu.Unlock()
+	fake.Handle("DOM.resolveNode", func(cdptest.Call) (any, error) {
+		return map[string]any{"object": map[string]any{"objectId": "O1"}}, nil
+	})
+	fake.Handle("Runtime.callFunctionOn", pageAnswers)
+	return fake, driver, id
+}
+
+func TestOwnerTabRefusesAChangedRef(t *testing.T) {
+	fake, driver, id := ownerWithRef(t)
+	fake.Handle("Accessibility.getFullAXTree", func(cdptest.Call) (any, error) {
+		return map[string]any{"nodes": []any{map[string]any{
+			"nodeId": "1", "backendDOMNodeId": 42,
+			"role": map[string]any{"value": "button"}, "name": map[string]any{"value": "Delete Bob"},
+		}}}, nil
+	})
+	result := act(t, driver, id, browser.Action{Kind: browser.ActionClick, Ref: "e1"})
+	if result.Refusal == nil || result.Refusal.Consequence != browser.ConsequenceStaleRef {
+		t.Fatalf("result = %+v, want a stale ref", result)
+	}
+	if sent := mouseEvents(fake); len(sent) != 0 {
+		t.Errorf("%d mouse events were sent", len(sent))
+	}
+}
+
+// The walk through shadow roots and slots runs in the page (the gate proves it there); what is
+// proved here is that an owner tab asks that same question and clicks where it says.
+func TestOwnerTabClicksAShadowButton(t *testing.T) {
+	fake, driver, id := ownerWithRef(t)
+	scriptAim(fake, `{"x":10,"y":10,"sized":true,"reached":true}`)
+	result := act(t, driver, id, browser.Action{Kind: browser.ActionClick, Ref: "e1"})
+	if result.Outcome != browser.OutcomeDone {
+		t.Fatalf("refused: %+v", result.Refusal)
+	}
+	if sent := mouseEvents(fake); len(sent) != 3 {
+		t.Errorf("%d mouse events, want 3", len(sent))
+	}
+}
+
+func TestOwnerTabRefusesADisabledControl(t *testing.T) {
+	fake, driver, id := ownerWithRef(t)
+	fake.Handle("Runtime.callFunctionOn", func(call cdptest.Call) (any, error) {
+		if strings.Contains(string(call.Params), "'enabled'") {
+			return aimAnswer("disabled"), nil
+		}
+		return pageAnswers(call)
+	})
+	result := act(t, driver, id, browser.Action{Kind: browser.ActionClick, Ref: "e1"})
+	if result.Outcome != browser.OutcomeRefused || result.Performed != browser.PerformedNo {
+		t.Fatalf("result = %+v, want refused with nothing performed", result)
+	}
+	if sent := mouseEvents(fake); len(sent) != 0 {
+		t.Errorf("%d mouse events were sent", len(sent))
+	}
+}
+
+func TestOwnerTabPopupStillOpens(t *testing.T) {
+	fake, driver, id := ownerWithRef(t)
+	fake.Handle("Input.dispatchMouseEvent", func(call cdptest.Call) (any, error) {
+		if strings.Contains(string(call.Params), "mouseReleased") {
+			fake.Emit("SE1", "Page.windowOpen", map[string]any{"url": "https://popup.test/"})
+		}
+		return nil, nil
+	})
+	result := act(t, driver, id, browser.Action{Kind: browser.ActionClick, Ref: "e1"})
+	if result.Outcome != browser.OutcomeDone {
+		t.Fatalf("a click that opens a window was refused: %+v", result.Refusal)
+	}
+	if slices.Contains(fake.Methods(), "Target.closeTarget") {
+		t.Errorf("the window was closed: %v", fake.Methods())
 	}
 }

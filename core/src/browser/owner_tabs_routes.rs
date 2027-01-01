@@ -561,8 +561,11 @@ async fn run_verb(state: &AppState, tab: &str, caller: &Caller, verb: Verb) -> R
                 }
             }
             Err(error) => {
-                // Listed, so only this verb can still answer them; a failed verb reports none.
+                // Listed, so only this verb can still answer them; a failed verb reports none. Those
+                // held while it ran are listed first, before any wait on the owner.
+                let during = held_navigations(state, &session).await;
                 decide_navigations(state, tab, &session, earlier, true).await;
+                decide_navigations(state, tab, &session, during, false).await;
                 return sidecar_error(error);
             }
         }
@@ -1105,6 +1108,10 @@ pub async fn post_new_conversation(
     }
     Json(json!({ "conversation_id": chat_id, "tab": tab })).into_response()
 }
+
+#[cfg(test)]
+#[path = "owner_tabs_routes_verb_tests.rs"]
+pub(in crate::browser) mod verb_tests;
 
 #[cfg(test)]
 mod tests {

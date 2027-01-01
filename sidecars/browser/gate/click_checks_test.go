@@ -31,6 +31,10 @@ var checksPages = map[string]string{
 	"/shadows": `<div id=open></div><div id=closed></div>
 		<div id=slotted><button onclick="hit('slotted')">Slotted button</button></div>
 		<div id=inner><span>Slot text</span></div>
+		<div id=bare>Save changes</div>
+		<style>#bareveiled { position: relative; display: inline-block }
+		#bareveiled::after { content: ''; position: absolute; inset: 0 }</style>
+		<div id=bareveiled>Discard draft</div>
 		<label style="position:relative; display:inline-block; width:200px; height:30px">
 			<input type=checkbox style="width:20px; height:20px" aria-label="Accept terms" onclick="hit('terms')">
 			<span style="position:absolute; inset:0">label text</span>
@@ -46,7 +50,9 @@ var checksPages = map[string]string{
 		shadow('closed', 'closed', '<button onclick="hit(\'closed\')">Closed shadow button</button>');
 		shadow('slotted', 'open', '<div><slot></slot></div>');
 		shadow('inner', 'closed', '<button onclick="hit(\'inner\')"><slot></slot></button>');
-		shadow('veiled', 'open', '<div style="position:relative; display:inline-block"><slot></slot>' +
+		shadow('bare', 'open', '<button onclick="hit(\'bare\')"><slot></slot></button>');
+		shadow('bareveiled', 'open', '<button onclick="hit(\'bareveiled\')"><slot></slot></button>');
+		shadow('veiled', 'open','<div style="position:relative; display:inline-block"><slot></slot>' +
 			'<div style="position:absolute; inset:0"></div></div>');
 		</script>`,
 
@@ -231,6 +237,7 @@ func TestAShadowButtonIsReachable(t *testing.T) {
 		{"Closed shadow button", "closed"},
 		{"Slotted button", "slotted"},
 		{"Slot text", "inner"},
+		{"Save changes", "bare"},
 		{"Accept terms", "terms"},
 	} {
 		t.Run(one.hit, func(t *testing.T) {
@@ -240,14 +247,14 @@ func TestAShadowButtonIsReachable(t *testing.T) {
 			sub.hit(one.hit)
 		})
 	}
-	for _, name := range []string{"Covered button", "Veiled slot button"} {
+	for _, name := range []string{"Covered button", "Veiled slot button", "Discard draft"} {
 		t.Run(name, func(t *testing.T) {
 			sub := *c
 			sub.t = t
 			before := sub.read(browser.SnapshotRequest{})
 			sub.refused(sub.click(findRef(t, before, name)), "")
 			after := sub.read(browser.SnapshotRequest{})
-			if says(after, "hit covered") || says(after, "hit veiled") {
+			if says(after, "hit covered") || says(after, "hit veiled") || says(after, "hit bareveiled") {
 				t.Errorf("a covered button took the click: %+v", after.Elements)
 			}
 		})

@@ -65,6 +65,17 @@ func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.A
 		late.Dialogs = d.answeredSince(entry, asked)
 		return late
 	}
+	// started and gestureAt mark the refusal record; they are taken again just before the verb.
+	started := d.refusalCount()
+	gestureAt := started
+	// early is timedOut for an act that ran out of time before its verb: what was recorded meanwhile
+	// goes with the answer.
+	early := func() browser.ActResult {
+		var result browser.ActResult
+		result.Writes = d.drainWrites(entry)
+		_, result.Stopped = d.collectBlocks(entry, started, gestureAt, false)
+		return timedOut(result)
+	}
 
 	// Refused and not queued, and refused from the moment the wheel was ASKED for rather than from
 	// the window opening — the two are separated by a process swap, and an act that landed in
@@ -116,7 +127,7 @@ func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.A
 		}
 		switch {
 		case expired():
-			return timedOut(browser.ActResult{}), nil
+			return early(), nil
 		case errors.Is(err, errNodeGone):
 			return browser.Refused(
 				browser.ConsequenceStaleRef,
@@ -134,7 +145,7 @@ func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.A
 	if action.Ref != "" {
 		if refusal := d.panelNodeGuard(ctx, entry, action.Kind, pageSession, key); refusal != nil {
 			if expired() {
-				return timedOut(browser.ActResult{}), nil
+				return early(), nil
 			}
 			return declinedBy(refusal), nil
 		}
@@ -152,7 +163,7 @@ func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.A
 		}
 		switch {
 		case expired():
-			return timedOut(browser.ActResult{}), nil
+			return early(), nil
 		case err != nil:
 			return browser.ActResult{}, err
 		case refusal != nil:
@@ -163,7 +174,7 @@ func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.A
 				covered, err := d.underLayer(ctx, entry, key.session, objectID, key)
 				switch {
 				case expired():
-					return timedOut(browser.ActResult{}), nil
+					return early(), nil
 				case err != nil:
 					return browser.ActResult{}, err
 				case covered != nil:
@@ -187,7 +198,7 @@ func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.A
 		refusal, err := d.underLayer(ctx, entry, on, objectID, key)
 		switch {
 		case expired():
-			return timedOut(browser.ActResult{}), nil
+			return early(), nil
 		case err != nil:
 			return browser.ActResult{}, err
 		case refusal != nil:
@@ -197,8 +208,8 @@ func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.A
 
 	// What is stopped from here on happened during this act, and from the first gesture on it can
 	// have been caused by it (see collectBlocks).
-	started := d.refusalCount()
-	gestureAt := started
+	started = d.refusalCount()
+	gestureAt = started
 	var firstGesture atomic.Int64
 	firstGesture.Store(-1)
 	count.begin = func() {
@@ -218,10 +229,11 @@ func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.A
 	// returns, so "this act caused it" is literal rather than a guessed duration. The defer covers
 	// every path out, including a declining verb: a window left open would be a permission
 	// outliving the act it belonged to.
-	// A click opens it itself, after its last look at what is under the pointer.
-	arm := func() { d.armWrite(ctx, entry, on, objectID, action) }
-	if opensAForm(action.Kind) && action.Kind != browser.ActionClick {
-		arm()
+	// Click and press open it themselves, after their last refusal test.
+	arm := func() {
+		if opensAForm(action.Kind) {
+			d.armWrite(ctx, entry, on, objectID, action)
+		}
 	}
 	defer d.disarmWrite(entry)
 
@@ -258,7 +270,7 @@ func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.A
 	case browser.ActionUpload:
 		refusal, err = d.attach(verb, entry, on, objectID, action)
 	case browser.ActionPress:
-		refusal, err = d.press(verb, entry, on, objectID, action.Text)
+		refusal, err = d.press(verb, entry, on, objectID, action.Text, arm)
 	case browser.ActionBack:
 		refusal, err = d.goBack(verb, entry)
 	case browser.ActionGoto:
@@ -273,8 +285,11 @@ func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.A
 	}
 	close(finished)
 	// Once given up on, what the verb says is about its cancelled calls and not about the page.
+	// A block that counts and was already observed prevails over the verb's error.
 	if err != nil && !expired() && !stalled.Load() {
-		return browser.ActResult{}, err
+		if seen, _ := d.newRefusal(id, gestureAt); seen == nil {
+			return browser.ActResult{}, err
+		}
 	}
 	if refusal != nil && !expired() && !stalled.Load() {
 		// Still through afterAct: a page can have moved for its own reasons while the act was in
@@ -302,7 +317,7 @@ func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.A
 	// observed, which prevails. An act can be refused AND move the page, and both are reported.
 	refused, stopped := d.collectBlocks(entry, started, gestureAt, true)
 	if refused != nil {
-		blocked := browser.Refused(refused.Consequence, blockDetail(refused.Consequence, refused.Detail))
+		blocked := browser.Refused(refused.Consequence, blockDetail(refused.Consequence, refused.Detail)+observedDuringAct)
 		blocked.Refusal.Origin = refused.Origin
 		if refused.Consequence == browser.ConsequenceNewTarget && linked {
 			blocked.Refusal.Next = browser.NextGoto

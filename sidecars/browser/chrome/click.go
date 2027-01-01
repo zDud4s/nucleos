@@ -95,6 +95,17 @@ const aimQuestion = `function(inner) {` + layerHelpers + `
     for (const slot of slots) {
       for (const node of slot.assignedNodes({flatten: true})) { slotted.add(node); }
     }
+    // Text slotted straight from a host (<my-btn>Save</my-btn>) is hit-tested as the HOST. It is
+    // the element's only when the point is on that text and the host draws no pseudo-element, which
+    // would be reported the same way.
+    const drawn = (pseudo) => !['none', 'normal'].includes(getComputedStyle(hit, pseudo).content);
+    for (const node of slotted) {
+      if (node.nodeType !== 3 || node.parentNode !== hit || drawn('::before') || drawn('::after')) { continue; }
+      const range = element.ownerDocument.createRange();
+      range.selectNodeContents(node);
+      if (Array.from(range.getClientRects()).some((r) => point.x >= r.left && point.x < r.right &&
+          point.y >= r.top && point.y < r.bottom)) { return true; }
+    }
     let interactive = false;
     for (let node = hit; node; node = node.parentNode || node.host) {
       if (node === element || slotted.has(node)) { return true; }

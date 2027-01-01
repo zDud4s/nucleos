@@ -2923,6 +2923,7 @@ mod tests {
                                     "requested_url": body["url"],
                                     "final_url": final_url,
                                     "title": "Landed",
+                                    "closed": final_url.ends_with("/refused-adoption"),
                                 }))
                                 .into_response();
                             }
@@ -3022,6 +3023,44 @@ mod tests {
         assert_eq!(
             calls[2]["body"]["placement"]["origins"],
             serde_json::json!(["https://jira.example.org"])
+        );
+        db.close().await;
+    }
+
+    /// A refused adoption leaves the tab to the shell, so the núcleo asks it to close it.
+    #[tokio::test]
+    async fn a_refused_adoption_queues_the_close_of_the_tab() {
+        let db = TempDb::new().await;
+        let (runtime, _seen) =
+            stub_embedded_sidecar("https://jira.example.org/refused-adoption").await;
+        runtime.force_embedded(true);
+        runtime.embedded.register("acme", "http://127.0.0.1:9333");
+        sqlx::query(
+            "INSERT INTO browser_sites (project_id, origin, kind, granted_at, writable) \
+             VALUES ('acme', 'https://jira.example.org', 'destination', ?, 0)",
+        )
+        .bind(NOW)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        let (opened, ()) = tokio::join!(
+            open(
+                &db.pool,
+                &runtime,
+                embedded_ask("https://jira.example.org/")
+            ),
+            shell_acks_the_open(&runtime)
+        );
+        opened.expect("opens");
+
+        let queued = runtime.embedded.poll();
+        assert!(
+            queued
+                .iter()
+                .any(|request| request.kind == embedded::Kind::Close
+                    && request.session_id.as_deref() == Some("e1")),
+            "{queued:?}"
         );
         db.close().await;
     }

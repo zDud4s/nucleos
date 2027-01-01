@@ -4,6 +4,7 @@ package chrome
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -212,6 +213,187 @@ func TestEveryRefusalSaysWhatNext(t *testing.T) {
 			}
 		})
 	}
+
+	check := func(t *testing.T, driver *Driver, id browser.SessionID, action browser.Action,
+		performed browser.Performed, next browser.Next) {
+		t.Helper()
+		result := act(t, driver, id, action)
+		if result.Outcome != browser.OutcomeRefused {
+			t.Fatalf("not refused: %+v", result)
+		}
+		if result.Performed != performed || result.Refusal.Next != next {
+			t.Errorf("performed %q next %q, want %q and %q", result.Performed, result.Refusal.Next, performed, next)
+		}
+		if result.Refusal.Detail == "" || strings.Contains(result.Refusal.Detail, pageText) {
+			t.Errorf("detail: %q", result.Refusal.Detail)
+		}
+	}
+	// pageSays answers one of our in-page questions and reaches the element for every other.
+	pageSays := func(fake *cdptest.Browser, question, answer string) {
+		fake.Handle("Runtime.callFunctionOn", func(call cdptest.Call) (any, error) {
+			var params struct {
+				Function string `json:"functionDeclaration"`
+			}
+			if err := json.Unmarshal(call.Params, &params); err != nil {
+				return nil, err
+			}
+			if params.Function == question {
+				return aimAnswer(answer), nil
+			}
+			return reachable(), nil
+		})
+	}
+	upload := func(name, text string) browser.Action {
+		return browser.Action{Kind: browser.ActionUpload, Ref: "e1", Filename: name, Text: text}
+	}
+	choice := browser.Action{Kind: browser.ActionSelect, Ref: "e1", Text: "x"}
+
+	local := []struct {
+		name             string
+		question, answer string
+		action           browser.Action
+		next             browser.Next
+	}{
+		{"goto an invalid url", "", "", browser.Action{Kind: browser.ActionGoto, Text: "http://[::1"}, browser.NextNone},
+		{"upload a path as a name", fileInputQuestion, "ok", upload("a/b", "x"), browser.NextNone},
+		{"upload too much", fileInputQuestion, "ok", upload("a.txt", strings.Repeat("x", attachMost+1)), browser.NextNone},
+		{"upload to what is not a file input", fileInputQuestion, "not-a-file-input:div", upload("a.txt", "x"), browser.NextSnapshot},
+		{"missing option", chooseScript, "no-such-option", choice, browser.NextSnapshot},
+		{"disabled option", chooseScript, "disabled-option", choice, browser.NextSnapshot},
+	}
+	for _, c := range local {
+		t.Run(c.name, func(t *testing.T) {
+			fake, driver := connected(t)
+			id := withRef(t, fake, driver)
+			pageSays(fake, c.question, c.answer)
+			check(t, driver, id, c.action, browser.PerformedNo, c.next)
+		})
+	}
+
+	t.Run("relative goto with no page", func(t *testing.T) {
+		_, driver := connected(t)
+		id := opened(t, driver).ID
+		driver.mu.Lock()
+		driver.sessions[id].final = ""
+		driver.mu.Unlock()
+		check(t, driver, id, browser.Action{Kind: browser.ActionGoto, Text: "/docs"},
+			browser.PerformedNo, browser.NextNone)
+	})
+	t.Run("upload to the owner's tab", func(t *testing.T) {
+		_, driver := ownerFake(t, "page")
+		session, _, err := driver.AttachOwner(context.Background(), "TE1")
+		if err != nil {
+			t.Fatalf("attach: %v", err)
+		}
+		check(t, driver, session.ID, upload("a.txt", "x"), browser.PerformedNo, browser.NextNone)
+	})
+	t.Run("zero-size element", func(t *testing.T) {
+		fake, driver := connected(t)
+		id := withRef(t, fake, driver)
+		fake.Handle("Runtime.callFunctionOn", func(cdptest.Call) (any, error) {
+			return aimAnswer(`{"x":0,"y":0,"sized":false,"reached":false}`), nil
+		})
+		check(t, driver, id, click, browser.PerformedNo, browser.NextSnapshot)
+	})
+	t.Run("under the panel", func(t *testing.T) {
+		fake, driver, id := withPanelWorld(t)
+		fake.Handle("Runtime.callFunctionOn", func(cdptest.Call) (any, error) {
+			return aimAnswer(`{"x":390,"y":10,"sized":true,"reached":true}`), nil
+		})
+		fake.Handle("Page.getLayoutMetrics", func(cdptest.Call) (any, error) {
+			return map[string]any{"cssVisualViewport": map[string]any{"clientWidth": 400}}, nil
+		})
+		check(t, driver, id, click, browser.PerformedNo, browser.NextSnapshot)
+	})
+	t.Run("a person is driving", func(t *testing.T) {
+		fake, driver := connected(t)
+		id := withRef(t, fake, driver)
+		driver.person.Store(&personState{session: id})
+		check(t, driver, id, click, browser.PerformedNo, browser.NextNone)
+	})
+	t.Run("the wheel was asked for", func(t *testing.T) {
+		fake, driver := connected(t)
+		id := withRef(t, fake, driver)
+		if _, err := driver.Handoff(context.Background(), id, "log in"); err != nil {
+			t.Fatalf("handoff: %v", err)
+		}
+		check(t, driver, id, click, browser.PerformedNo, browser.NextNone)
+	})
+
+	after := []struct {
+		name        string
+		consequence browser.Consequence
+		linked      bool
+		next        browser.Next
+	}{
+		{"new window from a link", browser.ConsequenceNewTarget, true, browser.NextGoto},
+		{"new window with no url", browser.ConsequenceNewTarget, false, browser.NextSnapshot},
+		{"loopback navigation", browser.ConsequenceLoopback, false, browser.NextSnapshot},
+		{"schemeless navigation", browser.ConsequenceScheme, false, browser.NextSnapshot},
+	}
+	for _, c := range after {
+		t.Run(c.name, func(t *testing.T) {
+			fake, driver, id := attributed(t)
+			driver.mu.Lock()
+			driver.sessions[id].links = map[string]bool{"e1": c.linked}
+			driver.mu.Unlock()
+			onGesture(fake, "Input.dispatchMouseEvent", func() {
+				driver.recordSessionRefusal(id, c.consequence, "stopped")
+			})
+			check(t, driver, id, click, browser.PerformedYes, c.next)
+		})
+	}
+
+	t.Run("refused open", func(t *testing.T) {
+		fake, driver := connected(t)
+		fake.Handle("Page.navigate", func(cdptest.Call) (any, error) {
+			return map[string]any{"errorText": "net::ERR_BLOCKED_BY_CLIENT"}, nil
+		})
+		session, err := driver.Open(context.Background(), browser.OpenRequest{URL: "https://evil.example.net/"})
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		if !session.Closed || session.Refusal == nil || session.Refusal.Next != browser.NextNone {
+			t.Errorf("session = %+v", session)
+		}
+	})
+}
+
+// TestADeadlineDuringTheRefusalWaitSaysPerformed.
+func TestADeadlineDuringTheRefusalWaitSaysPerformed(t *testing.T) {
+	fake, driver, id := attributed(t)
+	onGesture(fake, "Input.dispatchMouseEvent", func() {
+		stopped(fake, driver, requestStage("https://example.org/beacon", "POST", "XHR", nil))
+	})
+	driver.actWithin = 500 * time.Millisecond
+
+	result := act(t, driver, id, click)
+
+	if result.Outcome != browser.OutcomeRefused || result.Refusal.Consequence != browser.ConsequenceActTimeout {
+		t.Fatalf("not an act-timeout: %+v", result)
+	}
+	if result.Performed != browser.PerformedYes || len(result.Stopped) != 1 {
+		t.Errorf("performed %q stopped %+v", result.Performed, result.Stopped)
+	}
+}
+
+// TestAnEarlyTimeoutCarriesWhatWasStopped.
+func TestAnEarlyTimeoutCarriesWhatWasStopped(t *testing.T) {
+	fake, driver, id := attributed(t)
+	stopped(fake, driver, requestStage("https://example.org/send", "POST", "Document", nil))
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	fake.Handle("DOM.resolveNode", func(cdptest.Call) (any, error) {
+		<-release
+		return map[string]any{}, nil
+	})
+	driver.actWithin = 300 * time.Millisecond
+
+	result := act(t, driver, id, click)
+
+	if len(result.Stopped) != 1 || result.Stopped[0].Attribution != "previous-act" {
+		t.Errorf("stopped = %+v", result.Stopped)
+	}
 }
 
 // TestTheIdleClockWaitsForTheVerb. An owner tab is not dropped in the middle of a verb, not even
@@ -252,5 +434,78 @@ func TestTheIdleClockWaitsForTheVerb(t *testing.T) {
 	}
 	if _, err := driver.OwnerNavigations(context.Background(), session.ID, 0); err != nil {
 		t.Errorf("the tab was dropped under a running verb: %v", err)
+	}
+}
+
+// TestAPageScrollThatThrewIsNotDone.
+func TestAPageScrollThatThrewIsNotDone(t *testing.T) {
+	fake, driver := connected(t)
+	id := opened(t, driver).ID
+	fake.Handle("Runtime.evaluate", func(cdptest.Call) (any, error) {
+		return map[string]any{"result": map[string]any{}, "exceptionDetails": map[string]any{"text": "Uncaught"}}, nil
+	})
+
+	result, err := driver.Act(context.Background(), id, browser.Action{Kind: browser.ActionScroll})
+
+	if err == nil && result.Outcome == browser.OutcomeDone {
+		t.Fatal("a page scroll whose script threw was reported as done")
+	}
+}
+
+// TestADisabledOptionIsRefused.
+func TestADisabledOptionIsRefused(t *testing.T) {
+	fake, driver := connected(t)
+	id := withRef(t, fake, driver)
+	fake.Handle("Runtime.callFunctionOn", func(cdptest.Call) (any, error) {
+		return map[string]any{"result": map[string]any{"value": "disabled-option"}}, nil
+	})
+
+	result := act(t, driver, id, browser.Action{Kind: browser.ActionSelect, Ref: "e1", Text: "Spain"})
+
+	if result.Outcome != browser.OutcomeRefused || result.Performed != browser.PerformedNo {
+		t.Fatalf("want refused and not performed: %+v", result)
+	}
+	if !strings.Contains(result.Refusal.Detail, "disabled") {
+		t.Errorf("detail: %q", result.Refusal.Detail)
+	}
+}
+
+// TestAPressRefusedAtFocusNeverArmsAWrite.
+func TestAPressRefusedAtFocusNeverArmsAWrite(t *testing.T) {
+	fake, driver := connected(t)
+	id := withRef(t, fake, driver)
+	fake.Handle("Runtime.callFunctionOn", func(call cdptest.Call) (any, error) {
+		if strings.Contains(string(call.Params), "this.focus()") {
+			return map[string]any{"result": map[string]any{}, "exceptionDetails": map[string]any{"text": "Uncaught"}}, nil
+		}
+		if strings.Contains(string(call.Params), "this.form") {
+			t.Error("the write window was armed before the element took focus")
+		}
+		return reachable(), nil
+	})
+
+	result, err := driver.Act(context.Background(), id,
+		browser.Action{Kind: browser.ActionPress, Ref: "e1", Text: "Enter"})
+
+	if err == nil && result.Outcome == browser.OutcomeDone {
+		t.Fatalf("a press on an element that would not focus was reported as done: %+v", result)
+	}
+}
+
+// TestABlockSeenDuringTheActOutlivesTheVerbError.
+func TestABlockSeenDuringTheActOutlivesTheVerbError(t *testing.T) {
+	fake, driver, id := attributed(t)
+	fake.Handle("Input.dispatchMouseEvent", func(cdptest.Call) (any, error) {
+		stopped(fake, driver, requestStage("https://example.org/send", "POST", "Document", nil))
+		return nil, errors.New("the target went away")
+	})
+
+	result := act(t, driver, id, click)
+
+	if result.Outcome != browser.OutcomeRefused {
+		t.Fatalf("the block was hidden: %+v", result)
+	}
+	if !strings.HasSuffix(result.Refusal.Detail, observedDuringAct) {
+		t.Errorf("detail: %q", result.Refusal.Detail)
 	}
 }

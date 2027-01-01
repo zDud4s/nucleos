@@ -119,20 +119,20 @@ func TestSelectingSomethingThatIsNotADropdownSaysWhatItIs(t *testing.T) {
 	}
 }
 
-// TestAnOptionThatIsNotThereComesBackWithTheOnesThatAre.
-func TestAnOptionThatIsNotThereComesBackWithTheOnesThatAre(t *testing.T) {
+// TestAnOptionThatIsNotThereSaysWhereToLook.
+func TestAnOptionThatIsNotThereSaysWhereToLook(t *testing.T) {
 	fake, driver := connected(t)
 	id := withRef(t, fake, driver)
 	fake.Handle("Runtime.callFunctionOn", func(cdptest.Call) (any, error) {
-		return map[string]any{"result": map[string]any{"value": "no-such-option:Portugal | Spain"}}, nil
+		return map[string]any{"result": map[string]any{"value": "no-such-option"}}, nil
 	})
 
 	result := act(t, driver, id, browser.Action{Kind: browser.ActionSelect, Ref: "e1", Text: "Portgual"})
 	if result.Outcome != browser.OutcomeRefused {
 		t.Fatal("a misspelt option was reported as chosen")
 	}
-	if !strings.Contains(result.Refusal.Detail, "Portugal | Spain") {
-		t.Errorf("the agent was not told what it could have picked: %q", result.Refusal.Detail)
+	if !strings.Contains(result.Refusal.Detail, "snapshot") {
+		t.Errorf("the agent was not told how to see the options: %q", result.Refusal.Detail)
 	}
 }
 

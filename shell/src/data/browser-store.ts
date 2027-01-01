@@ -56,6 +56,8 @@ function initial(): BrowserSnapshot {
 let state: BrowserSnapshot = initial();
 let boundsProvider: (() => Bounds) | null = null;
 let focusNonce = 0;
+// Closes that arrived before their open learned its session id.
+const earlyCloses = new Set<string>();
 // Request ids whose open is being (or has been) handled.
 const handling = new Set<string>();
 const listeners = new Set<() => void>();
@@ -155,6 +157,7 @@ export function resetBrowserStore(): void {
   boundsProvider = null;
   focusNonce = 0;
   handling.clear();
+  earlyCloses.clear();
   agentProjects.clear();
   for (const listener of listeners) listener();
 }
@@ -181,6 +184,8 @@ export async function handleAgentOpen(
     markCreated(tabId);
     const { session_id } = await embeddedAck(req.request_id, nonce);
     setTabMap((map) => setTabSessionId(map, tabId, session_id));
+    // A refused adoption: the daemon asked to close the tab before the ack came back.
+    if (earlyCloses.delete(session_id)) handleAgentClose({ session_id });
   } catch (e: unknown) {
     setAgentNotice(key, message(e));
     setTabMap((map) => removeTabById(map, tabId).map);
@@ -219,7 +224,11 @@ export function reregisterAgentProjects(): void {
 
 export function handleAgentClose(req: { session_id: string }): void {
   const found = findTabBySessionId(state.tabMap, req.session_id);
-  if (found === undefined) return;
+  if (found === undefined) {
+    // The poller does not deliver it again, so keep it for the open still waiting on its ack.
+    if (handling.size > 0) earlyCloses.add(req.session_id);
+    return;
+  }
   const id = found.tab.id;
   void tabClose(id).catch(() => {});
   unmarkCreated(id);

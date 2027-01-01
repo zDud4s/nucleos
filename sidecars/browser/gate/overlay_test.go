@@ -235,7 +235,36 @@ func TestThePanelIsNotALayer(t *testing.T) {
 	c.noOverlay()
 }
 
-// TestAConsentFrameCanBeCleared: a consent wall that is a cross-site frame. What is inside the
+// Criterion 35 / section 9: a layer that is not modal covers a control whatever its kind is, and
+// wherever in this process it sits. Each page has nothing else under its wall.
+func TestALayerOverAnyKindOfControlIsListed(t *testing.T) {
+	const wall = `<div id=wall style="position:fixed; inset:0; background:rgba(0,0,0,.5)">
+		<button style="margin:300px" onclick="wall.remove()">No thanks</button></div>`
+	for name, control := range map[string]string{
+		"editable": `<div contenteditable style="width:200px; height:30px">x</div>`,
+		"summary":  `<details><summary>More</summary>x</details>`,
+		"textbox":  `<div role=textbox style="width:200px; height:30px">x</div>`,
+		"combobox": `<div role=combobox style="width:200px; height:30px">x</div>`,
+		"menuitem": `<div role=menuitem>x</div>`,
+		"tab":      `<div role=tab>x</div>`,
+		"switch":   `<div role=switch>x</div>`,
+		"radio":    `<div role=radio>x</div>`,
+		"option":   `<div role=option>x</div>`,
+		"tabindex": `<div tabindex=0>x</div>`,
+		"framed":   `<iframe srcdoc="<button>Inside</button>" style="width:300px; height:80px"></iframe>`,
+	} {
+		path := "/walled-" + name
+		checksPages[path] = control + wall
+		t.Run(name, func(t *testing.T) {
+			c := checkingOn(t, path)
+			snapshot := c.read(browser.SnapshotRequest{})
+			c.done(c.click(overlayRef(t, snapshot, "No thanks")))
+			c.noOverlay()
+		})
+	}
+}
+
+// TestAConsentFrameCanBeCleared:a consent wall that is a cross-site frame. What is inside the
 // frame is what `overlay` lists, and clicking it takes the wall away.
 func TestAConsentFrameCanBeCleared(t *testing.T) {
 	c := checkingOn(t, "/consent-frame")

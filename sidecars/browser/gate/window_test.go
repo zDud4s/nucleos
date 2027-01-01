@@ -144,7 +144,14 @@ func TestWindowOpenDoesNotHangTheAct(t *testing.T) {
 		if err != nil {
 			t.Fatalf("attempt %d: act: %v", attempt, err)
 		}
-		if took := time.Since(asked); took >= 35*time.Second {
+		took := time.Since(asked)
+		// Per attempt, because which act is slow and what it answered is what tells the causes apart.
+		refusal := ""
+		if result.Refusal != nil {
+			refusal = string(result.Refusal.Consequence) + ": " + result.Refusal.Detail
+		}
+		t.Logf("attempt %d: took %s, performed %q, %s", attempt, took, result.Performed, refusal)
+		if took >= 35*time.Second {
 			t.Errorf("attempt %d: the act took %s", attempt, took)
 		}
 		stoppedWindow(t, result)

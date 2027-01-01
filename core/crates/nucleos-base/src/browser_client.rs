@@ -1184,6 +1184,19 @@ mod tests {
         let bare = serde_json::json!({"outcome": "done", "refusal": null});
         let result: ActResult = serde_json::from_value(bare.clone()).unwrap();
         assert_eq!(serde_json::to_value(result).unwrap(), bare);
+
+        let closed = serde_json::json!({
+            "id": "s1",
+            "mode": "agent",
+            "requested_url": "https://example.com/",
+            "final_url": "https://example.com/",
+            "title": "",
+            "refusal": null,
+            "closed": true
+        });
+        let session: Session = serde_json::from_value(closed.clone()).unwrap();
+        assert!(session.closed);
+        assert_eq!(serde_json::to_value(session).unwrap(), closed);
     }
 
     #[test]

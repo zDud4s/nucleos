@@ -266,11 +266,17 @@ func Connect(ctx context.Context, conn *cdp.Conn, policy fence.Policy) (*Driver,
 		return nil, fmt.Errorf("%w: %v", browser.ErrFenceNotAttached, err)
 	}
 
+	// Listening BEFORE discovery and auto-attach: a startup window that is already there reports while
+	// they are armed, and a report nobody hears costs the first tab the whole startupWindowWait.
+	tabs := newTabWatch()
+	unwatch := conn.OnEvent(tabs.observe)
+
 	if err := armBrowserFence(ctx, conn, true); err != nil {
+		unwatch()
 		return nil, err
 	}
 
-	driver := newDriver(conn, policy)
+	driver := newDriverWatching(conn, policy, tabs)
 	driver.startSweep()
 	return driver, nil
 }
@@ -304,10 +310,10 @@ func armBrowserFence(ctx context.Context, conn *cdp.Conn, autoAttach bool) error
 	// check would still catch most of them, so refusing to start costs availability on a Chrome that
 	// renamed this method, but a fence that is not fully there must not look like one.
 	//
-	// A download denied here alone (a[download], a blob:) is denied silently: no act reports it.
-	// Only a response the fence stops itself is recorded.
+	// The events are how a download denied here alone (a[download], a blob:) is reported.
 	if _, err := conn.Call(ctx, cdp.BrowserSession, "Browser.setDownloadBehavior", map[string]any{
-		"behavior": "deny",
+		"behavior":      "deny",
+		"eventsEnabled": true,
 	}); err != nil {
 		return fmt.Errorf("%w: downloads not denied: %v", browser.ErrFenceNotAttached, err)
 	}
@@ -318,6 +324,13 @@ func armBrowserFence(ctx context.Context, conn *cdp.Conn, autoAttach bool) error
 // ConnectEmbedded each arm the fence first and only then call it, so a Driver still cannot exist
 // without one.
 func newDriver(conn *cdp.Conn, policy fence.Policy) *Driver {
+	tabs := newTabWatch()
+	conn.OnEvent(tabs.observe)
+	return newDriverWatching(conn, policy, tabs)
+}
+
+// newDriverWatching is newDriver for a caller that already has tabs subscribed to the connection.
+func newDriverWatching(conn *cdp.Conn, policy fence.Policy, tabs *tabWatch) *Driver {
 	driver := &Driver{
 		conn:         conn,
 		policy:       policy,
@@ -329,7 +342,7 @@ func newDriver(conn *cdp.Conn, policy fence.Policy) *Driver {
 		creating:     map[chan struct{}]bool{},
 		created:      map[string]bool{},
 		swept:        make(chan struct{}),
-		tabs:         newTabWatch(),
+		tabs:         tabs,
 		readyWithin:  readyDeadline,
 		idleGrace:    idleGrace,
 		settleWithin: settleGrace,
@@ -338,7 +351,6 @@ func newDriver(conn *cdp.Conn, policy fence.Policy) *Driver {
 		promptTimeout: promptTimeoutDefault,
 	}
 	conn.OnEvent(driver.onEvent)
-	conn.OnEvent(driver.tabs.observe)
 	conn.OnEvent(driver.onFetchPaused)
 	conn.OnEvent(driver.onAuthRequired)
 	conn.OnEvent(driver.onLogEntry)
@@ -348,6 +360,8 @@ func newDriver(conn *cdp.Conn, policy fence.Policy) *Driver {
 	conn.OnEvent(driver.onDialog)
 	conn.OnEvent(driver.onScreencastFrame)
 	conn.OnEvent(driver.onFileChooser)
+	conn.OnEvent(driver.onDownload)
+	conn.OnEvent(driver.onFrameTree)
 	conn.OnEvent(driver.onPanelEvent)
 	return driver
 }
@@ -449,6 +463,8 @@ func (d *Driver) onEvent(event cdp.Event) {
 		// log is listened to as well as the page's, and it gets the ferry too.
 		d.watchCSP(ctx, params.SessionID)
 		d.armFerry(ctx, params.SessionID)
+		// For the frames nested in this one that stay in its process.
+		_, _ = d.conn.Call(ctx, params.SessionID, "Page.enable", nil)
 	}
 
 	// In agent mode a new target is BLOCKED, not opened and then watched: a headless popup is
@@ -458,18 +474,10 @@ func (d *Driver) onEvent(event cdp.Event) {
 	// In a visible window the person's own popup is the exception: it is let through and resumed, and
 	// EndPerson closes it. The agent's popup stays closed while PAUSED (a resumed page has already
 	// run its first script), so that close must stay before any resume below.
-	if params.TargetInfo.Type == "page" && params.TargetInfo.OpenerID != "" {
+	// An embedded driver blocks no windows: the tabs around it are the owner's.
+	if params.TargetInfo.Type == "page" && params.TargetInfo.OpenerID != "" && !d.embedded {
 		if d.visible && owner != "" && d.personHolds(owner) {
-			d.mu.Lock()
-			d.personTargets[params.TargetInfo.TargetID] = params.SessionID
-			d.mu.Unlock()
-			// The person's popup carries the panel too, armed while it is still paused.
-			if _, err := d.conn.Call(ctx, params.SessionID, "Runtime.enable", nil); err == nil {
-				d.armPanel(ctx, params.SessionID)
-			}
-			if params.WaitingForDebugger {
-				_, _ = d.conn.Call(ctx, params.SessionID, "Runtime.runIfWaitingForDebugger", nil)
-			}
+			d.keepForPerson(ctx, params.TargetInfo.TargetID, params.SessionID, params.WaitingForDebugger)
 			return
 		}
 		d.closeWindow(ctx, owner, params.TargetInfo.TargetID)
@@ -484,6 +492,9 @@ func (d *Driver) onEvent(event cdp.Event) {
 	switch {
 	case ours:
 		resume(ctx)
+	// A window with no opener, while a person drives the visible one, is theirs (noopener, Ctrl+T).
+	case d.personAtWindow():
+		d.keepForPerson(ctx, params.TargetInfo.TargetID, params.SessionID, params.WaitingForDebugger)
 	case len(pending) == 0:
 		d.closeWindow(ctx, "", params.TargetInfo.TargetID)
 	default:
@@ -527,13 +538,13 @@ func (d *Driver) noteFirstPage(event cdp.Event) {
 }
 
 // judgePage says whether a page with no opener stays: the browser's startup page (the first to
-// report, or one attached before the driver asked for any page), a page the driver made, or any page
-// of a visible window. pending is the creations still unanswered, one of which may turn out to be
-// this target's.
+// report, or one attached before the driver asked for any page) or a page the driver made. A window
+// being visible changes nothing: the agent's popup stays blocked. pending is the creations still
+// unanswered, one of which may turn out to be this target's.
 func (d *Driver) judgePage(target string) (ours bool, pending []chan struct{}) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.visible || !d.askedForPage || d.created[target] || target == d.firstPage {
+	if !d.askedForPage || d.created[target] || target == d.firstPage {
 		return true, nil
 	}
 	for answered := range d.creating {

@@ -13,6 +13,8 @@ const PENDING: &str = "the owner has not allowed this site yet; the question is 
                        inbox. Wait for the answer and take a snapshot; do not repeat the action";
 /// The most entries `stopped` carries.
 const MAX_STOPPED: usize = 5;
+/// The longest `stopped[].url`, in bytes, as the sidecar cuts its own.
+const MAX_STOPPED_URL: usize = 300;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Verdict {
@@ -79,7 +81,8 @@ pub(super) fn apply(value: &mut Value, decided: &[Decided], is_act: bool) {
     if !earlier.is_empty() {
         let stopped = object.entry("stopped").or_insert_with(|| json!([]));
         if let Some(list) = stopped.as_array_mut() {
-            list.extend(earlier);
+            // In front: a previous act's blocks count, so the cut must not drop them.
+            list.splice(0..0, earlier);
             list.truncate(MAX_STOPPED);
         }
     }
@@ -122,17 +125,71 @@ fn stopped_entry(nav: &Decided) -> Value {
     entry
 }
 
-/// `scheme://host[:port]/path`: no credentials, query or fragment.
+/// `scheme://host[:port]/path` of an http(s) or ws(s) address, cut to [`MAX_STOPPED_URL`]: no
+/// credentials, query or fragment.
 fn bare_url(url: &str) -> Option<String> {
     let parsed = reqwest::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") {
+        return None;
+    }
     let host = parsed.host_str()?;
     let port = parsed
         .port()
         .map(|port| format!(":{port}"))
         .unwrap_or_default();
-    Some(format!(
-        "{}://{host}{port}{}",
-        parsed.scheme(),
-        parsed.path()
-    ))
+    let mut bare = format!("{}://{host}{port}{}", parsed.scheme(), parsed.path());
+    if bare.len() > MAX_STOPPED_URL {
+        // `floor_char_boundary` is unstable, so the cut is found by walking back to one.
+        let mut cut = MAX_STOPPED_URL;
+        while cut > 0 && !bare.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        bare.truncate(cut);
+    }
+    Some(bare)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn earlier(url: &str) -> Decided {
+        Decided {
+            site: "other.org".into(),
+            url: url.into(),
+            verdict: Verdict::Denied,
+            earlier: true,
+            asked: false,
+        }
+    }
+
+    #[test]
+    fn an_earlier_denial_survives_a_full_stopped_list() {
+        let full: Vec<Value> = (0..MAX_STOPPED)
+            .map(|_| json!({ "consequence": "page-request", "attribution": "during" }))
+            .collect();
+        let mut value = json!({ "outcome": "done", "stopped": full });
+        apply(&mut value, &[earlier("https://other.org/a")], true);
+        let stopped = value["stopped"].as_array().unwrap();
+        assert_eq!(stopped.len(), MAX_STOPPED);
+        assert_eq!(stopped[0]["consequence"], "site_denied");
+        assert_eq!(stopped[0]["attribution"], "previous-act");
+    }
+
+    #[test]
+    fn a_stopped_url_is_cut_and_only_web_schemes_are_listed() {
+        let long = format!("https://other.org/{}", "a".repeat(1000));
+        assert_eq!(bare_url(&long).unwrap().len(), MAX_STOPPED_URL);
+        assert_eq!(
+            bare_url("wss://other.org/s?k=1").as_deref(),
+            Some("wss://other.org/s")
+        );
+        for url in [
+            "file://host/etc/passwd",
+            "ftp://other.org/a",
+            "data:text/plain,x",
+        ] {
+            assert_eq!(bare_url(url), None, "{url}");
+        }
+    }
 }

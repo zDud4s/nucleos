@@ -2,6 +2,7 @@
 package serve
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,13 @@ import (
 	"nucleosbrowser/browser"
 	"nucleosbrowser/cdp"
 )
+
+// emptyResult answers every act with neither done nor refused.
+type emptyResult struct{ *browser.Fake }
+
+func (emptyResult) Act(context.Context, browser.SessionID, browser.Action) (browser.ActResult, error) {
+	return browser.ActResult{}, nil
+}
 
 // TestDriverErrorsSayWhatToDoNext. A 502 names what kind of failure it was and what to do about it,
 // and nothing of the error's own text.
@@ -43,6 +51,8 @@ func TestDriverErrorsSayWhatToDoNext(t *testing.T) {
 	}{
 		{"dns", load("net::ERR_NAME_NOT_RESOLVED"), []string{"(dns)", "net::ERR_NAME_NOT_RESOLVED", "confirm the URL"}},
 		{"tls", load("net::ERR_CERT_AUTHORITY_INVALID"), []string{"(tls)", "net::ERR_CERT_AUTHORITY_INVALID", "confirm the URL"}},
+		{"connect", load("net::ERR_CONNECTION_REFUSED"), []string{"(connect)", "net::ERR_CONNECTION_REFUSED", "confirm the URL"}},
+		{"timeout", load("net::ERR_TIMED_OUT"), []string{"(timeout)", "net::ERR_TIMED_OUT", "try again once"}},
 		{"gone", fmt.Errorf("%s: %w", secret, cdp.ErrClosed), []string{"(browser-gone)", "open a new one"}},
 	}
 	for _, c := range opens {
@@ -56,6 +66,15 @@ func TestDriverErrorsSayWhatToDoNext(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("invalid act result", func(t *testing.T) {
+		server := testServer(t, emptyResult{&browser.Fake{FenceAttached: true}})
+
+		got := body(t, post(t, server, "/act", ActRequest{SessionID: "s1", Kind: "click", Ref: "e1"}, true))
+		if !strings.Contains(got, "act failed (internal)") || !strings.Contains(got, "may have been done") {
+			t.Errorf("body = %q", got)
+		}
+	})
 
 	t.Run("internal in an act", func(t *testing.T) {
 		driver := &browser.Fake{FenceAttached: true, ActErr: errors.New(secret)}

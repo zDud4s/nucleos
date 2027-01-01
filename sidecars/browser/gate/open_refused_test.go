@@ -48,7 +48,7 @@ func TestAPageWithBlockedFrameAndPopupStaysOpen(t *testing.T) {
 	t.Cleanup(elsewhere.Close)
 	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
-		fmt.Fprintf(w, `<!doctype html><p>here</p><iframe src=%q></iframe><script>window.open(%q)</script>`,
+		fmt.Fprintf(w, `<!doctype html><h1>here</h1><iframe src=%q></iframe><script>window.open(%q)</script>`,
 			elsewhere.URL+"/frame", elsewhere.URL+"/popup")
 	}))
 	t.Cleanup(page.Close)
@@ -64,5 +64,13 @@ func TestAPageWithBlockedFrameAndPopupStaysOpen(t *testing.T) {
 	}
 	if session.Refusal != nil || session.Closed {
 		t.Fatalf("the open was refused by something that is not the page: %+v", session)
+	}
+	// Open, and usable: the session it gave reads the page.
+	snapshot, err := driver.Snapshot(context.Background(), session.ID, browser.SnapshotRequest{})
+	if err != nil {
+		t.Fatalf("the open session cannot be read: %v", err)
+	}
+	if !says(snapshot, "here") {
+		t.Errorf("the open session does not show the page: %+v", snapshot.Elements)
 	}
 }
