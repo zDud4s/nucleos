@@ -428,6 +428,32 @@ pub(super) async fn gate_compiled_then_tested(
     }
 }
 
+/// Gates a branch's HEAD in its one step: the build check would run the very command of the tests.
+pub(super) async fn gate_tested(
+    test: &impl GateIo,
+    head: &str,
+    wait: Duration,
+) -> Result<GateVerdict, NotMeasured> {
+    gate_unless_stale(test, head, wait).await
+}
+
+/// Whether the check step of `worktree` would repeat the test step. Without a test map both run the
+/// project's `gate_command` whole (`verify::plan`), so a green check only doubles the wait: the
+/// tests run the same command, and a red there says what a red check would have said. The test step
+/// is the one kept because it is the one that counts as evidence. A map that cannot be used is not
+/// an absent one: its error still comes from the check.
+pub(super) async fn check_repeats_tests(worktree: &str) -> bool {
+    let worktree = std::path::PathBuf::from(worktree);
+    tokio::task::spawn_blocking(move || {
+        matches!(
+            crate::tests_map::load(&worktree),
+            crate::tests_map::MapState::Absent
+        )
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// `gate_at_head`, but a verdict whose step has since moved to another HEAD is discarded. A later
 /// gate may have moved the branch while this one waited; its ticket is then the one remembered, and
 /// this verdict describes a tree that is gone. Discarded as "still running" (logged by the caller,
@@ -892,6 +918,10 @@ pub(super) async fn gate_branch(
         worktree,
         head: &head,
     };
+    // Nothing to recheck either: with no map a failed test has no group to be narrowed to.
+    if check_repeats_tests(worktree).await {
+        return gate_tested(&io(KEY, Kind::Test, false), &head, wait).await;
+    }
     if recorded_failures(pool, job_id, branch, true)
         .await
         .is_some()
