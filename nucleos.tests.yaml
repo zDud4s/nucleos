@@ -232,10 +232,10 @@ tests:
       - sidecars/
       - scripts/build-sidecars.sh
       command: bash scripts/gates.sh sidecars
-    shell:
+    docs:
+      # The docs site alone: no test of the shell reads these pages, so a change to them does not
+      # run vitest and the CSP gate. A change under shell/ runs the site too, inside `shell`.
       paths:
-      - shell/
-      - scripts/csp-gate.mjs
       - site/
       - docs/use/
       - docs/develop/
@@ -249,6 +249,31 @@ tests:
       - RELEASING.md
       - core/MODULE_MAP.md
       - core/AGENTS.md
+      reads:
+      - site/
+      - docs/use/
+      - docs/develop/
+      - docs/index.md
+      - scripts/docs_refs.py
+      - README.md
+      - REMOTE_ACCESS.md
+      - PLATFORM_SUPPORT.md
+      - THREAT_MODEL.md
+      - CONTRIBUTING.md
+      - RELEASING.md
+      - core/MODULE_MAP.md
+      - core/AGENTS.md
+      - shell/README.md
+      - shell/DESIGN.md
+      - shell/src/fonts.css
+      - shell/src/tokens.css
+      - scripts/gates.sh
+      command: bash scripts/gates.sh site
+      sweep: false
+    shell:
+      paths:
+      - shell/
+      - scripts/csp-gate.mjs
       reads:
       - shell/
       - scripts/csp-gate.mjs
