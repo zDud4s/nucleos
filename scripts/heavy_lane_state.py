@@ -38,7 +38,19 @@ def _load(path: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def _may_write(directory) -> bool:
+    """False when a newer broker version owns `directory` (heavy_broker_mark); fail-open."""
+    try:
+        import heavy_broker_mark
+
+        return heavy_broker_mark.may_write(directory)
+    except Exception:
+        return True
+
+
 def _write(path: Path, data: dict) -> None:
+    if not _may_write(path.parent):
+        return
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
         tmp.write_text(json.dumps(data), encoding="utf-8")

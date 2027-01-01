@@ -292,6 +292,10 @@ def finish(state_dir: Path, rec: dict, t_start: int | None, t_end: int, queued: 
         lent_from = set(rec.get("lent_from") or ())
         if any(r.get("tree") in lent_from and _num(r.get("t_enq"))
                and now - max(r["t_enq"], t_start / 1000) > limit for r in queued):
+            import heavy_broker_mark
+
+            if not heavy_broker_mark.may_write(state_dir):
+                return
             path = Path(state_dir) / VIOLATIONS_FILE
             tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
             tmp.write_text(json.dumps({"count": violations(state_dir) + 1}), encoding="utf-8")

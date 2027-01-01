@@ -48,6 +48,16 @@ tests:
         - scripts/heavy_cost.py
         - scripts/heavy_tests/test_heavy_lane_state.py
       command: python scripts/heavy_tests/test_heavy_lane_state.py
+    broker_mark:
+      paths:
+        - scripts/heavy_broker_mark.py
+      reads:
+        - scripts/heavy_broker_mark.py
+        - scripts/heavy.py
+        - scripts/heavy_cost.py
+        - scripts/heavy_lane_state.py
+        - scripts/heavy_tests/test_heavy_broker_mark.py
+      command: python scripts/heavy_tests/test_heavy_broker_mark.py
     core:
       paths:
       - core/

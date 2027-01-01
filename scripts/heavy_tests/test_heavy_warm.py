@@ -83,7 +83,16 @@ FILES = {
 
 
 def git(path: Path, *args: str) -> None:
-    subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True)
+    # A scanner holding a file in the fresh repo makes git fail transiently on Windows, which
+    # would fail setUp; retry, and name the cause when the retries do not help.
+    for attempt in range(3):
+        r = subprocess.run(["git", "-C", str(path), *args], capture_output=True, text=True)
+        if r.returncode == 0:
+            return
+        if attempt == 2:
+            raise AssertionError(f"git {' '.join(args)} in {path}: exit {r.returncode}\n"
+                                 f"{r.stdout}{r.stderr}")
+        time.sleep(0.5)
 
 
 def make_repo(path: Path) -> Path:

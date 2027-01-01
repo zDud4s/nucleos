@@ -296,6 +296,16 @@ def load_costs(directory: Path) -> dict:
         return {}
 
 
+def _may_write(directory) -> bool:
+    """False when a newer broker version owns `directory` (heavy_broker_mark); fail-open."""
+    try:
+        import heavy_broker_mark
+
+        return heavy_broker_mark.may_write(directory)
+    except Exception:
+        return True
+
+
 def rebuild_costs(directory: Path, max_age_s: float = 600.0, tail_bytes: int = 4_000_000) -> None:
     try:
         d = Path(directory)
@@ -323,6 +333,8 @@ def rebuild_costs(directory: Path, max_age_s: float = 600.0, tail_bytes: int = 4
             except ValueError:
                 continue
         costs = build_costs(rows)
+        if not _may_write(d):
+            return
         tmp = d / "costs.json.tmp"
         tmp.write_text(json.dumps(costs), encoding="utf-8")
         os.replace(tmp, target)
@@ -431,6 +443,8 @@ def rebuild_light(directory: Path, max_age_s: float = 600.0, tail_bytes: int = 4
                 rows.append(json.loads(line))
             except ValueError:
                 continue
+        if not _may_write(d):
+            return
         tmp = d / "light.json.tmp"
         tmp.write_text(json.dumps(build_light(rows)), encoding="utf-8")
         os.replace(tmp, target)
@@ -724,6 +738,8 @@ def _record_hist(cache_dir, s: dict, now: float) -> None:
             h.append([now, s["busy_pct"]])
         h = h[-20:]
         s["hist"] = h
+        if not _may_write(cache_dir):
+            return
         tmp = path.with_name(f"{HIST_NAME}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(h), encoding="utf-8")
         os.replace(tmp, path)
@@ -792,9 +808,10 @@ def disk_probe(cache_dir=None, paths=(), now=None) -> dict | None:
         if s is not None and cache is not None:
             _record_hist(cache_dir, s, time.time())
             try:
-                tmp = cache.with_name(f"disk.json.{os.getpid()}.tmp")
-                tmp.write_text(json.dumps(s), encoding="utf-8")
-                os.replace(tmp, cache)
+                if _may_write(cache_dir):
+                    tmp = cache.with_name(f"disk.json.{os.getpid()}.tmp")
+                    tmp.write_text(json.dumps(s), encoding="utf-8")
+                    os.replace(tmp, cache)
             except Exception:
                 pass
         return s
@@ -1475,6 +1492,8 @@ def auto_step(state, p: dict, t: float, f) -> dict:
 
 
 def _a_atomic(path: Path, data: dict) -> None:
+    if not _may_write(path.parent):
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(data, indent=1, sort_keys=True), encoding="utf-8")
@@ -1935,6 +1954,8 @@ class Shadow:
                 return None if at is None else round(at - t0, 3)
 
             rec = self.rec
+            if not _may_write(self.directory):
+                return
             append_jsonl(Path(self.directory) / "admission.jsonl", {
                 "v": 1,
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),

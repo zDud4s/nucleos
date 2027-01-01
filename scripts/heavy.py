@@ -1401,7 +1401,7 @@ def _tree_ages(state: Path | None, items: list[tuple[Path, dict]]) -> dict[str, 
             seen[t] = ns
             changed = True
     out = {t: int(seen[t]) for t in first}
-    if changed:
+    if changed and _may_write(state):
         cut = time.time_ns() - int(TREE_SEEN_RETENTION_S * 1e9)
         seen = {t: v for t, v in seen.items() if isinstance(v, int) and (v > cut or t in first)}
         try:
@@ -1548,6 +1548,8 @@ def _read_shared_probe(directory: Path, now: float | None = None) -> dict | None
 
 
 def _write_shared_probe(directory: Path, p: dict, ts: float | None = None) -> None:
+    if not _may_write(directory):
+        return
     tmp = directory / f"probe.json.{os.getpid()}.tmp"
     try:
         tmp.write_text(json.dumps({"ts": time.time() if ts is None else ts, "probe": p}),
@@ -7855,7 +7857,24 @@ def cmd_config(args: list[str]) -> int:
     return 2
 
 
+def _may_write(directory) -> bool:
+    """False when a newer broker version owns the shared state (heavy_broker_mark); fail-open."""
+    mod = _sibling_mod("heavy_broker_mark")
+    return mod is None or mod.may_write(directory)
+
+
+def _claim_broker() -> None:
+    """Mark this version as the current one, only when a launcher forwarded to this staged copy
+    (a child it spawns directly is `__main__`) and the state dir is the machine's own."""
+    if __name__ != "heavy_staged" or os.environ.get("NUCLEOS_HEAVY_DIR"):
+        return
+    mod = _sibling_mod("heavy_broker_mark")
+    if mod is not None:
+        mod.claim(state_dir())
+
+
 def main(argv: list[str]) -> int:
+    _claim_broker()
     try:
         if argv and argv[0] == "status":
             return cmd_status_json() if argv[1:] == ["--json"] else cmd_status()

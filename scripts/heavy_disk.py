@@ -294,6 +294,16 @@ def apply_queue_rule(sample, busy_gate: float, limit: float | None = None):
         return sample
 
 
+def _may_write(directory) -> bool:
+    """False when a newer broker version owns `directory` (heavy_broker_mark); fail-open."""
+    try:
+        import heavy_broker_mark
+
+        return heavy_broker_mark.may_write(directory)
+    except Exception:
+        return True
+
+
 def admission_sample(sample, directory=None, busy_gate: float = 90.0, now=None):
     """The disk signal admission uses, from `sample` (the PDH/fake probe result, or None).
     Without one, on Linux a /proc/diskstats sample (cached NUCLEOS_HEAVY_DISK_CACHE_S, default 3,
@@ -318,7 +328,7 @@ def admission_sample(sample, directory=None, busy_gate: float = 90.0, now=None):
                 except ValueError:
                     window = 1.0
                 sample = linux_sample(window)
-                if sample is not None and cache is not None:
+                if sample is not None and cache is not None and _may_write(directory):
                     try:
                         tmp = cache.with_name(f"disk.json.{os.getpid()}.tmp")
                         tmp.write_text(json.dumps(sample), encoding="utf-8")

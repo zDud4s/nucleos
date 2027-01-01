@@ -107,7 +107,19 @@ def _read_json(path: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def _may_write(directory) -> bool:
+    """False when a newer broker version owns `directory` (heavy_broker_mark); fail-open."""
+    try:
+        import heavy_broker_mark
+
+        return heavy_broker_mark.may_write(directory)
+    except Exception:
+        return True
+
+
 def _write_json(path: Path, data: dict) -> None:
+    if not _may_write(path.parent):
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(data), encoding="utf-8")
@@ -326,6 +338,8 @@ def _record(state_dir: Path, trees: dict, decision: dict, summary: dict, now: fl
     state_path = state_dir / STATE_FILE
     old = _read_json(state_path) or {}
     if set(trees) == set(old.get("active") or {}):
+        return
+    if not _may_write(state_dir):
         return
     state_dir.mkdir(parents=True, exist_ok=True)
     with _Lock(state_dir / LOCK_FILE) as held:
