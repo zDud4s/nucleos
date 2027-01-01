@@ -648,7 +648,8 @@ pub(crate) async fn merge_unit_is_vip(pool: &sqlx::SqlitePool, unit_id: i64) -> 
     let Ok(jobs) = store::list_non_terminal(pool).await else {
         return false;
     };
-    jobs.iter().any(|job| is_vip_source(&job.manifest, &root, &source))
+    jobs.iter()
+        .any(|job| is_vip_source(&job.manifest, &root, &source))
 }
 
 /// Whether `source` of a merge in `project_root` is a branch of the VIP tree of `manifest`.
