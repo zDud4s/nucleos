@@ -86,10 +86,21 @@ jobs:
         with:
           tool: cargo-nextest
 
+      # The macOS runner has 7 GB for 3 cores, little for several large crates compiling at once. The
+      # memory step below says whether it swapped.
+      - name: Fewer compilers at once on macOS
+        if: runner.os == 'macOS'
+        run: echo CARGO_BUILD_JOBS=2 >> "$GITHUB_ENV"
+
       # Every failed test in one run: a platform-only failure is otherwise found one push at a time.
       - run: bash scripts/gates.sh core
         env:
           NUCLEOS_GATE_NO_FAIL_FAST: "1"
+
+      # Totals since the machine started, so a later slowdown can be told from a lack of memory.
+      - name: Memory use on macOS
+        if: always() && runner.os == 'macOS'
+        run: sysctl hw.memsize vm.swapusage && vm_stat
 
   # The Python this repo ships — chiefly `core/hooks/ask_daemon.py`, which `core/src/autopilot.rs`
   # and `core/src/triage.rs` compile INTO the daemon (`.claude/hooks/` holds a byte copy) and which
