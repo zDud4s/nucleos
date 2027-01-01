@@ -542,9 +542,11 @@ pub async fn daemon_observations(state: &AppState) -> sqlx::Result<Vec<Observed>
             Some(false)
         };
         let tail = state.run_tails.lock().unwrap().get(&id).cloned();
-        // The post-run gate writes nothing to the transcript either; its marker is a bounded wait
-        // of the same kind as an open tool call.
-        let gate_until = crate::execution::runner::cli_pids::gate_in_flight_until(id);
+        // The post-run gate writes nothing to the transcript either. It is a wait with no deadline
+        // for as long as it exists: time in the broker queue says nothing about its health.
+        let gate_until = gate_is_live(&state.pool, id)
+            .await?
+            .then_some(DateTime::<Utc>::MAX_UTC);
         let (last_transcript_write, tool_in_flight_until) =
             tail.as_ref().map_or((None, None), |tail| {
                 let text = tail.lock().unwrap().clone();
@@ -572,6 +574,21 @@ pub async fn daemon_observations(state: &AppState) -> sqlx::Result<Vec<Observed>
         });
     }
     Ok(out)
+}
+
+/// Whether `run_id`'s post-run gate still exists: its task is driving it (the marker) and the
+/// ticket it waits on, if any, is still stored.
+async fn gate_is_live(pool: &sqlx::SqlitePool, run_id: i64) -> sqlx::Result<bool> {
+    let Some(gate) = crate::execution::runner::cli_pids::gate_of(run_id) else {
+        return Ok(false);
+    };
+    let Some(ticket) = gate.ticket else {
+        return Ok(true);
+    };
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM verify_requests WHERE id = ?)")
+        .bind(ticket)
+        .fetch_one(pool)
+        .await
 }
 
 fn parse_time(value: &str) -> Option<DateTime<Utc>> {
@@ -1126,12 +1143,12 @@ mod tests {
     // ----- daemon runs -----
 
     /// A live run that published one line and then went quiet, observed through the real
-    /// `daemon_observations` with an optional gate marker begun at `gate_began`. Returns the
-    /// observations, a moment 11 minutes after the write, and the marker's guard.
+    /// `daemon_observations` with an optional gate marker, waiting on a ticket when it names one.
+    /// Returns the observations, a moment 11 minutes after the write, and the marker's guard.
     async fn idle_run_observed(
         state: &AppState,
         id: i64,
-        gate_began: Option<DateTime<Utc>>,
+        gate: Option<Option<i64>>,
     ) -> (
         Vec<Observed>,
         DateTime<Utc>,
@@ -1140,7 +1157,11 @@ mod tests {
         seed_live_run_with_id(state, id, Utc::now() - minutes(1)).await;
         seed_node(state, &format!("n{id}"), "leaf", "running", Some(id)).await;
         crate::execution::runner::cli_pids::begin_attempt(id);
-        let gate = gate_began.map(|at| crate::execution::runner::cli_pids::begin_gate_at(id, at));
+        let gate = gate.map(|ticket| {
+            let guard = crate::execution::runner::cli_pids::begin_gate(id);
+            crate::execution::runner::cli_pids::set_gate_ticket(id, ticket);
+            guard
+        });
         publish_tail(
             state,
             id,
@@ -1155,7 +1176,7 @@ mod tests {
     async fn idle_run_with_gate_in_flight_is_not_cancelled() {
         let state = state().await;
         let id = 880_021;
-        let (observed, later, _gate) = idle_run_observed(&state, id, Some(Utc::now())).await;
+        let (observed, later, _gate) = idle_run_observed(&state, id, Some(None)).await;
 
         let report = tick(&state, &observed, &limits(), later).await.unwrap();
 
@@ -1181,11 +1202,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_gate_marker_older_than_the_gate_timeout_no_longer_protects_the_run() {
+    async fn a_gate_queued_for_an_hour_still_protects_the_run() {
         let state = state().await;
         let id = 880_023;
-        let (observed, later, _gate) =
-            idle_run_observed(&state, id, Some(Utc::now() - minutes(60))).await;
+        let ticket: i64 = sqlx::query_scalar(
+            "INSERT INTO verify_requests (project_id, worktree, kind, scope, priority, caller, \
+             created_at, plan) VALUES ('proj', 'wt', 'test', 'scope', 0, 'run', '', '[]') \
+             RETURNING id",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        let (observed, _, _gate) = idle_run_observed(&state, id, Some(Some(ticket))).await;
+
+        let later = Utc::now() + minutes(60);
+        let report = tick(&state, &observed, &limits(), later).await.unwrap();
+
+        assert!(report.cancelled.is_empty());
+        assert_eq!(run_status(&state, id).await, "running");
+        assert_eq!(rows(&state, "session_stalled", &run_key(id)).await, 0);
+        crate::execution::runner::cli_pids::forget(id);
+    }
+
+    #[tokio::test]
+    async fn a_run_whose_gate_ticket_vanished_is_cancelled_as_stalled() {
+        let state = state().await;
+        let id = 880_024;
+        let (observed, later, _gate) = idle_run_observed(&state, id, Some(Some(999_999))).await;
 
         let report = tick(&state, &observed, &limits(), later).await.unwrap();
 

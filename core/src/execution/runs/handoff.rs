@@ -815,6 +815,11 @@ pub(super) async fn gate_run_with(
             .await
             {
                 Ok(pending) => {
+                    // The liveness sweep reads the gate's life off this ticket.
+                    crate::execution::runner::cli_pids::set_gate_ticket(
+                        run_id,
+                        Some(pending.ticket),
+                    );
                     crate::verify::poll_scope_until_done(
                         &executor,
                         pending,
@@ -825,6 +830,8 @@ pub(super) async fn gate_run_with(
                 }
                 Err(verdict) => verdict,
             };
+            // Answered: whatever follows, the full gate included, waits on no ticket.
+            crate::execution::runner::cli_pids::set_gate_ticket(run_id, None);
             let _ = crate::feed::append(
                 pool,
                 project_id,

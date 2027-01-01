@@ -599,7 +599,7 @@ pub(super) fn spawn_run(
                     // `run_prompt` does not return until the CLI process is dead and reaped, so the
                     // gate runs after it: an orphaned build could hold worktree file locks. The gate
                     // writes no transcript, so the marker makes the liveness sweep wait instead of
-                    // reading the quiet as a stall; it drops with this scope.
+                    // reading the quiet as a stall; it is held until the terminal write.
                     let gate_marker = (terminal_status == "completed"
                         && matches!(&gate_config, GateConfig::Command { .. }))
                     .then(|| crate::execution::runner::cli_pids::begin_gate(id));
@@ -639,7 +639,6 @@ pub(super) fn spawn_run(
                         }
                         _ => None,
                     };
-                    drop(gate_marker);
                     let (gate_status, gate_exit_code, gate_output) = match &gate_outcome {
                         Some(crate::gate::GateOutcome::Passed) => (Some("passed"), None, None),
                         Some(crate::gate::GateOutcome::Failed { exit_code, output }) => {
@@ -728,6 +727,7 @@ pub(super) fn spawn_run(
                     .bind(id)
                     .execute(&pool)
                     .await;
+                    drop(gate_marker);
                     crate::transition::run_ended(&pool, &completed, id, terminal_status).await;
                     warn_on_terminal_write_err(&completed, id, terminal_status);
                     if completed.is_ok() {
