@@ -86,7 +86,10 @@ jobs:
         with:
           tool: cargo-nextest
 
+      # Every failed test in one run: a platform-only failure is otherwise found one push at a time.
       - run: bash scripts/gates.sh core
+        env:
+          NUCLEOS_GATE_NO_FAIL_FAST: "1"
 
   # The Python this repo ships — chiefly `core/hooks/ask_daemon.py`, which `core/src/autopilot.rs`
   # and `core/src/triage.rs` compile INTO the daemon (`.claude/hooks/` holds a byte copy) and which
