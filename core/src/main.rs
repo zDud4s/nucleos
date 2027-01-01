@@ -1051,12 +1051,6 @@ async fn daemon_main() -> std::process::ExitCode {
         machine_config_root.clone(),
         machine_config_root.as_deref().map(nucleos_core::warm::home),
     );
-    // A brokered unit waits for a free broker slot; `ops::heavy` is out of the library's reach.
-    let heavy = Arc::new(ops::heavy::HeavyCache::default());
-    verify_executor.share_broker_status(move || {
-        let heavy = heavy.clone();
-        async move { heavy.get(ops::heavy::status).await.ok() }
-    });
     verify::install(verify_executor.clone());
     // A graph node that names an `agent:` launches as that catalogue agent.
     execution::job::install_launcher(Arc::new(execution::job::CatalogAgentLauncher));

@@ -7410,18 +7410,13 @@ def status_snapshot() -> dict:
             "alive": bool(is_alive(rec.get("pid"), rec.get("ctime"))),
             "acquired": rec.get("acquired"),
         })
-    out = {
+    return {
         "capacity": capacity(),
         "held_weight": sum(int(r.get("weight") or 1) for _, r in held),
         "queue": len(order),
         "slots": slots,
         "locks": locks,
     }
-    # Who is holding or queued, so the verify executor knows which of its units have arrived.
-    agents = sorted({str(r["agent"]) for _, r in [*held, *order] if r.get("agent")})
-    if agents:
-        out["agents"] = agents
-    return out
 
 
 def cmd_status_json() -> int:

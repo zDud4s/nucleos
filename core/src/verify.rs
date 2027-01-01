@@ -7,11 +7,9 @@
 //! `verify_runs`, never stored, so a status read can never disagree with what the executor
 //! actually did.
 
-pub mod backlog;
 pub mod batch;
 pub mod bisect;
 pub mod broker;
-mod broker_slots;
 pub mod broker_wait;
 pub mod cancel;
 pub mod doomed;

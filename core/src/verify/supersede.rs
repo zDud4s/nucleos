@@ -20,10 +20,6 @@ fn supersedes_own_tickets(caller: &str) -> bool {
 /// Ends the still-`queued` units of `caller`'s older requests on `(project, worktree, kind)` whose
 /// group `request_id` now asks for at a different fingerprint. Returns how many it ended.
 ///
-/// A unit without a fingerprint (an uncacheable group, or the `gate_command`) measures whatever the
-/// worktree holds when it runs, so an older one with the same group and command is a duplicate of
-/// the new one and is ended too.
-///
 /// A unit is never touched when
 /// - it is not `queued` (the claim is an `UPDATE` on the same condition, so a unit is either
 ///   claimed or superseded, never both);
@@ -48,13 +44,13 @@ pub async fn supersede_older(
     let reason = format!("superseded by request #{request_id}");
     let mut ended = 0;
     for unit in units.iter().filter(|unit| unit.skipped.is_none()) {
-        let argv = serde_json::to_string(&unit.argv).unwrap_or_else(|_| "[]".to_owned());
+        let (Some(group), Some(fingerprint)) = (&unit.group, &unit.fingerprint) else {
+            continue;
+        };
         let query = sqlx::query(
             "UPDATE verify_runs SET status = ?, finished_at = ?, output_tail = ? \
              WHERE status = ? AND origin = ? AND project_id = ? AND worktree = ? AND kind = ? \
-             AND group_name IS ? AND CASE WHEN ? IS NULL \
-             THEN fingerprint IS NULL AND argv = ? \
-             ELSE fingerprint IS NOT NULL AND fingerprint <> ? END \
+             AND group_name = ? AND fingerprint IS NOT NULL AND fingerprint <> ? \
              AND requested_by NOT IN ('postgate', 'flake-check', 'bisect', 'probe') \
              AND origin_id IN (SELECT q.id FROM verify_requests q WHERE q.id < ? AND q.caller = ?) \
              AND NOT EXISTS (SELECT 1 FROM verify_requests o, json_each(o.plan) j \
@@ -69,10 +65,8 @@ pub async fn supersede_older(
         .bind(project_id)
         .bind(worktree)
         .bind(kind)
-        .bind(&unit.group)
-        .bind(&unit.fingerprint)
-        .bind(argv)
-        .bind(&unit.fingerprint)
+        .bind(group)
+        .bind(fingerprint)
         .bind(request_id)
         .bind(caller)
         .bind(worktree);
@@ -178,28 +172,6 @@ mod tests {
             state.output_tail.as_deref(),
             Some(format!("superseded by request #{request}").as_str())
         );
-    }
-
-    #[tokio::test]
-    async fn a_superseded_unit_for_the_same_head_lineage_is_cancelled() {
-        let pool = crate::testdb::fresh_pool().await;
-        let (_, clippy) = seed(&pool, "job:1", "scope", "core", "fp-old").await;
-        let (_, unhashed) = seed(&pool, "job:1", "scope", "gate", "fp-old").await;
-        sqlx::query("UPDATE verify_runs SET fingerprint = NULL WHERE id = ?")
-            .bind(unhashed)
-            .execute(&pool)
-            .await
-            .unwrap();
-        let request = newer(&pool, "job:1").await;
-        let mut gate = planned("gate", "unused", Some(998));
-        gate.fingerprint = None;
-        let units = [planned("core", "fp-new", Some(999)), gate];
-        let ended = supersede_older(&pool, request, "p", "/wt", "test", "job:1", &units)
-            .await
-            .unwrap();
-        assert_eq!(ended, 2);
-        assert_eq!(status(&pool, clippy).await, STATUS_SUPERSEDED);
-        assert_eq!(status(&pool, unhashed).await, STATUS_SUPERSEDED);
     }
 
     #[tokio::test]

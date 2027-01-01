@@ -581,7 +581,7 @@ pub async fn claim(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<Claimed>> 
         i64,
         Option<i64>,
     )> = sqlx::query_as(
-        "UPDATE verify_runs SET status = 'running', started_at = ?, job = NULL \
+        "UPDATE verify_runs SET status = 'running', started_at = ? \
          WHERE id = ? AND status = 'queued' \
          RETURNING id, project_id, worktree, requested_by, argv, weight, timeout_ms",
     )
@@ -960,104 +960,28 @@ pub async fn durations_like(pool: &SqlitePool, id: i64) -> sqlx::Result<Vec<i64>
     .await
 }
 
-/// Records the identity of the detached job running unit `id` (`exec/job.rs`). Written before the
-/// job starts, so no job runs that a restart cannot find.
-pub(crate) async fn set_job(pool: &SqlitePool, id: i64, base: &str) -> sqlx::Result<()> {
-    sqlx::query("UPDATE verify_runs SET job = ? WHERE id = ? AND status = 'running'")
-        .bind(base)
-        .bind(id)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
-/// The `running` rows that have a detached job, each with the job's identity.
-pub(crate) async fn running_jobs(pool: &SqlitePool) -> sqlx::Result<Vec<(Claimed, String)>> {
-    // The `SELECT`'s own shape, gone once the `map` below has built `Claimed`.
-    #[allow(clippy::type_complexity)]
-    let rows: Vec<(
-        i64,
-        Option<String>,
-        String,
-        String,
-        String,
-        i64,
-        Option<i64>,
-        String,
-    )> = sqlx::query_as(
-        "SELECT id, project_id, worktree, requested_by, argv, weight, timeout_ms, job \
-         FROM verify_runs WHERE status = 'running' AND job IS NOT NULL ORDER BY id",
-    )
-    .fetch_all(pool)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(
-            |(id, project_id, worktree, requested_by, argv, weight, timeout_ms, job)| {
-                let claimed = Claimed {
-                    id,
-                    project_id,
-                    worktree,
-                    requested_by,
-                    argv: serde_json::from_str(&argv).unwrap_or_default(),
-                    weight,
-                    timeout_ms: timeout_ms.unwrap_or(0),
-                };
-                (claimed, job)
-            },
-        )
-        .collect())
-}
-
 /// At daemon start, rows still `running` were cut off by the restart: they go back to the queue,
-/// or are given up on once they have been interrupted `MAX_INTERRUPTIONS` times. A row whose job
-/// is still running, or left its result, stays `running` for the executor to reattach. Returns
+/// or are given up on once they have been interrupted `MAX_INTERRUPTIONS` times. Returns
 /// `(requeued, given_up)`.
 pub async fn requeue_interrupted(pool: &SqlitePool) -> sqlx::Result<(u64, u64)> {
-    use crate::verify::exec::job;
-    let kept: Vec<i64> = running_jobs(pool)
-        .await?
-        .into_iter()
-        .filter(|(_, base)| !matches!(job::state(std::path::Path::new(base)), job::State::Gone))
-        .map(|(claimed, _)| claimed.id)
-        .collect();
-    interrupt(pool, &kept, false).await
-}
-
-/// Requeues (or gives up on) unit `id`, whose job is gone without a result, under the same bound
-/// as a restart's interruption.
-pub(crate) async fn requeue_lost(pool: &SqlitePool, id: i64) -> sqlx::Result<()> {
-    interrupt(pool, &[id], true).await?;
-    Ok(())
-}
-
-/// Counts one interruption against the `running` rows that are (`only`) or are not among `ids`.
-async fn interrupt(pool: &SqlitePool, ids: &[i64], only: bool) -> sqlx::Result<(u64, u64)> {
-    let ids = serde_json::to_string(ids).unwrap_or_else(|_| "[]".to_owned());
     let now = chrono::Utc::now().to_rfc3339();
     let give_up = sqlx::query(
         "UPDATE verify_runs SET status = 'errored', finished_at = ?, \
          output_tail = ?, interruptions = interruptions + 1 \
-         WHERE status = 'running' AND interruptions + 1 >= ? \
-         AND (id IN (SELECT value FROM json_each(?))) = ?",
+         WHERE status = 'running' AND interruptions + 1 >= ?",
     )
     .bind(now)
     .bind(format!(
         "interrupted by daemon restarts {MAX_INTERRUPTIONS} times"
     ))
-    .bind(MAX_INTERRUPTIONS)
-    .bind(ids.clone())
-    .bind(only);
+    .bind(MAX_INTERRUPTIONS);
     let given_up = record_unfinished(pool, "interrupted_too_often", give_up)
         .await?
         .rows_affected();
     let requeue = sqlx::query(
         "UPDATE verify_runs SET status = 'queued', started_at = NULL, \
-         interruptions = interruptions + 1 WHERE status = 'running' \
-         AND (id IN (SELECT value FROM json_each(?))) = ?",
-    )
-    .bind(ids)
-    .bind(only);
+         interruptions = interruptions + 1 WHERE status = 'running'",
+    );
     let requeued = record_unfinished(pool, "interrupted", requeue)
         .await?
         .rows_affected();
