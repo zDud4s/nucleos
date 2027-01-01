@@ -220,7 +220,7 @@ fi
 body="$(LC_ALL=C sed '/^# -* >8 -*$/,$d' "$msg_file" | LC_ALL=C grep -av '^#' | LC_ALL=C sed 's/[[:space:]]*$//')"
 
 # A credential in the message is permanent in a public history. Shapes only, never a language.
-secret="$(printf '%s\n' "$body" | LC_ALL=C grep -aoE \
+secret="$(printf '%s\n' "$body" | LC_ALL=C grep -aoE -e \
   '-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}' | head -n 1)"
 if [ -n "$secret" ]; then
   echo "commit blocked: message contains what looks like a secret; remove it." >&2
