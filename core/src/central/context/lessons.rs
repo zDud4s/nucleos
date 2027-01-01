@@ -4,7 +4,7 @@
 //! What leaves is decided by `knowledge::shareable` (a person's or an exam's confirmation is the
 //! gate, never the distiller's word). `publish` compares it with `shared_lessons` on every step, so
 //! no knowledge writer has to know that sharing exists: a newly confirmed lesson is published, one
-//! that is no longer in force is withdrawn. Publishing does not need the holder: what somebody
+//! that is out of force is withdrawn. Publishing does not need the holder: what somebody
 //! learned is worth having whoever runs the project now.
 //!
 //! Only the machine that published a share changes it. A receiver may end its own copy; that is a
@@ -262,7 +262,7 @@ async fn log_share(
     Ok(())
 }
 
-/// Publishes the lessons confirmed since the last step and withdraws the ones no longer in force.
+/// Publishes the lessons confirmed since the last step and withdraws the ones out of force.
 /// Does nothing on a machine that belongs to no central. Returns how many states were emitted.
 pub async fn publish(pool: &SqlitePool) -> sqlx::Result<u32> {
     let central = role::get(pool).await? == Role::Central;
