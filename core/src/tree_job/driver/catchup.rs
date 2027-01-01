@@ -141,12 +141,22 @@ async fn catch_up_feature(state: &AppState, job: &mut TreeJob, name: &str) -> Re
         {
             return Ok(true);
         }
+        // A conflict is never carried over: `resync::pending_step` hands it to the resolver, and
+        // the branch is not gated on the stale feature branch meanwhile.
+        let failed = matches!(end, RequestEnd::Failed { .. });
         if let RequestEnd::Failed { reason, .. } = &end {
-            tracing::warn!(job = %job.id, %reason, "merging the integration branch into the feature branch failed: catching up without it");
+            tracing::warn!(job = %job.id, %reason, "merging the integration branch into the feature branch failed");
+            let conflict = json!([id, reason]);
+            set_extra(
+                job,
+                name,
+                super::resync::INTEGRATION_CONFLICT_KEY,
+                Some(conflict),
+            );
         }
         set_extra(job, name, BASE_REQUEST_KEY, None);
         persist(pool, job).await?;
-        return Ok(false);
+        return Ok(failed);
     }
     let attempts = branch
         .extra
@@ -526,7 +536,7 @@ async fn settle(
 /// True when the last red gate broke in the build: its output carries a rustc error or cargo's
 /// "could not compile" (which a denied clippy lint ends with too) and it names no failed test. Read
 /// from the gate entry itself: `FAILED_KEY` outlives a red of the build step.
-fn build_red(branch: &Branch) -> bool {
+pub(super) fn build_red(branch: &Branch) -> bool {
     let Some(entry) = branch.gates.last() else {
         return false;
     };

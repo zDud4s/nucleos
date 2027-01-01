@@ -179,8 +179,39 @@ async fn the_resync_can_be_asked_for_while_the_base_is_still_red() {
     assert!(!is_held(&fx.branch(JOB, "api").await));
     assert_eq!(
         resync(&fx.state, JOB, "api").await.unwrap(),
-        Resync::NotHeld
+        Resync::Contained { released: false }
     );
+}
+
+#[tokio::test]
+async fn a_building_branch_that_is_not_held_records_its_merge() {
+    const JOB: &str = "drv-resync-building";
+    let fx = Fixture::new().await;
+    move_base(&fx, "sibling-fix.txt");
+    seed(&fx, JOB, code_branch("api", "building", Some(NODE))).await;
+
+    let first = resync(&fx.state, JOB, "api").await.unwrap();
+    assert!(matches!(first, Resync::Queued(_)), "{first:?}");
+    assert_eq!(resync(&fx.state, JOB, "api").await.unwrap(), first);
+    assert_eq!(fx.requests().await, 1);
+}
+
+#[tokio::test]
+async fn a_parked_branch_resumes_and_is_re_gated_once_it_has_the_base() {
+    const JOB: &str = "drv-resync-parked";
+    let fx = Fixture::new().await;
+    move_base(&fx, "sibling-fix.txt");
+    let mut branch = code_branch("api", "parked", Some(NODE));
+    branch.park = Some(json!({"prev_state": "red"}));
+    seed(&fx, JOB, branch).await;
+
+    let asked = resync(&fx.state, JOB, "api").await.unwrap();
+    assert!(matches!(asked, Resync::Queued(_)), "{asked:?}");
+    fx.drain().await;
+    fx.tick(JOB, &FakeGate::answering(vec![])).await;
+
+    assert_eq!(fx.branch(JOB, "api").await.state, "gating");
+    assert!(base_is_in_branch(&fx));
 }
 
 async fn post_merge_base(
@@ -267,7 +298,7 @@ async fn the_merge_base_route_refuses_what_it_cannot_merge() {
     assert_eq!(status, 422, "{answer}");
     let (status, answer) = post_merge_base(&fx, JOB, json!({ "branch": "free" })).await;
     assert_eq!(status, 409, "{answer}");
-    assert!(answer.to_string().contains("not held"), "{answer}");
+    assert!(answer.to_string().contains("already contains"), "{answer}");
 
     let mut job = fx.job(JOB).await;
     job.state = crate::tree_job::model::JOB_TERMINAL_STATE.to_owned();

@@ -1,5 +1,6 @@
-//! `POST /trees/{id}/merge-base`: merges the current base of a held tree branch into it through the
-//! VCS queue, as the daemon. A leaf calls it (MCP `tree_merge_base`) instead of running `git merge`,
+//! `POST /trees/{id}/merge-base`: merges the current base of any live tree branch into it through
+//! the VCS queue, as the daemon. 409 only for a finished job, a merged or dropped branch, a held
+//! branch with no git ref, or a branch that already contains its base. A leaf calls it (MCP `tree_merge_base`) instead of running `git merge`,
 //! which the VCS-queue hook stops. The merge itself is `driver::resync::resync`; this is its door.
 //!
 //! Calling it again while the merge is in the queue (or after it was queued for this base) answers
@@ -13,9 +14,8 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::driver::resync::{REQUEST_KEY, Resync, resync};
+use super::driver::resync::{Resync, queued_request, resync};
 use super::http::{Refusal, refuse};
-use super::landing::stored_request_id;
 use super::model::JOB_TERMINAL_STATE;
 use super::store;
 use crate::state::AppState;
@@ -70,9 +70,9 @@ async fn merge_base(state: &AppState, id: &str, branch: &str) -> Result<Value, R
             format!("branch {branch} is not in tree job {id}"),
         ));
     };
-    let queued_before = stored_request_id(held, REQUEST_KEY);
+    let queued_before = queued_request(held);
     match resync(state, id, branch).await.map_err(|error| {
-        let status = if error.contains("has no git branch") {
+        let status = if error.contains("has no git branch") || error.contains("nothing to merge") {
             StatusCode::CONFLICT
         } else {
             StatusCode::INTERNAL_SERVER_ERROR
@@ -83,15 +83,15 @@ async fn merge_base(state: &AppState, id: &str, branch: &str) -> Result<Value, R
             "id": id, "branch": branch, "request_id": request_id,
             "replayed": queued_before == Some(request_id),
         })),
-        Resync::Contained => Ok(json!({
+        Resync::Contained { released: true } => Ok(json!({
             "id": id, "branch": branch, "contained": true,
             "note": "the branch already contains its base; it is gated again",
         })),
-        Resync::NotHeld => Err(refuse(
+        Resync::Contained { released: false } => Err(refuse(
             StatusCode::CONFLICT,
             format!(
-                "branch {branch} is not held on a red inherited from its base and already contains \
-                 its base: there is nothing to merge here. Do not run `git merge` yourself."
+                "branch {branch} already contains its base: there is nothing to merge here. \
+                 Do not run `git merge` yourself."
             ),
         )),
     }

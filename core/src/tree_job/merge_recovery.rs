@@ -168,6 +168,23 @@ pub(super) async fn resolve_in_tree(
     node: &str,
     reason: &str,
 ) -> Result<bool, String> {
+    let integration = job
+        .feature_branch
+        .clone()
+        .unwrap_or_else(|| "the integration branch".to_owned());
+    resolve_from(state, job, name, node, &integration, reason).await
+}
+
+/// [`resolve_in_tree`] for a conflict with `source` rather than the feature branch: the run is told
+/// to merge `source`.
+pub(super) async fn resolve_from(
+    state: &AppState,
+    job: &mut TreeJob,
+    name: &str,
+    node: &str,
+    source: &str,
+    reason: &str,
+) -> Result<bool, String> {
     let pool = &state.pool;
     let Some(branch) = job.manifest.branches.get(name) else {
         return Ok(false);
@@ -208,12 +225,8 @@ pub(super) async fn resolve_in_tree(
     let Some(dead_run) = dead_run.flatten() else {
         return Ok(false);
     };
-    let integration = job
-        .feature_branch
-        .clone()
-        .unwrap_or_else(|| "the integration branch".to_owned());
     let key = format!("{RESOLVE_PREFIX}{request}");
-    let suffix = resolve_suffix(&integration, reason);
+    let suffix = resolve_suffix(source, reason);
     if let Err(error) = relaunch_node(state, node, &dead_run, &key, Some(&suffix)).await {
         tracing::warn!(job = %job.id, branch = name, %error, "could not start the resolve-conflict run");
         return Ok(false);

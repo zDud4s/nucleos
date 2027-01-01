@@ -267,7 +267,7 @@ async fn a_master_commit_made_after_the_tree_started_reaches_the_leaf_on_catch_u
     fx.drain().await;
     fx.tick(JOB, &gate).await;
 
-    assert_eq!(fx.branch(JOB, "api").await.state, "fixing");
+    assert_eq!(fx.branch(JOB, "api").await.state, "gating");
     assert_eq!(
         fx.launches(NODE, "fix-").await,
         0,
@@ -279,5 +279,38 @@ async fn a_master_commit_made_after_the_tree_started_reaches_the_leaf_on_catch_u
             &["merge-base", "--is-ancestor", "master", "tree/api"]
         ),
         "tree/api holds the master commit"
+    );
+
+    // The same red after the merge is the branch's own: no further base merge.
+    let mut job = fx.job(JOB).await;
+    job.manifest.branches.get_mut("api").unwrap().state = "red".to_owned();
+    crate::tree_job::store::update(&fx.state.pool, &job)
+        .await
+        .unwrap();
+    fx.tick(JOB, &gate).await;
+    assert_eq!(fx.requests().await, 2, "no second base merge");
+}
+
+#[tokio::test]
+async fn a_conflicting_integration_merge_goes_to_the_resolver() {
+    const JOB: &str = "drv-catchup-base-conflict";
+    let fx = Fixture::new().await;
+    move_master(&fx);
+    assert!(git_in(&fx.repo, &["checkout", "-q", "master"]));
+    commit_file(&fx.repo, "feature.txt", "from master\n", "clash");
+    assert!(git_in(&fx.repo, &["checkout", "-q", "feat/tree"]));
+    seed(&fx, JOB, red_branch()).await;
+    let gate = FakeGate::answering(vec![]);
+
+    fx.tick(JOB, &gate).await;
+    fx.drain().await;
+    fx.tick(JOB, &gate).await;
+    fx.tick(JOB, &gate).await;
+
+    assert_eq!(fx.launches(NODE, "resolve-").await, 1);
+    assert_eq!(fx.branch(JOB, "api").await.state, "fixing");
+    assert!(
+        gate.calls().is_empty(),
+        "not gated on the stale feature branch"
     );
 }

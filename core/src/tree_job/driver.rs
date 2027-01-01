@@ -450,6 +450,10 @@ async fn branch_step(
     gate: Option<&GateFn>,
     parks: &mut Vec<Park>,
 ) -> Result<(), String> {
+    // A base merge in flight comes first, whatever the branch's state.
+    if resync::pending_step(state, job, name, parks).await? {
+        return Ok(());
+    }
     let Some(branch) = job.manifest.branches.get(name) else {
         return Ok(());
     };
@@ -937,6 +941,10 @@ async fn red(
 
     // Before the catch-up can move the head: the red entry remembers the head it measured.
     red_streak::stamp(state, job, name).await?;
+    // A red outside the diff on a stale base takes the base first: no fix, rescue or decision.
+    if resync::stale_red(state, job, name).await? {
+        return Ok(());
+    }
     // A branch that lacks the feature branch's head may be red on what a sibling already fixed
     // there: merge the feature branch in and re-gate, with no fix counted.
     if matches!(

@@ -944,10 +944,12 @@ impl NucleosTools {
         description = "Merge the current base of a branch of your tree job into that branch, \
                        through the VCS queue, as the daemon. Use this INSTEAD OF running \
                        `git merge` yourself: the VCS-queue hook stops a hand merge and makes you \
-                       ask a decision. It works on a branch held on a red inherited from its \
-                       base. Calling it again answers the same request (`replayed: true`) and \
-                       queues no second merge. 404 for a branch that is not in the tree, 409 \
-                       for a finished job or a branch that is not held."
+                       ask a decision. It works on any live branch, held or not; on success a \
+                       hold is cleared, a parked branch resumes and the branch is gated again, \
+                       and a conflict goes to a resolve run. Calling it again answers the same \
+                       request (`replayed: true`) and queues no second merge. 404 for a branch \
+                       that is not in the tree, 409 for a finished job, a merged or dropped \
+                       branch, or a branch that already contains its base."
     )]
     pub(super) async fn tree_merge_base(
         &self,
