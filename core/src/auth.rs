@@ -548,6 +548,8 @@ const REMOTE_ADMIN_SEGMENTS: &[&str] = &[
     "tree-decisions",
     "voice",
     "waiting",
+    // Counts of the same owner waiting items as `waiting`.
+    "needs-you",
     "web",
     // The machine-default mode of a workflow parameter, beside `settings`.
     "workflow-params",
@@ -5340,6 +5342,7 @@ mod tests {
             (Method::GET, "/brain/folders/7/events"),
             (Method::PATCH, "/owner-notes/7/folder"),
             (Method::PATCH, "/knowledge/7/folder"),
+            (Method::POST, "/knowledge/7/restore"),
             (Method::GET, "/capture-requests"),
             (Method::POST, "/capture-requests/7/dismiss"),
             (Method::POST, "/capture-requests/7/answer"),

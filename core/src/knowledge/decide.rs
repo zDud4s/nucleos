@@ -522,6 +522,119 @@ pub async fn revert(pool: &SqlitePool, knowledge_id: i64, note: &str) -> sqlx::R
     Ok(true)
 }
 
+/// Why [`restore`] restored nothing.
+#[derive(Debug)]
+pub enum RestoreError {
+    NotFound,
+    /// The lesson was neither refused nor reverted, or its history does not say where it came from.
+    NotRestorable,
+    /// A newer lesson stands where this one stood: the id of that lesson.
+    Replaced(i64),
+    Store(sqlx::Error),
+}
+
+impl From<sqlx::Error> for RestoreError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Store(error)
+    }
+}
+
+/// The owner takes back a refusal or a revert: the lesson returns to the status its last decision
+/// moved it from, and that status is what answers.
+///
+/// A refused lesson is `proposed` again with a fresh pending proposal (the refused one stays refused).
+/// A reverted one is `active` again, and a trial or a confirmation window starts over, so a sweep does
+/// not end it for the days it spent reverted. Refused when a successor of it took effect, or when
+/// another lesson of the same cause or text is now proposed or active in its scope.
+pub async fn restore(pool: &SqlitePool, knowledge_id: i64) -> Result<String, RestoreError> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut tx = crate::storage::begin_write(pool).await?;
+
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT status, scope_kind FROM knowledge WHERE id = ?")
+            .bind(knowledge_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let (status, scope_kind) = row.ok_or(RestoreError::NotFound)?;
+    if status != "rejected" && status != "reverted" {
+        return Err(RestoreError::NotRestorable);
+    }
+
+    let previous: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT from_status FROM knowledge_events
+          WHERE knowledge_id = ? AND to_status = ? AND from_status IS NOT ?
+          ORDER BY id DESC LIMIT 1",
+    )
+    .bind(knowledge_id)
+    .bind(&status)
+    .bind(&status)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let previous = previous
+        .flatten()
+        .filter(|previous| is_live(previous))
+        .ok_or(RestoreError::NotRestorable)?;
+
+    // A successor that was ever in force and was not itself ended any other way than by being
+    // replaced in turn; then a live twin by cause or by text.
+    let newer: Option<i64> = sqlx::query_scalar(
+        "SELECT n.id FROM knowledge n JOIN knowledge k ON k.id = ?
+          WHERE n.id <> k.id
+            AND ((n.supersedes = k.id AND n.activated_at IS NOT NULL
+                  AND n.status NOT IN ('rejected', 'expired', 'reverted', 'archived', 'closed'))
+              OR (n.scope_kind = k.scope_kind AND n.scope_id IS k.scope_id
+                  AND n.status IN ('proposed', 'active')
+                  AND (n.cause_key = k.cause_key OR n.fingerprint = k.fingerprint)))
+          ORDER BY n.id DESC LIMIT 1",
+    )
+    .bind(knowledge_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(newer) = newer {
+        return Err(RestoreError::Replaced(newer));
+    }
+
+    sqlx::query("UPDATE knowledge SET status = ?, ended_at = NULL WHERE id = ?")
+        .bind(&previous)
+        .bind(knowledge_id)
+        .execute(&mut *tx)
+        .await?;
+    if previous == "active" {
+        sqlx::query(
+            "UPDATE knowledge
+                SET trial_started_at = CASE WHEN trial = 1 THEN ? ELSE trial_started_at END,
+                    last_confirmed_at = CASE WHEN expires_after_runs IS NOT NULL THEN ?
+                                             ELSE last_confirmed_at END
+              WHERE id = ?",
+        )
+        .bind(&now)
+        .bind(&now)
+        .bind(knowledge_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO knowledge_events (knowledge_id, from_status, to_status, note, at)
+         VALUES (?, ?, ?, 'restored by the owner', ?)",
+    )
+    .bind(knowledge_id)
+    .bind(&status)
+    .bind(&previous)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+    // An observation waits for no question.
+    let reopened = previous == "proposed" && scope_kind != "observation";
+    if reopened {
+        super::propose::reopen_proposal_in(&mut tx, knowledge_id, "restored by the owner").await?;
+    }
+    tx.commit().await?;
+    if reopened {
+        nucleos_base::wake::bump(nucleos_base::wake::Topic::Proposals);
+    }
+    Ok(previous)
+}
+
 /// The owner keeps a lesson on trial: it becomes permanent. `false` when the row is not an active
 /// trial row (already permanent, still proposed, ended or missing), so a second call is a no-op.
 pub async fn confirm_trial(pool: &SqlitePool, knowledge_id: i64) -> sqlx::Result<bool> {

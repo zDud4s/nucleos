@@ -131,6 +131,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "GET",
+        path: "/knowledge/related",
+        purpose: "`GET /knowledge/related?per_item=` — the closest pairs of live lessons, by embedding.",
+        body: Body::None,
+        handler: "get_knowledge_related_pairs",
+    },
+    RouteEntry {
+        method: "GET",
         path: "/knowledge/{id}",
         purpose: "One refinement, read the way a person decides about it: the text, every decision it has been through, what it replaced, and what replaced it.",
         body: Body::None,
@@ -156,6 +163,20 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Move lesson.",
         body: Body::Shapeless("ItemFolderBody"),
         handler: "move_lesson",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/knowledge/{id}/related",
+        purpose: "`GET /knowledge/{id}/related?limit=` — the live lessons whose embedding is closest to this one.",
+        body: Body::None,
+        handler: "get_knowledge_related",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/knowledge/{id}/restore",
+        purpose: "The owner takes back a refusal or a revert.",
+        body: Body::None,
+        handler: "restore_knowledge",
     },
     RouteEntry {
         method: "POST",
@@ -233,6 +254,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "The newest models per vendor, for the `latest_models` agent tool.",
         body: Body::None,
         handler: "get_latest_models",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/needs-you/counts",
+        purpose: "What waits for the owner: the live counts of the Brain page's header and queue.",
+        body: Body::None,
+        handler: "get_counts",
     },
     RouteEntry {
         method: "POST",

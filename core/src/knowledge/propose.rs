@@ -267,11 +267,13 @@ pub async fn propose_in_with(
     Ok((knowledge_id, proposal_id))
 }
 
-/// A new pending proposal for a row that lost its question (a covered candidate coming back). The expired
-/// proposal stays as it is: its history says what happened. Nothing is committed here.
+/// A new pending proposal for a row that lost its question (a covered candidate coming back, or a
+/// refused lesson the owner restored), saying why in `reasoning`. The old proposal stays as it is: its
+/// history says what happened. Nothing is committed here.
 pub async fn reopen_proposal_in(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     knowledge_id: i64,
+    reasoning: &str,
 ) -> sqlx::Result<i64> {
     let (kind, title, body, supersedes, scope_kind, scope_id): (
         String,
@@ -304,10 +306,10 @@ pub async fn reopen_proposal_in(
         "INSERT INTO proposals
            (kind, status, run_id, session_id, project_id, tool_name, reasoning, tool_input,
             created_at, decided_at)
-         VALUES ('refinement', 'pending', NULL, NULL, ?, NULL,
-                 'restored: the general lesson that covered it was reverted', ?, ?, NULL)",
+         VALUES ('refinement', 'pending', NULL, NULL, ?, NULL, ?, ?, ?, NULL)",
     )
     .bind(project_id.as_deref())
+    .bind(reasoning)
     .bind(&tool_input)
     .bind(&now)
     .execute(&mut **tx)
@@ -360,7 +362,7 @@ mod reopen_tests {
             .execute(&mut *tx)
             .await
             .unwrap();
-        let fresh = reopen_proposal_in(&mut tx, id).await.unwrap();
+        let fresh = reopen_proposal_in(&mut tx, id, "seeded").await.unwrap();
         tx.commit().await.unwrap();
 
         assert_ne!(fresh, old);

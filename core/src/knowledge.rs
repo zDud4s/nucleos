@@ -25,6 +25,7 @@ mod decide;
 mod history;
 mod observe;
 mod propose;
+pub mod related;
 mod rework;
 mod select;
 mod signature;
@@ -293,6 +294,17 @@ pub struct Known {
     pub ended_at: Option<String>,
     /// Who the lesson is about: `None` is the code, `Some("owner")` the person.
     pub about: Option<String>,
+    /// Whether the lesson is still being measured; an ended row keeps what it had.
+    #[sqlx(default)]
+    pub trial: bool,
+    #[sqlx(default)]
+    pub trial_started_at: Option<String>,
+    #[sqlx(default)]
+    pub folder_id: Option<i64>,
+    /// The exam gain the area page shows (`area::GAIN_SQL`). Selected by the list and history
+    /// readers only: `None` elsewhere, and where no exam round has both conditions.
+    #[sqlx(default)]
+    pub exam_gain: Option<f64>,
 }
 
 /// The kind of node whose work is being briefed, in the order the job graph uses them.
@@ -434,7 +446,8 @@ pub const COLUMNS: &str =
     "id, layer, scope_kind, scope_id, source, generator, evidence, observations,
                        fingerprint, points_at, expires_after_runs, last_confirmed_at, shown_count,
                        outcome_count, green_count, last_shown_at, kind, title, body, status,
-                       proposal_id, supersedes, origin_run_id, created_at, activated_at, ended_at, about";
+                       proposal_id, supersedes, origin_run_id, created_at, activated_at, ended_at, about,
+                       trial, trial_started_at, folder_id";
 
 #[cfg(test)]
 mod tests {
@@ -1940,7 +1953,16 @@ mod tests {
             .map(|r| r.id)
             .collect();
         assert_eq!(seen, vec![observed]);
-        assert_eq!(observations(&pool, 0).await.unwrap().len(), 0);
+        // `limit` is the page size of a page that is newest first, so the row planted last, asked
+        // for one, comes alone. (It is clamped into `1..=LIST_MAX`: a page of none is not a page.)
+        let newer = plant_observation(&pool, "observed").await;
+        let page: Vec<i64> = observations(&pool, 1)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(page, vec![newer]);
     }
 
     /// In the four cases that matter: what the distiller wrote reaches a node exactly
@@ -2117,6 +2139,10 @@ mod tests {
             activated_at: Some("2026-08-19T00:00:00+00:00".into()),
             ended_at: None,
             about: None,
+            trial: false,
+            trial_started_at: None,
+            folder_id: None,
+            exam_gain: None,
         }
     }
 

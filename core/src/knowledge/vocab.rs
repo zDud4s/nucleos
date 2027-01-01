@@ -92,6 +92,27 @@ pub const STATUS_ANCHORED: &str = "anchored";
 /// Replaced by a newer row; stays in the store and the archive view.
 pub const STATUS_SUPERSEDED: &str = "superseded";
 
+/// The statuses a row has when it is over: refused, lapsed, taken back, replaced or filed away.
+pub const ENDED_STATUSES: [&str; 6] = [
+    "rejected",
+    "expired",
+    "reverted",
+    STATUS_SUPERSEDED,
+    "archived",
+    "closed",
+];
+
+/// THE live rule, as SQL over a `knowledge` row: every status not in [`ENDED_STATUSES`]. The column
+/// is unqualified, so it reads as `{LIVE_STATUS_SQL}` or `k.{LIVE_STATUS_SQL}`. It is the rule of
+/// `themes::member_states`.
+pub const LIVE_STATUS_SQL: &str =
+    "status NOT IN ('rejected', 'expired', 'reverted', 'superseded', 'archived', 'closed')";
+
+/// [`LIVE_STATUS_SQL`] for a row already read.
+pub fn is_live(status: &str) -> bool {
+    !ENDED_STATUSES.contains(&status)
+}
+
 /// The statuses the owner decides on from the queue.
 pub const OWNER_QUEUE_STATUSES: [&str; 2] = [STATUS_NEEDS_REVIEW, STATUS_VERIFIED_PENDING];
 
@@ -148,4 +169,24 @@ pub const SETTINGS: [(&str, &str); 12] = [
 /// The default of `key`, if it is one of the silver settings.
 pub fn setting_default(key: &str) -> Option<&'static str> {
     SETTINGS.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+}
+
+#[cfg(test)]
+mod live_rule_tests {
+    use super::*;
+
+    #[test]
+    fn the_sql_live_rule_names_exactly_the_ended_statuses() {
+        let quoted: Vec<String> = ENDED_STATUSES.iter().map(|s| format!("'{s}'")).collect();
+        assert_eq!(
+            LIVE_STATUS_SQL,
+            format!("status NOT IN ({})", quoted.join(", "))
+        );
+        for status in ENDED_STATUSES {
+            assert!(!is_live(status), "{status}");
+        }
+        for status in ["proposed", "active", "live", "observed", "anchored"] {
+            assert!(is_live(status), "{status}");
+        }
+    }
 }

@@ -216,7 +216,7 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     RouteEntry {
         method: "GET",
         path: "/themes",
-        purpose: "Themes with their member counts.",
+        purpose: "Themes with their description and live member counts, and with `?members=true` their members.",
         body: Body::None,
         handler: "list_themes",
     },

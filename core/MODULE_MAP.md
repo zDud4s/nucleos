@@ -180,6 +180,7 @@ the contract, not a snapshot.
 | `brain_folders/tests.rs` | Tests of the folder tree: migration and fill, typed errors, moves, paths, visibility, events and the no-orphans helper. |
 | `brain_folders/tree.rs` | Reading the tree: folder paths and their resolution, depth and subtree walks, `effective_agent_visible`, `list_tree` with counts, items and the unfiled count, `orphan_count`. |
 | `brain_folders/writer_tests.rs` | Tests that every non-test writer of `knowledge` and `owner_notes` sets `folder_id` (source sweep, writers leave no NULL or orphan) and that a move changes no reader result (`for_scope`, `recall`). |
+| `brain_measure.rs` | hand-run, ignored measurement of the Brain page's data on a scratch copy of a database: counts, sizes and times only, compiled in nucleos-http. |
 | `brain_tree.rs` | What an agent may read of the brain tree (`ls`, `read`, `search`), behind `/brain/tree/*` and the `brain_*` MCP tools: notes only from `agent_visible` folders, lessons only `active`, titles, bodies, digests and folder texts scrubbed, 100 to a page, at most 20 hits. No `owner_notes` SQL of its own. |
 | `brain_tree/tests.rs` | Tests of that boundary: hidden folders forbidden on ls/read/search, inherited visibility cut at a subfolder, proposed lessons invisible, subtree limit, scrub, paging and path errors. |
 | `brain_tree/write.rs` | What an agent writes of the brain tree (`brain_write`, `brain_move`): only `proposed` lessons with `source='agent'` through the WIP-braked `knowledge::propose_in_with`, and moves of a live lesson's `folder_id`. |
@@ -871,6 +872,7 @@ the contract, not a snapshot.
 | `knowledge/history.rs` | Knowledge history, evidence tagging, and findings. |
 | `knowledge/observe.rs` | The write door of conversation observations (`observed`, scope `observation`, never in a prompt) and their 60-day age sweep. |
 | `knowledge/propose.rs` | Knowledge proposal write paths and provenance. |
+| `knowledge/related.rs` | Which lessons resemble which, computed at request time from the stored embeddings (same model only, live rows, no observations); behind `GET /knowledge/related` and `/knowledge/{id}/related`. Writes nothing. |
 | `knowledge/rework.rs` | Rework ledger records (root cause, fix, lesson) become episodic trial lessons without a model, one per cause, reinforced when the cause recurs in another task. |
 | `knowledge/select.rs` | Pure knowledge scoring, selection, and rendering. |
 | `knowledge/signature.rs` | Failure signature generation and normalisation helpers. |
@@ -1197,6 +1199,7 @@ the contract, not a snapshot.
 | `tests_map_merge.rs` | Pure three-way classifier for `nucleos.tests.yaml` merges: auto-merges additions only, otherwise names the owner-bound reasons; also the audit and owner-diff text helpers. |
 | `tests_map_merge/tests.rs` | Unit tests of the tests-map classifier over the fixture cases. |
 | `themes.rs` | Themes above the entities: `themes` and `theme_members`, groups of owner notes and knowledge rows close in embedding space. It PROPOSES only: a weekly pass clusters vectors and the owner accepts, refuses, renames or merges. Never writes knowledge, the feed or the outbox. |
+| `themes/naming.rs` | A theme's short name and one-line description: a deterministic pair, then the distiller's model for proposed and accepted themes. Sends lesson titles only, never a quoted one, and never replaces a name the owner set (`themes.name_source`). |
 | `token_efficiency.rs` | Watches per-run spend and reports when it stops making sense (uncached large prompt, run past the handoff ceiling, turns spent reaching a failure, total far above median). Observation only; never pauses a run. |
 | `tool_loadout.rs` | The tools an agent or team holds beyond its box's base set: `loadout_tools` rows and events, a run's `request`, the owner's `approve`/`reject`/`revoke`, and the fail-closed `run_lists_tool` read. Does not decide which tools a box serves. |
 | `transition.rs` | The append-only log of state changes (`state_transitions`): `record` writes a row on the caller's executor and bumps `Topic::Transitions`; `list_since` reads what followed a `seq`. Owns the table's SQL. |

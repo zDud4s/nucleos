@@ -82,6 +82,44 @@ pub(super) async fn lesson_count_in(
     .await
 }
 
+/// The knowledge statuses that end a row, the same as the ones `themes::member_states` leaves out.
+/// A test of the counts route fails if the two come to differ.
+const ENDED_STATUSES: [&str; 6] = [
+    "rejected",
+    "expired",
+    "reverted",
+    "superseded",
+    "archived",
+    "closed",
+];
+
+/// How many live lessons sit in the Inbox, counting the lessons with no folder. Live is any status
+/// outside [`ENDED_STATUSES`].
+pub(super) async fn live_lesson_count_in_inbox(
+    conn: &mut SqliteConnection,
+    inbox: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM knowledge
+          WHERE (folder_id = ? OR folder_id IS NULL)
+            AND status NOT IN (SELECT value FROM json_each(?))",
+    )
+    .bind(inbox)
+    .bind(serde_json::json!(ENDED_STATUSES).to_string())
+    .fetch_one(conn)
+    .await
+}
+
+/// How many lessons wait for the owner's approval: `proposed` and not an observation, the rows the
+/// shell's queue picks out of `GET /knowledge`.
+pub(super) async fn proposed_lesson_count(conn: &mut SqliteConnection) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM knowledge WHERE status = 'proposed' AND scope_kind <> 'observation'",
+    )
+    .fetch_one(conn)
+    .await
+}
+
 /// One lesson as the tree lists it.
 pub(super) struct LessonRow {
     pub id: i64,

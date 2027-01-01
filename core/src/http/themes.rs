@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::themes::{self, MemberKind, ThemeError};
+use std::collections::HashMap;
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -24,6 +25,8 @@ pub(super) fn routes() -> Router<AppState> {
 #[derive(Deserialize)]
 pub(super) struct ThemeListQuery {
     state: Option<String>,
+    /// `?members=true` adds `member_list` to every row.
+    members: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -68,33 +71,54 @@ fn db(_: sqlx::Error) -> StatusCode {
     StatusCode::INTERNAL_SERVER_ERROR
 }
 
-/// Themes with their member counts. The list never carries the synthesis.
+/// Themes with their description and live member counts, and with `?members=true` their members.
+/// The list never carries the synthesis. The whole answer costs the same few queries for any number
+/// of themes.
 pub(super) async fn list_themes(
     State(state): State<AppState>,
     Query(query): Query<ThemeListQuery>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let rows: Vec<(i64, String, String, Option<i64>, i64, String)> = sqlx::query_as(
-        "SELECT t.id, t.name, t.state, t.merged_into,
-                (SELECT COUNT(*) FROM theme_members m WHERE m.theme_id = t.id AND m.excluded = 0),
-                t.created_at
-           FROM themes t WHERE (? IS NULL OR t.state = ?) ORDER BY t.id DESC",
+    type Row = (i64, String, Option<String>, String, Option<i64>, String);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, name, description, state, merged_into, created_at
+           FROM themes WHERE (? IS NULL OR state = ?) ORDER BY id DESC",
     )
     .bind(query.state.as_deref())
     .bind(query.state.as_deref())
     .fetch_all(&state.pool)
     .await
     .map_err(db)?;
+    let mut members: HashMap<i64, Vec<themes::MemberState>> = HashMap::new();
+    for member in themes::member_states(&state.pool, None).await.map_err(db)? {
+        members.entry(member.theme_id).or_default().push(member);
+    }
+    let with_members = query.members == Some(true);
     Ok(Json(serde_json::Value::Array(
         rows.into_iter()
-            .map(|(id, name, state, merged_into, members, created_at)| {
-                serde_json::json!({
+            .map(|(id, name, description, state, merged_into, created_at)| {
+                let own = members.remove(&id).unwrap_or_default();
+                let mut row = serde_json::json!({
                     "id": id,
                     "name": name,
+                    "description": description,
                     "state": state,
                     "merged_into": merged_into,
-                    "members": members,
+                    "members": own.iter().filter(|member| member.live).count(),
                     "created_at": created_at,
-                })
+                });
+                if with_members {
+                    row["member_list"] = own
+                        .iter()
+                        .map(|member| {
+                            serde_json::json!({
+                                "kind": member.kind,
+                                "id": member.id,
+                                "live": member.live,
+                            })
+                        })
+                        .collect();
+                }
+                row
             })
             .collect(),
     )))
@@ -113,9 +137,10 @@ pub(super) async fn get_theme(
         Option<String>,
         String,
         Option<String>,
+        Option<String>,
     );
     let head: Head = sqlx::query_as(
-        "SELECT id, name, state, merged_into, synthesis, created_at, decided_at
+        "SELECT id, name, state, merged_into, synthesis, created_at, decided_at, description
            FROM themes WHERE id = ?",
     )
     .bind(id)
@@ -153,10 +178,11 @@ pub(super) async fn get_theme(
             })
         })
         .collect();
-    let (id, name, theme_state, merged_into, synthesis, created_at, decided_at) = head;
+    let (id, name, theme_state, merged_into, synthesis, created_at, decided_at, description) = head;
     Ok(Json(serde_json::json!({
         "id": id,
         "name": name,
+        "description": description,
         "state": theme_state,
         "merged_into": merged_into,
         "synthesis": if theme_state == "accepted" { synthesis } else { None },
@@ -400,6 +426,59 @@ mod tests {
         .fetch_one(&state.pool)
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_list_counts_live_members_and_can_carry_them() {
+        let state = super::super::tests::test_state().await;
+        let theme = theme_in(&state, "proposed", None).await;
+        sqlx::query("UPDATE themes SET description = 'About T.' WHERE id = ?")
+            .bind(theme)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let empty = theme_in(&state, "refused", None).await;
+        let mut lessons = Vec::new();
+        for status in ["active", "rejected"] {
+            let lesson: i64 = sqlx::query_scalar(
+                "INSERT INTO knowledge (layer, scope_kind, scope_id, source, kind, title, body, status, created_at, folder_id)
+                 VALUES ('semantic', 'machine', NULL, 'distiller', 'memory', 'l', 'b', ?, 't',
+                         (SELECT id FROM brain_folders WHERE kind = 'inbox')) RETURNING id",
+            )
+            .bind(status)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO theme_members (theme_id, member_kind, member_id, added_at) VALUES (?, 'knowledge', ?, 't')",
+            )
+            .bind(theme)
+            .bind(lesson)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+            lessons.push(lesson);
+        }
+
+        let (s, list) = call(state.clone(), "GET", "/themes", None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(list[0]["id"], empty);
+        assert_eq!(list[1]["members"], 1, "a rejected lesson is not counted");
+        assert_eq!(list[1]["description"], "About T.");
+        assert!(list[1].get("member_list").is_none());
+
+        let (_, list) = call(state.clone(), "GET", "/themes?members=true", None).await;
+        assert_eq!(list[0]["member_list"], serde_json::json!([]));
+        assert_eq!(
+            list[1]["member_list"],
+            serde_json::json!([
+                {"kind": "knowledge", "id": lessons[0], "live": true},
+                {"kind": "knowledge", "id": lessons[1], "live": false},
+            ])
+        );
+
+        let (_, detail) = call(state, "GET", &format!("/themes/{theme}"), None).await;
+        assert_eq!(detail["description"], "About T.");
     }
 
     #[tokio::test]

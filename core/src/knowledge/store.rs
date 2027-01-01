@@ -136,6 +136,92 @@ pub(super) async fn for_columns(
 /// How many approved rows are read before rendering ever begins.
 pub const MAX_READ: usize = 200;
 
+/// The most rows one page of [`list`] carries.
+pub const LIST_MAX: i64 = 500;
+
+/// Which rows [`list`] pages through.
+#[derive(Debug, Clone, Copy)]
+pub enum Listing<'a> {
+    /// Every row but the conversation observations.
+    Everything,
+    /// The rows of exactly one scope.
+    Scope(&'a Scope),
+    /// The conversation observations only.
+    Observations,
+}
+
+/// One page of a listing.
+#[derive(Debug, Clone, Copy)]
+pub struct Window {
+    /// Only the rows that are not over ([`LIVE_STATUS_SQL`]).
+    pub live: bool,
+    /// Held within `1..=`[`LIST_MAX`].
+    pub limit: i64,
+    pub offset: i64,
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Self {
+            live: false,
+            limit: LIST_MAX,
+            offset: 0,
+        }
+    }
+}
+
+/// A `SELECT` of whole rows with their exam gain, over `knowledge` aliased `k`.
+pub(super) fn select_with_gain() -> String {
+    format!(
+        "SELECT {COLUMNS}, {} AS exam_gain FROM knowledge k",
+        crate::area::GAIN_SQL
+    )
+}
+
+/// One page of `listing`, newest first, and how many rows the whole listing holds, so a reader can
+/// tell a complete answer from a cut one.
+pub async fn list(
+    pool: &SqlitePool,
+    listing: Listing<'_>,
+    window: Window,
+) -> sqlx::Result<(Vec<Known>, i64)> {
+    let (mut filter, binds) = match listing {
+        Listing::Everything => ("scope_kind <> 'observation'".to_owned(), None),
+        Listing::Observations => ("scope_kind = 'observation'".to_owned(), None),
+        Listing::Scope(scope) => (
+            "scope_kind = ? AND scope_id IS ?".to_owned(),
+            Some(scope.columns()),
+        ),
+    };
+    if window.live {
+        filter = format!("{filter} AND {LIVE_STATUS_SQL}");
+    }
+
+    // `AssertSqlSafe`, audited: the interpolated parts are literals chosen above; values are bound.
+    let mut count = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM knowledge WHERE {filter}"
+    )));
+    if let Some((kind, id)) = &binds {
+        count = count.bind(*kind).bind(id.clone());
+    }
+    let total = count.fetch_one(pool).await?;
+
+    // Same audit; `select_with_gain` interpolates two constants.
+    let mut page = sqlx::query_as::<_, Known>(sqlx::AssertSqlSafe(format!(
+        "{} WHERE {filter} ORDER BY id DESC LIMIT ? OFFSET ?",
+        select_with_gain()
+    )));
+    if let Some((kind, id)) = &binds {
+        page = page.bind(*kind).bind(id.clone());
+    }
+    let rows = page
+        .bind(window.limit.clamp(1, LIST_MAX))
+        .bind(window.offset.max(0))
+        .fetch_all(pool)
+        .await?;
+    Ok((rows, total))
+}
+
 /// Everything the store holds, in every status, newest first.
 ///
 /// Not filtered to `active`, deliberately: the reviewable history IS the feature, and a screen that
@@ -150,13 +236,7 @@ pub const MAX_READ: usize = 200;
 /// [`observations`] when asked for by name, so a screen that shows what the brain knows never
 /// mixes them in.
 pub async fn all(pool: &SqlitePool) -> sqlx::Result<Vec<Known>> {
-    // `AssertSqlSafe`, audited: the only interpolation is [`COLUMNS`], a literal.
-    sqlx::query_as::<_, Known>(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLUMNS} FROM knowledge WHERE scope_kind <> 'observation' \
-         ORDER BY id DESC LIMIT 500"
-    )))
-    .fetch_all(pool)
-    .await
+    Ok(list(pool, Listing::Everything, Window::default()).await?.0)
 }
 
 /// What waits for the owner's decision: the rows in [`OWNER_QUEUE_STATUSES`], oldest first. These
@@ -176,29 +256,9 @@ pub async fn owner_queue(pool: &SqlitePool) -> sqlx::Result<Vec<Known>> {
 
 /// The conversation observations, newest first, at most `limit`.
 pub async fn observations(pool: &SqlitePool, limit: i64) -> sqlx::Result<Vec<Known>> {
-    // `AssertSqlSafe`, audited: the only interpolation is [`COLUMNS`], a literal.
-    sqlx::query_as::<_, Known>(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLUMNS} FROM knowledge WHERE scope_kind = 'observation' \
-         ORDER BY id DESC LIMIT ?"
-    )))
-    .bind(limit)
-    .fetch_all(pool)
-    .await
-}
-
-/// Every row of exactly one scope, in every status, newest first: [`all`], narrowed to the
-/// `(scope_kind, scope_id)` of `scope`, so a screen showing one agent's or one team's memory is
-/// not at the mercy of how many rows every other scope has.
-pub async fn in_scope(pool: &SqlitePool, scope: &Scope) -> sqlx::Result<Vec<Known>> {
-    let (kind, id) = scope.columns();
-    // `AssertSqlSafe`, audited: the only interpolation is [`COLUMNS`], a literal.
-    sqlx::query_as::<_, Known>(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLUMNS} FROM knowledge
-          WHERE scope_kind = ? AND scope_id IS ?
-          ORDER BY id DESC LIMIT 500"
-    )))
-    .bind(kind)
-    .bind(id)
-    .fetch_all(pool)
-    .await
+    let window = Window {
+        limit,
+        ..Window::default()
+    };
+    Ok(list(pool, Listing::Observations, window).await?.0)
 }

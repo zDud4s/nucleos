@@ -22,7 +22,11 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/knowledge", get(list_knowledge).post(post_knowledge))
         .route("/knowledge/recall", post(recall_knowledge))
         .route("/knowledge/findings", post(post_finding))
+        // Computed similarity, not the typed links an owner writes. Read by the same scopes as
+        // `GET /knowledge`: in no `auth.rs` table.
+        .route("/knowledge/related", get(get_knowledge_related_pairs))
         .route("/knowledge/{id}", get(get_knowledge))
+        .route("/knowledge/{id}/related", get(get_knowledge_related))
         .route("/knowledge/{id}/revert", post(revert_knowledge))
         // Approving a proposed lesson, optionally into another folder. In no `auth.rs` table on
         // purpose: Control and Admin only.
@@ -33,6 +37,8 @@ pub(super) fn routes() -> Router<AppState> {
             post(confirm_knowledge_trial),
         )
         .route("/knowledge/{id}/retire-trial", post(retire_knowledge_trial))
+        // In no `auth.rs` table, like approve: Control and Admin only.
+        .route("/knowledge/{id}/restore", post(restore_knowledge))
         // Where each distilled row came from. Control and Admin only (in no `auth.rs` table).
         .route(
             "/distill/causes",
@@ -305,33 +311,45 @@ pub(super) struct LeaveNoteResponse {
 pub(super) struct KnowledgeNarrow {
     pub(super) scope_kind: Option<String>,
     pub(super) scope_id: Option<String>,
-    /// Only read with `scope_kind=observation`.
+    /// Page size, held within 1..=500. Unset: 500, or 100 for observations.
     pub(super) limit: Option<i64>,
+    pub(super) offset: Option<i64>,
+    /// `true` leaves out the lessons that are over.
+    pub(super) live: Option<bool>,
 }
+
+/// How many rows the whole listing holds, whatever the page carries.
+pub(crate) const TOTAL_COUNT_HEADER: &str = "x-total-count";
 
 /// Everything the layer holds, in every status.
 ///
 /// Not filtered to `active`, deliberately: the reviewable history is the feature.
 ///
 /// `?scope_kind=&scope_id=` narrows it to one project, team or agent: both or neither, or 422.
-/// The one exception is `?scope_kind=observation[&limit=]`, which lists the conversation
-/// observations and nothing else; the plain list never carries them.
+/// The one exception is `?scope_kind=observation`, which lists the conversation observations and
+/// nothing else; the plain list never carries them.
+///
+/// `?live=true&limit=&offset=` narrow and page any of the three, newest first; the
+/// [`TOTAL_COUNT_HEADER`] header says how many rows there are in all.
 pub(super) async fn list_knowledge(
     State(state): State<AppState>,
     Query(narrow): Query<KnowledgeNarrow>,
-) -> Result<Json<Vec<crate::knowledge::Known>>, StatusCode> {
+) -> Result<
+    (
+        [(&'static str, String); 1],
+        Json<Vec<crate::knowledge::Known>>,
+    ),
+    StatusCode,
+> {
+    use crate::knowledge::{LIST_MAX, Listing, Window};
+
+    let mut limit = LIST_MAX;
+    let mut observations = false;
     let scope = match (narrow.scope_kind, narrow.scope_id) {
         (Some(kind), None) if kind == "observation" => {
-            return crate::knowledge::observations(
-                &state.pool,
-                narrow.limit.unwrap_or(100).clamp(1, 500),
-            )
-            .await
-            .map(Json)
-            .map_err(|error| {
-                tracing::warn!(%error, "listing observations failed");
-                StatusCode::INTERNAL_SERVER_ERROR
-            });
+            observations = true;
+            limit = 100;
+            None
         }
         (None, None) => None,
         (Some(kind), Some(id)) => Some(
@@ -339,15 +357,104 @@ pub(super) async fn list_knowledge(
         ),
         _ => return Err(StatusCode::UNPROCESSABLE_ENTITY),
     };
-    match &scope {
-        Some(scope) => crate::knowledge::in_scope(&state.pool, scope).await,
-        None => crate::knowledge::all(&state.pool).await,
+    let listing = match &scope {
+        Some(scope) => Listing::Scope(scope),
+        None if observations => Listing::Observations,
+        None => Listing::Everything,
+    };
+    let window = Window {
+        live: narrow.live.unwrap_or(false),
+        limit: narrow.limit.unwrap_or(limit),
+        offset: narrow.offset.unwrap_or(0),
+    };
+    let (rows, total) = crate::knowledge::list(&state.pool, listing, window)
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "listing refinements failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    Ok(([(TOTAL_COUNT_HEADER, total.to_string())], Json(rows)))
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct KnowledgeRelatedQuery {
+    pub(super) limit: Option<i64>,
+}
+
+/// `GET /knowledge/{id}/related?limit=` — the live lessons whose embedding is closest to this one.
+pub(super) async fn get_knowledge_related(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(query): Query<KnowledgeRelatedQuery>,
+) -> Result<Json<crate::knowledge::related::Related>, StatusCode> {
+    crate::knowledge::related::related(&state.pool, id, clamp_related_limit(query.limit))
+        .await
+        .map_err(|error| {
+            tracing::warn!(knowledge_id = id, %error, "relating a lesson failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct KnowledgeRelatedPairsQuery {
+    pub(super) per_item: Option<i64>,
+}
+
+/// `GET /knowledge/related?per_item=` — the closest pairs of live lessons, by embedding.
+pub(super) async fn get_knowledge_related_pairs(
+    State(state): State<AppState>,
+    Query(query): Query<KnowledgeRelatedPairsQuery>,
+) -> Result<Json<crate::knowledge::related::Pairs>, StatusCode> {
+    use crate::knowledge::related::{DEFAULT_PER_ITEM, MAX_PER_ITEM};
+
+    let per_item = query
+        .per_item
+        .unwrap_or(DEFAULT_PER_ITEM)
+        .clamp(1, MAX_PER_ITEM) as usize;
+    crate::knowledge::related::pairs(&state.pool, per_item)
+        .await
+        .map(Json)
+        .map_err(|error| {
+            tracing::warn!(%error, "relating the lessons failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+}
+
+/// The owner takes back a refusal or a revert. Answers the status the lesson returned to.
+pub(super) async fn restore_knowledge(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    use crate::knowledge::RestoreError;
+
+    let pool = state.pool.clone();
+    let failed = || {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({})),
+        )
+    };
+    let restored = uncancellable(async move { crate::knowledge::restore(&pool, id).await })
+        .await
+        .map_err(|_| failed())?;
+    match restored {
+        Ok(status) => Ok(Json(serde_json::json!({ "status": status }))),
+        Err(RestoreError::NotFound) => Err((StatusCode::NOT_FOUND, Json(serde_json::json!({})))),
+        Err(RestoreError::NotRestorable) => Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "not_restorable" })),
+        )),
+        Err(RestoreError::Replaced(by)) => Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "replaced", "replaced_by": by })),
+        )),
+        Err(RestoreError::Store(error)) => {
+            tracing::warn!(knowledge_id = id, %error, "restoring a lesson failed");
+            Err(failed())
+        }
     }
-    .map(Json)
-    .map_err(|error| {
-        tracing::warn!(%error, "listing refinements failed");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })
 }
 
 /// One refinement, read the way a person decides about it: the text, every decision it has been
@@ -1162,6 +1269,153 @@ mod tests {
             ("active".to_owned(), proposed, "approved".to_owned(), events)
         );
         assert_eq!(approve_into(&state, id, None).await, StatusCode::CONFLICT);
+    }
+
+    async fn listed(state: &AppState, live: bool, limit: i64) -> (String, Vec<i64>) {
+        let narrow = KnowledgeNarrow {
+            scope_kind: None,
+            scope_id: None,
+            limit: Some(limit),
+            offset: None,
+            live: Some(live),
+        };
+        let (headers, Json(rows)) = list_knowledge(State(state.clone()), Query(narrow))
+            .await
+            .unwrap();
+        (
+            headers[0].1.clone(),
+            rows.iter().map(|row| row.id).collect(),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_list_says_how_many_rows_there_are_and_can_leave_out_the_ended_ones() {
+        let state = state().await;
+        let first = agent_lesson(&state).await;
+        let second = agent_lesson(&state).await;
+        sqlx::query("UPDATE knowledge SET status = 'archived' WHERE id = ?")
+            .bind(second)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            listed(&state, false, 1).await,
+            ("2".to_owned(), vec![second])
+        );
+        assert_eq!(
+            listed(&state, true, 500).await,
+            ("1".to_owned(), vec![first])
+        );
+    }
+
+    #[tokio::test]
+    async fn restoring_returns_a_refused_or_reverted_lesson_to_where_it_was() {
+        let state = state().await;
+        let id = agent_lesson(&state).await;
+        let proposal = |state: AppState| async move {
+            sqlx::query_scalar::<_, i64>("SELECT proposal_id FROM knowledge WHERE id = ?")
+                .bind(id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap()
+        };
+        let restored = |state: AppState| async move {
+            match restore_knowledge(State(state), Path(id)).await {
+                Ok(Json(body)) => body["status"].as_str().unwrap().to_owned(),
+                Err((status, _)) => status.as_u16().to_string(),
+            }
+        };
+        assert_eq!(restored(state.clone()).await, "409");
+
+        let refused = proposal(state.clone()).await;
+        crate::knowledge::reject(&state.pool, refused)
+            .await
+            .unwrap();
+        assert_eq!(restored(state.clone()).await, "proposed");
+        assert_ne!(proposal(state.clone()).await, refused);
+
+        assert_eq!(approve_into(&state, id, None).await, StatusCode::NO_CONTENT);
+        assert!(
+            crate::knowledge::revert(&state.pool, id, "no")
+                .await
+                .unwrap()
+        );
+        assert_eq!(restored(state.clone()).await, "active");
+
+        // A successor that took effect keeps the old text out.
+        assert!(
+            crate::knowledge::revert(&state.pool, id, "no")
+                .await
+                .unwrap()
+        );
+        let newer = agent_lesson(&state).await;
+        sqlx::query(
+            "UPDATE knowledge SET supersedes = ?, status = 'active', activated_at = created_at
+              WHERE id = ?",
+        )
+        .bind(id)
+        .bind(newer)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(restored(state.clone()).await, "409");
+    }
+
+    async fn embed_lesson(state: &AppState, id: i64) {
+        let mut conn = state.pool.acquire().await.unwrap();
+        crate::embed::store_in(&mut conn, id, "m", &[1.0, 0.0])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_lesson_answers_its_neighbours_labelled_as_computed_or_404() {
+        let state = state().await;
+        let first = agent_lesson(&state).await;
+        let second = agent_lesson(&state).await;
+        embed_lesson(&state, first).await;
+        embed_lesson(&state, second).await;
+        let query = || Query(KnowledgeRelatedQuery { limit: None });
+
+        let Json(found) = get_knowledge_related(State(state.clone()), Path(first), query())
+            .await
+            .unwrap();
+        let value = serde_json::to_value(&found).unwrap();
+        assert_eq!(value["basis"], "computed_similarity");
+        assert_eq!(value["related"].as_array().unwrap().len(), 1);
+        assert_eq!(value["related"][0]["lesson"]["id"], second);
+        assert_eq!(value["related"][0]["similarity"], 1.0);
+
+        let status = get_knowledge_related(State(state), Path(9999), query())
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn the_related_pairs_name_both_lessons_and_hold_the_per_item_cap() {
+        let state = state().await;
+        let first = agent_lesson(&state).await;
+        let second = agent_lesson(&state).await;
+        embed_lesson(&state, first).await;
+        embed_lesson(&state, second).await;
+
+        let Json(found) = get_knowledge_related_pairs(
+            State(state),
+            Query(KnowledgeRelatedPairsQuery {
+                per_item: Some(1000),
+            }),
+        )
+        .await
+        .unwrap();
+        let value = serde_json::to_value(&found).unwrap();
+        assert_eq!(value["basis"], "computed_similarity");
+        assert_eq!(value["per_item"], 5);
+        assert_eq!(value["compared"], 2);
+        assert_eq!(value["pairs"].as_array().unwrap().len(), 1);
+        assert_eq!(value["pairs"][0]["a"], first);
+        assert_eq!(value["pairs"][0]["b"], second);
     }
 
     fn by_target_query(kind: &str, target_ref: &str) -> Query<OwnerNoteByTargetQuery> {

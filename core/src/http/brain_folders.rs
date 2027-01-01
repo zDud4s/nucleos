@@ -1,5 +1,5 @@
-//! The owner's door to the brain folders (`/brain/folders*`, plus `/owner-notes/{id}/folder` and
-//! `/knowledge/{id}/folder`). Owner-only by omission from every scoped route table in `auth.rs`
+//! The owner's door to the brain folders (`/brain/folders*`, plus `/owner-notes/{id}/folder`,
+//! `/knowledge/{id}/folder` and the Brain page's `/needs-you/counts`). Owner-only by omission from every scoped route table in `auth.rs`
 //! (default-deny): no run, service, team, assistant or narrower API token reaches it, so every
 //! write here is made as [`Who::Owner`] and `agent_visible` can only be set by the owner.
 //! Errors answer `{"error": "<code>", "detail": "..."}` with the module's codes.
@@ -21,6 +21,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/brain/tree/search", post(brain_search))
         .route("/brain/tree/write", post(brain_write))
         .route("/brain/tree/move", post(brain_move))
+        .route("/needs-you/counts", get(get_counts))
         .route("/brain/folders", get(get_tree).post(create_folder))
         .route("/brain/folders/suggestions", get(get_suggestions))
         .route(
@@ -232,6 +233,16 @@ pub(super) async fn get_tree(
     State(state): State<AppState>,
 ) -> Result<Json<folders::FolderTree>, Failure> {
     folders::list_tree(&state.pool)
+        .await
+        .map(Json)
+        .map_err(fail)
+}
+
+/// What waits for the owner: the live counts of the Brain page's header and queue.
+pub(super) async fn get_counts(
+    State(state): State<AppState>,
+) -> Result<Json<impl serde::Serialize>, Failure> {
+    folders::FolderTree::needs_you_counts(&state.pool)
         .await
         .map(Json)
         .map_err(fail)
@@ -800,6 +811,7 @@ mod tests {
 
     /// Every route of this module, with a concrete path.
     const ROUTES: &[(&str, &str)] = &[
+        ("GET", "/needs-you/counts"),
         ("GET", "/brain/folders"),
         ("POST", "/brain/folders"),
         ("PATCH", "/brain/folders/7"),
@@ -858,6 +870,187 @@ mod tests {
         let dismiss = format!("/brain/folders/suggestions/lesson/{lesson}/dismiss");
         let (status, _) = call(&state, "POST", &dismiss, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    async fn exec(state: &AppState, sql: &'static str) {
+        sqlx::query(sql).execute(&state.pool).await.unwrap();
+    }
+
+    async fn counts(state: &AppState) -> serde_json::Value {
+        let (status, json) = call(state, "GET", "/needs-you/counts", None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        json
+    }
+
+    #[tokio::test]
+    async fn counts_are_all_zero_with_nothing_waiting() {
+        let state = state().await;
+        assert_eq!(
+            counts(&state).await,
+            serde_json::json!({
+                "open_questions": 0, "lessons_to_approve": 0, "proposed_tools": 0,
+                "proposed_themes": 0, "unfiled": 0,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn open_questions_tools_and_themes_count_only_what_is_undecided() {
+        let state = state().await;
+        exec(
+            &state,
+            "INSERT INTO capture_requests
+               (job_id, project_id, causes, prompt_text, state, deadline, created_at)
+             VALUES (1, 'p', '[]', 'q', 'open', 't', 't'), (2, 'p', '[]', 'q', 'open', 't', 't'),
+                    (3, 'p', '[]', 'q', 'answered', 't', 't'),
+                    (4, 'p', '[]', 'q', 'dismissed', 't', 't'),
+                    (5, 'p', '[]', 'q', 'expired', 't', 't')",
+        )
+        .await;
+        exec(
+            &state,
+            "INSERT INTO loadout_tools (owner_kind, owner_id, tool, status, source, created_at)
+             VALUES ('agent', 'a', 't1', 'proposed', 'request', 't'),
+                    ('agent', 'a', 't2', 'active', 'owner', 't'),
+                    ('agent', 'a', 't3', 'rejected', 'request', 't'),
+                    ('agent', 'a', 't4', 'revoked', 'owner', 't')",
+        )
+        .await;
+        exec(
+            &state,
+            "INSERT INTO themes (name, state, model, dim, created_at)
+             VALUES ('a', 'proposed', 'm', 1, 't'), ('b', 'proposed', 'm', 1, 't'),
+                    ('c', 'proposed', 'm', 1, 't'), ('d', 'accepted', 'm', 1, 't'),
+                    ('e', 'refused', 'm', 1, 't'), ('f', 'merged', 'm', 1, 't')",
+        )
+        .await;
+
+        let json = counts(&state).await;
+        assert_eq!(json["open_questions"], 2, "{json}");
+        assert_eq!(json["proposed_tools"], 1, "{json}");
+        assert_eq!(json["proposed_themes"], 3, "{json}");
+    }
+
+    #[tokio::test]
+    async fn lessons_to_approve_leave_out_observations_and_decided_rows() {
+        let state = state().await;
+        exec(
+            &state,
+            "INSERT INTO knowledge
+               (layer, scope_kind, source, kind, title, body, status, created_at)
+             VALUES ('semantic', 'global', 'distiller', 'memory', 'a', 'b', 'proposed', 't'),
+                    ('episodic', 'observation', 'distiller', 'memory', 'o', 'b', 'proposed', 't'),
+                    ('semantic', 'global', 'distiller', 'memory', 'c', 'b', 'active', 't'),
+                    ('semantic', 'global', 'distiller', 'memory', 'd', 'b', 'rejected', 't')",
+        )
+        .await;
+
+        let json = counts(&state).await;
+        assert_eq!(json["lessons_to_approve"], 1, "{json}");
+    }
+
+    #[tokio::test]
+    async fn unfiled_counts_live_lessons_and_active_notes_in_the_inbox_only() {
+        let state = state().await;
+        let folder = new_folder(&state, "a", None).await;
+        // Two of each in the Inbox, one of them with no folder at all.
+        for title in ["in the inbox", "no folder"] {
+            add_lesson(&state, title).await;
+            add_note(&state, title).await;
+        }
+        exec(
+            &state,
+            "UPDATE knowledge SET folder_id = NULL WHERE title = 'no folder'",
+        )
+        .await;
+        exec(
+            &state,
+            "UPDATE owner_notes SET folder_id = NULL WHERE note_text = 'no folder'",
+        )
+        .await;
+        assert_eq!(counts(&state).await["unfiled"], 4);
+
+        // Every ended lesson and every inactive note stays out. A theme holds one lesson of each
+        // status, so the count is checked against the live rule of `themes`.
+        let theme: i64 = sqlx::query_scalar(
+            "INSERT INTO themes (name, state, model, dim, created_at)
+             VALUES ('t', 'accepted', 'm', 3, 't') RETURNING id",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        for status in [
+            "active",
+            "proposed",
+            "needs_review",
+            "verified_pending",
+            "anchored",
+            "rejected",
+            "expired",
+            "reverted",
+            "superseded",
+            "archived",
+            "closed",
+        ] {
+            let lesson = add_lesson(&state, status).await;
+            sqlx::query("UPDATE knowledge SET status = ? WHERE id = ?")
+                .bind(status)
+                .bind(lesson)
+                .execute(&state.pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO theme_members (theme_id, member_kind, member_id, added_at)
+                 VALUES (?, 'knowledge', ?, 't')",
+            )
+            .bind(theme)
+            .bind(lesson)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        }
+        let live = crate::themes::live_members(&state.pool, theme)
+            .await
+            .unwrap()
+            .len();
+        assert_eq!(live, 5);
+        let note = add_note(&state, "gone").await;
+        sqlx::query("UPDATE owner_notes SET state = 'archived' WHERE id = ?")
+            .bind(note)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        // Filed elsewhere: not unfiled.
+        let lesson = add_lesson(&state, "filed").await;
+        let note = add_note(&state, "filed").await;
+        for (sql, id) in [
+            ("UPDATE knowledge SET folder_id = ? WHERE id = ?", lesson),
+            ("UPDATE owner_notes SET folder_id = ? WHERE id = ?", note),
+        ] {
+            sqlx::query(sql)
+                .bind(folder)
+                .bind(id)
+                .execute(&state.pool)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(counts(&state).await["unfiled"], 4 + live);
+    }
+
+    #[tokio::test]
+    async fn counts_need_the_owners_token() {
+        let state = state().await;
+        let response = super::super::build_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/needs-you/counts")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[test]

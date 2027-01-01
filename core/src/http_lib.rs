@@ -20,6 +20,8 @@ use nucleos_app::channels;
 #[allow(unused_imports)]
 use nucleos_app::map;
 
+#[cfg(test)]
+mod brain_measure;
 mod http;
 // Only `http` reads `route_index`.
 mod route_index;

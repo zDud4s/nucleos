@@ -117,6 +117,20 @@ pub(super) async fn list(conn: &mut SqliteConnection) -> Result<Vec<NoteRow>, sq
         .collect())
 }
 
+/// How many active notes sit in the Inbox, counting the notes with no folder.
+pub(super) async fn active_count_in_inbox(
+    conn: &mut SqliteConnection,
+    inbox: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM owner_notes
+          WHERE state = 'active' AND (folder_id = ? OR folder_id IS NULL)",
+    )
+    .bind(inbox)
+    .fetch_one(conn)
+    .await
+}
+
 /// Files up to `limit` notes with no folder in the Inbox; how many it filed.
 pub(super) async fn fill_batch(
     conn: &mut SqliteConnection,

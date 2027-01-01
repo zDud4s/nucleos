@@ -388,3 +388,46 @@ pub async fn orphan_count(conn: &mut SqliteConnection) -> Result<i64, FolderErro
     let lessons = items::lesson_orphans(conn).await?;
     Ok(notes + lessons)
 }
+
+/// What waits for the owner, as the Brain page's header and queue count it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NeedsYouCounts {
+    /// Open capture requests.
+    pub open_questions: i64,
+    /// Proposed lessons, observations aside.
+    pub lessons_to_approve: i64,
+    /// Loadout tools in `proposed`.
+    pub proposed_tools: i64,
+    /// Themes in `proposed`.
+    pub proposed_themes: i64,
+    /// Live lessons and active notes in the Inbox, counting those with no folder. Unlike
+    /// [`FolderTree::unfiled`], ended rows are left out.
+    pub unfiled: i64,
+}
+
+impl FolderTree {
+    /// The live counts, in a fixed number of queries. It sits on [`FolderTree`] so that the route
+    /// reaches it through an export that already exists.
+    pub async fn needs_you_counts(pool: &SqlitePool) -> Result<NeedsYouCounts, FolderError> {
+        let open_questions =
+            crate::capture::list(pool, crate::capture::Listing::Open, chrono::Utc::now())
+                .await?
+                .len() as i64;
+        let proposed_tools = crate::tool_loadout::list(pool, None, None, Some("proposed"))
+            .await?
+            .len() as i64;
+        let proposed_themes = crate::themes::proposed_count(pool).await?;
+        // Acquired after the pool reads above, so this call never holds two connections.
+        let mut conn = pool.acquire().await?;
+        let conn = &mut *conn;
+        let inbox = inbox_id(conn).await?;
+        Ok(NeedsYouCounts {
+            open_questions,
+            lessons_to_approve: items::proposed_lesson_count(conn).await?,
+            proposed_tools,
+            proposed_themes,
+            unfiled: items::live_lesson_count_in_inbox(conn, inbox).await?
+                + notes::active_count_in_inbox(conn, inbox).await?,
+        })
+    }
+}

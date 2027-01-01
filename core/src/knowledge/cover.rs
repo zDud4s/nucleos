@@ -134,7 +134,12 @@ pub async fn uncover_in(tx: &mut Transaction<'_, Sqlite>, lesson_id: i64) -> sql
         .execute(&mut **tx)
         .await?;
         if back == "proposed" {
-            super::propose::reopen_proposal_in(tx, id).await?;
+            super::propose::reopen_proposal_in(
+                tx,
+                id,
+                "restored: the general lesson that covered it was reverted",
+            )
+            .await?;
             reopened += 1;
         }
     }

@@ -8,7 +8,7 @@ import type { GraphTheme } from "../brain/graph-types";
  *
  * | what                 | route                          |
  * |----------------------|--------------------------------|
- * | list (counts only)   | `GET /themes?state=`           |
+ * | list                 | `GET /themes?state=&members=`  |
  * | one, with members    | `GET /themes/{id}`             |
  * | accept (optional name)| `POST /themes/{id}/accept`    |
  * | refuse               | `POST /themes/{id}/refuse`     |
@@ -26,9 +26,13 @@ export interface ThemeRow {
   name: string;
   state: ThemeState;
   merged_into: number | null;
-  /** Live (not excluded) members. */
+  /** Live members: not excluded, and the note or lesson still stands. */
   members: number;
   created_at: string;
+  /** One line on what the theme holds. */
+  description?: string | null;
+  /** Every member not excluded; only with `GET /themes?members=true`. */
+  member_list?: { kind: string; id: number; live: boolean }[];
 }
 
 export interface ThemeMember {
@@ -48,6 +52,7 @@ export interface ThemeDetail {
   synthesis: string | null;
   created_at: string;
   decided_at: string | null;
+  description?: string | null;
   members: ThemeMember[];
 }
 

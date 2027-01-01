@@ -66,7 +66,8 @@ pub async fn history(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<History>
     // The newest successor, because a chain forked by two proposals approved out of order is a
     // thing SQLite will happily store and a person should still be able to read.
     let replaced_by = sqlx::query_as::<_, Known>(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLUMNS} FROM knowledge WHERE supersedes = ? ORDER BY id DESC LIMIT 1"
+        "{} WHERE supersedes = ? ORDER BY id DESC LIMIT 1",
+        super::store::select_with_gain()
     )))
     .bind(id)
     .fetch_optional(pool)
@@ -82,7 +83,8 @@ pub async fn history(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<History>
 
 pub(super) async fn fetch(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<Known>> {
     sqlx::query_as::<_, Known>(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLUMNS} FROM knowledge WHERE id = ?"
+        "{} WHERE id = ?",
+        super::store::select_with_gain()
     )))
     .bind(id)
     .fetch_optional(pool)

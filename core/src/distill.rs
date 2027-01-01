@@ -920,7 +920,8 @@ pub async fn tick(pool: &SqlitePool, asked: Extractor<'_>, embedder: Option<&dyn
         crate::themes::run_weekly(pool, embedder.model(), Utc::now()).await;
     }
     if drained {
-        // A synthesis needs only the model, not an embedder.
+        // Naming and synthesis need only the model, not an embedder.
+        crate::themes::name_themes(pool, asked, Utc::now()).await;
         crate::themes::refresh_syntheses(pool, asked, Utc::now()).await;
         generalise::run_if_due(pool, asked, embedder, Utc::now()).await;
     }

@@ -43,11 +43,8 @@ pub struct Candidate {
     pub vector: Vec<f32>,
 }
 
-pub struct NameRow<'a> {
-    pub title: &'a str,
-    pub quoted: bool,
-    pub cosine: f32,
-}
+mod naming;
+pub use naming::{NameRow, name_themes, provisional_description, provisional_name};
 
 /// The only grouping call: the shared `embed::cluster` (spec B12) at the themes' threshold. Items are
 /// `(position, vector)`; the result lists positions, ordered by each group's smallest position. `threshold` is
@@ -70,14 +67,15 @@ fn jaccard(a: &HashSet<MemberKey>, b: &HashSet<MemberKey>) -> f64 {
     if union == 0.0 { 0.0 } else { inter / union }
 }
 
-/// New themes for this run. `blocking` holds the member sets of every `refused` theme (spec 6.2) and,
-/// by this plan's reading, of every live `proposed`/`accepted` one too, so a week does not re-propose
-/// what the owner already has or declined. A member joins at most one NEW theme per run. `model` is the one
-/// that made the candidates' vectors; it picks the clustering threshold.
+/// New themes for this run, at most `cap`. `blocking` holds the member sets of every `refused` theme
+/// (spec 6.2) and, by this plan's reading, of every live `proposed`/`accepted` one too, so a week does
+/// not re-propose what the owner already has or declined. A member joins at most one NEW theme per run.
+/// `model` is the one that made the candidates' vectors; it picks the clustering threshold.
 pub fn plan_new_themes(
     candidates: &[Candidate],
     blocking: &[HashSet<MemberKey>],
     model: &str,
+    cap: usize,
 ) -> Vec<Vec<MemberKey>> {
     let mut sorted: Vec<&Candidate> = candidates.iter().collect();
     sorted.sort_by_key(|c| c.key);
@@ -90,6 +88,9 @@ pub fn plan_new_themes(
     let mut out = Vec::new();
     let threshold = crate::embed::Thresholds::for_model(model).themes_cluster;
     for group in cluster_groups(&items, threshold) {
+        if out.len() >= cap {
+            break;
+        }
         let keys: Vec<MemberKey> = group
             .iter()
             .map(|i| sorted[*i as usize].key)
@@ -105,28 +106,16 @@ pub fn plan_new_themes(
         }
         taken.extend(keys.iter().copied());
         out.push(keys);
-        if out.len() == MAX_NEW_THEMES_PER_RUN {
-            break;
-        }
     }
     out
-}
-
-/// Title of the closest knowledge member that did NOT quote the owner (that title may hold note text),
-/// else "Untitled theme". No note text ever reaches `themes.name`.
-pub fn provisional_name(rows: &[NameRow]) -> String {
-    rows.iter()
-        .filter(|r| !r.quoted)
-        .max_by(|a, b| a.cosine.total_cmp(&b.cosine))
-        .map(|r| r.title.trim().chars().take(80).collect::<String>())
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| "Untitled theme".to_owned())
 }
 
 pub const MAX_PASS_ATTEMPTS: i64 = 3;
 const PERIOD: chrono::Duration = chrono::Duration::days(7);
 const SEAL_KEY: &str = "themes.clustered_at";
 const ATTEMPTS_KEY: &str = "themes.clustered_attempts";
+/// Set by the first successful pass, which proposes every group at once; later ones are capped.
+const BACKFILL_KEY: &str = "themes.backfilled_at";
 
 /// Seal at the START of an attempt (spec 5.1): a failing pass is not retried every 30 s tick.
 pub fn pass_due(now: DateTime<Utc>, sealed: Option<DateTime<Utc>>, attempts: i64) -> bool {
@@ -154,8 +143,10 @@ pub fn centroid(vectors: &[Vec<f32>]) -> Vec<f32> {
     sum.into_iter().map(|s| (s / n as f64) as f32).collect()
 }
 
-/// The vectors the grouping runs over: active notes (ids and vectors only) and the live knowledge rows
-/// the distiller or the owner wrote. The consolidator's counter-observations are not themes material.
+/// The vectors the grouping runs over: active notes (ids and vectors only), every active knowledge row
+/// (on trial or not) and the distiller's or owner's proposed and observed ones. Grouping is
+/// organisation only: it never changes a row's trial, status or proof, nor what gets injected. The
+/// consolidator's counter-observations are not themes material.
 async fn candidates(pool: &SqlitePool, model: &str) -> sqlx::Result<Vec<Candidate>> {
     let mut out: Vec<Candidate> = crate::owner_notes::vectors_for_clustering(pool, model)
         .await?
@@ -165,13 +156,12 @@ async fn candidates(pool: &SqlitePool, model: &str) -> sqlx::Result<Vec<Candidat
             vector,
         })
         .collect();
-    // `k.trial = 0`: only the permanent is clustered.
     let rows: Vec<(i64, i64, Vec<u8>)> = sqlx::query_as(
         "SELECT e.knowledge_id, e.dim, e.vector
            FROM knowledge_embeddings e JOIN knowledge k ON k.id = e.knowledge_id
-          WHERE e.model = ? AND k.status IN ('active', 'proposed', 'observed')
-            AND k.source IN ('distiller', 'owner')
-            AND k.trial = 0
+          WHERE e.model = ? AND k.source <> 'consolidator'
+            AND (k.status = 'active'
+                 OR (k.source IN ('distiller', 'owner') AND k.status IN ('proposed', 'observed')))
           ORDER BY e.knowledge_id",
     )
     .bind(model)
@@ -251,13 +241,15 @@ async fn insert_theme(
         })
         .collect();
     let name = provisional_name(&rows);
+    let description = provisional_description(&rows);
     let stamp = now.to_rfc3339();
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     let theme_id: i64 = sqlx::query_scalar(
-        "INSERT INTO themes (name, state, model, dim, centroid, created_at)
-         VALUES (?, 'proposed', ?, ?, ?, ?) RETURNING id",
+        "INSERT INTO themes (name, description, name_source, state, model, dim, centroid, created_at)
+         VALUES (?, ?, 'derived', 'proposed', ?, ?, ?, ?) RETURNING id",
     )
     .bind(name)
+    .bind(description)
     .bind(model)
     .bind(center.len() as i64)
     .bind(crate::embed::encode(&center))
@@ -360,21 +352,95 @@ async fn absorb_and_recompute(
     Ok(())
 }
 
-/// One clustering pass: absorb close members into `accepted` themes, recompute centroids, then propose
-/// at most `MAX_NEW_THEMES_PER_RUN` new themes. Returns how many new themes it proposed.
+/// Takes the ended members out of every live theme. Only `system` rows the owner did not exclude are
+/// deleted: an owner row stays and [`live_members`] filters it. A `proposed` theme left under
+/// `MIN_MEMBERS` that the owner never touched is withdrawn, so its survivors can group again.
+async fn prune_dead_members(pool: &SqlitePool) -> sqlx::Result<()> {
+    let themes: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, state FROM themes WHERE state IN ('proposed', 'accepted') ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await?;
+    for (theme_id, state) in themes {
+        let live = live_members(pool, theme_id).await?;
+        let mut dead: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT member_kind, member_id FROM theme_members
+              WHERE theme_id = ? AND excluded = 0 AND origin = 'system'",
+        )
+        .bind(theme_id)
+        .fetch_all(pool)
+        .await?;
+        dead.retain(|member| !live.contains(member));
+        if dead.is_empty() {
+            continue;
+        }
+        let mut tx = crate::storage::begin_write(pool).await?;
+        let mut withdrawn = false;
+        if state == "proposed" && live.len() < MIN_MEMBERS {
+            withdrawn = sqlx::query(
+                "DELETE FROM themes WHERE id = ? AND state = 'proposed' AND NOT EXISTS
+                   (SELECT 1 FROM theme_members
+                     WHERE theme_id = themes.id AND (origin = 'owner' OR excluded = 1))",
+            )
+            .bind(theme_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                > 0;
+        }
+        if withdrawn {
+            sqlx::query("DELETE FROM theme_members WHERE theme_id = ?")
+                .bind(theme_id)
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            for (kind, id) in dead {
+                sqlx::query(
+                    "DELETE FROM theme_members WHERE theme_id = ? AND member_kind = ?
+                        AND member_id = ? AND excluded = 0 AND origin = 'system'",
+                )
+                .bind(theme_id)
+                .bind(kind)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+/// The whole grouping, needing no network: drop ended members, absorb close candidates into `accepted`
+/// themes, recompute centroids, then propose new themes. The first successful pass proposes every
+/// group; later ones at most `MAX_NEW_THEMES_PER_RUN`. Returns how many new themes it proposed.
 pub async fn cluster_pass(
     pool: &SqlitePool,
     model: &str,
     now: DateTime<Utc>,
 ) -> sqlx::Result<usize> {
+    prune_dead_members(pool).await?;
     let found = candidates(pool, model).await?;
     absorb_and_recompute(pool, model, &found, now).await?;
-    let blocking = blocking_sets(pool).await?;
-    let planned = plan_new_themes(&found, &blocking, model);
     let by_key: std::collections::HashMap<MemberKey, &Vec<f32>> =
         found.iter().map(|c| (c.key, &c.vector)).collect();
+    let mut blocking = blocking_sets(pool).await?;
+    // A member that ended must not dilute the overlap and let a refused group come back.
+    for set in &mut blocking {
+        set.retain(|key| by_key.contains_key(key));
+    }
+    let backfilled = meta(pool, BACKFILL_KEY).await?.is_some();
+    let cap = if backfilled {
+        MAX_NEW_THEMES_PER_RUN
+    } else {
+        usize::MAX
+    };
+    let planned = plan_new_themes(&found, &blocking, model, cap);
     for keys in &planned {
         insert_theme(pool, model, keys, &by_key, now).await?;
+    }
+    if !backfilled {
+        set_meta(pool, BACKFILL_KEY, &now.to_rfc3339()).await?;
     }
     Ok(planned.len())
 }
@@ -401,40 +467,41 @@ async fn set_meta(pool: &SqlitePool, key: &str, value: &str) -> sqlx::Result<()>
 /// An accepted theme's id and its non-excluded members, each with whether it is clustering material.
 pub(crate) type AcceptedGroup = (i64, Vec<(crate::brain_folders::ItemRef, bool)>);
 
-/// The accepted themes' groups, for the folder suggestions. A member is eligible when it is one of
-/// [`candidates`] for its theme's model: embedded, live, and not a gate lesson. Ids only.
+/// The accepted themes' groups, for the folder suggestions, without the ended members. A member is
+/// eligible when it is one of [`candidates`] for its theme's model: embedded, live, and not a gate
+/// lesson. Ids only.
 pub(crate) async fn accepted_groups(pool: &SqlitePool) -> sqlx::Result<Vec<AcceptedGroup>> {
     use crate::brain_folders::{ItemKind, ItemRef};
-    let rows: Vec<(i64, String, String, i64)> = sqlx::query_as(
-        "SELECT t.id, t.model, m.member_kind, m.member_id
-           FROM themes t JOIN theme_members m ON m.theme_id = t.id
-          WHERE t.state = 'accepted' AND m.excluded = 0
-          ORDER BY t.id, m.member_kind, m.member_id",
-    )
-    .fetch_all(pool)
-    .await?;
+    let themes: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, model FROM themes WHERE state = 'accepted' ORDER BY id")
+            .fetch_all(pool)
+            .await?;
     let mut eligible = std::collections::HashMap::new();
     let mut groups: Vec<AcceptedGroup> = Vec::new();
-    for (theme_id, model, member_kind, id) in rows {
+    for (theme_id, model) in themes {
         if !eligible.contains_key(&model) {
-            let keys: std::collections::HashSet<(&'static str, i64)> = candidates(pool, &model)
+            let keys: HashSet<MemberKey> = candidates(pool, &model)
                 .await?
                 .into_iter()
-                .map(|c| (c.key.0.as_str(), c.key.1))
+                .map(|c| c.key)
                 .collect();
             eligible.insert(model.clone(), keys);
         }
-        let kind = match member_kind.as_str() {
-            "note" => ItemKind::Note,
-            "knowledge" => ItemKind::Lesson,
-            _ => continue,
-        };
-        let material = eligible[&model].contains(&(member_kind.as_str(), id));
-        if groups.last().is_none_or(|(last, _)| *last != theme_id) {
-            groups.push((theme_id, Vec::new()));
-        }
-        if let Some((_, members)) = groups.last_mut() {
-            members.push((ItemRef { kind, id }, material));
+        let members: Vec<(ItemRef, bool)> = live_members(pool, theme_id)
+            .await?
+            .into_iter()
+            .filter_map(|(member_kind, id)| {
+                let kind = MemberKind::parse(&member_kind)?;
+                let item = match kind {
+                    MemberKind::Note => ItemKind::Note,
+                    MemberKind::Knowledge => ItemKind::Lesson,
+                };
+                let material = eligible[&model].contains(&(kind, id));
+                Some((ItemRef { kind: item, id }, material))
+            })
+            .collect();
+        if !members.is_empty() {
+            groups.push((theme_id, members));
         }
     }
     Ok(groups)
@@ -455,6 +522,10 @@ async fn refresh_folder_suggestions(pool: &SqlitePool) {
 /// the distiller's backoff up to `MAX_PASS_ATTEMPTS`, then waits the normal week. A failure logs the
 /// SQL error text and nothing else.
 pub async fn run_weekly(pool: &SqlitePool, model: &str, now: DateTime<Utc>) {
+    // Every call, not weekly: an ended member should not stay counted until the next pass.
+    if let Err(error) = prune_dead_members(pool).await {
+        tracing::warn!("themes: ended members were not removed: {error}");
+    }
     let sealed = match meta(pool, SEAL_KEY).await {
         Ok(value) => value
             .and_then(|v| DateTime::parse_from_rfc3339(&v).ok())
@@ -470,7 +541,9 @@ pub async fn run_weekly(pool: &SqlitePool, model: &str, now: DateTime<Utc>) {
         .flatten()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    if !pass_due(now, sealed, attempts) {
+    // A week sealed before the backfill existed must not postpone it.
+    let owes_backfill = attempts == 0 && matches!(meta(pool, BACKFILL_KEY).await, Ok(None));
+    if !owes_backfill && !pass_due(now, sealed, attempts) {
         return;
     }
     // A pass that starts after the attempts were spent begins a fresh round.
@@ -614,15 +687,77 @@ async fn ask_plain(
     }
 }
 
-/// The non-excluded members of a theme, as `(kind, id)`.
-async fn live_members(pool: &SqlitePool, theme: i64) -> sqlx::Result<Vec<(String, i64)>> {
-    sqlx::query_as(
-        "SELECT member_kind, member_id FROM theme_members
-          WHERE theme_id = ? AND excluded = 0 ORDER BY member_kind, member_id",
+/// Text of the active notes among `ids`: the one place this module reads note text.
+async fn active_notes(pool: &SqlitePool, ids: &[i64]) -> sqlx::Result<Vec<(i64, String)>> {
+    crate::owner_notes::texts_for_ids(pool, ids).await
+}
+
+/// The members of a theme that count, as `(kind, id)`: not excluded, still existing and not ended (a
+/// note must be active). Readers and member counts use this, not the raw rows.
+pub async fn live_members(pool: &SqlitePool, theme: i64) -> sqlx::Result<Vec<(String, i64)>> {
+    Ok(member_states(pool, Some(theme))
+        .await?
+        .into_iter()
+        .filter(|m| m.live)
+        .map(|m| (m.kind, m.id))
+        .collect())
+}
+
+/// A member the owner did not exclude, and whether it still counts.
+pub struct MemberState {
+    pub theme_id: i64,
+    pub kind: String,
+    pub id: i64,
+    pub live: bool,
+}
+
+/// The members of one theme, or of every theme, in two queries whatever their number; ordered by
+/// theme, kind and id. The one place the live rule is written.
+pub async fn member_states(
+    pool: &SqlitePool,
+    theme: Option<i64>,
+) -> sqlx::Result<Vec<MemberState>> {
+    let rows: Vec<(i64, String, i64, i64)> = sqlx::query_as(
+        "SELECT m.theme_id, m.member_kind, m.member_id,
+                (m.member_kind <> 'knowledge' OR EXISTS
+                  (SELECT 1 FROM knowledge k WHERE k.id = m.member_id AND k.status NOT IN
+                    ('rejected', 'expired', 'reverted', 'superseded', 'archived', 'closed')))
+           FROM theme_members m
+          WHERE m.excluded = 0 AND (?1 IS NULL OR m.theme_id = ?1)
+          ORDER BY m.theme_id, m.member_kind, m.member_id",
     )
     .bind(theme)
     .fetch_all(pool)
-    .await
+    .await?;
+    let note_ids: Vec<i64> = rows
+        .iter()
+        .filter(|(_, kind, ..)| kind == "note")
+        .map(|(_, _, id, _)| *id)
+        .collect();
+    let active: HashSet<i64> = active_notes(pool, &note_ids)
+        .await?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    Ok(rows
+        .into_iter()
+        .map(|(theme_id, kind, id, live)| {
+            let live = live != 0 && (kind != "note" || active.contains(&id));
+            MemberState {
+                theme_id,
+                kind,
+                id,
+                live,
+            }
+        })
+        .collect())
+}
+
+/// How many themes wait for the owner's decision.
+pub async fn proposed_count(pool: &SqlitePool) -> sqlx::Result<i64> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM themes WHERE state = 'proposed'")
+        .fetch_one(pool)
+        .await
 }
 
 /// Knowledge members that feed a synthesis, as `(id, title, body)`.
@@ -690,7 +825,7 @@ pub async fn synthesise(
         .filter(|(k, _)| k == "note")
         .map(|(_, id)| *id)
         .collect();
-    let notes = crate::owner_notes::texts_for_ids(pool, &note_ids)
+    let notes = active_notes(pool, &note_ids)
         .await
         .map_err(|_| fail("sql"))?;
     let rows: Vec<KnowledgeText<'_>> = knowledge
@@ -834,13 +969,15 @@ pub async fn accept(pool: &SqlitePool, id: i64, name: Option<&str>) -> Result<()
     let to = transition(&state_of(pool, id).await?, Action::Accept)?;
     let name = name.map(clean_name).transpose()?;
     sqlx::query(
-        "UPDATE themes SET state = ?, decided_at = ?, name = COALESCE(?, name) WHERE id = ?",
+        "UPDATE themes SET state = ?1, decided_at = ?2, name = COALESCE(?3, name),
+                name_source = CASE WHEN ?3 IS NULL THEN name_source ELSE 'owner' END
+          WHERE id = ?4",
     )
     .bind(to)
     .bind(Utc::now().to_rfc3339())
     .bind(name)
     .bind(id)
-    .execute(pool)
+    .execute(crate::storage::write_db(pool).pool())
     .await?;
     refresh_folder_suggestions(pool).await;
     Ok(())
@@ -865,10 +1002,10 @@ pub async fn refuse(pool: &SqlitePool, id: i64) -> Result<(), ThemeError> {
 
 pub async fn rename(pool: &SqlitePool, id: i64, name: &str) -> Result<(), ThemeError> {
     let name = clean_name(name)?;
-    let done = sqlx::query("UPDATE themes SET name = ? WHERE id = ?")
+    let done = sqlx::query("UPDATE themes SET name = ?, name_source = 'owner' WHERE id = ?")
         .bind(name)
         .bind(id)
-        .execute(pool)
+        .execute(crate::storage::write_db(pool).pool())
         .await?;
     if done.rows_affected() == 0 {
         return Err(ThemeError::NotFound);
@@ -1010,7 +1147,7 @@ mod tests {
             near_y(MemberKind::Note, 5, 0.05),
             near_y(MemberKind::Knowledge, 6, 0.10),
         ];
-        let themes = plan_new_themes(&c, &[], NOMIC);
+        let themes = plan_new_themes(&c, &[], NOMIC, MAX_NEW_THEMES_PER_RUN);
         assert_eq!(themes.len(), 2);
         assert!(themes.iter().all(|t| t.len() == 3));
     }
@@ -1031,8 +1168,11 @@ mod tests {
             })
             .collect();
 
-        assert_eq!(plan_new_themes(&c, &[], QWEN).len(), 1);
-        assert!(plan_new_themes(&c, &[], NOMIC).is_empty());
+        assert_eq!(
+            plan_new_themes(&c, &[], QWEN, MAX_NEW_THEMES_PER_RUN).len(),
+            1
+        );
+        assert!(plan_new_themes(&c, &[], NOMIC, MAX_NEW_THEMES_PER_RUN).is_empty());
     }
 
     #[test]
@@ -1044,9 +1184,12 @@ mod tests {
             .into_iter()
             .collect();
         // Jaccard {1,2}/{1,2,3,4} = 0.5: blocked. A refused set of one member is 0.25: not blocked.
-        assert!(plan_new_themes(&c, &[refused], NOMIC).is_empty());
+        assert!(plan_new_themes(&c, &[refused], NOMIC, MAX_NEW_THEMES_PER_RUN).is_empty());
         let weak: HashSet<MemberKey> = [(MemberKind::Knowledge, 1)].into_iter().collect();
-        assert_eq!(plan_new_themes(&c, &[weak], NOMIC).len(), 1);
+        assert_eq!(
+            plan_new_themes(&c, &[weak], NOMIC, MAX_NEW_THEMES_PER_RUN).len(),
+            1
+        );
     }
 
     #[test]
@@ -1063,7 +1206,7 @@ mod tests {
                 });
             }
         }
-        let themes = plan_new_themes(&c, &[], NOMIC);
+        let themes = plan_new_themes(&c, &[], NOMIC, MAX_NEW_THEMES_PER_RUN);
         assert_eq!(themes.len(), MAX_NEW_THEMES_PER_RUN);
         let all: Vec<_> = themes.iter().flatten().collect();
         assert_eq!(all.len(), all.iter().collect::<HashSet<_>>().len());
@@ -1097,7 +1240,7 @@ mod tests {
             quoted: false,
             cosine: 0.5,
         }];
-        assert_eq!(provisional_name(&rows).chars().count(), 80);
+        assert_eq!(provisional_name(&rows).chars().count(), 48);
     }
 
     #[tokio::test]
@@ -1123,7 +1266,10 @@ mod tests {
                 "synthesis_model",
                 "synthesis_basis",
                 "created_at",
-                "decided_at"
+                "decided_at",
+                "description",
+                "name_source",
+                "name_attempted_at"
             ]
         );
         let fks: i64 =
@@ -1159,7 +1305,7 @@ mod tests {
             let module = crate::source_scan::module_path(&path);
             if matches!(
                 module.as_str(),
-                "themes.rs" | "http/themes.rs" | "project_exit.rs"
+                "themes.rs" | "themes/naming.rs" | "http/themes.rs" | "project_exit.rs"
             ) {
                 continue;
             }
@@ -1179,13 +1325,15 @@ mod tests {
 
     #[test]
     fn themes_rs_cannot_write_knowledge_the_feed_or_the_outbox() {
-        let source = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/themes.rs"),
-        )
-        .unwrap();
-        let production = crate::source_scan::production_code(&source);
-        for banned in ["INSERT INTO knowledge", "feed::append", "outbox"] {
-            assert!(!production.contains(banned), "themes.rs names `{banned}`");
+        for file in ["src/themes.rs", "src/themes/naming.rs"] {
+            let source = std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),
+            )
+            .unwrap();
+            let production = crate::source_scan::production_code(&source);
+            for banned in ["INSERT INTO knowledge", "feed::append", "outbox"] {
+                assert!(!production.contains(banned), "{file} names `{banned}`");
+            }
         }
     }
 
@@ -1261,6 +1409,31 @@ mod tests {
             name.starts_with('t'),
             "named after a member title, got {name}"
         );
+        let (description, source): (String, String) =
+            sqlx::query_as("SELECT description, name_source FROM themes")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            description.starts_with("Lessons such as: t"),
+            "{description}"
+        );
+        assert_eq!(source, "derived");
+        assert_eq!(proposed_count(&pool).await.unwrap(), 1);
+        // The bulk read applies the same rule as `live_members`, excluded and ended rows included.
+        sqlx::query("UPDATE knowledge SET status = 'rejected' WHERE title = 't0'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let states = member_states(&pool, None).await.unwrap();
+        assert_eq!(states.len(), 3);
+        assert_eq!(states.iter().filter(|m| m.live).count(), 2);
+        let id = states[0].theme_id;
+        assert_eq!(live_members(&pool, id).await.unwrap().len(), 2);
+        sqlx::query("UPDATE knowledge SET status = 'active' WHERE title = 't0'")
+            .execute(&pool)
+            .await
+            .unwrap();
         // A second run on the same data proposes nothing (the blocking sets cover the group).
         assert_eq!(
             cluster_pass(&pool, "m", chrono::Utc::now()).await.unwrap(),
@@ -1268,28 +1441,167 @@ mod tests {
         );
     }
 
+    async fn count(pool: &SqlitePool, sql: &'static str) -> i64 {
+        sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+    }
+
+    /// Three close active lessons of the distiller along axis `axis`, returning their ids.
+    async fn trio(pool: &SqlitePool, axis: usize) -> Vec<i64> {
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            let mut v = [0.0_f32; 3];
+            v[axis] = 1.0;
+            v[(axis + 1) % 3] = 0.01 * i as f32;
+            ids.push(knowledge_row(pool, "t", "distiller", "active", v).await);
+        }
+        ids
+    }
+
+    /// `groups` separate trios from axis `base` on, in a space wide enough to hold ten.
+    async fn wide_trios(pool: &SqlitePool, base: usize, groups: usize) {
+        for g in base..base + groups {
+            for i in 0..3 {
+                let id = knowledge_row(pool, "t", "distiller", "active", [0.0; 3]).await;
+                let mut v = [0.0_f32; 16];
+                v[g] = 1.0;
+                v[15] = 0.01 * i as f32;
+                let mut conn = pool.acquire().await.unwrap();
+                crate::embed::store_in(&mut conn, id, "m", &v)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    async fn end(pool: &SqlitePool, id: i64, status: &str) {
+        sqlx::query("UPDATE knowledge SET status = ? WHERE id = ?")
+            .bind(status)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
-    async fn theme_candidates_leave_trial_rows_out() {
+    async fn lessons_on_trial_are_grouped_and_keep_their_trial_and_status() {
         let pool = crate::testdb::fresh_pool().await;
-        let permanent = knowledge_row(&pool, "kept", "distiller", "active", [1.0, 0.0, 0.0]).await;
-        let on_trial = knowledge_row(&pool, "trial", "distiller", "active", [1.0, 0.1, 0.0]).await;
-        sqlx::query("UPDATE knowledge SET trial = 1, trial_started_at = ? WHERE id = ?")
-            .bind(chrono::Utc::now().to_rfc3339())
-            .bind(on_trial)
+        trio(&pool, 0).await;
+        sqlx::query("UPDATE knowledge SET trial = 1, trial_started_at = 't'")
             .execute(&pool)
             .await
             .unwrap();
-        let keys: Vec<(MemberKind, i64)> = candidates(&pool, "m")
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|c| c.key)
-            .collect();
-        assert!(keys.contains(&(MemberKind::Knowledge, permanent)));
-        assert!(
-            !keys.contains(&(MemberKind::Knowledge, on_trial)),
-            "a lesson on trial is not themes material"
+        assert_eq!(cluster_pass(&pool, "m", Utc::now()).await.unwrap(), 1);
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT COUNT(*) FROM knowledge
+                  WHERE trial = 1 AND trial_started_at = 't' AND status = 'active'"
+            )
+            .await,
+            3
         );
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT COUNT(*) FROM themes WHERE state = 'proposed'"
+            )
+            .await,
+            1,
+            "nothing is accepted by itself"
+        );
+        sqlx::query("UPDATE themes SET state = 'accepted'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let groups = accepted_groups(&pool).await.unwrap();
+        assert_eq!(groups[0].1.len(), 3);
+        assert!(groups[0].1.iter().all(|(_, material)| *material));
+    }
+
+    #[tokio::test]
+    async fn the_first_pass_proposes_every_group_and_later_ones_are_capped() {
+        let pool = crate::testdb::fresh_pool().await;
+        wide_trios(&pool, 0, 5).await;
+        // A week already sealed before the backfill existed does not postpone it.
+        let now = Utc::now();
+        set_meta(&pool, SEAL_KEY, &now.to_rfc3339()).await.unwrap();
+        run_weekly(&pool, "m", now).await;
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM themes").await, 5);
+        assert!(meta(&pool, BACKFILL_KEY).await.unwrap().is_some());
+        assert_eq!(cluster_pass(&pool, "m", now).await.unwrap(), 0);
+        wide_trios(&pool, 5, 5).await;
+        run_weekly(&pool, "m", now).await;
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM themes").await,
+            5,
+            "sealed for the week"
+        );
+        assert_eq!(
+            cluster_pass(&pool, "m", now).await.unwrap(),
+            MAX_NEW_THEMES_PER_RUN
+        );
+    }
+
+    #[tokio::test]
+    async fn ended_members_leave_a_theme_and_a_thin_proposal_is_withdrawn() {
+        let pool = crate::testdb::fresh_pool().await;
+        let thin = trio(&pool, 0).await;
+        let kept = trio(&pool, 1).await;
+        cluster_pass(&pool, "m", Utc::now()).await.unwrap();
+        sqlx::query(
+            "UPDATE themes SET state = 'accepted' WHERE id =
+               (SELECT theme_id FROM theme_members WHERE member_id = ?)",
+        )
+        .bind(kept[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+        end(&pool, thin[0], "expired").await;
+        end(&pool, kept[0], "superseded").await;
+        cluster_pass(&pool, "m", Utc::now()).await.unwrap();
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM themes").await, 1);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM theme_members").await, 2);
+        let accepted = count(&pool, "SELECT id FROM themes").await;
+        assert_eq!(live_members(&pool, accepted).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_owner_row_that_ended_stays_but_does_not_count() {
+        let pool = crate::testdb::fresh_pool().await;
+        let ids = trio(&pool, 0).await;
+        cluster_pass(&pool, "m", Utc::now()).await.unwrap();
+        let theme = count(&pool, "SELECT id FROM themes").await;
+        add_member(&pool, theme, MemberKind::Knowledge, ids[0])
+            .await
+            .unwrap();
+        // A note that does not exist.
+        add_member(&pool, theme, MemberKind::Note, 999)
+            .await
+            .unwrap();
+        end(&pool, ids[0], "archived").await;
+        cluster_pass(&pool, "m", Utc::now()).await.unwrap();
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM themes").await, 1);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM theme_members").await, 4);
+        assert_eq!(live_members(&pool, theme).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_refused_theme_stays_refused_after_members_end() {
+        let pool = crate::testdb::fresh_pool().await;
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            ids.extend(trio(&pool, 0).await);
+        }
+        cluster_pass(&pool, "m", Utc::now()).await.unwrap();
+        sqlx::query("UPDATE themes SET state = 'refused'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for id in &ids[..6] {
+            end(&pool, *id, "reverted").await;
+        }
+        assert_eq!(cluster_pass(&pool, "m", Utc::now()).await.unwrap(), 0);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM theme_members").await, 9);
     }
 
     #[tokio::test]
