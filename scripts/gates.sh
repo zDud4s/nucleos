@@ -310,7 +310,7 @@ run() {
   # Ticket #820: a compile that failed only because sccache dropped it says nothing about the
   # source. Then, and only then, a cargo core step runs once more; that second status is the verdict.
   if [ -z "$retried" ] && [ "$status" -ne 0 ] && [ "$status" -ne 75 ] \
-      && { [ "$label" = "core: clippy" ] || [ "$label" = "core: invariants" ] || [ "$label" = "core: test" ]; } \
+      && { [ "$label" = "core: check" ] || [ "$label" = "core: clippy" ] || [ "$label" = "core: invariants" ] || [ "$label" = "core: test" ]; } \
       && cargo_only_sccache_transport "$capture"; then
     retried="the first run exited $status on sccache transport/server errors only, with no compiler diagnostic"
     save_log "$label first try" "$capture" "$status"
@@ -397,6 +397,9 @@ run() {
 #   NUCLEOS_GATE_SKIP_CLIPPY    `1` skips the `core: clippy` step. Only the verify executor sets it,
 #                               on a test unit whose check unit passed for the same tree
 #                               (core/src/verify/skip_clippy.rs); every other caller keeps clippy.
+#   NUCLEOS_GATE_LIGHT          `1` runs `core: check` (cargo check) instead of `core: clippy`. Only
+#                               the verify executor sets it, on a tree's light leaf
+#                               (core/src/verify/gate_crates.rs); its green is partial.
 #   NUCLEOS_GATE_WIRING_INLINE  `0`/`false` restores the separate `core: invariants` test_wiring
 #                               pre-step (a second build); default folds it into `core: test` (G9).
 # gate_build_args [kinds] (comma list of check|build|test, default check) picks the seed donor's kind;
@@ -1317,7 +1320,10 @@ if [ "$target" = core ] || [ "$target" = all ]; then
   gate_build_args check,test
   # NUCLEOS_GATE_SKIP_CLIPPY=1: the verify executor sets it on a test unit whose group's check unit
   # (the same clippy) already passed for this very tree; running it again costs ~6.5 minutes twice.
-  if [ "${NUCLEOS_GATE_SKIP_CLIPPY:-}" = 1 ]; then
+  # NUCLEOS_GATE_LIGHT=1: a light leaf's gate, its only compile step before the selected tests.
+  if [ "${NUCLEOS_GATE_LIGHT:-}" = 1 ]; then
+    run "core: check" . cargo check ${gate_args[@]+"${gate_args[@]}"} ${gate_clippy_pkgs[@]+"${gate_clippy_pkgs[@]}"} --all-targets
+  elif [ "${NUCLEOS_GATE_SKIP_CLIPPY:-}" = 1 ]; then
     echo "core: clippy skipped: the check unit already passed for this tree"
   else
     run "core: clippy" . cargo clippy ${gate_args[@]+"${gate_args[@]}"} ${gate_clippy_pkgs[@]+"${gate_clippy_pkgs[@]}"} --all-targets -- -D warnings
