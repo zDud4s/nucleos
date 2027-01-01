@@ -1034,6 +1034,8 @@ async fn land_finished_with(
     refused: &mut Refusals,
     gate_runner: &GateRunner,
 ) {
+    // Before the kill switch: stopping a gate nobody wants is never held back.
+    refused.abort_unwanted(pool).await;
     if crate::governance::autopilot::kill_switch_engaged(pool)
         .await
         .unwrap_or(true)
@@ -1056,6 +1058,7 @@ async fn land_finished_with(
             AND c.op = 'merge'
             AND c.from_resolution = 0
             AND c.resolved_by IS NULL
+            AND c.settled_at IS NULL
             AND r.status IN ('completed', 'failed')
             AND r.successor_run_id IS NULL
             AND c.project_id NOT IN (SELECT project_id FROM project_pauses)

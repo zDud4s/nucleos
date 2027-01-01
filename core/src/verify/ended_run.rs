@@ -1,4 +1,5 @@
-//! Ending the queued units of a verification whose asking run can no longer read the result.
+//! Ending the queued and running units of a verification whose asking run can no longer read the
+//! result.
 //!
 //! A run that completes with an unseen ticket opens a `pending` wake: the verdict is later
 //! delivered by resuming the run (`execution::runs::verify_wake`), so its queued units are wanted.
@@ -9,6 +10,7 @@
 
 use sqlx::SqlitePool;
 
+use super::exec::Executor;
 use super::runs::ORIGIN_VERIFY;
 use crate::execution::runs::ENDED_RUN_STATUSES;
 use crate::execution::runs::verify_wake::WAKES_PER_LINEAGE;
@@ -32,11 +34,11 @@ fn live_wake_sql() -> String {
 /// Driven from the queued units, each looking its ticket up by id, so the cost follows the live set
 /// and not the ticket history. The scalar subquery is deliberate: SQLite may turn an `EXISTS` into a
 /// join and put `verify_requests` on the outer side.
-fn ended_filter_sql() -> String {
+fn ended_filter_sql(status: &str) -> String {
     let placeholders = vec!["?"; ENDED_RUN_STATUSES.len()].join(", ");
     let live = live_wake_sql();
     format!(
-        "WHERE status = 'queued' AND origin = ? AND IFNULL(( \
+        "WHERE status = '{status}' AND origin = ? AND IFNULL(( \
            SELECT 1 FROM verify_requests q WHERE q.id = verify_runs.origin_id \
            AND q.caller LIKE 'run:%' \
            AND NOT {live} \
@@ -52,7 +54,7 @@ fn ended_filter_sql() -> String {
 pub(super) fn probe_sql() -> String {
     format!(
         "SELECT EXISTS (SELECT 1 FROM verify_runs INDEXED BY verify_runs_queued {})",
-        ended_filter_sql()
+        ended_filter_sql("queued")
     )
 }
 
@@ -64,8 +66,31 @@ pub(super) fn update_sql() -> String {
          CAST(substr((SELECT caller FROM verify_requests WHERE id = verify_runs.origin_id), 5) \
          AS INTEGER) || ') has ended or no longer exists, so nobody can read the result' \
          {} RETURNING id, origin_id",
-        ended_filter_sql()
+        ended_filter_sql("queued")
     )
+}
+
+/// Cancels, process tree included, every `running` unit the queued rule would end, unless another
+/// ticket references it: a shared unit is left to finish. A claim that raced the run's end is
+/// caught here on the next pass. Returns the units cancelled.
+pub(super) async fn cancel_ended_run_running(executor: &Executor) -> sqlx::Result<Vec<i64>> {
+    // Audited: as `probe_sql`; every value is bound.
+    let sql = format!(
+        "SELECT id FROM verify_runs {} AND NOT EXISTS ( \
+           SELECT 1 FROM verify_requests o, json_each(o.plan) j \
+           WHERE o.id >= verify_runs.origin_id - 1000 AND o.id <> verify_runs.origin_id \
+           AND json_extract(j.value, '$.run_id') = verify_runs.id)",
+        ended_filter_sql("running")
+    );
+    let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql)).bind(ORIGIN_VERIFY);
+    for status in ENDED_RUN_STATUSES {
+        query = query.bind(*status);
+    }
+    let units = query.fetch_all(&executor.pool).await?;
+    for id in &units {
+        super::cancel::cancel(executor, *id).await?;
+    }
+    Ok(units)
 }
 
 /// Ends every `queued` unit of a ticket asked for by a run that is gone, ended without finishing,
@@ -108,4 +133,87 @@ pub(super) async fn cancel_ended_run_queued(pool: &SqlitePool) -> sqlx::Result<V
         .await?;
     }
     Ok(ended)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::VerifyConfig;
+    use crate::verify::runs::{self as runs, Request};
+    use crate::verify::store;
+
+    async fn running_unit(executor: &Executor, caller: &str, group: &str) -> i64 {
+        let ticket = store::insert_request(
+            &executor.pool,
+            &store::NewRequest {
+                project_id: "p",
+                worktree: "/wt",
+                kind: "test",
+                scope: "scope",
+                base: None,
+                priority: 2,
+                caller,
+                note: None,
+                unclaimed: &[],
+            },
+        )
+        .await
+        .unwrap();
+        let unit = runs::enqueue(
+            &executor.pool,
+            &Request {
+                project_id: Some("p".to_owned()),
+                worktree: "/wt".to_owned(),
+                scope: runs::SCOPE_FULL.to_owned(),
+                origin: ORIGIN_VERIFY.to_owned(),
+                origin_id: Some(ticket),
+                requested_by: "run".to_owned(),
+                group_name: Some(group.to_owned()),
+                kind: Some("test".to_owned()),
+                argv: vec![group.to_owned()],
+                fingerprint: Some(group.to_owned()),
+                priority: runs::PRIORITY_INTERACTIVE,
+                weight: 0,
+                timeout_ms: 0,
+            },
+            0,
+        )
+        .await
+        .unwrap()
+        .id;
+        sqlx::query("UPDATE verify_runs SET status = 'running' WHERE id = ?")
+            .bind(unit)
+            .execute(&executor.pool)
+            .await
+            .unwrap();
+        unit
+    }
+
+    #[tokio::test]
+    async fn a_running_unit_of_an_ended_run_is_cancelled_unless_shared() {
+        let root = std::env::temp_dir();
+        let executor = Executor::new(
+            crate::testdb::fresh_pool().await,
+            VerifyConfig::default(),
+            Some(root),
+        );
+        // Run 43912 has no row: it is gone.
+        let mine = running_unit(&executor, "run:43912", "a").await;
+        let shared = running_unit(&executor, "run:43912", "b").await;
+        sqlx::query(
+            "INSERT INTO verify_requests (project_id, worktree, kind, scope, priority, caller, \
+             plan, created_at) SELECT project_id, worktree, kind, scope, priority, ?, \
+             json_array(json_object(?, ?)), created_at FROM verify_requests LIMIT 1",
+        )
+        .bind("merge:1")
+        .bind("run_id")
+        .bind(shared)
+        .execute(&executor.pool)
+        .await
+        .unwrap();
+
+        let ended = cancel_ended_run_running(&executor).await.unwrap();
+
+        assert_eq!(ended, vec![mine]);
+    }
 }

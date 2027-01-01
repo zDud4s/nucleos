@@ -50,6 +50,17 @@ pub(super) struct Confirms {
 }
 
 impl Confirms {
+    /// Aborts the gates still running for requests not in `pending`.
+    pub(super) fn abort_unwanted(&mut self, pending: &[i64]) {
+        self.slots.retain(|key, slot| match slot {
+            Slot::Running(running) if !pending.contains(&key.0) => {
+                running.abort();
+                false
+            }
+            _ => true,
+        });
+    }
+
     /// Starts the real gate at the head the first time it is asked and reports on it afterwards.
     pub(super) async fn check(
         &mut self,

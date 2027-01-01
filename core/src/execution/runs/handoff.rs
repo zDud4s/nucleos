@@ -785,8 +785,71 @@ impl GateConfig {
 /// not rewritten, the run is measured by `verify scope` over its diff, in its own name; a scope
 /// that cannot be submitted measures nothing and falls through to the full gate, which is also
 /// what every other combination takes. The feed always says which gate measured it.
+///
+/// The whole gate is bound to the run's row: see [`until_run_ends`].
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn gate_run_with(
+    pool: &sqlx::SqlitePool,
+    run_id: i64,
+    project_id: Option<&str>,
+    worktree: &std::path::Path,
+    project_root: &std::path::Path,
+    command: &str,
+    scoped_final: bool,
+    installed: Option<std::sync::Arc<crate::verify::exec::Executor>>,
+) -> crate::gate::GateOutcome {
+    let gate = measure_run_gate(
+        pool,
+        run_id,
+        project_id,
+        worktree,
+        project_root,
+        command,
+        scoped_final,
+        installed,
+    );
+    until_run_ends(pool, run_id, gate)
+        .await
+        .unwrap_or_else(|| crate::gate::GateOutcome::Errored {
+            reason: "the run ended while its gate was running; the gate was stopped".to_owned(),
+        })
+}
+
+/// Drives `work` until it finishes (`Some`) or the run's row reads as ended without finishing, in
+/// which case `work` is dropped (`None`) and `kill_on_drop` takes its process tree. This covers a
+/// writer that ends the row without aborting the run task. Woken by `Topic::Runs`, never a timer.
+/// A `completed` run or a missing row ends nothing.
+async fn until_run_ends<T>(
+    pool: &sqlx::SqlitePool,
+    run_id: i64,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    // Subscribed before the first read, so a write between the two is not missed.
+    let mut runs = nucleos_base::wake::subscribe(nucleos_base::wake::Topic::Runs);
+    let ended = async move {
+        loop {
+            let status = sqlx::query_scalar::<_, String>("SELECT status FROM runs WHERE id = ?")
+                .bind(run_id)
+                .fetch_optional(pool)
+                .await;
+            if let Ok(Some(status)) = status
+                && super::ENDED_RUN_STATUSES.contains(&status.as_str())
+            {
+                return;
+            }
+            if runs.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    tokio::select! {
+        done = work => Some(done),
+        () = ended => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn measure_run_gate(
     pool: &sqlx::SqlitePool,
     run_id: i64,
     project_id: Option<&str>,
@@ -1002,6 +1065,47 @@ mod wake_tests {
                 .await
                 .unwrap();
         assert_eq!(failed, 1, "the signal follows the failed write");
+    }
+
+    /// A row ended without aborting the task (the sweep's handle-less cancel) drops the gate.
+    #[tokio::test]
+    async fn a_run_cancelled_in_its_row_drops_its_gate() {
+        struct Dropped(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let state = crate::channels::testkit::state().await;
+        sqlx::query(
+            "INSERT INTO runs (id, project_id, prompt, status, mode, created_at)
+             VALUES (43911, 'project-w', 't', 'running', 'real', '2026-10-19T00:00:00Z')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = Dropped(dropped.clone());
+        let pool = state.pool.clone();
+        let gate = tokio::spawn(async move {
+            until_run_ends(&pool, 43911, async move {
+                let _guard = guard;
+                std::future::pending::<()>().await
+            })
+            .await
+        });
+        sqlx::query("UPDATE runs SET status = 'cancelled' WHERE id = 43911")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        nucleos_base::wake::bump(nucleos_base::wake::Topic::Runs);
+
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(30), gate)
+            .await
+            .expect("the gate outlived its run")
+            .unwrap();
+        assert!(ended.is_none());
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     /// A run over the handoff threshold, with a tree node bound to it.

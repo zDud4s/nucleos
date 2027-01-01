@@ -122,6 +122,19 @@ pub(super) struct InfraRetries {
     pub(super) excused: super::excused_land::Excused,
 }
 
+impl InfraRetries {
+    /// Aborts the gates still running for requests not in `pending`.
+    pub(super) fn abort_unwanted(&mut self, pending: &[i64]) {
+        self.slots.retain(|key, slot| match slot {
+            Slot::Running(running) if !pending.contains(&key.0) => {
+                running.abort();
+                false
+            }
+            _ => true,
+        });
+    }
+}
+
 fn store_key(key: &(i64, String)) -> String {
     format!("gate-infra/{}/{}", key.0, key.1)
 }

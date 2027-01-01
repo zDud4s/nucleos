@@ -23,8 +23,9 @@
 //! | Established | `spawn_in_own_group`, BEFORE the spawn | `TreeKiller::new`, just AFTER it |
 //! | Reaches a descendant spawned later | yes (inherits the group) | yes (inherits the job) |
 //!
-//! The Windows half keeps `taskkill /T` as a fallback for when a job cannot be created or
-//! assigned, so a refusal degrades rather than doing nothing.
+//! When a job cannot be created or assigned the refusal is logged, and the Windows half falls back
+//! to walking the tree itself (parent links plus MSYS's own process table), so a refusal degrades
+//! rather than doing nothing.
 
 /// Prepares `command` so a `TreeKiller` on its pid can name every process it goes on to spawn.
 ///
@@ -127,7 +128,7 @@ impl TreeKiller {
         // weaker, for when the OS refused us a job.
         match &self.job {
             Some(job) => job.terminate(),
-            None => taskkill_tree(self.pid),
+            None => windows::kill_unheld_tree(self.pid),
         }
     }
 
@@ -201,18 +202,6 @@ impl Default for Litter {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Best effort by definition: this can run while a future is being dropped, so it cannot await and
-/// cannot report. `/T` is the whole point (such tree as it can see), `/F` because a cancelled run is
-/// not being asked politely.
-#[cfg(windows)]
-fn taskkill_tree(pid: u32) {
-    let _ = std::process::Command::new("taskkill")
-        .args(["/T", "/F", "/PID", &pid.to_string()])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
 }
 
 /// Whether a process with this pid is running right now. Reports and touches nothing.
@@ -340,8 +329,7 @@ const POLL: std::time::Duration = std::time::Duration::from_millis(100);
 /// The grace is waited on a plain `std::thread`, NOT a tokio task, because `terminate` is called
 /// from `Drop`: a destructor cannot await, and a task would hold a tokio worker idle for two
 /// seconds. The thread is detached on purpose, so it is only as durable as this process: a daemon
-/// that exits inside the grace never sends the SIGKILL, the same best-effort bargain as
-/// `taskkill_tree`.
+/// that exits inside the grace never sends the SIGKILL: best effort.
 ///
 /// Residual race, which cannot be closed from here: once the leader is reaped its pid can be
 /// reissued, and a process that became a group leader under that id inside the grace window would
@@ -349,7 +337,7 @@ const POLL: std::time::Duration = std::time::Duration::from_millis(100);
 /// keeps the window minimal; there is no pidfd for a process group.
 #[cfg(not(windows))]
 fn kill_process_group(pid: u32) {
-    // Best effort, as `taskkill_tree` is: this runs from `Drop` and has nobody to report to.
+    // Best effort: this runs from `Drop` and has nobody to report to.
     let _ = signal_group(pid, libc::SIGTERM);
     std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + GRACE;
@@ -388,7 +376,9 @@ impl KillOnCloseJob {
 
 #[cfg(windows)]
 mod windows {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use std::collections::{HashMap, HashSet};
+    use std::path::{Path, PathBuf};
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
@@ -397,7 +387,8 @@ mod windows {
         TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+        PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
     };
 
     /// A job object holding one process and, from the moment of assignment, everything it spawns.
@@ -449,6 +440,11 @@ mod windows {
 
         /// Puts one process, and from this moment everything it spawns, into the job.
         pub fn adopt(&self, pid: u32) -> bool {
+            self.try_adopt(pid).is_ok()
+        }
+
+        /// [`Self::adopt`], keeping the OS error of a refusal.
+        fn try_adopt(&self, pid: u32) -> std::io::Result<()> {
             // SAFETY: `self.0` is a job handle this type created and has not closed. The pid is one
             // whose `Child` the caller still holds, which is what stops Windows reusing it between
             // the spawn and this `OpenProcess`.
@@ -457,14 +453,17 @@ mod windows {
                 // terminating the job terminates its members.
                 let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
                 if process.is_null() {
-                    return false;
+                    return Err(std::io::Error::last_os_error());
                 }
-                let assigned = AssignProcessToJobObject(self.0, process);
+                let assigned = match AssignProcessToJobObject(self.0, process) {
+                    0 => Err(std::io::Error::last_os_error()),
+                    _ => Ok(()),
+                };
                 // The process handle has done its work the moment the assignment is recorded; the
                 // JOB handle is the one worth keeping. Closing this does not remove the process
                 // from the job.
                 CloseHandle(process);
-                assigned != 0
+                assigned
             }
         }
 
@@ -483,11 +482,17 @@ mod windows {
             }
         }
 
-        /// `None` whenever the OS declines, which the caller treats as "fall back to `taskkill`"
-        /// rather than as "nothing to kill".
+        /// `None` whenever the OS declines, which the caller treats as "fall back to
+        /// [`kill_unheld_tree`]" rather than as "nothing to kill". Never silent.
         pub fn capture(pid: u32) -> Option<Self> {
-            let job = Self::create(false)?;
-            if !job.adopt(pid) {
+            let Some(job) = Self::create(false) else {
+                // Read at once: `create` makes no other call after the one that failed.
+                let error = std::io::Error::last_os_error();
+                tracing::error!(pid, %error, "no job object for this process tree");
+                return None;
+            };
+            if let Err(error) = job.try_adopt(pid) {
+                tracing::error!(pid, %error, "process not assigned to its tree's job object");
                 return None;
             }
             Some(job)
@@ -526,6 +531,241 @@ mod windows {
             unsafe {
                 CloseHandle(self.0);
             }
+        }
+    }
+
+    // The job-less kill. Two records say who belongs to a tree: Windows parent links (right for
+    // native children, severed by MSYS `fork`) and each MSYS installation's own process table, read
+    // with the `ps` beside its runtime (parent and process group). Members are held open until the
+    // kill is over, so no pid acted on can have been reused.
+
+    /// `PROCESSENTRY32W`. The ToolHelp calls are declared here rather than enabling one more
+    /// `windows-sys` feature in the manifest.
+    #[repr(C)]
+    #[allow(dead_code)] // The layout is the API's; only two fields are read.
+    struct ProcessEntry {
+        size: u32,
+        usage: u32,
+        pid: u32,
+        heap: usize,
+        module: u32,
+        threads: u32,
+        parent: u32,
+        priority: i32,
+        flags: u32,
+        exe: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> HANDLE;
+        fn Process32FirstW(snapshot: HANDLE, entry: *mut ProcessEntry) -> i32;
+        fn Process32NextW(snapshot: HANDLE, entry: *mut ProcessEntry) -> i32;
+    }
+
+    /// A process of the tree, pinned: while this handle is open its pid names nothing else.
+    struct Member {
+        handle: HANDLE,
+        born: u64,
+    }
+
+    impl Member {
+        fn open(pid: u32) -> Option<Self> {
+            // SAFETY: the handle is checked, then owned by `Member`; the out-pointers are locals.
+            unsafe {
+                let handle = OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                    0,
+                    pid,
+                );
+                if handle.is_null() {
+                    return None;
+                }
+                let mut member = Self { handle, born: 0 };
+                let mut times: [FILETIME; 4] = std::mem::zeroed();
+                let [born, exited, kernel, user] = &mut times;
+                if GetProcessTimes(handle, born, exited, kernel, user) == 0 {
+                    return None;
+                }
+                member.born = u64::from(born.dwHighDateTime) << 32 | u64::from(born.dwLowDateTime);
+                Some(member)
+            }
+        }
+
+        /// The `ps` of the MSYS installation this process runs from, if it is an MSYS program.
+        fn msys_ps(&self) -> Option<PathBuf> {
+            let mut name = [0_u16; 1024];
+            let mut length = name.len() as u32;
+            // SAFETY: the handle is open and `length` is the capacity of `name`.
+            let asked = unsafe {
+                QueryFullProcessImageNameW(self.handle, 0, name.as_mut_ptr(), &mut length)
+            };
+            if asked == 0 {
+                return None;
+            }
+            let image = PathBuf::from(String::from_utf16_lossy(&name[..length as usize]));
+            let directory = image.parent()?;
+            let ps = directory.join("ps.exe");
+            (directory.join("msys-2.0.dll").is_file() && ps.is_file()).then_some(ps)
+        }
+    }
+
+    impl Drop for Member {
+        fn drop(&mut self) {
+            // SAFETY: opened by `Member::open` and released only here.
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+
+    /// `(pid, parent pid)` of every process, as Windows records it.
+    fn windows_links() -> Vec<(u32, u32)> {
+        /// `TH32CS_SNAPPROCESS`.
+        const PROCESSES: u32 = 2;
+        let mut links = Vec::new();
+        // SAFETY: the snapshot is checked and closed; `entry` carries its own size.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(PROCESSES, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                let error = std::io::Error::last_os_error();
+                tracing::error!(%error, "no process snapshot, descendants cannot be found");
+                return links;
+            }
+            let mut entry: ProcessEntry = std::mem::zeroed();
+            entry.size = std::mem::size_of::<ProcessEntry>() as u32;
+            let mut more = Process32FirstW(snapshot, &mut entry);
+            while more != 0 {
+                links.push((entry.pid, entry.parent));
+                more = Process32NextW(snapshot, &mut entry);
+            }
+            CloseHandle(snapshot);
+        }
+        links
+    }
+
+    /// The Windows pids that `ps` ties to a member: by parent, or by a process group a member leads.
+    fn msys_relatives(ps: &Path, members: &HashMap<u32, Member>) -> Vec<u32> {
+        let output = match std::process::Command::new(ps).arg("-a").output() {
+            Ok(output) if output.status.success() => output,
+            other => {
+                tracing::error!(ps = %ps.display(), result = ?other, "MSYS ps failed");
+                return Vec::new();
+            }
+        };
+        // PID PPID PGID WINPID, after an optional one-letter state. The header yields nothing.
+        let rows: Vec<[u32; 4]> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line
+                    .split_whitespace()
+                    .skip_while(|field| field.parse::<u32>().is_err())
+                    .map_while(|field| field.parse::<u32>().ok());
+                Some([
+                    fields.next()?,
+                    fields.next()?,
+                    fields.next()?,
+                    fields.next()?,
+                ])
+            })
+            .collect();
+        let mut ours: HashSet<u32> = rows
+            .iter()
+            .filter(|[.., winpid]| members.contains_key(winpid))
+            .map(|[pid, ..]| *pid)
+            .collect();
+        loop {
+            let before = ours.len();
+            for [pid, parent, group, _] in &rows {
+                if ours.contains(parent) || ours.contains(group) {
+                    ours.insert(*pid);
+                }
+            }
+            if ours.len() == before {
+                break;
+            }
+        }
+        rows.iter()
+            .filter(|[pid, ..]| ours.contains(pid))
+            .map(|[.., winpid]| *winpid)
+            .collect()
+    }
+
+    /// Processes that belong to the tree and are not yet members, each with the earliest creation
+    /// time that is consistent with belonging (a child is never older than its parent).
+    fn newcomers(root: u32, members: &HashMap<u32, Member>) -> HashMap<u32, u64> {
+        let mut found = HashMap::new();
+        for (pid, parent) in windows_links() {
+            if let Some(parent) = members.get(&parent) {
+                found.insert(pid, parent.born);
+            }
+        }
+        if let Some(root) = members.get(&root) {
+            let tables: HashSet<PathBuf> = members.values().filter_map(Member::msys_ps).collect();
+            for ps in tables {
+                for pid in msys_relatives(&ps, members) {
+                    found.entry(pid).or_insert(root.born);
+                }
+            }
+        }
+        found.retain(|pid, _| !members.contains_key(pid) && *pid != std::process::id());
+        found
+    }
+
+    /// Ends the tree of `root` when no job holds it. Best effort, from `Drop` too: it logs what it
+    /// cannot do. Like `TreeKiller` itself, it relies on the caller holding the `Child`.
+    ///
+    /// **Not reachable:** MSYS descendants of a root that has already exited. MSYS has dropped the
+    /// root from its table by then, and nothing left ties them to it without guessing.
+    pub fn kill_unheld_tree(root: u32) {
+        let Some(member) = Member::open(root) else {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(pid = root, %error, "no job and the root cannot be opened");
+            return;
+        };
+        if !super::pid_alive(root) {
+            tracing::warn!(
+                pid = root,
+                "no job and the root has exited: MSYS processes it left behind cannot be identified"
+            );
+        }
+        let mut members = HashMap::from([(root, member)]);
+        let mut killed = 0;
+        loop {
+            // Find everything before killing anything: a death reparents its MSYS children.
+            loop {
+                let opened: Vec<(u32, Member)> = newcomers(root, &members)
+                    .into_iter()
+                    .filter_map(|(pid, earliest)| {
+                        let member = Member::open(pid)?;
+                        (member.born >= earliest).then_some((pid, member))
+                    })
+                    .collect();
+                if opened.is_empty() {
+                    break;
+                }
+                // Asked again now that they are pinned: a pid reused before the open drops out.
+                let still = newcomers(root, &members);
+                let before = members.len();
+                members.extend(
+                    opened
+                        .into_iter()
+                        .filter(|(pid, _)| still.contains_key(pid)),
+                );
+                if members.len() == before {
+                    break;
+                }
+            }
+            if members.len() == killed {
+                return;
+            }
+            for member in members.values() {
+                // SAFETY: a handle opened with `PROCESS_TERMINATE`; on a dead process it only fails.
+                unsafe {
+                    TerminateProcess(member.handle, 1);
+                }
+            }
+            killed = members.len();
         }
     }
 }
@@ -799,6 +1039,52 @@ mod tests {
             "release must not kill the stray"
         );
         // Cleanup is the `sleep`'s own 30 s; nothing here may kill a group.
+    }
+
+    /// Runs `script` under a killer whose job was taken away (the OS refusing one), kills, and waits
+    /// for the pipe every process of the tree inherited to close.
+    #[cfg(windows)]
+    async fn kill_without_a_job(script: &str) {
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        spawn_in_own_group(&mut command);
+        let mut child = command.spawn().expect("`sh` must be on PATH");
+        let mut stdout = child.stdout.take().expect("stdout was piped");
+        let mut killer = TreeKiller::new(child.id().expect("a live child has a pid"));
+        // The job has no `KILL_ON_JOB_CLOSE`, so dropping it kills nothing.
+        killer.job = None;
+
+        // As below: the grandchild has to exist before the kill.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        killer.kill_now();
+
+        let mut sink = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), stdout.read_to_end(&mut sink))
+            .await
+            .expect("the grandchild still holds the pipe, so the fallback missed it")
+            .expect("reading the pipe to EOF must succeed");
+    }
+
+    /// The fallback must reach what `taskkill /T` cannot: a forked grandchild whose Windows parent
+    /// link is broken.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn without_a_job_a_forked_grandchild_is_still_killed() {
+        kill_without_a_job("sleep 30 & sleep 30").await;
+    }
+
+    /// Orphaned in MSYS's own table too (the subshell that started it is gone), so only the process
+    /// group still ties it to the root.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn without_a_job_an_orphaned_grandchild_is_still_killed() {
+        kill_without_a_job("(sleep 30 &); sleep 30").await;
     }
 
     /// **The assertion that distinguishes killing a TREE from killing a child**, and the one that

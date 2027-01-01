@@ -505,6 +505,9 @@ impl Executor {
             Err(error) => tracing::warn!(%error, "verify executor: cannot sweep orphaned units"),
         }
         // After the reap, so an interrupted unit of an already-red gate is not run again.
+        if let Err(error) = super::ended_run::cancel_ended_run_running(self).await {
+            tracing::warn!(%error, "verify executor: cannot end the running units of ended runs");
+        }
         if let Err(error) = super::doomed::sweep(&self.writes()).await {
             tracing::warn!(%error, "verify executor: cannot sweep the units of red gates");
         }

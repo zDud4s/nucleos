@@ -270,6 +270,8 @@ async fn cancel_handleless_run(
     .bind(run_id)
     .execute(&state.pool)
     .await?;
+    // Nothing was aborted here: the wake is what stops a gate still running for this run.
+    nucleos_base::wake::bump(nucleos_base::wake::Topic::Runs);
     Ok(())
 }
 

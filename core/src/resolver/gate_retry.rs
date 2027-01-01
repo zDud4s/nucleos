@@ -134,6 +134,38 @@ impl Refusals {
         super::refusal_store::is_refused(pool, &mut self.refused, key.0, &key.1).await
     }
 
+    /// Aborts every gate still running for a request that is not pending a land (settled, resolved,
+    /// released or superseded): the abort drops the gate, which kills its process tree. Finished
+    /// verdicts are kept. A read error aborts nothing.
+    pub(super) async fn abort_unwanted(&mut self, pool: &sqlx::SqlitePool) {
+        let pending: Vec<i64> = match sqlx::query_scalar(
+            "SELECT c.id FROM vcs_requests AS c
+              WHERE c.status = 'escalated' AND c.settled_at IS NULL AND c.resolved_by IS NULL
+                AND c.resolution_run_id IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM vcs_requests s
+                                 WHERE s.project_id = c.project_id AND s.args = c.args
+                                   AND s.status = 'succeeded' AND s.id > c.id)",
+        )
+        .fetch_all(pool)
+        .await
+        {
+            Ok(pending) => pending,
+            Err(error) => {
+                tracing::warn!(%error, "could not read which resolutions are pending");
+                return;
+            }
+        };
+        self.retries.retain(|key, slot| match slot {
+            Slot::Running(running) if !pending.contains(&key.0) => {
+                running.abort();
+                false
+            }
+            _ => true,
+        });
+        self.infra.abort_unwanted(&pending);
+        self.confirms.abort_unwanted(&pending);
+    }
+
     /// Starts the one re-run of the gate for `key` the first time it is asked, and reports on it
     /// afterwards. Never starts a second one for the same key, whatever the first said.
     pub(super) async fn retry_gate(
@@ -429,6 +461,29 @@ mod tests {
                 .await,
             Retry::Pending
         );
+    }
+
+    #[tokio::test]
+    async fn a_retry_of_a_request_no_longer_pending_is_aborted() {
+        let pool = crate::testdb::fresh_shared_pool().await;
+        let (alive, mut dropped) = tokio::sync::mpsc::channel::<()>(1);
+        let runner: GateRunner = Arc::new(move |_| {
+            let alive = alive.clone();
+            Box::pin(async move {
+                let _alive = alive;
+                std::future::pending::<GateOutcome>().await
+            })
+        });
+        let mut refusals = Refusals::default();
+        let key = (7_i64, "abcd1234".to_owned());
+        refusals.retry_gate(key, request(&pool), &runner).await;
+        drop(runner);
+        // No `vcs_requests` row 7 is pending.
+        refusals.abort_unwanted(&pool).await;
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(30), dropped.recv())
+            .await
+            .expect("the gate outlived its request");
+        assert!(ended.is_none());
     }
 
     #[test]
