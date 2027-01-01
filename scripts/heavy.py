@@ -1153,7 +1153,7 @@ def _gate_reserve() -> dict:
     return {"project": project, "reserve": n} if project and n else {}
 
 
-def _apply_reserve(order: list, keyed: dict, state: Path, alive=None) -> list:
+def _apply_reserve(order: list, keyed: dict, state: Path, alive=None, view=None) -> list:
     """Gate reserve: while a project holds fewer jobs than its reserve, its first waiters in
     `order` (as many as are missing) go ahead of every waiter but the VIP lane. The others keep
     their place. Only the order changes: each still has to fit to be admitted."""
@@ -1165,6 +1165,9 @@ def _apply_reserve(order: list, keyed: dict, state: Path, alive=None) -> list:
     for it in order:
         project = str(it[1].get("project") or "")
         reserved = bool(project) and taken[project] < _reserve_count(it[1].get("reserve"))
+        # A waiter the tree lanes refuse is never promoted: it would block the head.
+        if reserved and view is not None and keyed[id(it)][0] > VIP_PRIO:
+            reserved = not view.check(it[1])["reserved"]
         if reserved:
             taken[project] += 1
         band[id(it)] = 0 if keyed[id(it)][0] <= VIP_PRIO else 1 if reserved else 2
@@ -1341,7 +1344,7 @@ def _queue_order(items: list[tuple[Path, dict]], state: Path | None = None, aliv
             due[prio, kind] = min(due.get((prio, kind), cand), cand)
     first = {c[2] for c in due.values()}
     order = sorted(items, key=lambda it: (key(it), it[0].name))
-    return order if state is None else _apply_reserve(order, keyed, state, alive)
+    return order if state is None else _apply_reserve(order, keyed, state, alive, view)
 
 
 def _lanes(directory: Path, queued: list, held: list | None = None, alive=None):

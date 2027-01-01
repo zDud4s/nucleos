@@ -6,9 +6,11 @@ heavy_lane_state.STALE_S, or on any failure: heavy.py then behaves exactly as it
 Classes: 0 = a tree with a lane whose held weight plus the request fits its lane(s), or that holds
 nothing and asks for no more than an ordinary job's weight; 1 = a tree with a lane above that;
 2 = no lane (a request without a tree included). Class 0 needs only held_total + w <= capacity;
-classes 1 and 2 also have to leave every other tree's unused reservation free, unless the job is
-short enough to borrow an idle one. VIP is never limited, and
-nothing here ever kills, freezes or evicts.
+classes 1 and 2 also have to leave every other tree's unused reservation free, unless they may
+borrow it: class 2 borrows from any owner that holds nothing and has nothing queued; class 1 only a
+short job, from such an owner idle for lend_idle_s. A lent reservation comes back without
+preemption: the owner's request takes the next freed slot. A request the reservations refuse goes
+behind the ones they admit. VIP is never limited, and nothing here ever kills, freezes or evicts.
 """
 
 from __future__ import annotations
@@ -116,7 +118,8 @@ class Lanes:
         queued_trees = {r.get("tree") for r in queued if r.get("tree") and not r.get("lane_lost")}
         busy = queued_trees | {r.get("tree") for r in self.held if r.get("tree")}
         self.owners: set[str] = set()
-        self.lendable: set[str] = set()
+        self.vacant: set[str] = set()  # owners holding and queueing nothing: lent to class 2
+        self.lendable: set[str] = set()  # the vacant ones idle long enough for class 1 too
         for tree in active["trees"]:
             tid = tree.get("id") if isinstance(tree, dict) else None
             if not tid:
@@ -126,6 +129,7 @@ class Lanes:
                 asking = any(r.get("tree") == tid for r in queued)  # only lane_lost ones
                 if idle >= lane_idle_s or asking:
                     continue
+                self.vacant.add(tid)
                 if idle >= lend_idle_s:
                     self.lendable.add(tid)
             self.owners.add(tid)
@@ -169,10 +173,12 @@ class Lanes:
         return 0
 
     def check(self, rec: dict) -> dict:
-        """What admitting `rec` now would mean: {"ok", "tree_class", "lent", "lent_from", "why"}.
+        """What admitting `rec` now would mean: {"ok", "tree_class", "lent", "lent_from", "why",
+        "reserved"}, the last True when the reservations alone refuse it (capacity would not).
         Changes nothing."""
         cls = self.classify(rec)
-        out = {"ok": True, "tree_class": cls, "lent": False, "lent_from": [], "why": ""}
+        out = {"ok": True, "tree_class": cls, "lent": False, "lent_from": [], "why": "",
+               "reserved": False}
         if _is_vip(rec):
             return out
         total, weight = self._held_total(), _weight(rec)
@@ -185,26 +191,26 @@ class Lanes:
         need = total + weight + sum(reserved.values()) - self.capacity
         if need <= 0 or not reserved:
             return out
-        from_trees = sorted(t for t in reserved if t in self.lendable)
+        source = self.vacant if cls == 2 else self.lendable
+        from_trees = sorted(t for t in reserved if t in source)
         if (need <= sum(reserved[t] for t in from_trees)
-                and rec.get("cls") in lendable_classes(self.state_dir)):
+                and (cls == 2 or rec.get("cls") in lendable_classes(self.state_dir))):
             out.update(lent=True, lent_from=from_trees)
             return out
-        out.update(ok=False, why=f"lane: {sum(reserved.values())} reserved for "
-                                 f"{len(reserved)} tree(s), class {cls}")
+        out.update(ok=False, reserved=True, why=f"lane: {sum(reserved.values())} reserved for "
+                                                f"{len(reserved)} tree(s), class {cls}")
         return out
 
     def order_key(self, rec: dict) -> tuple[int, int, int]:
         """(passed over, class, rank) of a request that is not VIP, sorted ascending.
 
-        Passed over: while there is something to lend, a class 1/2 request that the reservations
-        block goes behind the ones that can run, so a long job at the head cannot keep a short
-        one from borrowing. Rank 0: a tree that lost its lane for idling (head of class 2), and
-        an owner whose lane is lent out (next freed capacity is its own)."""
+        Passed over: a class 1/2 request that the reservations refuse goes behind the ones that
+        can run, so it never blocks the head of the queue for them. A capacity refusal keeps its
+        place. Rank 0: a tree that lost its lane for idling (head of class 2), and an owner
+        whose lane is lent out (next freed capacity is its own)."""
         got = self.check(rec)
         cls = got["tree_class"]
-        lending = any(t in self.lendable for t in self.owners if t != rec.get("tree"))
-        passed = 1 if cls and not got["ok"] and lending else 0
+        passed = 1 if got["reserved"] else 0
         rank = 1
         if cls == 2 and rec.get("lane_lost"):
             rank = 0
@@ -228,6 +234,7 @@ class Lanes:
     def add_held(self, rec: dict) -> None:
         self.held.append(dict(rec))
         if rec.get("tree"):
+            self.vacant.discard(rec["tree"])
             self.lendable.discard(rec["tree"])
 
 

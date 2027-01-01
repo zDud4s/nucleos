@@ -1,6 +1,18 @@
 version: 1
 tests:
   groups:
+    broker_lane_bypass:
+      paths:
+        - scripts/heavy_lane_admit.py
+        - scripts/heavy_tests/test_heavy_lane_bypass.py
+      reads:
+        - scripts/heavy_lane_admit.py
+        - scripts/heavy_lane_state.py
+        - scripts/heavy.py
+        - scripts/heavy_cost.py
+        - scripts/heavy_tests/test_heavy_lane_admit.py
+        - scripts/heavy_tests/test_heavy_lane_bypass.py
+      command: python scripts/heavy_tests/test_heavy_lane_bypass.py
     broker_lanes:
       # Tree-lane sizing and report; their tests are in scripts/heavy_tests/, run by the broker line.
       paths:

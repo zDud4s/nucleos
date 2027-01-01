@@ -241,16 +241,25 @@ class Lending(Base):
 
 
 class Reservation(Base):
-    def stranger_ok(self, idle: dict) -> bool:
+    def ask(self, idle: dict, record: dict) -> dict:
         self.active(idle, waiting=1)
-        view = self.lanes(held=[rec("B", weight=2)])
-        return view.check(rec(weight=2, cls="long"))["ok"]
+        return self.lanes(held=[rec("B", weight=2)]).check(record)
 
     def test_absent_tree_frees_its_lane_and_idle_tree_keeps_it_until_lane_idle_s(self):
-        self.assertFalse(self.stranger_ok({"A": 60, "B": 0}))
-        self.assertFalse(self.stranger_ok({"A": 1700, "B": 0}))
-        self.assertTrue(self.stranger_ok({"A": 1801, "B": 0}))
-        self.assertTrue(self.stranger_ok({"B": 0}))
+        for idle in (60, 1700):  # still A's lane: refused to class 1, only lent to class 2
+            trees = {"A": idle, "B": 0}
+            self.assertFalse(self.ask(trees, rec("B", weight=2, cls="long"))["ok"], idle)
+            got = self.ask(trees, rec(weight=2, cls="long"))
+            self.assertEqual((got["ok"], got["lent_from"]), (True, ["A"]), idle)
+        for trees in ({"A": 1801, "B": 0}, {"B": 0}):
+            got = self.ask(trees, rec(weight=2, cls="long"))
+            self.assertEqual((got["ok"], got["lent"]), (True, False))
+
+    def test_an_owner_holding_part_of_its_lane_lends_nothing(self):
+        self.active({"A": 0, "B": 0}, waiting=1)
+        view = self.lanes(held=[rec("B", weight=2), rec("A", weight=1)])
+        got = view.check(rec(weight=1, cls="short"))
+        self.assertEqual((got["ok"], got["reserved"]), (False, True))
 
     def test_a_tree_that_lost_its_lane_heads_class_two(self):
         self.active({"A": 1801}, waiting=1)
