@@ -12,7 +12,7 @@
 # failed, holding a build slot that every other worktree was waiting for. NUCLEOS_GATE_KEEP_GOING=1
 # restores the old behaviour for a run that wants the whole list.
 #
-# Usage: scripts/gates.sh [core|sidecars|shell|tauri|hooks|security|broker|all]   (default: all)
+# Usage: scripts/gates.sh [core|sidecars|shell|site|tauri|hooks|security|broker|all]   (default: all)
 set -uo pipefail
 
 # A gate reads nothing. A daemon started without a console hands down a dead stdin handle, and every
@@ -1037,6 +1037,22 @@ gate_holds_worktree() {
   esac
 }
 
+# gate_site: builds and tests the docs site. Part of `shell`, and alone as `site`, which is what a
+# change to the documentation needs: seconds, where the whole `shell` area takes minutes.
+gate_site() {
+  # A run worktree gets shell/node_modules through a junction but nothing provides site's, so
+  # install them here when missing; only a failed install is red.
+  if [ ! -d site/node_modules ]; then
+    echo "site/node_modules missing — running npm ci in site/" >&2
+    if ! (cd site && npm ci --prefer-offline --no-audit --no-fund) >&2; then
+      failures="$failures  site: deps not installed"$'\n'
+      return 0
+    fi
+  fi
+  run "site: build"      site npm run build
+  run "site: test"       site npm test
+}
+
 # The declared unique keys (`unique_keys` in .nucleos/workflow/project.json) over this checkout's
 # files: the generic detector of `core/src/unique_keys`, in Python so it answers before any cargo
 # step compiles. `graph` sets need the Rust parser and are left to the daemon's checks. A config
@@ -1152,8 +1168,8 @@ export NUCLEOS_HEAVY_KNOWN_RED=1
 
 target="${1:-all}"
 case "$target" in
-  core|sidecars|shell|tauri|hooks|security|broker|sandbox|all) ;;
-  *) echo "usage: $0 [core|sidecars|shell|tauri|hooks|security|broker|sandbox|all] [--filter <nextest expr>]" >&2; exit 2 ;;
+  core|sidecars|shell|site|tauri|hooks|security|broker|sandbox|all) ;;
+  *) echo "usage: $0 [core|sidecars|shell|site|tauri|hooks|security|broker|sandbox|all] [--filter <nextest expr>]" >&2; exit 2 ;;
 esac
 
 # `core --filter <expr>`: a branch gate whose changes all sit in a module the test map filters
@@ -1168,7 +1184,7 @@ if [ "${2:-}" = --filter ]; then
     echo "usage: $0 core --filter <nextest expr>" >&2; exit 2
   fi
 elif [ $# -gt 1 ]; then
-  echo "usage: $0 [core|sidecars|shell|tauri|hooks|security|broker|sandbox|all] [--filter <nextest expr>]" >&2; exit 2
+  echo "usage: $0 [core|sidecars|shell|site|tauri|hooks|security|broker|sandbox|all] [--filter <nextest expr>]" >&2; exit 2
 fi
 
 # NUCLEOS_GATE_REPO_ROOT (gate_trusted_env.sh): this is the project root's gates.sh, gating a
@@ -1437,20 +1453,7 @@ if [ "$target" = shell ] || [ "$target" = all ]; then
     # The docs site (site/) is built and tested here, so a broken site is red. It stays inside
     # `shell`: a tree that never touches the shell and has no site/node_modules is unaffected.
     run "shell: stage docs" shell node --test scripts/stage-docs.test.mjs
-    # A run worktree gets shell/node_modules through a junction but nothing provides site's, so
-    # install them here when missing; only a failed install is red.
-    site_deps_ok=1
-    if [ ! -d site/node_modules ]; then
-      echo "site/node_modules missing — running npm ci in site/" >&2
-      if ! (cd site && npm ci --prefer-offline --no-audit --no-fund) >&2; then
-        site_deps_ok=0
-        failures="$failures  site: deps not installed"$'\n'
-      fi
-    fi
-    if [ "$site_deps_ok" = 1 ]; then
-      run "site: build"      site npm run build
-      run "site: test"       site npm test
-    fi
+    gate_site
     # The one property no test runner can check, because a Content-Security-Policy is enforced by
     # the engine and jsdom does not enforce one. It matters here more than it would elsewhere:
     # `tauri.conf.json` carries a permissive `devCsp` alongside the strict `csp`, so a dependency
@@ -1462,6 +1465,10 @@ if [ "$target" = shell ] || [ "$target" = all ]; then
     # clean. --ci fails open without a browser; then add scripts/phone-check.mjs to the shell reads:.
     # if [ "${NUCLEOS_PHONE_GATE:-0}" = 1 ]; then run "shell: phone" . node scripts/phone-check.mjs --ci; fi
   fi
+fi
+
+if [ "$target" = site ]; then
+  gate_site
 fi
 
 if [ "$target" = tauri ] || [ "$target" = all ]; then

@@ -238,6 +238,9 @@ struct Candidate {
     group: Group,
     argv: Vec<String>,
     fingerprint: String,
+    /// The map's `gate_entrypoints`, for computing the fingerprint again.
+    entrypoints: Vec<String>,
+    project_root: Option<PathBuf>,
 }
 
 /// A group unit's fingerprint comes from its map entry; the gate unit's from the command itself,
@@ -610,6 +613,19 @@ async fn submit_with(
         MapState::Valid(map) => Some(map.version),
         _ => None,
     };
+    let entrypoints = match &map {
+        MapState::Valid(map) => map.tests.gate_entrypoints.clone(),
+        _ => Vec::new(),
+    };
+    let project_root = inspect::project_root(pool, &project_id)
+        .await
+        .ok()
+        .flatten()
+        .map(PathBuf::from);
+    // One reading of the machine's tools for the whole request.
+    let environment = verify_fingerprint::environment::current(&root)
+        .await
+        .map(|environment| environment.identity());
     let group_of = |name: &str| match &map {
         MapState::Valid(map) => map.tests.groups.get(name),
         _ => None,
@@ -642,14 +658,36 @@ async fn submit_with(
         let content = match content_memo.get(&memo_key) {
             Some(content) => Ok(content.clone()),
             None => {
-                let hashed =
-                    verify_fingerprint::content_hash(&root, memo_key.0.as_deref(), memo_key.1)
-                        .await;
+                let hashed = match &environment {
+                    Ok(environment) => {
+                        verify_fingerprint::content_hash_with(
+                            &root,
+                            memo_key.0.as_deref(),
+                            memo_key.1,
+                            environment,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error.clone()),
+                };
                 if let Ok(content) = &hashed {
                     content_memo.insert(memo_key, content.clone());
                 }
                 hashed
             }
+        };
+        let content = match content {
+            Ok(content) => {
+                verify_fingerprint::with_gate_scripts(
+                    content,
+                    &root,
+                    project_root.as_deref(),
+                    &entrypoints,
+                    &unit.argv,
+                )
+                .await
+            }
+            Err(error) => Err(error),
         };
         let fingerprint = content.and_then(|content| {
             unit_fingerprint(&unit, group, map_version, gate_cmd.as_deref(), &content)
@@ -813,6 +851,8 @@ async fn submit_with(
                 group: group.clone(),
                 argv: unit.argv.clone(),
                 fingerprint: fingerprint.clone(),
+                entrypoints: entrypoints.clone(),
+                project_root: project_root.clone(),
             });
         }
         units.push(unit);
@@ -1016,6 +1056,31 @@ pub async fn confirm_measured_tree(
     }
 }
 
+/// The fingerprint `candidate` would get now, built as its submission built it.
+async fn candidate_fingerprint(
+    root: &Path,
+    map_version: u32,
+    candidate: &Candidate,
+) -> Result<String, String> {
+    let group = &candidate.group;
+    let content =
+        verify_fingerprint::content_hash(root, group.reads.as_deref(), group.include_ignored)
+            .await?;
+    let content = verify_fingerprint::with_gate_scripts(
+        content,
+        root,
+        candidate.project_root.as_deref(),
+        &candidate.entrypoints,
+        &candidate.argv,
+    )
+    .await?;
+    Ok(verify_fingerprint::group_fingerprint_from(
+        map_version,
+        group,
+        &content,
+    ))
+}
+
 /// Waits for one unit and, if it went green over a worktree that did not move meanwhile, caches it.
 ///
 /// Detached from the request so a caller that stops waiting still leaves its green behind. A
@@ -1056,9 +1121,9 @@ async fn settle(
         return;
     }
 
-    // The run saw the worktree as it was while it ran; if the content moved under it, the green
-    // belongs to neither fingerprint, so it is returned but never reused.
-    match verify_fingerprint::group_fingerprint(&root, map_version, &candidate.group).await {
+    // The run saw the worktree and the tools as they were while it ran; if either moved under it,
+    // the green belongs to neither fingerprint, so it is returned but never reused.
+    match candidate_fingerprint(&root, map_version, &candidate).await {
         Ok(now) if gate_tier::same_content(&candidate.fingerprint, &now) => {
             let key = CacheKey {
                 project_id: &project_id,
@@ -2555,6 +2620,25 @@ tests:
         let (ticket, _) = finished(&f.pool, id).await;
         assert_eq!(ticket.verdict.as_deref(), Some("passed"), "{ticket:?}");
         assert!(f.repo.path().join("core/moved.cfg").exists());
+        let_settle_decide().await;
+        assert_eq!(cache_rows(&f.pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_tool_upgraded_during_the_run_is_returned_but_not_cached() {
+        use fingerprint::environment::{Tool, fixed};
+        // No worker yet, so the upgrade lands between the submission and the run.
+        let f = fixture(Some(&plain_map()), None, false).await;
+        let id = submit(&f.ex, Caller::Owner, &own_core(&f)).await.unwrap();
+        let worktree: String = sqlx::query_scalar("SELECT worktree FROM verify_requests")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        let newer = fixed::with("node", Tool::Version("v27.0.0".into()));
+        fixed::set(Path::new(&worktree), newer);
+        tokio::spawn(verify_exec::run_executor(f.ex.clone()));
+        let (ticket, _) = finished(&f.pool, id).await;
+        assert_eq!(ticket.verdict.as_deref(), Some("passed"), "{ticket:?}");
         let_settle_decide().await;
         assert_eq!(cache_rows(&f.pool).await, 0);
     }

@@ -213,10 +213,13 @@ the contract, not a snapshot.
 | `central/context/file_sync.rs` | Replication of context file versions: fork classification, append on the central, ingest with path, size and secret checks, and writing replicated heads to disk. |
 | `central/context/files.rs` | Versions the state-dir files (plans, specs, loops, notes, spikes, handoffs) as append-only rows: scanning disk for changes and storing pulled versions. |
 | `central/context/legacy.rs` | Parses `- YYYY-MM-DD [topic] fact` lines and decision blocks into entries (`parse_lines`, `split_header`) and imports them with deterministic ids, stable `created_at` and secret quarantine (`import_text`). |
+| `central/context/lessons.rs` | Shared lessons: publishes the confirmed project lessons of the brain, withdraws the ones no longer in force, and applies those of other machines (`publish`, `ingest`, `apply`, `consume`). |
 | `central/context/log.rs` | The central's `context_log` (migration 0334): `log_insert`, the one writer of the append-only log a node pulls from (entries now, file versions later); `item_id` is unique, so a replay is a no-op. |
 | `central/context/paths.rs` | Path safety for replicated files (I9): `safe_rel_path` (normalizes `\`, refuses traversal, absolute, drive, UNC, `:`, reserved device names, trailing dot or space, a first segment outside `SYNCED_DIRS`) and `safe_join` (also refuses symlink or junction components). |
 | `central/context/pull.rs` | The node's pull of a project's context from the central with a cursor, plus the central's paging side. Nothing pulled is queued back in the outbox. |
 | `central/context/pull/tests.rs` | Test-only: the context pull (paging, own-origin skip, cursor, no-echo, pending duplicates of the head). |
+| `central/context/pull/tests/lessons.rs` | Test-only: shared lessons end to end between nodes and the central. |
+| `central/context/quality.rs` | Quality of the shared context: topic vocabulary, repeated facts (`already_said`, `distinct`), and text that names a home folder. |
 | `central/context/view.rs` | Generates `memory.md`, `decisions.md` and `memory-archive.md` from the live and superseded entries: `render`, and `ensure` (imports drift, renders, writes only what differs through a temp file and a rename, stores the written hash in `schema_meta` `context.view_hash.<project>.<file>`). |
 | `central/gate.rs` | The protocol gate: `refusal` (node, linked, stored verdict `Outdated`), `gated` routes, the `refuse_outdated` middleware (409 `protocol_outdated`), and `refusal_on` for `concurrency` (`NoRoom::ProtocolOutdated`). Reads the stored verdict only; no network. |
 | `central/handoff.rs` | Changing the central machine: exports the project and rules bundle, imports it on the new central and demotes the old one. No automatic election. |
@@ -876,6 +879,7 @@ the contract, not a snapshot.
 | `knowledge/related.rs` | Which lessons resemble which, computed at request time from the stored embeddings (same model only, live rows, no observations); behind `GET /knowledge/related` and `/knowledge/{id}/related`. Writes nothing. |
 | `knowledge/rework.rs` | Rework ledger records (root cause, fix, lesson) become episodic trial lessons without a model, one per cause, reinforced when the cause recurs in another task. |
 | `knowledge/select.rs` | Pure knowledge scoring, selection, and rendering. |
+| `knowledge/shared.rs` | Which lessons may leave this machine (`shareable`) and how a lesson confirmed elsewhere enters or leaves the store (`adopt_shared_in`, `end_shared_in`). |
 | `knowledge/signature.rs` | Failure signature generation and normalisation helpers. |
 | `knowledge/store.rs` | Knowledge-store reads and closing working rows. |
 | `knowledge/vocab.rs` | Silver vocabulary of knowledge rows: decision kinds, sources, statuses, approval values, `generator=spec`, the `docs.gold` setting and the settings with their defaults. |
@@ -1430,7 +1434,9 @@ the contract, not a snapshot.
 | `verify/exec/warm_sweep.rs` | The warm-state sweep of the verification executor, split out of `verify/exec.rs`: `sweep_caps` (machine and per-project disk caps), the `Sweeping` single-flight mark and `sweep_once`. |
 | `verify/exit_status.rs` | How a finished verification unit's process maps onto a row: the heavy broker's exit codes (spawn failed 71, queue timeout 75, stall 76), the Windows process-creation exit codes, and the status, tail and infra reason recorded for an outcome. Split out of `verify/exec.rs`. |
 | `verify/failures.rs` | Per-test failure ids read from a runner's output: `extract` runs on the full output before the tail is cut and its result goes to `verify_runs.failed_tests`. Covers libtest, cargo-nextest, pytest, vitest and `go test`; anything else, a count mismatch or a truncated output yields `None`. |
-| `verify/fingerprint.rs` | A verification unit's fingerprint (scheme `fp2`): map version, the group's entry and env, the content of the files it reads and the toolchain id. Equal fingerprints mean a green result is reusable. |
+| `verify/fingerprint.rs` | A verification unit's fingerprint (scheme `fp3`): map version, the group's entry and env, the files it reads, the machine's environment, the installed npm packages and the gate scripts it runs. Equal fingerprints mean a green is reusable. |
+| `verify/fingerprint/environment.rs` | The system, architecture, tool versions and steering variables folded into every fingerprint. Read for each request, never remembered. |
+| `verify/fingerprint/tree.rs` | The content hash of a git tree, for comparing code between machines whatever their line endings. Never equal to a worktree's hash. |
 | `verify/finish_retry.rs` | `verify_runs::finish` retried on a transient SQLite error (`database is locked`, `pool timed out`): 5 tries, 50 ms doubling capped at 400 ms, then the caller logs. Keeps a finished unit from staying `running` when the database is briefly busy. |
 | `verify/flake.rs` | A red that is not the branch's although the base is green: `quarantine_note` answers when every failed test also failed in at least two other worktrees in 24 h; it opens a `topic:flaky-<test>` ticket and the gate takes `Inherited`. |
 | `verify/flaky.rs` | Whether a red verification unit is flakiness: the verdict of a rerun on the same sha, per-group flake rates and the class of one red, over `verify_runs` rows. Pure apart from the `history` read; nothing calls it yet. |

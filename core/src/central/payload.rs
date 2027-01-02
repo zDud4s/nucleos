@@ -36,6 +36,9 @@ pub async fn build(pool: &SqlitePool, p: &Pending) -> sqlx::Result<Option<Value>
         "project" => super::registry::descriptor_payload(pool, &p.source_id).await,
         super::outbox::CONTEXT_ENTRY_KIND => context_entry(pool, &p.source_id).await,
         super::context::files::CONTEXT_FILE_KIND => context_file(pool, &p.source_id).await,
+        super::context::lessons::LESSON_KIND => {
+            super::context::lessons::payload(pool, &p.source_id).await
+        }
         _ => Ok(None),
     }
 }

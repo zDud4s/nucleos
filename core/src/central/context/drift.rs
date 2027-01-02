@@ -25,8 +25,33 @@ pub type Snapshot = Vec<(&'static str, Option<Vec<u8>>)>;
 pub enum HandEdits {
     Accept,
     /// A machine that does not hold the project: the edited lines are quarantined as `read_only`
-    /// (without their text) and never appended; the render then restores the file.
+    /// (without their text) and never appended; the render then restores the file, whose refused
+    /// version is kept beside it (`keep_unmerged`).
     ReadOnly,
+}
+
+/// Copies a file whose lines were refused to `<name>.unmerged.md` (or the first free
+/// `.unmerged.N.md`) beside it, because the render is about to replace it and the quarantine never
+/// holds the text. This is what a person's own memory survives in when they join a project somebody
+/// else holds. A copy with the same text is not made twice.
+fn keep_unmerged(state_dir: &Path, file: &str, text: &str) -> std::io::Result<()> {
+    let stem = file.trim_end_matches(".md");
+    for n in 0u32.. {
+        let name = match n {
+            0 => format!("{stem}.unmerged.md"),
+            n => format!("{stem}.unmerged.{n}.md"),
+        };
+        let path = state_dir.join(name);
+        match std::fs::read(&path) {
+            Ok(bytes) if bytes == text.as_bytes() => return Ok(()),
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return std::fs::write(&path, text);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Imports the drift of `memory.md` and `decisions.md` under `state_dir`, accepting hand edits.
@@ -76,7 +101,11 @@ pub async fn import_with(
                 legacy::import_text(pool, project_id, kind, &text, &machine).await?
             }
             HandEdits::ReadOnly => {
-                legacy::quarantine_text(pool, project_id, kind, &text, &machine).await?
+                let r = legacy::quarantine_text(pool, project_id, kind, &text, &machine).await?;
+                if r.quarantined > 0 {
+                    keep_unmerged(state_dir, file, &text)?;
+                }
+                r
             }
         };
         total.imported += r.imported;

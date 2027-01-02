@@ -5,9 +5,11 @@
 //! the same fingerprint would execute the same command over the same bytes, so the first's green
 //! stands for the second.
 //!
-//! The toolchain id (`rustc -vV` and `cargo -V`, first lines) is folded into the content hash since
-//! scheme `fp2`: a compiler upgrade invalidates the cache. Variables written as `NAME=val` in the command travel with the group's entry,
-//! which is hashed whole.
+//! The machine's environment (system, architecture, tool versions, see [`environment`]) is folded
+//! into the content hash, so a green never crosses to another platform or survives an upgrade. So
+//! are the npm packages that are installed, which git ignores, and the gate scripts a unit runs.
+//! Variables written as `NAME=val` in the command travel with the group's entry, which is hashed
+//! whole.
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -17,8 +19,11 @@ use sha2::{Digest, Sha256};
 
 use crate::tests_map::{self, Group};
 
+pub mod environment;
+pub mod tree;
+
 /// The fingerprint scheme; bumping it orphans every cached green, which is the point of a bump.
-pub const SCHEME: &str = "fp2";
+pub const SCHEME: &str = "fp3";
 
 /// Listing a large tree is the slow part of a fingerprint, so it gets more room than the usual
 /// git operation.
@@ -51,7 +56,7 @@ pub fn env_values(
     values
 }
 
-/// Folds the parts into `fp2:<hex>`. Every part is `\0`-terminated so two different splits of the
+/// Folds the parts into `fp3:<hex>`. Every part is `\0`-terminated so two different splits of the
 /// same bytes cannot collide, and an unset variable (`\x01unset`) differs from an empty one.
 pub fn combine(
     map_version: u32,
@@ -168,52 +173,17 @@ pub async fn content_hash(
     reads: Option<&[String]>,
     include_ignored: bool,
 ) -> Result<String, String> {
-    let toolchain = toolchain_id().await;
-    content_hash_with(worktree, reads, include_ignored, &toolchain).await
+    let environment = environment::current(worktree).await?.identity();
+    content_hash_with(worktree, reads, include_ignored, &environment).await
 }
 
-/// The compiler and cargo this process would build with, resolved once: the first line of
-/// `rustc -vV` and `cargo -V`. A part that cannot be resolved folds the literal `unknown`, so a
-/// failure is part of the hash and never an omission.
-async fn toolchain_id() -> String {
-    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    if let Some(id) = ID.get() {
-        return id.clone();
-    }
-    let resolved = tokio::task::spawn_blocking(|| {
-        let first_line = |program: &str, args: &[&str]| -> String {
-            std::process::Command::new(program)
-                .args(args)
-                .output()
-                .ok()
-                .filter(|output| output.status.success())
-                .and_then(|output| {
-                    String::from_utf8_lossy(&output.stdout)
-                        .lines()
-                        .next()
-                        .map(|line| line.trim().to_string())
-                })
-                .filter(|line| !line.is_empty())
-                .unwrap_or_else(|| "unknown".to_string())
-        };
-        format!(
-            "{}\n{}",
-            first_line("rustc", &["-vV"]),
-            first_line("cargo", &["-V"])
-        )
-    })
-    .await
-    .unwrap_or_else(|_| "unknown".to_string());
-    ID.get_or_init(|| resolved).clone()
-}
-
-/// `content_hash` with the toolchain id given, so a test never spawns a compiler. The id is folded
-/// over the files' hash: another toolchain over the same bytes is another content.
+/// `content_hash` with the environment's identity given, so one request reads the tools once. It is
+/// folded over the files' hash: another environment over the same bytes is another content.
 pub async fn content_hash_with(
     worktree: &Path,
     reads: Option<&[String]>,
     include_ignored: bool,
-    toolchain: &str,
+    environment: &str,
 ) -> Result<String, String> {
     let pathspecs: Vec<String> = reads
         .map(|reads| reads.iter().map(|read| pathspec(read)).collect())
@@ -243,24 +213,88 @@ pub async fn content_hash_with(
     files.sort();
     files.dedup();
     let root = worktree.to_path_buf();
-    let (files_hash, pins) = tokio::task::spawn_blocking(move || {
+    let (files_hash, pins, packages) = tokio::task::spawn_blocking(move || {
         let files_hash = hash_files(&root, &files)?;
-        Ok::<_, String>((files_hash, toolchain_pins(&root)))
+        let packages = hash_files(&root, &installed_packages(&files))?;
+        Ok::<_, String>((files_hash, toolchain_pins(&root), packages))
     })
     .await
     .map_err(|error| format!("hashing the files panicked: {error}"))??;
     let mut hasher = Sha256::new();
-    hasher.update(format!("toolchain\0{toolchain}\0pins\0{pins}\0files\0{files_hash}").as_bytes());
+    hasher.update(
+        format!(
+            "environment\0{environment}\0pins\0{pins}\0packages\0{packages}\0files\0{files_hash}"
+        )
+        .as_bytes(),
+    );
     Ok(hex(hasher))
 }
 
-/// Hex sha256 over the worktree's own toolchain pins, `rust-toolchain.toml` and `rust-toolchain`:
-/// the process-wide toolchain id is resolved in the daemon's cwd, so a worktree that pins another
-/// channel would otherwise share a fingerprint with one that does not. A missing file is a stable
-/// empty marker, an unreadable one another, so neither is an omission.
+/// npm's own record of what is installed, beside each lockfile the group reads. `node_modules` is
+/// ignored by git and is often a link to the main checkout's, so the lockfile alone does not say
+/// which packages a run would use.
+fn installed_packages(files: &[String]) -> Vec<String> {
+    files
+        .iter()
+        .filter_map(|path| path.strip_suffix("package-lock.json"))
+        .filter(|dir| dir.is_empty() || dir.ends_with('/'))
+        .map(|dir| format!("{dir}node_modules/.package-lock.json"))
+        .collect()
+}
+
+/// `content` with the gate scripts that `argv` runs, when it runs one of the map's
+/// `gate_entrypoints`. A branch's unit may run the project root's copy instead of its own
+/// (`gate_crates`), and a group need not list the script in `reads`, so both copies count.
+pub async fn with_gate_scripts(
+    content: String,
+    worktree: &Path,
+    project_root: Option<&Path>,
+    entrypoints: &[String],
+    argv: &[String],
+) -> Result<String, String> {
+    let runs_one = argv.iter().any(|word| {
+        let word = word.replace('\\', "/");
+        entrypoints.iter().any(|entry| {
+            word.strip_suffix(entry.as_str())
+                .is_some_and(|before| before.is_empty() || before.ends_with('/'))
+        })
+    });
+    if !runs_one {
+        return Ok(content);
+    }
+    let worktree = worktree.to_path_buf();
+    let project_root = project_root.map(Path::to_path_buf);
+    let entrypoints = entrypoints.to_vec();
+    let (own, root) = tokio::task::spawn_blocking(move || {
+        let own = hash_files(&worktree, &entrypoints)?;
+        let root = project_root
+            .map(|root| hash_files(&root, &entrypoints))
+            .transpose()?;
+        Ok::<_, String>((own, root.unwrap_or_else(|| "-".to_string())))
+    })
+    .await
+    .map_err(|error| format!("hashing the gate scripts panicked: {error}"))??;
+    let mut hasher = Sha256::new();
+    hasher.update(format!("gate-scripts\0{own}\0{root}\0content\0{content}").as_bytes());
+    Ok(hex(hasher))
+}
+
+/// The files at the root of a project that choose a tool's version.
+const PIN_FILES: [&str; 6] = [
+    "rust-toolchain.toml",
+    "rust-toolchain",
+    ".nvmrc",
+    ".node-version",
+    ".python-version",
+    ".tool-versions",
+];
+
+/// Hex sha256 over the worktree's own [`PIN_FILES`]: the tools are read in the daemon's cwd, so a
+/// worktree that pins another version would otherwise share a fingerprint with one that does not.
+/// A missing file is a stable empty marker, an unreadable one another, so neither is an omission.
 fn toolchain_pins(worktree: &Path) -> String {
     let mut hasher = Sha256::new();
-    for name in ["rust-toolchain.toml", "rust-toolchain"] {
+    for name in PIN_FILES {
         hasher.update(name.as_bytes());
         match std::fs::read(worktree.join(name)) {
             Ok(bytes) => {
@@ -472,12 +506,12 @@ mod tests {
     #[test]
     fn the_fingerprint_carries_the_scheme_prefix() {
         let combined = combine(1, "e", &[], "c");
-        let hex = combined.strip_prefix("fp2:").expect("fp2 prefix");
+        let hex = combined.strip_prefix("fp3:").expect("fp3 prefix");
         assert_eq!(hex.len(), 64);
         assert!(hex.chars().all(|c| c.is_ascii_hexdigit()));
-        assert!(group_fingerprint_from(1, &group(), "c").starts_with("fp2:"));
-        assert!(gate_fingerprint_from("make", "c").starts_with("fp2:"));
-        assert_eq!(SCHEME, "fp2");
+        assert!(group_fingerprint_from(1, &group(), "c").starts_with("fp3:"));
+        assert!(gate_fingerprint_from("make", "c").starts_with("fp3:"));
+        assert_eq!(SCHEME, "fp3");
     }
 
     /// The real `core` group out of the repository's own map: the test is about what that entry
@@ -520,40 +554,85 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_toolchain_id_moves_the_fingerprint() {
+    async fn the_environment_moves_the_group_and_the_gate_fingerprint() {
+        use environment::{Tool, fixed};
+        let dir = repo();
+        let mut seen = HashSet::new();
+        let another_host = "rustc 1.97.1 (8bab26f4f 2026-07-14)\nhost: x86_64-unknown-linux-gnu";
+        for env in [
+            fixed::sample(),
+            // The same first line, another host.
+            fixed::with("rustc", Tool::Version(another_host.into())),
+            fixed::with("node", Tool::Version("v27.0.0".into())),
+            fixed::with("node", Tool::Absent),
+        ] {
+            fixed::set(dir.path(), env);
+            let group_key = group_fingerprint(dir.path(), 1, &group()).await.unwrap();
+            assert_eq!(
+                group_key,
+                group_fingerprint(dir.path(), 1, &group()).await.unwrap()
+            );
+            let content = content_hash(dir.path(), None, false).await.unwrap();
+            assert!(seen.insert(group_key));
+            assert!(seen.insert(gate_fingerprint_from("make", &content)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_version_file_moves_the_content_hash() {
         let dir = repo();
         let reads = reads(&["core/"]);
-        let one = content_hash_with(
+        let before = content_hash(dir.path(), reads.as_deref(), false).await;
+        write(dir.path(), ".nvmrc", "27\n");
+        let after = content_hash(dir.path(), reads.as_deref(), false).await;
+        assert_ne!(before.unwrap(), after.unwrap());
+    }
+
+    #[tokio::test]
+    async fn installed_npm_packages_move_only_a_group_that_reads_the_lockfile() {
+        let dir = repo();
+        write(dir.path(), ".gitignore", "node_modules/\n");
+        write(dir.path(), "shell/package-lock.json", "{}\n");
+        let shell = reads(&["shell/"]);
+        let core = reads(&["core/"]);
+        let shell_before = content_hash(dir.path(), shell.as_deref(), false).await;
+        let core_before = content_hash(dir.path(), core.as_deref(), false).await;
+        write(
             dir.path(),
-            reads.as_deref(),
-            false,
-            "rustc 1.90.0\ncargo 1.90.0",
-        )
-        .await
-        .unwrap();
-        let same = content_hash_with(
-            dir.path(),
-            reads.as_deref(),
-            false,
-            "rustc 1.90.0\ncargo 1.90.0",
-        )
-        .await
-        .unwrap();
-        let other = content_hash_with(
-            dir.path(),
-            reads.as_deref(),
-            false,
-            "rustc 1.91.0\ncargo 1.91.0",
-        )
-        .await
-        .unwrap();
-        assert_eq!(one, same);
-        assert_ne!(one, other);
-        // A toolchain that could not be resolved is still a part of the hash, not an omission.
-        let unknown = content_hash_with(dir.path(), reads.as_deref(), false, "unknown")
-            .await
-            .unwrap();
-        assert_ne!(one, unknown);
+            "shell/node_modules/.package-lock.json",
+            "{\"packages\":{}}\n",
+        );
+        let shell_after = content_hash(dir.path(), shell.as_deref(), false).await;
+        let core_after = content_hash(dir.path(), core.as_deref(), false).await;
+        assert_ne!(shell_before.unwrap(), shell_after.unwrap());
+        assert_eq!(core_before.unwrap(), core_after.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_gate_script_moves_only_the_units_that_run_it() {
+        let worktree = repo();
+        let root = repo();
+        let entrypoints = vec!["scripts/gates.sh".to_string()];
+        let key = |argv: &[&str]| {
+            let argv: Vec<String> = argv.iter().map(|word| (*word).to_string()).collect();
+            let (worktree, root) = (worktree.path().to_path_buf(), root.path().to_path_buf());
+            let entrypoints = entrypoints.clone();
+            async move {
+                with_gate_scripts("c".into(), &worktree, Some(&root), &entrypoints, &argv)
+                    .await
+                    .unwrap()
+            }
+        };
+        let gate = ["bash", "scripts/gates.sh", "sidecars"];
+        let before = key(&gate).await;
+        assert_eq!(key(&["python", "x.py"]).await, "c");
+        assert_eq!(key(&["bash", "other-scripts/gates.sh"]).await, "c");
+        write(worktree.path(), "scripts/gates.sh", "echo 1\n");
+        let own = key(&gate).await;
+        assert_ne!(before, own, "the worktree's copy");
+        write(root.path(), "scripts/gates.sh", "echo 2\n");
+        assert_ne!(own, key(&gate).await, "the root's copy");
+        assert_eq!(key(&["python", "x.py"]).await, "c");
     }
 
     #[tokio::test]

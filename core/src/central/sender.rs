@@ -12,7 +12,7 @@ use sqlx::SqlitePool;
 
 use super::PROTOCOL_VERSION;
 pub use super::context::pull::ContextPage;
-use super::context::pull::context_step;
+use super::context::pull::{central_step, context_step};
 use super::holder::HolderView;
 use super::ingest::{Item, PushReply};
 use super::link::{self, NodeCredentials, NodeLink, OsNodeCredentials, node_headers};
@@ -463,8 +463,13 @@ pub async fn run_loop(state: AppState) {
     loop {
         tokio::time::sleep(wait).await;
         wait = POLL;
-        if !matches!(role::get(&state.pool).await, Ok(Role::Node)) {
-            continue;
+        match role::get(&state.pool).await {
+            Ok(Role::Node) => {}
+            Ok(Role::Central) => {
+                central_step(&state.pool).await;
+                continue;
+            }
+            _ => continue,
         }
         let link = match tokio::task::spawn_blocking(|| OsNodeCredentials.load()).await {
             Ok(Ok(Some(link))) => link,

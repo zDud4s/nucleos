@@ -25,6 +25,7 @@
 1 core/src/central/clone.rs
 1 core/src/central/context/file_sync.rs
 3 core/src/central/context/pull/tests.rs
+1 core/src/central/context/pull/tests/lessons.rs
 1 core/src/central/context/view.rs
 3 core/src/central/take/tests.rs
 1 core/src/chats/codex_mcp_install.rs

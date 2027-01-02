@@ -115,7 +115,7 @@ pub async fn enqueue_in(
 /// Queues the rows that already exist, once, when the node joins: the triggers only see changes made
 /// after the join. `INSERT OR IGNORE`, so a second call (or a row a trigger already queued) adds
 /// nothing. Covers the four replicated tables, `quota_history` and the context entries this machine
-/// wrote (an entry pulled from another machine is not queued). Returns how many rows it queued.
+/// wrote, and the lessons it shared (an entry pulled from another machine is not queued). Returns how many rows it queued.
 pub async fn enqueue_history(pool: &SqlitePool) -> sqlx::Result<u64> {
     // Read before the transaction opens: a one-connection pool would wait on itself.
     let machine = crate::machine_id::get_or_create(pool).await?;
@@ -171,7 +171,17 @@ pub async fn enqueue_history(pool: &SqlitePool) -> sqlx::Result<u64> {
                 strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
          FROM context_entries WHERE origin_machine_id = ?",
     )
-    .bind(machine)
+    .bind(&machine)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    queued += sqlx::query(
+        "INSERT OR IGNORE INTO outbox (kind, source_id, seq, enqueued_at)
+         SELECT 'context_lesson', share_id, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER),
+                strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         FROM shared_lessons WHERE origin_machine_id = ?",
+    )
+    .bind(&machine)
     .execute(&mut *tx)
     .await?
     .rows_affected();

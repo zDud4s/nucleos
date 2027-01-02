@@ -955,8 +955,8 @@ tests:
         let selection = select(&map, &paths(&changed), &all_fillable(&changed), true);
         assert!(!selection.full);
         let groups: Vec<&str> = selection.units.iter().map(|u| u.group.as_str()).collect();
-        // The shell group builds the docs site, which reads the module map.
-        assert_eq!(groups, ["core", "hooks", "shell"], "{:?}", selection.units);
+        // The docs group builds the docs site, which reads the module map.
+        assert_eq!(groups, ["core", "docs", "hooks"], "{:?}", selection.units);
         // The declared filter, the module map's built-in, the modules whose tests use `models`,
         // then the guards.
         let mut terms = vec!["test(/^models::/)".to_string(), MODULE_MAP_EXPR.to_string()];
