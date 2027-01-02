@@ -1,5 +1,7 @@
 //! Write and deletion guard predicates.
 
+use std::path::PathBuf;
+
 use super::*;
 
 /// PURE: the file a write tool is aiming at, whichever key that tool uses to name it.
@@ -360,6 +362,17 @@ pub(super) fn main_checkout_of(cwd: &Path) -> Option<String> {
     let index = gitdir.rfind("/.git/")?;
     let main = &gitdir[..index];
     (!main.is_empty()).then(|| normalize_path(main, None))
+}
+
+/// [`main_checkout_of`] as a path to read the disk with. `normalize_path` drops a POSIX path's
+/// leading `/`, which is right for comparing two of them but would make this one cwd-relative.
+pub(super) fn main_checkout_path_of(cwd: &Path) -> Option<PathBuf> {
+    let main = PathBuf::from(main_checkout_of(cwd)?);
+    Some(if cwd.has_root() && !main.has_root() {
+        Path::new("/").join(main)
+    } else {
+        main
+    })
 }
 
 /// Git subcommands that only read, so `-C` / `--git-dir` / `--work-tree` on them cannot move a
