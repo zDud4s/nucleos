@@ -129,7 +129,6 @@ async fn probe(program: &str, args: &[&str], toolchain: Option<&str>) -> Result<
     if let Some(toolchain) = toolchain {
         command.env("RUSTUP_TOOLCHAIN", toolchain);
     }
-    crate::process_tree::spawn_in_own_group(&mut command);
     let output = match tokio::time::timeout(PROBE_TIMEOUT, command.output()).await {
         Err(_) => return Err(format!("{program} did not print its version in time")),
         Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Tool::Absent),
