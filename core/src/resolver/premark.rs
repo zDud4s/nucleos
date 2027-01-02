@@ -7,7 +7,7 @@
 //! its gate output, where `release_unfinished` reads a failed gate's tail, so it is freed under
 //! `MAX_RESOLUTION_ATTEMPTS` exactly like a red gate; `relabel_marked` swaps a red gate's output for
 //! that list when markers were the cause. `before_gate` is the same verdict for the run's own
-//! completion gate (`execution::runs::spawn`, ticket #790 wires it there).
+//! completion gate (`execution::runs::spawn`, through `derived::before_gate`; ticket #790).
 //!
 //! `lead_with_previous_failure` puts that carried failure (a marker list or a gate tail) at the
 //! very top of the next attempt's prompt, so a retry is not a blind repeat of the last one.
@@ -90,7 +90,7 @@ pub(crate) fn marker_failure(markers: &[String]) -> String {
 }
 
 /// Whether `run_id` is a conflict resolution's run.
-async fn is_resolution(pool: &sqlx::SqlitePool, run_id: i64) -> bool {
+pub(super) async fn is_resolution(pool: &sqlx::SqlitePool, run_id: i64) -> bool {
     sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM vcs_requests WHERE resolution_run_id = ?)",
     )

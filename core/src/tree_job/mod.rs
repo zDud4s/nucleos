@@ -2,6 +2,8 @@
 
 pub mod advance_queue;
 pub mod after;
+mod area_gate;
+pub(crate) use area_gate::merges_child_into_area;
 #[cfg(test)]
 mod agnostic_tree_tests;
 mod already_landed;
@@ -44,6 +46,8 @@ mod fix_prompt;
 mod gate;
 pub(crate) use gate::{is_intermediate_branch, merge_red_proof};
 mod gate_preexisting;
+mod gate_role;
+pub(crate) use gate_role::light_worktree;
 mod kept;
 mod key_precheck;
 // Callers arrive with the driver/gate_task.rs wiring (gate-queue branch); until then only tests use it.

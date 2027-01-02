@@ -152,6 +152,13 @@ tests:
       - scripts/gate-diff.sh
       - scripts/tests/test_gate_trusted.py
       command: python scripts/tests/test_gate_trusted.py
+    gates-light:
+      paths:
+      - scripts/tests/test_gates_light.py
+      reads:
+      - scripts/gates.sh
+      - scripts/tests/test_gates_light.py
+      command: python scripts/tests/test_gates_light.py
     hook-budgets:
       paths:
       - core/hooks/tests/test_hook_budgets.py
@@ -652,3 +659,4 @@ tests:
   - THREAT_MODEL.md
   - PLATFORM_SUPPORT.md
   - REMOTE_ACCESS.md
+  - nucleos.derived.yaml

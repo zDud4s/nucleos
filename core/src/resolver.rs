@@ -10,6 +10,7 @@
 //! The other half is `git_exec::verify_resolution`, which refuses a resolution that threw work away.
 
 mod continuation;
+pub(crate) mod derived;
 mod discards;
 mod excused_land;
 mod finished;
