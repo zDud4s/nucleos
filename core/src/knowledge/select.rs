@@ -300,6 +300,7 @@ pub(super) fn item_piece(row: &Known, width: usize) -> String {
     let layer = Layer::parse(&row.layer).expect("selection only carries recognised layers");
     let provenance = match layer {
         Layer::Working => "(said by a run of this job, not approved) ",
+        _ if row.source == SOURCE_SHARED => "(confirmed on another machine of this project) ",
         _ => "",
     };
     format!(

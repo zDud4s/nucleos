@@ -362,6 +362,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reason, "read_only");
+        // What was refused is kept beside the file, once.
+        view::ensure(&pool, "app", dir.path()).await.unwrap();
+        let kept = std::fs::read_to_string(dir.path().join("memory.unmerged.md")).unwrap();
+        assert!(kept.contains("a hand edit"));
+        assert!(!dir.path().join("memory.unmerged.1.md").exists());
         // The render restored the file from the entries.
         assert!(
             !std::fs::read_to_string(&path)

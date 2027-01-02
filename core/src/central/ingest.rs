@@ -10,6 +10,7 @@ use sqlx::{SqliteConnection, SqlitePool};
 
 use super::context::entries::{self, Entry, EntryKind};
 use super::context::files::{self, CONTEXT_FILE_KIND, FileVersion};
+use super::context::lessons;
 use super::outbox::CONTEXT_ENTRY_KIND;
 use super::rules::{Rules, accepts};
 
@@ -150,6 +151,19 @@ pub async fn apply(
             // Same rule as entries: unacknowledged while malformed or the project is unknown. A
             // refused path, an oversize file or a secret is dropped and acknowledged.
             if !apply_file(&mut tx, authed_machine_id, item).await? {
+                continue;
+            }
+        } else if item.kind == lessons::LESSON_KIND {
+            // Same rule again; what may not travel is dropped and acknowledged.
+            let p = &item.payload;
+            if p["share_id"].as_str() != Some(item.source_id.as_str()) {
+                continue;
+            }
+            let slug = p["slug"].as_str().unwrap_or_default();
+            let Some(uid) = resolve_uid(&mut tx, authed_machine_id, slug, p).await? else {
+                continue;
+            };
+            if !lessons::ingest(&mut tx, &uid, authed_machine_id, p).await? {
                 continue;
             }
         } else {
@@ -727,7 +741,12 @@ mod tests {
                 decisions: "# Decisions".into(),
             };
             let views = render(&pool, "app", &header).await.unwrap();
-            assert_eq!(views.memory.matches("\n- ").count(), 5, "{}", views.memory);
+            // Both nodes wrote "one" and "two": every entry is kept, and the view
+            // says each fact once.
+            assert_eq!(views.memory.matches("\n- ").count(), 3, "{}", views.memory);
+            for fact in ["one", "two"] {
+                assert_eq!(views.memory.matches(fact).count(), 1, "{}", views.memory);
+            }
             assert!(views.memory.contains("central fact"));
             assert_eq!(count(&pool, "context_entries").await, 5);
             let unset: i64 = sqlx::query_scalar(

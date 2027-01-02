@@ -26,6 +26,7 @@ use sqlx::SqlitePool;
 use super::drift;
 use super::entries::{self, Entry, EntryKind};
 use super::legacy::{self, ImportReport};
+use super::quality::distinct;
 
 pub const MEMORY_FILE: &str = "memory.md";
 pub const DECISIONS_FILE: &str = "decisions.md";
@@ -146,22 +147,22 @@ fn compose(header: &str, items: &[String], separator: &str) -> String {
     }
 }
 
-/// Renders the live entries under `header`, oldest first by `(created_at, entry_id)`.
+/// Renders the live entries under `header`, oldest first by `(created_at, entry_id)`. A fact two
+/// machines wrote is one line.
 pub async fn render(
     pool: &SqlitePool,
     project_id: &str,
     header: &ViewHeader,
 ) -> sqlx::Result<RenderedViews> {
-    let memory: Vec<String> = entries::live(pool, project_id, EntryKind::Memory)
-        .await?
+    let memory: Vec<String> = distinct(entries::live(pool, project_id, EntryKind::Memory).await?)
         .iter()
         .map(memory_line)
         .collect();
-    let decisions: Vec<String> = entries::live(pool, project_id, EntryKind::Decision)
-        .await?
-        .into_iter()
-        .map(|e| e.body.trim_end().to_owned())
-        .collect();
+    let decisions: Vec<String> =
+        distinct(entries::live(pool, project_id, EntryKind::Decision).await?)
+            .into_iter()
+            .map(|e| e.body.trim_end().to_owned())
+            .collect();
     let archived: Vec<String> = entries::superseded(pool, project_id, EntryKind::Memory)
         .await?
         .iter()

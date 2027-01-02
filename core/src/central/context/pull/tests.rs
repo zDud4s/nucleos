@@ -12,6 +12,8 @@ use crate::central::rules::Rules;
 use crate::central::sender::{self, Backoff};
 use crate::central::{LINK_KEY, PROTOCOL_VERSION, outbox, payload};
 
+mod lessons;
+
 const REMOTE: &str = "https://h/x/app";
 const STAMP: &str = "2026-11-22T10:00:00.000Z";
 
