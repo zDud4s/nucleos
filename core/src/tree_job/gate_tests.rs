@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use super::driver::{GateVerdict, NotMeasured};
 use super::gate::{
-    GateIo, Stored, failed_tests_of, gate_at_head, gate_compiled_then_tested,
-    gate_rechecked_then_tested, inherit_since,
+    GateIo, Stored, check_repeats_tests, failed_tests_of, gate_at_head, gate_compiled_then_tested,
+    gate_rechecked_then_tested, gate_tested, inherit_since,
 };
 use crate::verify::plan::{Progress, Ticket, UnitReport};
 
@@ -109,6 +109,44 @@ async fn a_head_that_does_not_compile_is_red_before_any_test_is_submitted() {
         test.submits(),
         0,
         "no test is spent on a head that does not build"
+    );
+}
+
+#[tokio::test]
+async fn only_a_worktree_without_a_map_skips_its_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let worktree = dir.path().to_str().unwrap();
+    assert!(check_repeats_tests(worktree).await);
+    let map = dir.path().join(crate::tests_map::MAP_FILE);
+    std::fs::write(&map, "not a map").unwrap();
+    assert!(
+        !check_repeats_tests(worktree).await,
+        "an unusable map keeps the check, which reports it"
+    );
+    std::fs::write(
+        &map,
+        "version: 1\ntests:\n  groups:\n    a:\n      paths: [a/]\n      command: make a\n",
+    )
+    .unwrap();
+    assert!(!check_repeats_tests(worktree).await);
+}
+
+#[tokio::test]
+async fn a_gate_without_its_check_submits_the_tests_once_per_head() {
+    let test = Fake::default();
+    assert!(gate_tested(&test, "h1", WAIT).await.is_err());
+    assert!(gate_tested(&test, "h1", WAIT).await.is_err());
+    assert_eq!(test.submits(), 1, "a running ticket is read, not repeated");
+    test.set(ticket(100, true, Some("passed")));
+    let verdict = gate_tested(&test, "h1", WAIT).await;
+    assert!(matches!(verdict, Ok(GateVerdict::Green)), "{verdict:?}");
+    assert_eq!(test.submits(), 1);
+    assert!(gate_tested(&test, "h2", WAIT).await.is_err());
+    test.set(ticket(101, true, Some("failed")));
+    let verdict = gate_tested(&test, "h2", WAIT).await;
+    assert!(
+        matches!(verdict, Ok(GateVerdict::Red { .. })),
+        "{verdict:?}"
     );
 }
 
