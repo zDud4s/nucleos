@@ -149,6 +149,18 @@ func TestRunnerLateRenew409DoesNotKillTheExecution(t *testing.T) {
 	}
 }
 
+// waitPolls waits (real time, bounded) until the core is serving n outbox polls.
+func (g *loopRig) waitPolls(n int) {
+	g.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for g.core.OutboxPolls() != n {
+		if time.Now().After(deadline) {
+			g.t.Fatalf("outbox polls = %d, want %d", g.core.OutboxPolls(), n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestRunnerLateCrashBetweenSendAndAckReexecutesAfterHello(t *testing.T) {
 	// Process one executes (the message reaches the platform) and dies before it can
 	// ack: cancelling its context makes the blocked Execute return without an ack,
@@ -158,6 +170,10 @@ func TestRunnerLateCrashBetweenSendAndAckReexecutesAfterHello(t *testing.T) {
 	id := g.core.Enqueue(loopSend("c1", "sent but never acked"))
 	stop1 := g.start()
 	g.waitEntered(entered)
+	// The poll after the delivery is parked in the core before the crash. One still on its
+	// way would not show in OutboxPolls below, and would lease the entry after the hello.
+	g.waitCalls(fakecore.RouteOutbox, 2)
+	g.waitPolls(1)
 	stop1()
 	if st, _, _ := g.core.Delivery(id); st != fakecore.StateLeased {
 		t.Fatalf("state = %q after the crash, want %q (no ack was sent)", st, fakecore.StateLeased)
@@ -168,13 +184,7 @@ func TestRunnerLateCrashBetweenSendAndAckReexecutesAfterHello(t *testing.T) {
 	// Process one's long-poll can still be parked in the core: the cancellation
 	// reaches the handler after Run returns. A hello before it leaves would wake
 	// it, and it would lease the entry the hello just released.
-	deadline := time.Now().Add(10 * time.Second)
-	for g.core.OutboxPolls() != 0 {
-		if time.Now().After(deadline) {
-			t.Fatalf("outbox polls = %d after the crash, want 0", g.core.OutboxPolls())
-		}
-		time.Sleep(time.Millisecond)
-	}
+	g.waitPolls(0)
 
 	// Process two: an empty Inflight, its own adapter, and a hello that tells the
 	// core the previous process's leases are gone (the Runner does not own the hello yet).
