@@ -76,9 +76,9 @@ func (l *Lease) Lost() <-chan struct{} {
 }
 
 // Resume restarts renewal after Lost (for an action redelivered while still in flight).
-// While renewal is active it starts nothing, but a renewal already on its way whose
-// refusal arrives later no longer ends it: the redelivery leased the action afresh. It
-// does nothing after Stop or cancellation of the context.
+// While renewal is active it starts nothing, but it makes the renewal outlive a refusal
+// still on its way: the redelivery leased the action afresh. It does nothing after Stop
+// or cancellation of the context.
 func (l *Lease) Resume() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
