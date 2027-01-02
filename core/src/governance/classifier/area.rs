@@ -303,16 +303,8 @@ pub fn conversation_area(root: &Path) -> Area {
 /// Every checkout of the repository `root` belongs to, from the disk: the main one (whose `.git` is
 /// a directory) and each `.git/worktrees/<name>/gitdir`, which names that worktree's `.git` file.
 fn checkouts_of(root: &Path) -> Vec<PathBuf> {
-    let Some(main) = main_checkout_of(root) else {
+    let Some(main) = main_checkout_path_of(root) else {
         return Vec::new();
-    };
-    // `normalize_path` drops a POSIX path's leading `/`, which would make this cwd-relative: put
-    // it back before reading the disk.
-    let main = PathBuf::from(main);
-    let main = if root.has_root() && !main.has_root() {
-        Path::new("/").join(main)
-    } else {
-        main
     };
     let mut checkouts = vec![main.clone()];
     let Ok(entries) = std::fs::read_dir(main.join(".git").join("worktrees")) else {

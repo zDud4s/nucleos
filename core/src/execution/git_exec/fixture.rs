@@ -124,6 +124,9 @@ fn build_plain(dest: &Path, spec: &RepoSpec) {
     std::fs::write(dest.join("seed.txt"), "seed\n").expect("write seed file");
     run(dest, &["add", "-A"]);
     let mut commit = identity;
+    // `git commit` leaves a detached maintenance process behind, whose lock file comes and goes
+    // under `.git/objects` while the template is being listed and copied.
+    commit.extend(["-c", "maintenance.auto=false", "-c", "gc.auto=0"]);
     commit.extend(["commit", "-q", "-m", "seed"]);
     run(dest, &commit);
 }

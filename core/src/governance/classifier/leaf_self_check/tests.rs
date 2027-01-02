@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use super::{leaf_self_check_form, leaf_self_check_scripts_intact, run_until};
-use crate::execution::git_exec::testkit::{init_contained_repo, space_free_tempdir};
+use crate::execution::git_exec::testkit::init_contained_repo;
 
 const FMT: &str = "python scripts/heavy.py -- cargo fmt -p core";
 
@@ -176,7 +176,9 @@ fn the_leaf_cargo_clippy_needs_the_flag() {
 
 #[test]
 fn a_path_outside_any_repository_is_still_refused() {
-    let dir = space_free_tempdir("leaf-trust-none-");
+    // The system's own: off Windows `space_free_tempdir` is inside the checkout under test.
+    let dir = tempfile::tempdir().unwrap();
+    assert!(dir.path().ancestors().all(|a| !a.join(".git").exists()));
     assert!(!leaf_self_check_scripts_intact(
         &dir.path().join("nowhere"),
         FMT

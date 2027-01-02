@@ -50,6 +50,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("my-claude.exe");
         std::fs::write(&bin, b"").unwrap();
+        // Off Windows a file without the execute bit is not a program.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let found = resolve_with("claude", Some(bin.clone().into_os_string())).unwrap();
         assert_eq!(found, bin);
     }

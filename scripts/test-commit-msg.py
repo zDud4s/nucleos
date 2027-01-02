@@ -68,12 +68,12 @@ REFUSED = [
     "fix(core): open (paren here",
     "fix(core): stop the",
     "fix(core): parser",
-    # empty or placeholder subjects, and secrets
+    # empty or placeholder subjects, and secrets (under a good subject, so only the secret refuses)
     "",
     "fix(core): ...",
     "fix(core): xxxx",
-    "fix(core): parser\n\ntoken ghp_" + "a" * 36,
-    "fix(core): parser\n\n-----BEGIN RSA PRIVATE KEY-----",
+    "fix(core): parser edge case\n\ntoken ghp_" + "a" * 36,
+    "fix(core): parser edge case\n\n-----BEGIN RSA PRIVATE KEY-----",
 ]
 # Refused only when the matching pref is set. Each passes the structural rules, so the pref is
 # the only thing that can refuse it.
@@ -143,6 +143,8 @@ with tempfile.TemporaryDirectory() as tmp:
     ENV.update({k: v for k, v in os.environ.items() if not k.startswith(("NUCLEOS_COMMIT", "GIT_CONFIG"))})
     ENV.update(HOME=str(home), USERPROFILE=str(home), XDG_CONFIG_HOME=str(xdg), APPDATA=str(appdata),
                GIT_CONFIG_GLOBAL=str(Path(tmp) / "gitconfig"), GIT_CONFIG_NOSYSTEM="1")
+    if sys.platform != "win32":
+        ENV.pop("APPDATA")  # a Windows variable: the hook prefers it, and it is not set elsewhere
     prefs_dir = (appdata if sys.platform == "win32" else xdg) / "nucleos"
     hook = Path(tmp) / "commit-msg"
     hook.write_text(hook_text(), encoding="utf-8", newline="\n")
