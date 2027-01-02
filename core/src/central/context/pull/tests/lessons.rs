@@ -324,3 +324,31 @@ async fn a_node_from_an_older_build_reads_the_log_again_once() {
     lessons::rewind_once(&b).await.unwrap();
     assert_eq!(cursor(&b, &uid).await, Some(7));
 }
+
+#[tokio::test]
+async fn forgetting_the_project_on_one_machine_takes_nothing_from_the_others() {
+    let (central, uid) = central_with(&["node-a", "node-b"]).await;
+    let a = node("node-a", &central, None).await;
+    let b = node("node-b", &central, None).await;
+    learn(&a, "Leases expire", "x", false).await;
+    sync(&a, &central, "node-a", &uid).await;
+    sync(&b, &central, "node-b", &uid).await;
+
+    sqlx::query(
+        "INSERT OR IGNORE INTO autopilot_state (project_id, mode) VALUES ('app', 'shadow')",
+    )
+    .execute(&a)
+    .await
+    .unwrap();
+    let removed = crate::project_exit::remove(&a, "app", true).await.unwrap();
+    assert!(
+        matches!(removed, crate::project_exit::Removed::Done { .. }),
+        "{removed:?}"
+    );
+    assert_eq!(count(&a, "SELECT COUNT(*) FROM shared_lessons").await, 0);
+    assert!(brain(&a).await.is_empty());
+
+    assert_eq!(lessons::publish(&a).await.unwrap(), 0, "nothing withdrawn");
+    sync(&b, &central, "node-b", &uid).await;
+    assert_eq!(brain(&b).await, [is("Leases expire", "active", "shared")]);
+}

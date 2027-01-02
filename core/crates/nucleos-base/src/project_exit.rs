@@ -103,6 +103,9 @@ const PROJECT_SCOPED: &[&str] = &[
     // Readiness summary derived from the two rollups around it (migration 0405).
     "shadow_readiness_summary",
     "shadow_reviewed_actions",
+    // What this machine shared from the project, or received for it. Kept after the lessons are gone,
+    // it would withdraw them from every other machine.
+    "shared_lessons",
     // The house's rows (`project_id` NULL raw, '' daily) never match a project id, so they stay.
     "slot_samples",
     "slot_samples_daily",

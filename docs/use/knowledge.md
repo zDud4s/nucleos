@@ -117,6 +117,6 @@ When the machines of a team are joined to a central, what one person confirms se
 - **How it arrives.** It is in force on the other machines at once, filed in the project's folder, and the agents see that it was confirmed on another machine.
 - **Taking it back.** Reverting a lesson on the machine that shared it withdraws it everywhere, unless another machine shares the same one. Reverting a received copy only removes it on that machine, for good.
 
-The project's memory and decisions travel too. A fact already recorded is not written twice, a fact has at most 400 characters and no path of a home folder, and its topic must be in the project's vocabulary when `memory.md` declares one. If you edited `memory.md` or `decisions.md` by hand on a machine that does not hold the project, your version is kept beside it as `memory.unmerged.md` or `decisions.unmerged.md`.
+The project's memory and decisions travel too. A fact already recorded is not written twice, a fact has at most 400 characters and no path of a home folder, and its topic must be in the project's vocabulary when its memory file declares one. If you edited the memory or decisions file by hand on a machine that does not hold the project, your version is kept beside it, with `.unmerged` in its name.
 
 For how agents act on approved lessons, see [Projects](projects.md) and [Teams](teams.md). Settings reference lives in [Configuration](configuration.md). The chats the distiller reads are described in [Communication](communication.md).
