@@ -209,7 +209,7 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     RouteEntry {
         method: "GET",
         path: "/central/state",
-        purpose: "`GET /central/state`: this daemon's role, protocol version and machine id.",
+        purpose: "`GET /central/state`: this daemon's role, protocol version, machine id and, on a node, its link.",
         body: Body::None,
         handler: "get_state",
     },

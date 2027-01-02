@@ -4,7 +4,7 @@
 use super::*;
 
 use crate::central::link::{self, JoinError, NodeCredentials, StoreCredentials};
-use crate::central::{LINK_KEY, RULES_COPY_KEY};
+use crate::central::{LINK_KEY, RULES_COPY_KEY, SESSION_REFUSED_KEY};
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new().route(
@@ -87,8 +87,9 @@ async fn delete_join(
         tracing::warn!("could not forget the node link: {error}");
         return refusal(StatusCode::INTERNAL_SERVER_ERROR, "credentials_failed").into_response();
     }
-    let cleared = sqlx::query("DELETE FROM schema_meta WHERE key IN (?, ?)")
+    let cleared = sqlx::query("DELETE FROM schema_meta WHERE key IN (?, ?, ?)")
         .bind(LINK_KEY)
+        .bind(SESSION_REFUSED_KEY)
         .bind(RULES_COPY_KEY)
         .execute(&state.pool)
         .await;

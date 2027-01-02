@@ -10,7 +10,7 @@ use sqlx::SqlitePool;
 
 use super::role::{self, Role};
 use super::rules::{self, Rules};
-use super::{LINK_KEY, PROTOCOL_VERSION, meta_set};
+use super::{LINK_KEY, PROTOCOL_VERSION, SESSION_REFUSED_KEY, meta_get, meta_set};
 
 /// The credential-store key holding the serialized [`NodeLink`].
 pub const CREDENTIAL_KEY: &str = "central-node-link";
@@ -108,6 +108,32 @@ impl NodeCredentials for InMemoryNodeCredentials {
         *self.link.lock().unwrap() = None;
         Ok(())
     }
+}
+
+/// The central this machine is linked to.
+pub async fn origin(pool: &SqlitePool) -> sqlx::Result<Option<String>> {
+    meta_get(pool, LINK_KEY).await
+}
+
+/// Records whether the central still accepts this node's session. Writes only on a change, because
+/// the sender says it on every exchange.
+pub async fn note_session_refused(pool: &SqlitePool, refused: bool) -> sqlx::Result<()> {
+    if session_refused(pool).await? == refused {
+        return Ok(());
+    }
+    if refused {
+        return meta_set(pool, SESSION_REFUSED_KEY, "1").await;
+    }
+    sqlx::query("DELETE FROM schema_meta WHERE key = ?")
+        .bind(SESSION_REFUSED_KEY)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Whether the central last answered this node's session with 401.
+pub async fn session_refused(pool: &SqlitePool) -> sqlx::Result<bool> {
+    Ok(meta_get(pool, SESSION_REFUSED_KEY).await?.is_some())
 }
 
 /// What a successful join leaves behind.
@@ -272,6 +298,7 @@ pub async fn join(
             rules::store_copy(pool, &received).await?;
             meta_set(pool, LINK_KEY, &origin).await?;
             role::set(pool, Role::Node).await?;
+            note_session_refused(pool, false).await?;
             // A new or restored central knows none of this node's projects: announce them again.
             super::registry::reset_descriptors(pool).await?;
             // Its context sequence may restart lower: pull every project from the start.

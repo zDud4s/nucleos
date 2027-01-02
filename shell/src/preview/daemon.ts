@@ -4376,10 +4376,14 @@ export function answer(path: string, init?: RequestInit): unknown {
       port_taken: false,
     };
   }
+  if (path === "/central/state") {
+    return { role: "central", protocol_version: 1, machine_id: "preview", link: null };
+  }
   if (path === "/remote/devices" && init?.method === undefined) {
     return [
-      { id: 1, name: "Paulo's phone", access_level: "run-creating", created_at: ago(12 * DAY), last_seen_at: ago(2 * HOUR), revoked_at: null, owner: false },
-      { id: 2, name: "Laptop (owner)", access_level: "admin", created_at: ago(30 * DAY), last_seen_at: ago(10 * 60_000), revoked_at: null, owner: true },
+      { id: 1, name: "Paulo's phone", access_level: "run-creating", created_at: ago(12 * DAY), last_seen_at: ago(2 * HOUR), revoked_at: null, owner: false, kind: "browser" },
+      { id: 2, name: "Laptop (owner)", access_level: "admin", created_at: ago(30 * DAY), last_seen_at: ago(10 * 60_000), revoked_at: null, owner: true, kind: "browser" },
+      { id: 3, name: "Workshop PC", access_level: "read-only", created_at: ago(20 * DAY), last_seen_at: ago(60_000), revoked_at: null, owner: false, kind: "node" },
     ];
   }
   if (path === "/concurrency/capacity") return CAPACITY;

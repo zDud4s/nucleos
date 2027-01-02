@@ -83,9 +83,29 @@ struct StateView {
     role: &'static str,
     protocol_version: u32,
     machine_id: String,
+    /// On a node: the central it is linked to.
+    link: Option<LinkView>,
 }
 
-/// `GET /central/state`: this daemon's role, protocol version and machine id.
+#[derive(Serialize)]
+struct LinkView {
+    origin: String,
+    /// The central stopped accepting this machine: it was removed there, or its session ended.
+    refused: bool,
+}
+
+async fn link_view(pool: &sqlx::SqlitePool, role: Role) -> sqlx::Result<Option<LinkView>> {
+    if role != Role::Node {
+        return Ok(None);
+    }
+    let Some(origin) = crate::central::link::origin(pool).await? else {
+        return Ok(None);
+    };
+    let refused = crate::central::link::session_refused(pool).await?;
+    Ok(Some(LinkView { origin, refused }))
+}
+
+/// `GET /central/state`: this daemon's role, protocol version, machine id and, on a node, its link.
 async fn get_state(
     State(state): State<AppState>,
     Extension(scope): Extension<Scope>,
@@ -97,11 +117,16 @@ async fn get_state(
         Ok(role) => role,
         Err(error) => return storage_failure(error).into_response(),
     };
+    let link = match link_view(&state.pool, role).await {
+        Ok(link) => link,
+        Err(error) => return storage_failure(error).into_response(),
+    };
     match crate::machine_id::get_or_create(&state.pool).await {
         Ok(machine_id) => Json(StateView {
             role: role.as_str(),
             protocol_version: crate::central::PROTOCOL_VERSION,
             machine_id,
+            link,
         })
         .into_response(),
         Err(error) => storage_failure(error).into_response(),
@@ -728,6 +753,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let (_, text) = send(&app, "GET", "/central/state", CONTROL, None, None).await;
         assert_eq!(json(&text)["role"], "node");
+        assert!(json(&text)["link"].is_null(), "a role without a link");
         let (status, _) = send(
             &app,
             "PUT",
@@ -738,6 +764,34 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_node_reads_which_central_it_is_linked_to_and_whether_it_was_refused() {
+        let state = test_state().await;
+        let pool = state.pool.clone();
+        let app = router(state);
+        role::set(&pool, Role::Node).await.unwrap();
+        let origin = "https://central.example";
+        crate::central::meta_set(&pool, crate::central::LINK_KEY, origin)
+            .await
+            .unwrap();
+        for refused in [false, true] {
+            crate::central::link::note_session_refused(&pool, refused)
+                .await
+                .unwrap();
+            let (_, text) = send(&app, "GET", "/central/state", CONTROL, None, None).await;
+            assert_eq!(
+                json(&text)["link"],
+                serde_json::json!({ "origin": origin, "refused": refused })
+            );
+        }
+        let (status, _) = send(&app, "DELETE", "/central/join", CONTROL, None, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(
+            !crate::central::link::session_refused(&pool).await.unwrap(),
+            "leaving forgets the refusal"
+        );
     }
 
     #[tokio::test]

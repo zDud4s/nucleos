@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch } from "./client";
+import type { PollCadence } from "./poll";
 import type { ApiTokenLevel } from "./system";
 
 /** Owner side of remote access: pairing codes and paired devices (`core/src/http/remote.rs`). */
@@ -17,13 +18,17 @@ export interface RemoteDevice {
   revoked_at: string | null;
   /** An owner device: Admin level plus what only the host reached until now. */
   owner: boolean;
+  /** `node` is a machine linked to this central, `browser` a paired browser. */
+  kind: "browser" | "node";
 }
 
-/** `POST /remote/pairing-codes` body. `owner` needs `access_level: "admin"`. */
+/** `POST /remote/pairing-codes` body. `owner` needs `access_level: "admin"`, a `node` `"read-only"`. */
 export interface NewPairingCode {
   device_name: string;
   access_level: ApiTokenLevel;
   owner?: boolean;
+  /** `browser` when omitted. */
+  kind?: RemoteDevice["kind"];
 }
 
 /** `201` answer. `code` exists only here: the daemon never says it again. */
@@ -35,11 +40,12 @@ export interface PairingCode {
   owner: boolean;
 }
 
-/** The paired devices. No poll: the list changes only through this panel or a pairing. */
-export function useRemoteDevices() {
+/** The paired devices. No poll unless a `cadence` is given: the list changes only through this panel or a pairing. */
+export function useRemoteDevices(cadence: PollCadence | false = false) {
   return useQuery({
     queryKey: DEVICES_KEY,
     queryFn: () => apiFetch<RemoteDevice[]>("/remote/devices"),
+    refetchInterval: cadence,
   });
 }
 

@@ -184,6 +184,8 @@ export const keys = {
   },
 
   central: {
+    /** `GET /central/state`: this machine's role and, on a linked one, its central. */
+    state: ["central", "state"] as const,
     projects: ["central", "projects"] as const,
     machines: ["central", "machines"] as const,
     cloneDefault: ["central", "clone-default"] as const,

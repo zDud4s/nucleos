@@ -17,7 +17,7 @@ field is unset.
 
 ## The System screen
 
-System has eight tabs.
+System has nine tabs.
 
 | Tab | What it holds |
 |---|---|
@@ -25,10 +25,24 @@ System has eight tabs.
 | Limits | Spend and project brakes, budgets, per-run costs and the quota brake |
 | Backups | Space used by the database, backups, files and logs; compaction; staging a restore |
 | Access | API tokens, minted with a name and a level, and remote devices |
+| Linked machines | Which central this machine is linked to, or the machines linked to it |
 | Channels | Telegram, Email, Voice and Calendar, with pairing, identities and the primary channel |
 | Notifications | Which kinds of feed event are silenced, and desktop notifications |
 | Accounts | Engine accounts and the default account |
 | Machine | Brain, Engines, Daemon, Appearance, Quota notch and the machine documents |
+
+## Linked machines tab
+
+Several machines can work on the same projects through one of them, the central.
+
+1. On the machine that stays on, press **Set as central** and turn remote access on if it is off.
+2. Type a name for the other machine and press **Create code**. The code works once, for five minutes.
+3. On the other machine, open this tab, enter the central's address and the code, and press **Join**.
+
+**Remove** on the central ends that machine's access, and **Stop being the central** ends it for all of
+them. **Leave** on a linked machine forgets the central and keeps what was already copied; the central goes
+on listing the machine until it is removed there. A machine the central no longer accepts says so here and
+can join again with a new code.
 
 ## Machine tab
 

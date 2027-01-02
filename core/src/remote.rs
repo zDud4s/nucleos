@@ -433,6 +433,8 @@ pub struct DeviceInfo {
     pub last_seen_at: Option<String>,
     pub revoked_at: Option<String>,
     pub owner: bool,
+    /// [`KIND_BROWSER`] or [`KIND_NODE`]: a linked machine is listed apart from the browsers.
+    pub kind: String,
 }
 
 /// Every device ever paired, newest first.
@@ -446,9 +448,10 @@ pub async fn list_devices(pool: &SqlitePool) -> Result<Vec<DeviceInfo>, sqlx::Er
         Option<String>,
         Option<String>,
         i64,
+        String,
     );
     let rows: Vec<ListRow> = sqlx::query_as(
-        "SELECT id, name, access_level, created_at, last_seen_at, revoked_at, owner \
+        "SELECT id, name, access_level, created_at, last_seen_at, revoked_at, owner, kind \
          FROM remote_devices ORDER BY id DESC",
     )
     .fetch_all(pool)
@@ -456,14 +459,17 @@ pub async fn list_devices(pool: &SqlitePool) -> Result<Vec<DeviceInfo>, sqlx::Er
     Ok(rows
         .into_iter()
         .map(
-            |(id, name, access_level, created_at, last_seen_at, revoked_at, owner)| DeviceInfo {
-                owner: owner != 0 && access_level == ApiTokenLevel::Admin.as_str(),
-                id,
-                name,
-                access_level,
-                created_at,
-                last_seen_at,
-                revoked_at,
+            |(id, name, access_level, created_at, last_seen_at, revoked_at, owner, kind)| {
+                DeviceInfo {
+                    owner: owner != 0 && access_level == ApiTokenLevel::Admin.as_str(),
+                    id,
+                    name,
+                    access_level,
+                    created_at,
+                    last_seen_at,
+                    revoked_at,
+                    kind,
+                }
             },
         )
         .collect())
