@@ -35,6 +35,9 @@ pub const RULES_COPY_KEY: &str = "central.rules_copy";
 pub const VERDICT_KEY: &str = "central.verdict";
 /// `schema_meta` key holding the node's link to its central.
 pub const LINK_KEY: &str = "central.link";
+/// `schema_meta` key present while the central answers this node's session with 401: the node was
+/// removed there, or its session ended. Only a new pairing code brings it back.
+pub const SESSION_REFUSED_KEY: &str = "central.session_refused";
 
 /// Reads one `schema_meta` value.
 pub(crate) async fn meta_get(pool: &sqlx::SqlitePool, key: &str) -> sqlx::Result<Option<String>> {

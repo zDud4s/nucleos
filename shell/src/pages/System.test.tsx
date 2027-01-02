@@ -2029,7 +2029,7 @@ describe("System - the channels tab", () => {
     expect(await screen.findByRole("heading", { level: 2, name: "Telegram" })).toBeDefined();
   });
 
-  it("reads the tabs in order, Channels between Access and Notifications", async () => {
+  it("reads the tabs in order, Linked machines and Channels between Access and Notifications", async () => {
     serveChannelsTab();
     await renderSystemAt("/system/channels");
     const nav = await screen.findByRole("navigation", { name: "System views" });
@@ -2038,6 +2038,7 @@ describe("System - the channels tab", () => {
       "Limits",
       "Backups",
       "Access",
+      "Linked machines",
       "Channels",
       "Notifications",
       "Accounts",

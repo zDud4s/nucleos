@@ -15,7 +15,7 @@ pub use super::context::pull::ContextPage;
 use super::context::pull::context_step;
 use super::holder::HolderView;
 use super::ingest::{Item, PushReply};
-use super::link::{NodeCredentials, NodeLink, OsNodeCredentials, node_headers};
+use super::link::{self, NodeCredentials, NodeLink, OsNodeCredentials, node_headers};
 use super::outbox::{self, Pending};
 use super::payload;
 use super::registry::{self, RegistryView};
@@ -36,6 +36,8 @@ const POLL: Duration = Duration::from_secs(15);
 /// How often the loop re-reads the central's rules.
 const RULES_REFRESH: Duration = Duration::from_secs(10 * 60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// What the gateway answers to a session that was revoked or has ended.
+const SESSION_INVALID: u16 = 401;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Exponential delay between attempts while the central cannot be reached, plus the sender's tick
@@ -387,6 +389,7 @@ async fn tick_limited(
             // attempt, which lengthens the row's own retry interval.
             outbox::fail(pool, &unacked, "not acknowledged by the central").await?;
             rules::store_verdict(pool, Verdict::Ok).await?;
+            link::note_session_refused(pool, false).await?;
             backoff.reset();
             backoff.cap = backoff
                 .cap
@@ -408,6 +411,11 @@ async fn tick_limited(
             // The whole batch is untouched: the fault is not any one row's, so no attempt is counted.
             Ok(TickOutcome::Waiting(backoff.next_delay(jitter())))
         }
+        Err(PushError::Refused(SESSION_INVALID)) => {
+            // The central stopped accepting this machine. No row is at fault, so none is counted.
+            link::note_session_refused(pool, true).await?;
+            Ok(TickOutcome::Waiting(backoff.next_delay(jitter())))
+        }
         Err(PushError::Refused(status)) => {
             // One bad row (too large, malformed) makes the central refuse the whole batch. Retry with
             // smaller batches until it is alone, then count the attempt on that row so its own
@@ -419,6 +427,19 @@ async fn tick_limited(
             }
             Ok(TickOutcome::Waiting(backoff.next_delay(jitter())))
         }
+    }
+}
+
+/// Re-reads the central's rules into this node's copy, and notes whether it still accepts this
+/// node's session: an idle node has nothing to push and learns of its removal here.
+async fn refresh_rules(pool: &SqlitePool, central: &dyn Central) -> sqlx::Result<()> {
+    match central.rules().await {
+        Ok(fresh) => {
+            link::note_session_refused(pool, false).await?;
+            rules::store_copy(pool, &fresh).await
+        }
+        Err(PushError::Refused(SESSION_INVALID)) => link::note_session_refused(pool, true).await,
+        Err(_) => Ok(()),
     }
 }
 
@@ -457,9 +478,7 @@ pub async fn run_loop(state: AppState) {
             }
         };
         if last_rules.is_none_or(|at| at.elapsed() >= RULES_REFRESH) {
-            if let Ok(fresh) = central.rules().await
-                && let Err(error) = rules::store_copy(&state.pool, &fresh).await
-            {
+            if let Err(error) = refresh_rules(&state.pool, &central).await {
                 tracing::warn!(%error, "the central's rules could not be stored");
             }
             // The registry copy follows the same schedule, so an idle node (nothing to push) still
@@ -829,6 +848,31 @@ mod tests {
         tick(&pool, &fake, &mut backoff).await.unwrap();
         assert!(outbox_rows(&pool).await.is_empty());
         assert_eq!(fake.push_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_removed_node_says_so_blames_no_row_and_recovers_when_accepted_again() {
+        let pool = joined_pool().await;
+        let id = insert_run(&pool).await;
+        let fake = Fake::new();
+        let refusal = || Err(PushError::Refused(SESSION_INVALID));
+        fake.script.lock().unwrap().push_back(refusal());
+        let mut backoff = Backoff::default();
+        let outcome = tick(&pool, &fake, &mut backoff).await.unwrap();
+        assert!(matches!(outcome, TickOutcome::Waiting(_)));
+        assert!(link::session_refused(&pool).await.unwrap());
+        assert_eq!(outbox_attempts(&pool).await, vec![(id.to_string(), 0)]);
+
+        // Any other refusal says nothing about the session.
+        fake.script
+            .lock()
+            .unwrap()
+            .push_back(Err(PushError::Refused(500)));
+        tick(&pool, &fake, &mut backoff).await.unwrap();
+        assert!(link::session_refused(&pool).await.unwrap());
+
+        refresh_rules(&pool, &fake).await.unwrap();
+        assert!(!link::session_refused(&pool).await.unwrap());
     }
 
     #[tokio::test]

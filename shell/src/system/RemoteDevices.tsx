@@ -59,7 +59,9 @@ const LEVEL_HINT: Record<Choice, string> = {
  * the daemon shows it once. `CopyOnce` renders it.
  */
 export function RemoteDevices() {
-  const devices = useRemoteDevices();
+  const all = useRemoteDevices();
+  // A linked machine is paired too, and has a section of its own (`LinkedMachines`).
+  const devices = { isError: all.isError, data: all.data?.filter((device) => device.kind !== "node") };
   const createCode = useCreatePairingCode();
   const [name, setName] = useState("");
   const [level, setLevel] = useState<Choice>("read-only");
@@ -193,7 +195,7 @@ const TAILSCALE_ADMIN_DNS = "https://login.tailscale.com/admin/dns";
  * Turns remote access on without a terminal: Tailscale when it is there and ready, or an HTTPS
  * address the owner already has. It says only what it can see, so it never claims a platform.
  */
-function SetupWizard({ setup }: { setup: RemoteSetup }) {
+export function SetupWizard({ setup }: { setup: RemoteSetup }) {
   const enable = useEnableRemote();
   const disable = useDisableRemote();
   const [own, setOwn] = useState("");

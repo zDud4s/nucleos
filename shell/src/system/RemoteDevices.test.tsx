@@ -71,6 +71,7 @@ describe("RemoteDevices", () => {
             last_seen_at: null,
             revoked_at: null,
             owner: false,
+            kind: "browser",
           },
         ];
         return {

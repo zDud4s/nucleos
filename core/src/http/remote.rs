@@ -824,6 +824,7 @@ mod tests {
                 "access_level",
                 "created_at",
                 "id",
+                "kind",
                 "last_seen_at",
                 "name",
                 "owner",

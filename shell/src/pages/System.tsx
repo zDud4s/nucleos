@@ -83,6 +83,7 @@ import {
   Tip,
   toastManager,
 } from "../ui";
+import { LinkedMachines } from "../system/LinkedMachines";
 import { RemoteDevices } from "../system/RemoteDevices";
 import { levelName } from "../system/levelLabel";
 import { Autostart } from "../system/Autostart";
@@ -118,7 +119,8 @@ import { BackupRowsSkeleton, PiiTableSkeleton, TokenRowsSkeleton } from "../syst
  * One list on the left (`SettingsNav`) and the open view beside it. The health view (the daemon's own subsystem readout and the sidecars'
  * liveness) with the project brakes and the editable budget; backups (snapshots,
  * staged restore, the PII tally); tokens (mint and revoke API tokens with a
- * show-once secret). Health data is read off `data/system.ts`'s
+ * show-once secret); linked machines (this machine's role and the machines on the
+ * same central). Health data is read off `data/system.ts`'s
  * `useSystemHealth`/`useSidecars` — the ONE health query in the app, which every
  * pillar's own health reading (Browser's included) narrows rather than asking again.
  *
@@ -132,7 +134,7 @@ import { BackupRowsSkeleton, PiiTableSkeleton, TokenRowsSkeleton } from "../syst
  */
 
 /** The views, in the order they read. */
-const VIEWS = ["health", "limits", "backups", "tokens", "channels", "notifications", "accounts", "settings"] as const;
+const VIEWS = ["health", "limits", "backups", "tokens", "machines", "channels", "notifications", "accounts", "settings"] as const;
 export type SystemView = (typeof VIEWS)[number];
 
 const VIEW_LABEL: Record<SystemView, string> = {
@@ -141,6 +143,7 @@ const VIEW_LABEL: Record<SystemView, string> = {
   backups: "Backups",
   // The slug stays `tokens`: routes and links elsewhere use /system/tokens.
   tokens: "Access",
+  machines: "Linked machines",
   channels: "Channels",
   notifications: "Notifications",
   accounts: "Accounts",
@@ -207,6 +210,7 @@ export function System() {
               )}
               {view === "backups" && <BackupsView />}
               {view === "tokens" && <TokensView />}
+              {view === "machines" && <LinkedMachines />}
               {view === "channels" && <ChannelsView configs={RUNNING_CONFIGS} />}
               {view === "accounts" && <AccountsView />}
               {view === "notifications" && (

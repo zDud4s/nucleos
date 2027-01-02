@@ -13,7 +13,10 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use super::role::{self, Role};
-use super::{LINK_KEY, PROTOCOL_VERSION, ROLE_KEY, RULES_COPY_KEY, RULES_KEY, VERDICT_KEY, rules};
+use super::{
+    LINK_KEY, PROTOCOL_VERSION, ROLE_KEY, RULES_COPY_KEY, RULES_KEY, SESSION_REFUSED_KEY,
+    VERDICT_KEY, rules,
+};
 
 /// `schema_meta` key stamping when this machine stopped being the central (informational).
 pub const HANDED_OFF_AT_KEY: &str = "central.handed_off_at";
@@ -219,8 +222,9 @@ pub async fn import(pool: &SqlitePool, bundle: &Bundle) -> Result<ImportOutcome,
             .execute(&mut *tx)
             .await?;
     }
-    sqlx::query("DELETE FROM schema_meta WHERE key IN (?, ?, ?, ?, ?)")
+    sqlx::query("DELETE FROM schema_meta WHERE key IN (?, ?, ?, ?, ?, ?)")
         .bind(LINK_KEY)
+        .bind(SESSION_REFUSED_KEY)
         .bind(RULES_COPY_KEY)
         .bind(VERDICT_KEY)
         .bind(super::registry::SYNCED_AT_KEY)
@@ -458,7 +462,7 @@ mod tests {
             synced_at: None,
         };
         registry::store_copy(&node, &view, T).await.unwrap();
-        for key in [LINK_KEY, RULES_COPY_KEY, VERDICT_KEY] {
+        for key in [LINK_KEY, RULES_COPY_KEY, VERDICT_KEY, SESSION_REFUSED_KEY] {
             meta_set(&node, key, "x").await.unwrap();
         }
         sqlx::query("INSERT INTO context_cursor (project_uid, after_seq) VALUES ('u9', 4)")
@@ -473,6 +477,7 @@ mod tests {
             LINK_KEY,
             RULES_COPY_KEY,
             VERDICT_KEY,
+            SESSION_REFUSED_KEY,
             registry::SYNCED_AT_KEY,
         ] {
             assert_eq!(meta(&node, key).await, None, "{key}");

@@ -476,6 +476,11 @@
   min-width: 0;
 }
 
+/* The shared field asks for more than the column a second field gets. */
+.sy-mint-form .sy-pairing-input {
+  min-width: 0;
+}
+
 .sy-mint-form input,
 .sy-mint-form select,
 .sy-mint-form > button {
