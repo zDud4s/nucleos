@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::approved_scripts::{is_path_python, is_plain_argument};
 use super::shell_shape::program_name;
-use super::write_guards::{heavy_wrapper_arguments, main_checkout_of, split_first_token};
+use super::write_guards::{heavy_wrapper_arguments, main_checkout_path_of, split_first_token};
 
 /// PURE: whether `command` is exactly one of the self-check forms:
 /// `python scripts/check_invariants.py [args]` or `python scripts/fix_module_map.py [args]`, bare
@@ -183,14 +183,14 @@ const GIT_DEADLINE: Duration = Duration::from_secs(8);
 /// both). A `heavy_*.py` nothing imports is not run, so it is not compared: the main checkout may
 /// sit on a branch that changed one. Any failure to resolve or read is `false`.
 pub fn leaf_self_check_scripts_intact(cwd: &Path, command: &str) -> bool {
-    let Some(main) = main_checkout_of(cwd) else {
+    let Some(main) = main_checkout_path_of(cwd) else {
         return false;
     };
     let Some(tree) = cwd.ancestors().find(|a| a.join(".git").exists()) else {
         return false;
     };
     let deadline = Instant::now() + GIT_DEADLINE;
-    let (main_scripts, tree_scripts) = (Path::new(&main).join("scripts"), tree.join("scripts"));
+    let (main_scripts, tree_scripts) = (main.join("scripts"), tree.join("scripts"));
     let mut names = vec!["heavy.py".to_owned()];
     let fixes_map = command.contains("fix_module_map");
     if fixes_map {
@@ -212,7 +212,7 @@ pub fn leaf_self_check_scripts_intact(cwd: &Path, command: &str) -> bool {
             return untrusted(name);
         };
         let same = std::fs::read(main_scripts.join(name)).is_ok_and(|a| a == b);
-        if !same && !inherited_from_trunk(tree, Path::new(&main), name, &b, deadline) {
+        if !same && !inherited_from_trunk(tree, &main, name, &b, deadline) {
             return untrusted(name);
         }
         for import in heavy_imports(&String::from_utf8_lossy(&b)) {

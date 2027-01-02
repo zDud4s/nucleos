@@ -144,6 +144,7 @@ when another Rust (for example Homebrew's) comes before `~/.cargo/bin` on `PATH`
 
 - Known and left as is: `paths_equal` (`core/src/execution/worktree.rs`) compares paths
   case-sensitively off Windows, while APFS is case-insensitive by default.
+- `scripts/gate-diff.sh` needs bash 4 or newer and macOS ships 3.2: `brew install bash`.
 
 </details>
 

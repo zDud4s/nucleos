@@ -29,6 +29,16 @@
 # see "Which of the five core crates" below for how a path is mapped to a crate.
 set -uo pipefail
 
+# The selection is kept in associative arrays, which the bash 3.2 of macOS lacks: there the script
+# would go on past the errors with an incomplete selection. Homebrew's bash is used when it is there.
+if [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+  for newer in /opt/homebrew/bin/bash /usr/local/bin/bash; do
+    [ -x "$newer" ] && exec "$newer" "$0" "$@"
+  done
+  echo "gate-diff: needs bash 4 or newer, this is $BASH_VERSION (on macOS: brew install bash)" >&2
+  exit 2
+fi
+
 dry=0 provision=0 only="" gates="scripts/gates.sh"
 while [ $# -gt 0 ]; do
   case "$1" in
