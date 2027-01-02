@@ -1,0 +1,8 @@
+# Files computed from other files. After a conflict resolver merges, the daemon reads this from the
+# project root and runs each step whose `paths` the merge changed, before the resolution's gate
+# (core/src/resolver/derived.rs). `command` is argv (no shell), run in the resolution's worktree;
+# only `outputs` are amended into the merge commit.
+derived_files:
+  - paths: ["core/migrations/*.sql"]
+    outputs: ["scripts/migration_checksums.txt"]
+    command: ["python", "scripts/check_invariants.py", "--record-migrations"]

@@ -58,6 +58,7 @@ use gate_task::spawn_gate;
 use report::root_is_done;
 pub(super) use report::{close_with_report, has_standing_done_report, node_report};
 
+mod area_bisect;
 mod catchup;
 mod conflict;
 mod fresh_gate;
@@ -832,6 +833,10 @@ async fn red(
         return persist(pool, job).await;
     }
 
+    if area_bisect::resume(state, job, name).await? {
+        return Ok(());
+    }
+
     // A red the machine caused (broker exit 75/76, pool timeout) measured nothing about the code,
     // so no fix and no rescue is spent. It gates again after a backoff, and past the cap
     // the branch is parked with an explicit infrastructure reason.
@@ -891,6 +896,11 @@ async fn red(
     }
     // The same red three gates in a row: a triage decision, not another fixer run.
     if red_streak::check(state, job, name, &node, &run, parks).await? {
+        return Ok(());
+    }
+
+    // A red area names the leaf that caused it and reopens that one alone.
+    if area_bisect::step(state, job, name).await? {
         return Ok(());
     }
 
