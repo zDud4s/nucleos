@@ -186,15 +186,17 @@ mod tests {
 
     fn age_secs(path: &Path, secs: i64) {
         let when = UNIX_EPOCH + Duration::from_secs(u64::try_from(NOW - secs).unwrap());
-        // Setting times needs write access; a directory also needs FILE_FLAG_BACKUP_SEMANTICS on
-        // Windows to be opened as a handle at all.
         let mut options = std::fs::OpenOptions::new();
-        options.write(true);
+        // Windows needs write access to set times, and FILE_FLAG_BACKUP_SEMANTICS to open a
+        // directory as a handle at all.
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            options.custom_flags(0x0200_0000);
+            options.write(true).custom_flags(0x0200_0000);
         }
+        // Unix refuses to open a directory for writing, and the owner can set times without it.
+        #[cfg(not(windows))]
+        options.read(true);
         let file = options.open(path).unwrap();
         file.set_modified(when).unwrap();
     }

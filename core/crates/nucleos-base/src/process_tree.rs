@@ -115,8 +115,7 @@ impl TreeKiller {
         self.job.as_ref()?.cpu_time()
     }
 
-    /// Linux: the sum over the process group's members, each with the children it reaped. `None`
-    /// where there is no `/proc`.
+    /// Linux and macOS: the sum over the process group's members, each with the children it reaped.
     #[cfg(not(windows))]
     pub fn cpu_time(&self) -> Option<std::time::Duration> {
         group_cpu_time(self.pid)
@@ -246,7 +245,61 @@ pub fn pid_alive(pid: u32) -> bool {
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-#[cfg(not(windows))]
+/// macOS has no `/proc`: libproc lists the group and reads each member.
+#[cfg(target_os = "macos")]
+#[allow(deprecated)] // libc points its Mach clock names at another crate; one call does not need it.
+fn group_cpu_time(group: u32) -> Option<std::time::Duration> {
+    let group = libc::pid_t::try_from(group)
+        .ok()
+        .filter(|group| *group > 1)?;
+    let mut pids: Vec<libc::pid_t> = vec![0; 1024];
+    let listed = loop {
+        let bytes = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice())).ok()?;
+        // SAFETY: the buffer is live and `bytes` is its size.
+        let count = unsafe { libc::proc_listpgrppids(group, pids.as_mut_ptr().cast(), bytes) };
+        let count = usize::try_from(count).ok()?;
+        if count < pids.len() {
+            break count;
+        }
+        // A full buffer may have left members out.
+        pids.resize(pids.len() * 2, 0);
+    };
+    let mut ticks = 0_u64;
+    let mut found = false;
+    for &pid in pids.iter().take(listed).filter(|pid| **pid > 0) {
+        // SAFETY: the struct is plain integers, so all zeroes is a valid value of it.
+        let mut usage: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        // SAFETY: the out-pointer is a live struct of the flavor asked for.
+        let read =
+            unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, (&raw mut usage).cast()) };
+        // It exited since it was listed.
+        if read != 0 {
+            continue;
+        }
+        found = true;
+        ticks = ticks
+            .saturating_add(usage.ri_user_time)
+            .saturating_add(usage.ri_system_time)
+            .saturating_add(usage.ri_child_user_time)
+            .saturating_add(usage.ri_child_system_time);
+    }
+    if !found {
+        return None;
+    }
+    // The times are in Mach ticks, which are nanoseconds on Intel only.
+    let mut base = libc::mach_timebase_info { numer: 0, denom: 0 };
+    // SAFETY: the out-pointer is a live struct.
+    let read = unsafe { libc::mach_timebase_info(&raw mut base) };
+    if read != 0 || base.denom == 0 {
+        return None;
+    }
+    let nanos = u128::from(ticks) * u128::from(base.numer) / u128::from(base.denom);
+    Some(std::time::Duration::from_nanos(
+        u64::try_from(nanos).unwrap_or(u64::MAX),
+    ))
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn group_cpu_time(group: u32) -> Option<std::time::Duration> {
     // SAFETY: `sysconf` reads one integer and touches no memory of this process.
     let per_second = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) })
@@ -790,6 +843,37 @@ mod tests {
             .kill_on_drop(true);
         spawn_in_own_group(&mut command);
         command
+    }
+
+    /// A reading that is missing or stuck at zero would leave a stalled command running, or end a
+    /// busy one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_cpu_of_a_group_is_read_while_it_works() {
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .args(["-c", "while :; do :; done"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        spawn_in_own_group(&mut command);
+        let child = command.spawn().unwrap();
+        let killer = TreeKiller::new(child.id().unwrap());
+        let started = std::time::Instant::now();
+        let used = loop {
+            let used = killer.cpu_time().expect("the group is alive");
+            if used >= Duration::from_millis(200) {
+                break used;
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "only {used:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        // One busy loop cannot use more than the time that went by.
+        assert!(
+            used <= started.elapsed() + Duration::from_secs(1),
+            "{used:?}"
+        );
     }
 
     #[cfg(unix)]
