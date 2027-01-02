@@ -78,6 +78,21 @@ pub fn can_transition(layer: &str, from: &str, to: &str) -> bool {
     }
 }
 
+/// Opens a `merged` branch again for a fix of what its merge broke. `merged` stays terminal for
+/// [`apply_transition`]; only the area bisection goes back from it. The old merge is forgotten.
+pub fn reopen_merged(branch: &mut Branch) -> Result<(), EngineError> {
+    if branch.state != "merged" {
+        return Err(EngineError::IllegalTransition {
+            from: branch.state.clone(),
+            to: "fixing".to_owned(),
+        });
+    }
+    branch.extra.remove("merge_sha");
+    branch.extra.remove("merged_at");
+    branch.state = "fixing".to_owned();
+    Ok(())
+}
+
 /// Moves `branch` to `to` when its layer allows it, and leaves it unchanged otherwise.
 ///
 /// A parked branch whose `park` record carries a `prev_state` resumes only to that state (or is
@@ -313,6 +328,18 @@ mod tests {
 
     use super::*;
     use crate::tree_job::model::{BRANCH_STATES, Branch, Manifest};
+
+    #[test]
+    fn only_a_merged_branch_is_reopened_and_its_merge_is_forgotten() {
+        let mut branch = Branch::new("b1", &["core/src/a.rs".to_owned()], "backend", None);
+        assert!(reopen_merged(&mut branch).is_err());
+        branch.state = "merged".to_owned();
+        branch.extra.insert("merge_sha".to_owned(), "abc".into());
+        assert!(apply_transition(&mut branch, "fixing").is_err());
+        reopen_merged(&mut branch).unwrap();
+        assert_eq!(branch.state, "fixing");
+        assert!(!branch.extra.contains_key("merge_sha"));
+    }
 
     const CODE: &str = "core";
     const DOCS: &str = "docs";

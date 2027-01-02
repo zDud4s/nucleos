@@ -18,6 +18,11 @@ mod detect;
 mod django;
 mod glob;
 
+/// PURE: the glob of `paths` declarations, for callers outside this module (`resolver::derived`).
+pub(crate) fn path_matches(pattern: &str, path: &str) -> bool {
+    glob::matches(pattern, path)
+}
+
 #[cfg(test)]
 mod tests;
 

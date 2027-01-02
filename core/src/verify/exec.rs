@@ -887,6 +887,7 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
         None => None,
     };
     env.extend(crate::verify::gate_crates::env(project_root.as_deref(), &claimed).await);
+    env.extend(crate::verify::gate_crates::light_env(&executor.pool, &claimed).await);
     // A unit of a VIP tree's branch queue-jumps in the broker: `--prio -1` on the default prefix,
     // and the env var for a unit that reaches `heavy.py` through `gates.sh`.
     // The post-merge gate runs in `postgate-nucleos`, no tree worktree, so it is VIP by caller.
