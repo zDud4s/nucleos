@@ -19,6 +19,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use super::driver::{GateVerdict, NotMeasured, verdict_of};
+use super::gate_role::{GateRole, gate_role};
 use super::http::job_lock;
 use super::landing::scope_caller_id;
 use super::report::parse_report;
@@ -42,7 +43,7 @@ const INHERITED_KEY: &str = "gate_inherited_head";
 const RECHECK_KEY: &str = "gate_recheck_ticket";
 
 /// The key of `Branch.extra` that holds `{group: [test ids]}` the branch's last red gate failed.
-const FAILED_KEY: &str = "gate_red_tests";
+pub(super) const FAILED_KEY: &str = "gate_red_tests";
 
 /// The key of `Branch.extra` that holds the HEAD the step under `key` must measure afresh.
 fn afresh_key(key: &str) -> String {
@@ -470,6 +471,14 @@ struct VerifyIo<'a> {
     worktree: &'a str,
     /// The HEAD this gate measures.
     head: &'a str,
+    /// An area's gate: every selected group runs whole, no `filters`.
+    whole: bool,
+}
+
+/// Whether a role's tickets measure every selected group whole. Only the area's gate does: it runs
+/// once over the merged leaves, which were gated lightly.
+fn runs_whole(role: GateRole) -> bool {
+    role == GateRole::AreaFull
 }
 
 /// The queue time the test step inherits from the build check: the check's oldest unit, only when
@@ -825,10 +834,14 @@ impl GateIo for VerifyIo<'_> {
         let base = self.parent_base().await;
         let args = leaf_gate_args(self.kind, self.worktree, base, force);
         let caller = Caller::Job(scope_caller_id(self.job_id));
-        let terms = self.terms().await;
-        crate::verify::submit_narrowed_with(self.executor, caller, &args, terms)
-            .await
-            .map_err(|e| e.message().to_owned())
+        let submitted = if self.whole {
+            // `submit` applies no `filters`; it takes the default queue terms.
+            crate::verify::submit(self.executor, caller, &args).await
+        } else {
+            let terms = self.terms().await;
+            crate::verify::submit_narrowed_with(self.executor, caller, &args, terms).await
+        };
+        submitted.map_err(|e| e.message().to_owned())
     }
 }
 
@@ -871,8 +884,10 @@ pub(super) async fn gate_branch(
     ctx: &crate::execution::worktree::CheckpointContext,
 ) -> Result<GateVerdict, NotMeasured> {
     // A re-gate launches no node, so a link the worktree lacks is restored here.
+    let mut role = GateRole::Default;
     if let Ok(Some(job)) = store::load(pool, job_id).await {
         super::worktree_heal::restore_links(&job.manifest.project_root, Path::new(worktree)).await;
+        role = gate_role(&job.manifest, branch);
     }
     super::planned_routes::write(pool, job_id, branch, worktree).await;
     let head = head_of(worktree, ctx).await?;
@@ -891,27 +906,43 @@ pub(super) async fn gate_branch(
         branch,
         worktree,
         head: &head,
+        whole: runs_whole(role),
     };
-    if recorded_failures(pool, job_id, branch, true)
+    let refix = recorded_failures(pool, job_id, branch, true)
         .await
-        .is_some()
-    {
-        return gate_rechecked_then_tested(
-            &io(CHECK_KEY, Kind::Check, false),
-            &io(RECHECK_KEY, Kind::Test, true),
-            &io(KEY, Kind::Test, false),
-            &head,
-            wait,
-        )
-        .await;
-    }
-    gate_compiled_then_tested(
+        .is_some();
+    gate_steps(
+        role,
+        refix,
         &io(CHECK_KEY, Kind::Check, false),
+        &io(RECHECK_KEY, Kind::Test, true),
         &io(KEY, Kind::Test, false),
         &head,
         wait,
     )
     .await
+}
+
+/// The steps a role's gate takes. A light leaf submits the test unit alone, on a first gate and on
+/// a fix's re-gate alike: that unit compiles what the diff touches before it tests, so a build break
+/// still comes back as a red with the compiler's output.
+async fn gate_steps(
+    role: GateRole,
+    refix: bool,
+    check: &impl GateIo,
+    recheck: &impl GateIo,
+    test: &impl GateIo,
+    head: &str,
+    wait: Duration,
+) -> Result<GateVerdict, NotMeasured> {
+    if role == GateRole::LightLeaf {
+        return gate_unless_stale(test, head, wait).await;
+    }
+    // An area skips the recheck of the failed tests: its one test ticket is the whole suite.
+    if refix && !runs_whole(role) {
+        return gate_rechecked_then_tested(check, recheck, test, head, wait).await;
+    }
+    gate_compiled_then_tested(check, test, head, wait).await
 }
 
 /// The tests that failed in the branch's last red gate, per group, when the branch is in `fixing`
@@ -932,7 +963,7 @@ async fn recorded_failures(
 }
 
 /// `{group: [test ids]}` back into pairs; anything malformed is dropped.
-fn failures_from_extra(value: &serde_json::Value) -> Vec<(String, Vec<String>)> {
+pub(super) fn failures_from_extra(value: &serde_json::Value) -> Vec<(String, Vec<String>)> {
     let Some(map) = value.as_object() else {
         return Vec::new();
     };
@@ -1227,6 +1258,146 @@ mod red_proof_tests {
     async fn verdict(declared: &[&str], ticket: &Ticket) -> Result<GateVerdict, NotMeasured> {
         let io = Declares(declared.iter().map(|name| (*name).to_owned()).collect());
         verdict_from(&io, ticket).await
+    }
+
+    /// A step that records that it was submitted and ends with no ticket to read.
+    struct Step<'a>(&'static str, &'a std::sync::Mutex<Vec<&'static str>>);
+
+    impl GateIo for Step<'_> {
+        async fn stored(&self) -> Result<Option<Stored>, String> {
+            Ok(None)
+        }
+        async fn remember(&self, _stored: Option<Stored>) -> Result<(), String> {
+            Ok(())
+        }
+        async fn read(&self, _id: i64) -> Result<Option<Ticket>, String> {
+            Ok(None)
+        }
+        async fn wait(&self, _id: i64, _wait: Duration) -> Result<Option<Ticket>, String> {
+            Ok(None)
+        }
+        async fn inherited(&self, _ticket: &Ticket) -> Option<String> {
+            None
+        }
+        async fn submit(&self, _force: bool) -> Result<i64, String> {
+            self.1.lock().expect("log").push(self.0);
+            Err("stop here".to_owned())
+        }
+        async fn afresh_head(&self) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        async fn remember_afresh(&self, _head: Option<String>) -> Result<(), String> {
+            Ok(())
+        }
+        async fn red_expected(&self) -> Vec<String> {
+            Vec::new()
+        }
+        async fn proven_at_base(&self, _ticket: &Ticket) -> Option<String> {
+            None
+        }
+    }
+
+    /// A step whose ticket ends green at once; it logs `(kind, whole)` of every submission.
+    struct Queue<'a> {
+        kind: &'static str,
+        whole: bool,
+        log: &'a std::sync::Mutex<Vec<(&'static str, bool)>>,
+        stored: std::sync::Mutex<Option<Stored>>,
+    }
+
+    impl GateIo for Queue<'_> {
+        async fn stored(&self) -> Result<Option<Stored>, String> {
+            Ok(self.stored.lock().expect("stored").clone())
+        }
+        async fn remember(&self, stored: Option<Stored>) -> Result<(), String> {
+            *self.stored.lock().expect("stored") = stored;
+            Ok(())
+        }
+        async fn read(&self, _id: i64) -> Result<Option<Ticket>, String> {
+            Ok(Some(green()))
+        }
+        async fn wait(&self, _id: i64, _wait: Duration) -> Result<Option<Ticket>, String> {
+            Ok(Some(green()))
+        }
+        async fn inherited(&self, _ticket: &Ticket) -> Option<String> {
+            None
+        }
+        async fn submit(&self, _force: bool) -> Result<i64, String> {
+            self.log.lock().expect("log").push((self.kind, self.whole));
+            Ok(9)
+        }
+        async fn afresh_head(&self) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        async fn remember_afresh(&self, _head: Option<String>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn green() -> Ticket {
+        let mut ticket = red(None);
+        ticket.verdict = Some("passed".into());
+        ticket.units[0].status = "passed".into();
+        ticket.units[0].exit_code = Some(0);
+        ticket
+    }
+
+    #[tokio::test]
+    async fn a_four_leaf_area_submits_the_full_suite_exactly_once() {
+        let log = std::sync::Mutex::new(Vec::new());
+        let step = |kind, role| Queue {
+            kind,
+            whole: runs_whole(role),
+            log: &log,
+            stored: std::sync::Mutex::new(None),
+        };
+        let mut roles = vec![GateRole::LightLeaf; 4];
+        roles.push(GateRole::AreaFull);
+        for role in roles {
+            let (check, recheck, test) = (
+                step("check", role),
+                step("recheck", role),
+                step("test", role),
+            );
+            // Gated twice at one head: the second pass reads the remembered tickets.
+            for _ in 0..2 {
+                let found =
+                    gate_steps(role, false, &check, &recheck, &test, "head", Duration::ZERO).await;
+                assert!(matches!(found, Ok(GateVerdict::Green)), "{found:?}");
+            }
+        }
+        let log = log.lock().expect("log");
+        let full = log.iter().filter(|(kind, whole)| *kind == "test" && *whole);
+        assert_eq!(full.count(), 1, "{log:?}");
+        assert_eq!(
+            log.len(),
+            6,
+            "4 light tests, the area's check and test: {log:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_light_leaf_submits_the_test_unit_and_no_check() {
+        for (role, refix, first) in [
+            (GateRole::LightLeaf, false, "test"),
+            (GateRole::LightLeaf, true, "test"),
+            (GateRole::Default, false, "check"),
+            (GateRole::AreaFull, true, "check"),
+        ] {
+            let log = std::sync::Mutex::new(Vec::new());
+            let found = gate_steps(
+                role,
+                refix,
+                &Step("check", &log),
+                &Step("recheck", &log),
+                &Step("test", &log),
+                "head",
+                Duration::ZERO,
+            )
+            .await;
+            assert!(found.is_err(), "{found:?}");
+            assert_eq!(*log.lock().expect("log"), [first], "{role:?} {refix}");
+        }
     }
 
     #[tokio::test]

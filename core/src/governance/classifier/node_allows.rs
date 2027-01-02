@@ -2,7 +2,7 @@
 //! for `Unrecognized::TreeNode` only: none of it widens an interactive session, a conversation or
 //! a job that was not asked for.
 //!
-//! Everything is PURE but for the reads `leaf_self_check_scripts_intact` and `main_checkout_of` do.
+//! Everything is PURE but for the reads `leaf_self_check_scripts_intact` and `main_checkout_path_of` do.
 //! A form not recognised here falls through to the rest of the classifier.
 //!
 //! - the broker run from the worktree's OWN `scripts/` (the form
@@ -192,8 +192,8 @@ fn is_tree_script_absent_from_main_checkout(script: &str, cwd: &Path) -> bool {
     let Some(relative) = resolved.get(dir.len()..).filter(|r| !r.is_empty()) else {
         return true;
     };
-    match main_checkout_of(cwd) {
-        Some(main) => !Path::new(&main).join("scripts").join(relative).is_file(),
+    match main_checkout_path_of(cwd) {
+        Some(main) => !main.join("scripts").join(relative).is_file(),
         None => true,
     }
 }

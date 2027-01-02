@@ -176,12 +176,16 @@ mod tests {
     use crate::verify::runs::{self as runs, Request};
     use crate::verify::store::{self, PlannedUnit};
 
+    /// Relative on every system: an absolute path that does not exist is swept as a vanished
+    /// worktree before the red gate is looked at, and `/wt` is absolute everywhere but on Windows.
+    const WORKTREE: &str = "wt";
+
     async fn request(pool: &SqlitePool, caller: &str) -> i64 {
         store::insert_request(
             pool,
             &store::NewRequest {
                 project_id: "p",
-                worktree: "/wt",
+                worktree: WORKTREE,
                 kind: "test",
                 scope: "scope",
                 base: None,
@@ -200,7 +204,7 @@ mod tests {
             pool,
             &Request {
                 project_id: Some("p".to_owned()),
-                worktree: "/wt".to_owned(),
+                worktree: WORKTREE.to_owned(),
                 scope: "scope".to_owned(),
                 origin: ORIGIN_VERIFY.to_owned(),
                 origin_id: Some(origin),

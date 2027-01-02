@@ -1063,6 +1063,13 @@ pub(super) async fn gate_the_merge_into(
     if !required {
         return Ok(MergeGate::Skipped);
     }
+    // A child merged into its tree area is measured by the area's one full gate, not here.
+    if !steps_apply
+        && let (Some(pool), Some(source), Some(target)) = (pool, merge_source, merge_target)
+        && crate::tree_job::merges_child_into_area(pool, project_id, source, target).await
+    {
+        return Ok(MergeGate::Skipped);
+    }
     let release = rules.release_branch().map(str::to_owned);
     let Some(command) = rules.gate_command else {
         return Err(refuse(format!(

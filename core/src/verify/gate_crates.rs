@@ -27,7 +27,8 @@
 //!
 //! A crate-narrowed green is a part of the group: the argv is the same as a whole run's, so it is
 //! remembered here by run id and neither `settle` (the cache) nor `confirm_measured_tree` (land
-//! evidence) may take it for a whole one.
+//! evidence) may take it for a whole one. A light leaf's green (`light_env`) is partial the same way,
+//! whatever its crates.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -41,6 +42,8 @@ use crate::verify::runs::{
 
 /// The variable `scripts/gates.sh` reads.
 pub const GATE_CRATES_ENV: &str = "NUCLEOS_GATE_CRATES";
+/// The variable that makes `gates.sh core` run a light leaf's gate.
+pub const GATE_LIGHT_ENV: &str = "NUCLEOS_GATE_LIGHT";
 
 const SCRIPT: &str = "scripts/gate-diff.sh";
 const TRUSTED_HOOK: &str = "scripts/gate_trusted_env.sh";
@@ -105,6 +108,22 @@ pub async fn env(project_root: Option<&str>, claimed: &Claimed) -> Vec<(String, 
         env.push((GATE_CRATES_ENV.to_owned(), crates));
     }
     env
+}
+
+/// `NUCLEOS_GATE_LIGHT=1` for the core gate a tree job queued on a light leaf: `gates.sh` then runs
+/// `cargo check` and the selected tests, with no clippy. The run is remembered as narrowed, so its
+/// green is neither cached nor land evidence. Empty for every other unit, an owner's or a session's
+/// own verify of that worktree included.
+pub async fn light_env(pool: &sqlx::SqlitePool, claimed: &Claimed) -> Vec<(String, String)> {
+    let light = claimed.requested_by.starts_with("job:")
+        && is_branch_unit(&claimed.requested_by, Path::new(&claimed.worktree))
+        && is_core_gate(&claimed.argv)
+        && crate::tree_job::light_worktree(pool, &claimed.worktree).await;
+    if !light {
+        return Vec::new();
+    }
+    remember(claimed.id);
+    vec![(GATE_LIGHT_ENV.to_owned(), "1".to_owned())]
 }
 
 fn runs_a_gate_script(argv: &[String]) -> bool {
@@ -406,6 +425,55 @@ mod tests {
         assert!(env(Some(&root_text), &post).await.is_empty());
         let other = claimed("job", branch, &["cargo", "nextest", "run"]);
         assert!(env(Some(&root_text), &other).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_a_tree_jobs_core_gate_of_a_light_leaf_is_light_and_it_is_never_whole() {
+        use crate::tree_job::model::{Branch, Manifest};
+        use crate::tree_job::store::{self, TreeJob};
+
+        let pool = crate::testdb::fresh_pool().await;
+        let mut manifest = Manifest::new("t", "feat/t", "goal", "/repo", &[]);
+        for (name, parent) in [("area", None), ("leaf", Some("area"))] {
+            let mut branch = Branch::new(name, &[], "backend", None);
+            branch.parent = parent.map(str::to_owned);
+            branch.worktree = Some(format!("/repo/.nucleos/worktrees/{name}"));
+            manifest.branches.insert(name.to_owned(), branch);
+        }
+        let job = TreeJob {
+            id: "t".to_owned(),
+            root_node_id: "root-node".to_owned(),
+            project_id: Some("proj".to_owned()),
+            feature_branch: Some("feat/t".to_owned()),
+            goal: "goal".to_owned(),
+            state: "running".to_owned(),
+            manifest,
+            contract: None,
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            updated_at: "2026-01-01T00:00:00Z".to_owned(),
+        };
+        store::save(&pool, &job).await.unwrap();
+
+        let leaf = "/repo/.nucleos/worktrees/leaf";
+        let mut unit = claimed("job:5", leaf, &GATE);
+        unit.id = 9_100_001;
+        assert_eq!(
+            light_env(&pool, &unit).await,
+            vec![(GATE_LIGHT_ENV.to_owned(), "1".to_owned())]
+        );
+        assert!(was_narrowed(unit.id));
+
+        for (who, worktree, argv) in [
+            ("job:5", "/repo/.nucleos/worktrees/area", &GATE[..]),
+            ("owner", leaf, &GATE[..]),
+            (REQUESTED_BY_POSTGATE, leaf, &GATE[..]),
+            ("job:5", leaf, &["bash", "scripts/gates.sh", "shell"][..]),
+        ] {
+            let mut unit = claimed(who, worktree, argv);
+            unit.id = 9_100_002;
+            assert!(light_env(&pool, &unit).await.is_empty(), "{who} {argv:?}");
+        }
+        assert!(!was_narrowed(9_100_002));
     }
 
     #[test]
