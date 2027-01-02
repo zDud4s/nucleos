@@ -10,7 +10,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -271,10 +271,24 @@ fn own_start_token() -> Option<u64> {
     None
 }
 
-/// Lowers the removal guard of `dir`; no guard is fine.
+/// Lowers the removal guard of `dir`; no guard is fine. Retries for about half a second: on
+/// Windows a delete fails while `heavy.py` has the file open to read it, and a guard left up names
+/// this live process, so the command behind it would wait out its whole deadline.
 pub fn lower_guard(dir: &Path) {
-    if let Some(guard) = removal_guard(dir) {
-        let _ = std::fs::remove_file(guard);
+    let Some(guard) = removal_guard(dir) else {
+        return;
+    };
+    for _ in 0..25 {
+        match std::fs::remove_file(&guard) {
+            Ok(()) => return,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    if let Err(error) = std::fs::remove_file(&guard)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(guard = %guard.display(), %error, "the removal guard could not be lowered");
     }
 }
 
@@ -955,6 +969,30 @@ mod tests {
         assert!(!guard.exists());
         lower_guard(&dir);
         assert!(raise_guard(&root.path().join("not/a/warm/dir")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_guard_being_read_is_still_lowered() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("warm/proj/abc");
+        let guard = removal_guard(&dir).unwrap();
+        raise_guard(&dir).unwrap();
+        // FILE_SHARE_READ | FILE_SHARE_WRITE, without delete: how python opens a file.
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&guard)
+            .unwrap();
+        assert!(std::fs::remove_file(&guard).is_err());
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            drop(reader);
+        });
+        lower_guard(&dir);
+        assert!(!guard.exists());
+        closing.join().unwrap();
     }
 
     #[test]
