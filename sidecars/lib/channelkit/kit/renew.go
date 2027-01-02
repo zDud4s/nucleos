@@ -60,6 +60,9 @@ type Lease struct {
 	mu      sync.Mutex
 	active  bool
 	stopped bool
+	// resumed: Resume was called since the last renewal was sent. A refusal of that
+	// renewal is then about the lease before the redelivery, not the current one.
+	resumed bool
 	lost    chan struct{}
 }
 
@@ -73,11 +76,17 @@ func (l *Lease) Lost() <-chan struct{} {
 }
 
 // Resume restarts renewal after Lost (for an action redelivered while still in flight).
-// It does nothing while renewal is active, or after Stop or cancellation of the context.
+// While renewal is active it starts nothing, but a renewal already on its way whose
+// refusal arrives later no longer ends it: the redelivery leased the action afresh. It
+// does nothing after Stop or cancellation of the context.
 func (l *Lease) Resume() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.stopped || l.active || l.ctx.Err() != nil {
+	if l.stopped || l.ctx.Err() != nil {
+		return
+	}
+	if l.active {
+		l.resumed = true
 		return
 	}
 	l.startLocked()
@@ -96,6 +105,7 @@ func (l *Lease) Stop() {
 func (l *Lease) startLocked() {
 	l.lost = make(chan struct{})
 	l.active = true
+	l.resumed = false
 	l.wg.Add(1)
 	go l.run(l.lost)
 }
@@ -105,29 +115,45 @@ func (l *Lease) run(lost chan struct{}) {
 	clk := l.r.client.clock
 	for {
 		if !backoff.Sleep(l.ctx, clk, RenewInterval) {
-			l.finish(nil)
+			l.finish()
 			return
 		}
+		// Cleared before the renewal reads the generation: a Resume from before this
+		// point is already in what the renewal sends.
+		l.mu.Lock()
+		l.resumed = false
+		l.mu.Unlock()
 		if l.renewOnce() {
 			continue
 		}
 		if l.ctx.Err() != nil {
-			l.finish(nil)
+			l.finish()
 			return
 		}
-		l.finish(lost)
-		return
+		if l.finishLost(lost) {
+			return
+		}
 	}
 }
 
-// finish marks the goroutine inactive and, for a lost lease, signals it.
-func (l *Lease) finish(lost chan struct{}) {
+// finish marks the goroutine inactive.
+func (l *Lease) finish() {
 	l.mu.Lock()
 	l.active = false
-	if lost != nil {
-		close(lost)
-	}
 	l.mu.Unlock()
+}
+
+// finishLost marks the goroutine inactive and signals the lost lease. It reports false,
+// and does neither, when Resume was called while the refused renewal was on its way.
+func (l *Lease) finishLost(lost chan struct{}) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.resumed {
+		return false
+	}
+	l.active = false
+	close(lost)
+	return true
 }
 
 // renewOnce sends one renewal and reports whether renewal should go on: true after a
