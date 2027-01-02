@@ -220,7 +220,7 @@ fi
 body="$(LC_ALL=C sed '/^# -* >8 -*$/,$d' "$msg_file" | LC_ALL=C grep -av '^#' | LC_ALL=C sed 's/[[:space:]]*$//')"
 
 # A credential in the message is permanent in a public history. Shapes only, never a language.
-secret="$(printf '%s\n' "$body" | LC_ALL=C grep -aoE \
+secret="$(printf '%s\n' "$body" | LC_ALL=C grep -aoE -e \
   '-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}' | head -n 1)"
 if [ -n "$secret" ]; then
   echo "commit blocked: message contains what looks like a secret; remove it." >&2
@@ -280,7 +280,8 @@ case "$subject" in *.) conv_ok="" ;; esac
 [ "${#subject}" -le 72 ] || conv_ok=""
 if [ -n "$conv_ok" ]; then
   summary="${subject#*: }"
-  case "$summary" in [A-Z]*) conv_ok="" ;; esac
+  # grep under LC_ALL=C, not a `case` range: in macOS's sh, [A-Z] also holds the lowercase letters.
+  if printf '%s\n' "$summary" | LC_ALL=C grep -aq '^[A-Z]'; then conv_ok=""; fi
 fi
 if [ -n "$conv_ok" ] && printf '%s\n' "${subject#*: }" | LC_ALL=C grep -aqE \
   '20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]|(^|[ (])spec/[A-Za-z0-9]|(^|[ (])tree-ticket-|(^|[ (])ticket-[0-9]'; then

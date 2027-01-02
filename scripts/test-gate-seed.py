@@ -316,7 +316,7 @@ class NativePathTests(unittest.TestCase):
 POOL_SCRIPT = r"""
 source "$1"
 gate_build_args check
-echo "ARGS|${gate_args[*]}"
+echo "ARGS|${gate_args[*]-}"
 """
 
 
