@@ -294,6 +294,46 @@ func TestRenewerStopsOnNotLeasedAndResumes(t *testing.T) {
 	lease.Stop()
 }
 
+// The refusal of an old renewal can arrive after the redelivery that already leased the
+// action again. That redelivery must keep the renewal going: no other will come to do it
+// before the new lease expires too.
+func TestRenewerResumeDuringARefusedRenewalKeepsRenewing(t *testing.T) {
+	sent, answer := make(chan struct{}), make(chan struct{})
+	r, rs, clk := newRenewer(t, func(n int) (int, string) {
+		if n == 1 {
+			close(sent)
+			<-answer
+			return 409, `{"error":"not_leased"}`
+		}
+		return 200, renewOK
+	})
+	lease := r.Start(context.Background(), 9)
+	defer lease.Stop()
+	clk.BlockUntil(1)
+	clk.Advance(30 * time.Second)
+	select {
+	case <-sent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the renewal was not sent")
+	}
+	lease.Resume()
+	close(answer)
+	deadline := time.Now().Add(5 * time.Second)
+	for clk.Pending() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("renewal ended although the action was redelivered meanwhile")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case <-lease.Lost():
+		t.Fatal("the lease was reported lost although the action was redelivered")
+	default:
+	}
+	clk.Advance(30 * time.Second)
+	waitCount(t, rs, 2)
+}
+
 func TestRenewerKeepsTryingAfterNetworkError(t *testing.T) {
 	r, rs, clk := newRenewer(t, func(n int) (int, string) {
 		if n == 1 {
