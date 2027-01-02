@@ -130,7 +130,7 @@ class StartMarkerTests(unittest.TestCase):
             time.sleep(1.0)
             self.assertIsNone(proc.poll(), "the broker did not wait for the guard")
             self.assertFalse(ran.exists(), "the command spawned while the guard was up")
-            self.guard.unlink()
+            load_heavy()._unlink(self.guard)  # the waiting broker may be reading it
             out, _ = proc.communicate(timeout=60)
             self.assertEqual(proc.returncode, 0, out)
             self.assertTrue(ran.exists())
@@ -162,7 +162,7 @@ class StartMarkerTests(unittest.TestCase):
         self.guard.write_text(str(os.getpid()))
         os.environ["NUCLEOS_START_MARKER"] = str(self.base)
         os.environ["NUCLEOS_START_GUARD"] = str(self.guard)
-        lower = threading.Timer(0.6, lambda: self.guard.unlink())
+        lower = threading.Timer(0.6, lambda: heavy._unlink(self.guard))
         lower.start()
         try:
             began = time.time()
