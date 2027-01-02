@@ -63,6 +63,7 @@ scripts/gates.sh                 # everything
 scripts/gates.sh core            # Rust: fmt, clippy, tests
 scripts/gates.sh sidecars        # Go: gofmt, vet, tests
 scripts/gates.sh shell           # TypeScript: typecheck, tests, CSP check
+scripts/gates.sh site            # the docs site alone: build, tests
 scripts/gates.sh tauri           # the Tauri crate: fmt, clippy, tests
 scripts/gates.sh hooks           # the classifier hook and the repository scripts
 scripts/gates.sh security        # dependency audit and secret scanning
